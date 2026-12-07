@@ -47,6 +47,7 @@
 #include "game/ShulkerTip.h"
 #include "game/NightVision.h"
 #include "game/SoulFreecam.h"
+#include "schematic/BlockEntities.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
@@ -62,7 +63,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.37.0";
+constexpr const char *kVersion = "0.38.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -952,7 +953,8 @@ private:
         {"view", "范围和线条", "lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6", ""},
         {"view", "屏幕上的信息", "showPanel", "左上角信息面板", ConfigType::Toggle, b(s.showPanel), "", "", ""},
         {"view", "屏幕上的信息", "preview", "右上角结构预览", ConfigType::Toggle, b(s.preview), "", "", ""},
-        {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置"},
+        {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置；容器里的东西也算"},
+        {"view", "屏幕上的信息", "signText", "告示牌文字", ConfigType::Toggle, b(s.signText), "", "", "结构文件里告示牌写的字，显示在投影上"},
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
@@ -1473,6 +1475,8 @@ private:
       if (auto v = parseInt(value)) p.layer = std::clamp(*v, 0, mLayerMax.load());
     } else if (key == "materials") {
       mSettings.materials = parseBool(value);
+    } else if (key == "signText") {
+      mSettings.signText = parseBool(value);
     } else if (key == "preview") {
       mSettings.preview = parseBool(value);
     } else if (key == "radius") {
@@ -2193,6 +2197,7 @@ private:
     if (s.containerPreview) drawContainer(out, s, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
+    if (cam.valid && lf.structure && projectionShown() && s.signText) drawSigns(out, s, *lf.structure, cam, W, H);
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
     game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
     updateHelperScene(s, cam, W, H);
@@ -2480,6 +2485,80 @@ private:
   }
 
   /** Projection in the world: placement frame, the outer faces' block outlines near the camera, alignment box. */
+  /** The structure's sign text over the signs near the camera (nearest 12 within 16 blocks). */
+  void drawSigns(std::vector<DrawCommand> &out, const Settings &s, const schematic::McStructure &st,
+                 const game::CameraState &cam, float W, float H) {
+    if (st.blockExtras.empty()) return;
+    render::Camera c;
+    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
+    c.useForward = true;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
+    if (cam.fov > 0 && s.fovSource != 1) {
+      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
+      c.fovHorizontal = false;
+    } else {
+      c.fovYDeg = s.fovY;
+      c.fovHorizontal = s.fovHorizontal;
+    }
+    c.width = W;
+    c.height = H;
+    render::Projector proj(c);
+    const auto &p = s.placement;
+    struct Sign {
+      double d2;
+      render::Vec3 at;
+      const std::string *text;
+    };
+    std::vector<Sign> signs;
+    for (const auto &[cell, extra] : st.blockExtras) {
+      if (extra.text.empty()) continue;
+      const auto pos = st.position(cell);
+      if (!schematic::layerShown(p, pos[1])) continue;
+      const auto w = schematic::toPlaced(pos[0], pos[1], pos[2], st.size, p.transform);
+      const render::Vec3 at{p.origin.x + w.x + 0.5, p.origin.y + w.y + 0.6, p.origin.z + w.z + 0.5};
+      const double dx = at.x - c.eye.x, dy = at.y - c.eye.y, dz = at.z - c.eye.z;
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > 16.0 * 16.0 || proj.depth(at) < 0.3) continue;
+      signs.push_back({d2, at, &extra.text});
+    }
+    std::sort(signs.begin(), signs.end(), [](const Sign &a, const Sign &b) { return a.d2 > b.d2; }); // far first
+    if (signs.size() > 12) signs.erase(signs.begin(), signs.end() - 12);
+    for (const auto &sg : signs) {
+      const auto pt = proj.point(sg.at);
+      if (!pt) continue;
+      std::vector<std::string> lines;
+      for (std::size_t b = 0;;) {
+        const auto e = sg.text->find('\n', b);
+        lines.push_back(sg.text->substr(b, e == std::string::npos ? std::string::npos : e - b));
+        if (e == std::string::npos || lines.size() >= 9) break;
+        b = e + 1;
+      }
+      const float size = std::clamp(float(26.0 * 4.0 / std::max(4.0, std::sqrt(sg.d2))), 13.0f, 26.0f);
+      const float lineH = size * 1.25f;
+      float w = 0;
+      for (const auto &l : lines) w = std::max(w, textWidth(l, size));
+      w += size;
+      const float h = lineH * float(lines.size()) + size * 0.5f;
+      const float x = (*pt)[0] - w / 2, y = (*pt)[1] - h / 2;
+      if (x > W || y > H || x + w < 0 || y + h < 0) continue;
+      DrawCommand bg;
+      bg.type = DrawCommandType::RectFilled;
+      bg.x = x;
+      bg.y = y;
+      bg.w = w;
+      bg.h = h;
+      bg.color = 0xB0201810u;
+      bg.x3 = 6;
+      out.push_back(bg);
+      for (std::size_t i = 0; i < lines.size(); i++) {
+        const auto &l = lines[i];
+        text(out, (*pt)[0] - textWidth(l, size) / 2, y + size * 0.25f + lineH * float(i) + size,
+             l, l == "--" ? kGrey : kWhite, size);
+      }
+    }
+  }
+
   void drawWorld(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, const game::CameraState &cam,
                  float W, float H) {
     render::Camera c;
@@ -2690,6 +2769,11 @@ private:
           } else { // no texture: the ghost colour
             d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
           }
+          if (const int dye = st.palette[std::size_t(i / 3)].color; dye >= 0) {
+            const auto c = dyeShade(dye, img ? d[0] : -1, d[1], d[2]);
+            d[0] = (c >> 16) & 255, d[1] = (c >> 8) & 255, d[2] = c & 255;
+            if (!img) d[3] = 255;
+          }
         }
     }
     return atlas;
@@ -2819,7 +2903,12 @@ private:
         auto colors = palette >= 0 && std::size_t(palette) < mExpected.size()
                           ? game::blockFaceColors(mExpected[std::size_t(palette)].name, kind, d)
                           : std::vector<std::uint32_t>{};
-        if (colors.size() != std::size_t(d * d)) colors.assign(std::size_t(d * d), kGhost); // no texture
+        const int dye = palette >= 0 && std::size_t(palette) < mExpected.size() ? mExpected[std::size_t(palette)].color : -1;
+        if (colors.size() != std::size_t(d * d)) { // no texture: the ghost colour, or the bed's / banner's
+          colors.assign(std::size_t(d * d), dye >= 0 ? 0xE0000000u | dyeShade(dye, -1, 0, 0) : kGhost);
+        } else if (dye >= 0) {
+          for (auto &c : colors) c = (c & 0xFF000000u) | dyeShade(dye, int(c >> 16) & 255, int(c >> 8) & 255, int(c & 255));
+        }
         it = colorCache.emplace(key, std::move(colors)).first;
       }
       return it->second;
@@ -3062,6 +3151,17 @@ private:
             std::to_string(c.y - s.placement.origin.y) + " 层）";
     mAlerts.push_back({c.x, c.y, c.z, std::move(what), std::chrono::steady_clock::now()});
     if (mAlerts.size() > 16) mAlerts.erase(mAlerts.begin());
+  }
+
+  /**
+   * 0xRRGGBB of a bed's or banner's dye colour over a texture pixel's light and shade (r < 0: no texture, the
+   * plain colour).
+   */
+  static std::uint32_t dyeShade(int dye, int r, int g, int b) {
+    const auto rgb = schematic::dyeRgb(dye);
+    const double k = r < 0 ? 1.0 : 0.55 + 0.45 * (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+    auto ch = [&](int shift) { return std::uint32_t(std::clamp(int(((rgb >> shift) & 255) * k + 0.5), 0, 255)) << shift; };
+    return ch(16) | ch(8) | ch(0);
   }
 
   /** Rough width of a line of text: CJK about a square, the rest about half. */

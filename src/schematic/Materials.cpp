@@ -124,6 +124,12 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
         for (int z = 0; z < s.size.z; z++) {
           if (waterIn(s, x, y, z) >= 0) byName["minecraft:water_bucket"]++;
         }
+  // What containers in those layers hold (and the boxes inside them).
+  for (const auto &[cell, extra] : s.blockExtras) {
+    const int y = s.position(cell)[1];
+    if (y < yMin || y > yMax) continue;
+    for (const auto &[item, n] : extra.items) byName[item] += n;
+  }
   std::vector<MaterialLine> out;
   out.reserve(byName.size());
   for (auto &[name, count] : byName) out.push_back({name, count});

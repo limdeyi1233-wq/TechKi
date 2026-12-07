@@ -42,6 +42,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.debugText = j.value("debugText", s.debugText);
   s.showPanel = j.value("showPanel", s.showPanel);
   s.materials = j.value("materials", s.materials);
+  s.signText = j.value("signText", s.signText);
   s.showExtra = j.value("showExtra", s.showExtra);
   s.errorAlert = j.value("errorAlert", s.errorAlert);
   s.hotReload = j.value("hotReload", s.hotReload);
@@ -133,6 +134,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"debugText", s.debugText},
       {"showPanel", s.showPanel},
       {"materials", s.materials},
+      {"signText", s.signText},
       {"showExtra", s.showExtra},
       {"errorAlert", s.errorAlert},
       {"hotReload", s.hotReload},

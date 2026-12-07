@@ -25,6 +25,7 @@
 #include "render/Figures.h"
 #include "schematic/Materials.h"
 #include "schematic/JavaBlocks.h"
+#include "schematic/BlockEntities.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Names.h"
@@ -780,6 +781,47 @@ static void testSgpk(const char *dir) {
   CHECK(threw);
 }
 
+static void testBlockEntities(const char *dir) {
+  std::printf("  block entities\n");
+  using schematic::McStructure;
+  auto nameAt = [](const McStructure &s, int x, int y, int z) {
+    const auto i = s.at(x, y, z);
+    return i < 0 ? std::string("void") : s.palette[std::size_t(i)].name;
+  };
+  auto count = [](const std::vector<schematic::MaterialLine> &m, const char *name) {
+    for (const auto &l : m)
+      if (l.name == name) return l.count;
+    return std::int64_t(0);
+  };
+  // Java: chest with a box inside, a sign with JSON text on both sides, a red bed (colour from the name).
+  const auto j = schematic::loadStructure(std::string(dir) + "/sgpk_java_be.sgpk");
+  CHECK(j.blockExtras.size() == 2);
+  const auto &chest = j.blockExtras.at(j.index(0, 0, 0));
+  CHECK(chest.items.size() == 3);
+  const auto jm = schematic::countMaterials(j, 0, 0);
+  CHECK(count(jm, "minecraft:iron_ingot") == 67 && count(jm, "minecraft:diamond") == 5 &&
+        count(jm, "minecraft:shulker_box") == 1 && count(jm, "minecraft:chest") == 1);
+  CHECK(j.blockExtras.at(j.index(1, 0, 0)).text == "Hello\n\xe4\xb8\x96\xe7\x95\x8c\n--\nback");
+  CHECK(nameAt(j, 2, 0, 0) == "minecraft:bed" && j.palette[std::size_t(j.at(2, 0, 0))].color == 14);
+  CHECK(schematic::countMaterials(j, 1, 0).empty());
+
+  // Bedrock: two beds of one palette entry, blue and red, get entries of their own; Name / Count; FrontText.
+  const auto b = schematic::loadStructure(std::string(dir) + "/sgpk_bedrock_be.sgpk");
+  CHECK(b.javaFormat.empty());
+  CHECK(b.at(0, 0, 0) != b.at(0, 0, 1));
+  CHECK(b.palette[std::size_t(b.at(0, 0, 0))].color == 11 && b.palette[std::size_t(b.at(0, 0, 1))].color == 14);
+  CHECK(nameAt(b, 0, 0, 1) == "minecraft:bed");
+  CHECK(count(schematic::countMaterials(b, 0, 0), "minecraft:apple") == 3);
+  CHECK(b.blockExtras.at(b.index(2, 0, 0)).text == "A\nB");
+
+  CHECK(schematic::dyeFromName("minecraft:light_blue_banner") == 3 && schematic::dyeFromName("minecraft:blue_bed") == 11 &&
+        schematic::dyeFromName("minecraft:oak_sign") == -1);
+  CHECK(schematic::plainText("\"a\\\"b\"") == "a\"b" && schematic::plainText("plain") == "plain" &&
+        schematic::plainText("{\"color\":\"red\",\"text\":\"x\"}") == "x");
+  const auto house = schematic::loadStructure(std::string(dir) + "/test_house.mcstructure");
+  (void)house;
+}
+
 static void testJavaFiles(const char *dir) {
   for (const char *name : {"java_test.litematic", "java_test.schem", "java_test.nbt"}) {
     std::printf("  %s\n", name);
@@ -1451,6 +1493,7 @@ int main(int argc, char **argv) {
     testZip(argv[1]);
     testJavaFiles(argv[1]);
     testSgpk(argv[1]);
+    testBlockEntities(argv[1]);
   }
   testCameraScan();
   testJavaBlocks();

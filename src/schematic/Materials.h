@@ -18,7 +18,8 @@ struct MaterialLine {
 /**
  * Counts the blocks in structure layers yMin..yMax (inclusive, local y), the way they are placed as items:
  * the upper half of doors and tall plants and the head of beds are not counted, a double slab counts as
- * two slabs. Air, structure_void and empty cells are skipped. Sorted by count, most first.
+ * two slabs. Air, structure_void and empty cells are skipped. What containers hold is added (boxes in them
+ * too). Sorted by count, most first.
  */
 std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax);
 

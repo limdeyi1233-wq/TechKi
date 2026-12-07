@@ -1,6 +1,7 @@
 // A Bedrock .mcstructure file: size, block palette and per-cell indices.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -20,6 +21,7 @@ struct BlockSpec {
   std::string name; // "minecraft:stone"
   StateMap states;
   std::int32_t version = 0;
+  std::int8_t color = -1; // beds and banners: dye colour from the block entity (0..15, Java order), -1 = none
 
   [[nodiscard]] bool isAir() const { return name == "minecraft:air"; }
   [[nodiscard]] bool isVoid() const { return name == "minecraft:structure_void"; }
@@ -28,6 +30,13 @@ struct BlockSpec {
 struct Size {
   int x = 0, y = 0, z = 0;
   [[nodiscard]] std::int64_t volume() const { return std::int64_t(x) * y * z; }
+};
+
+/** What a block entity holds that the projection uses (see schematic/BlockEntities.h). */
+struct BlockExtra {
+  std::vector<std::pair<std::string, std::int64_t>> items; // container contents (and boxes' contents), item ids
+  std::string text;                                        // sign text: lines joined by '\n', back side after "--"
+  int color = -1;                                          // beds and banners: 0..15 in Java dye order
 };
 
 class McStructure {
@@ -44,9 +53,15 @@ public:
   std::string javaFormat;               // "Litematica" etc. when converted from a Java edition file, else empty
   std::vector<std::string> javaUnknown; // Java blocks with no Bedrock equivalent: left out (kept as void)
   int javaInexact = 0;                  // Java states whose properties did not all match: closest state taken
+  std::map<std::size_t, BlockExtra> blockExtras; // by cell index; only block entities with something to show
 
   [[nodiscard]] std::size_t index(int x, int y, int z) const {
     return (std::size_t(x) * size.y + y) * size.z + z;
+  }
+  /** The cell at an index: {x, y, z}. */
+  [[nodiscard]] std::array<int, 3> position(std::size_t cell) const {
+    const std::size_t yz = std::size_t(size.y) * size.z;
+    return {int(cell / yz), int(cell / std::size_t(size.z) % std::size_t(size.y)), int(cell % size.z)};
   }
   /** Palette index at a cell, or kVoid; air and structure_void palette entries come back as-is. */
   [[nodiscard]] std::int32_t at(int x, int y, int z) const { return blocks[index(x, y, z)]; }

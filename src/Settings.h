@@ -23,6 +23,7 @@ struct Settings {
   bool debugText = true;
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
+  bool signText = true;     // the structure's sign text over the projection's signs
   bool showTarget = true;   // panel about the cell under the crosshair
   int ghostStyle = 1;        // missing blocks: 0 outlines, 1 see-through textured blocks
   int ghostDetail = 0;       // texture pieces per face side (1, 2, 4 or 16); 0 = by distance

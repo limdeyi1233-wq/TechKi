@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.37.0）
+## 功能（0.38.0）
 
 模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
@@ -18,7 +18,9 @@
   - 3D 绘制：用 OpenGL 直接画进游戏画面，有深度、不限数量；出错会自动关闭并提示
   - 放错的方块标红、方向/状态不对标橙、多余的方块标紫（可选）
   - 左上角信息面板、右上角结构预览、准星指向的方块
-  - 材料清单：按潜影盒 / 组 / 个换算（告示牌 16 个一组，桶、床不叠加）；背包（含潜影盒里的东西）够了显示绿色，不够显示红色
+  - 材料清单：按潜影盒 / 组 / 个换算（告示牌 16 个一组，桶、床不叠加）；背包（含潜影盒里的东西）够了显示绿色，不够显示红色；结构里箱子等容器装的东西（连同里面潜影盒装的）也算进清单
+  - 告示牌文字：结构文件里告示牌写的字显示在投影上（16 格内最近的 12 块，正反面都有时用「--」隔开），可在「屏幕上的信息」里关掉
+  - 床和旗帜按结构文件里的颜色显示
 - **投影：建造**（单人）
   - 报错模式：放错方块时在屏幕中间提醒，并闪烁框出那一格
   - 自动拿方块：准星对着要放的格子时，把对应物品拿到手上；创造模式没有也会直接给
@@ -114,7 +116,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[techki-0.37.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.37.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.38.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.38.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。
@@ -140,6 +142,8 @@
 | `.sgpk` | [StructGenPack](https://github.com/Cascatelle/StructGenPack) 投影存档（基岩版或 Java 版方块都行；一个文件里有多个结构时按各自坐标拼在一起） |
 
 Java 版的文件会自动换成基岩版的方块和朝向（含水方块、海带、海草会带上水）。基岩版没有的方块（比如其他模组的方块）会跳过，并在左上角列出来。1.12 及以前的旧版 `.schematic`（数字 ID）不支持。
+
+所有格式都会读方块实体：容器里的东西算进材料清单，告示牌的字显示在投影上，床和旗帜用原来的颜色。投影不会替你放东西进箱子，也不会写告示牌。
 
 方块对照表来自 [minecraft-data](https://github.com/PrismarineJS/minecraft-data)（MIT 许可，见 `third_party/minecraft-data/NOTICE.md`）。
 
@@ -176,6 +180,7 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/schematic/Placement.*` | 放置、旋转、镜像、分层，以及方块朝向状态的旋转 |
 | `src/schematic/Verify.*` | 对比结构和世界：缺少、放错、方向不对、多余；液体和含水方块 |
 | `src/schematic/Materials.*` | 材料清单、方块对应的物品、潜影盒 / 组换算 |
+| `src/schematic/BlockEntities.*` | 方块实体：容器物品、告示牌文字、床和旗帜颜色 |
 | `src/schematic/PaletteIndex.*` | 按名称和状态找到游戏里的方块 |
 | `src/render/Projection.*` | 把 3D 线段投影到屏幕并裁剪 |
 | `src/render/Shapes.*` | 方块的真实形状（台阶、楼梯、门、铁轨、植物……） |

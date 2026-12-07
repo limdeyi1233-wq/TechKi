@@ -11,6 +11,7 @@
 
 #include "assets/Image.h"
 #include "nbt/Nbt.h"
+#include "schematic/BlockEntities.h"
 #include "schematic/JavaBlocks.h"
 
 namespace lamium::schematic {
@@ -69,6 +70,7 @@ public:
     if (!c->exact) mS.javaInexact++;
     *wet = c->waterlogged;
     mS.palette.push_back(c->block);
+    if (takesColor(c->block.name)) mS.palette.back().color = std::int8_t(dyeFromName(java.name)); // red_bed
     return std::int32_t(mS.palette.size() - 1);
   }
 
@@ -90,6 +92,14 @@ public:
     return std::int32_t(mS.palette.size() - 1);
   }
 
+  /** Keeps what a block entity at a cell has to show. */
+  void blockEntity(std::size_t cell, const Compound &c) {
+    if (cell >= mS.blocks.size()) return;
+    auto extra = readBlockEntity(c);
+    if (extra.items.empty() && extra.text.empty() && extra.color < 0) return;
+    mS.blockExtras[cell] = std::move(extra);
+  }
+
   /** Puts a block in the second (liquid) layer. */
   void setExtra(std::size_t cell, std::int32_t block) {
     if (block < 0) return;
@@ -108,6 +118,19 @@ private:
   McStructure &mS;
   std::int32_t mWater = -1;
 };
+
+/** An int array or int list of three, as x, y, z. */
+std::optional<std::array<int, 3>> int3(const Tag *t) {
+  if (!t) return std::nullopt;
+  if (const auto *a = std::get_if<std::vector<std::int32_t>>(&t->value); a && a->size() == 3) return {{(*a)[0], (*a)[1], (*a)[2]}};
+  if (const List *l = t->asList(); l && l->elementType == TagType::Int && l->ints.size() == 3)
+    return {{l->ints[0], l->ints[1], l->ints[2]}};
+  return std::nullopt;
+}
+
+bool inside(const McStructure &s, int x, int y, int z) {
+  return x >= 0 && y >= 0 && z >= 0 && x < s.size.x && y < s.size.y && z < s.size.z;
+}
 
 JavaBlock javaFromCompound(const Compound &c) {
   JavaBlock b;
@@ -234,6 +257,14 @@ McStructure parseLitematic(std::span<const std::uint8_t> data) {
           const std::size_t cell = s.index(int(g.min[0] - lo[0] + x), int(g.min[1] - lo[1] + y), int(g.min[2] - lo[2] + z));
           b.set(cell, map[v], wet[v]);
         }
+    // Block entities: x, y, z from the region's lowest corner.
+    if (const List *tiles = listAt(*g.c, "TileEntities"))
+      for (const auto &t : tiles->items)
+        if (const Compound *c = t->asCompound()) {
+          const int x = int(intAt(*c, "x", -1)), y = int(intAt(*c, "y", -1)), z = int(intAt(*c, "z", -1));
+          if (x < 0 || y < 0 || z < 0 || x >= g.size[0] || y >= g.size[1] || z >= g.size[2]) continue;
+          b.blockEntity(s.index(int(g.min[0] - lo[0] + x), int(g.min[1] - lo[1] + y), int(g.min[2] - lo[2] + z)), *c);
+        }
   }
   return s;
 }
@@ -280,6 +311,14 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
     const int x = int(i % width), z = int((i / width) % length), y = int(i / (width * length));
     b.set(s.index(x, y, z), it->second.first, it->second.second);
   }
+  // Block entities: {Pos, Id, data} (version 2) or {Pos, Id, Data{...}} (version 3).
+  if (const List *list = listAt(holder, "BlockEntities"))
+    for (const auto &t : list->items)
+      if (const Compound *c = t->asCompound())
+        if (const auto pos = int3(c->find("Pos")); pos && inside(s, (*pos)[0], (*pos)[1], (*pos)[2])) {
+          const Compound *d = compoundAt(*c, "Data");
+          b.blockEntity(s.index((*pos)[0], (*pos)[1], (*pos)[2]), d ? *d : *c);
+        }
   return s;
 }
 
@@ -321,6 +360,7 @@ McStructure parseJavaNbtStructure(std::span<const std::uint8_t> data) {
         z >= s.size.z)
       continue;
     b.set(s.index(x, y, z), map[std::size_t(state)], wet[std::size_t(state)]);
+    if (const Compound *be = compoundAt(*c, "nbt")) b.blockEntity(s.index(x, y, z), *be);
   }
   return s;
 }
@@ -413,6 +453,7 @@ struct SgpkStructure {
   std::vector<SgpkChunk> chunks;
   std::vector<SgpkItem> palette;
   std::vector<std::pair<std::uint64_t, std::uint64_t>> liquids; // (cell, palette id)
+  std::vector<std::pair<std::uint64_t, std::span<const std::uint8_t>>> entities; // (cell, big-endian NBT)
 };
 
 std::vector<std::vector<SgpkItem>> sgpkPalettes(std::span<const std::uint8_t> raw) {
@@ -600,7 +641,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
   if (crc32(headCopy) != Cursor(data, 48).u32()) throw LoadError("SGPK 文件已损坏（头部校验失败）");
   if (sectionCount > (data.size() - 64) / 40) sgpkBroken();
 
-  std::optional<std::vector<std::uint8_t>> manifest, palette, liquid;
+  std::optional<std::vector<std::uint8_t>> manifest, palette, liquid, entities;
   std::vector<std::vector<std::uint8_t>> packs;
   for (std::uint32_t i = 0; i < sectionCount; i++) {
     Cursor e(data, 64 + std::size_t(i) * 40);
@@ -609,7 +650,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
     const auto offset = e.le(8), stored = e.le(8), raw = e.le(8);
     const auto crc = e.u32();
     if (offset > data.size() || stored > data.size() - offset) sgpkBroken();
-    if (type != 1 && type != 2 && type != 4 && type != 6) continue; // block entities etc.: not needed
+    if (type != 1 && type != 2 && type != 4 && type != 6 && type != 7) continue; // entities: not needed
     const auto blob = data.subspan(std::size_t(offset), std::size_t(stored));
     if (crc32(blob) != crc) throw LoadError("SGPK 文件已损坏（第 " + std::to_string(i + 1) + " 段校验失败）");
     auto out = raw == 0 ? std::optional<std::vector<std::uint8_t>>(std::vector<std::uint8_t>{})
@@ -618,7 +659,8 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
     if (type == 1) manifest = std::move(out);
     else if (type == 2) palette = std::move(out);
     else if (type == 4) packs.push_back(std::move(*out));
-    else liquid = std::move(out);
+    else if (type == 6) liquid = std::move(out);
+    else entities = std::move(out);
   }
   if (!manifest || !palette) throw LoadError("SGPK 缺少结构清单或方块列表");
   auto structures = sgpkManifest(*manifest);
@@ -632,6 +674,15 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
       for (auto n = c.u32(); n > 0; n--) {
         const auto cell = c.varint(), id = c.varint();
         s.liquids.emplace_back(cell, id);
+      }
+    if (!c.done()) sgpkBroken();
+  }
+  if (entities) {
+    Cursor c(*entities);
+    for (auto &s : structures)
+      for (auto n = c.u32(); n > 0; n--) {
+        const auto cell = c.varint();
+        s.entities.emplace_back(cell, c.bytes(c.varint()));
       }
     if (!c.done()) sgpkBroken();
   }
@@ -723,11 +774,22 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
       if (cell >= volume || id == 0 || id >= map.size()) continue;
       b.setExtra(s.index(ox + int(cell / (sy * sz)), oy + int(cell / sz % sy), oz + int(cell % sz)), map[id]);
     }
+    for (const auto &[cell, nbtBytes] : st.entities) {
+      if (cell >= volume) continue;
+      try {
+        const auto root = nbt::parse(nbtBytes, nbt::Endian::Big);
+        if (const Compound *c = root.tag ? root.tag->asCompound() : nullptr)
+          b.blockEntity(s.index(ox + int(cell / (sy * sz)), oy + int(cell / sz % sy), oz + int(cell % sz)), *c);
+      } catch (const nbt::ParseError &) { // one bad block entity: skipped
+      }
+    }
   }
   return s;
 }
 
-McStructure loadStructure(const std::filesystem::path &path) {
+namespace {
+
+McStructure loadAny(const std::filesystem::path &path) {
   auto ext = path.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
   if (ext == ".mcstructure") return loadMcStructure(path);
@@ -737,6 +799,14 @@ McStructure loadStructure(const std::filesystem::path &path) {
   if (ext == ".nbt") return parseJavaNbtStructure(data);
   if (ext == ".sgpk") return parseSgpk(data);
   throw LoadError("不认识的文件类型 " + ext);
+}
+
+} // namespace
+
+McStructure loadStructure(const std::filesystem::path &path) {
+  auto s = loadAny(path);
+  applyBlockColors(s);
+  return s;
 }
 
 } // namespace lamium::schematic

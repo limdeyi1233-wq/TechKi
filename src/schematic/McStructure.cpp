@@ -1,8 +1,10 @@
 #include "schematic/McStructure.h"
 
+#include <cstdlib>
 #include <fstream>
 
 #include "nbt/Nbt.h"
+#include "schematic/BlockEntities.h"
 
 namespace lamium::schematic {
 
@@ -107,6 +109,18 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
   }
   for (auto &i : s.blocks)
     if (i >= std::int32_t(s.palette.size())) i = McStructure::kVoid;
+  // Block entities: {"<cell index>": {block_entity_data: {...}}}.
+  if (const Tag *t = def.find("block_position_data"); t && t->asCompound())
+    for (const auto &[key, tag] : t->asCompound()->entries) {
+      const Compound *pos = tag->asCompound();
+      const Tag *data = pos ? pos->find("block_entity_data") : nullptr;
+      if (!data || !data->asCompound()) continue;
+      char *end = nullptr;
+      const auto cell = std::strtoull(key.c_str(), &end, 10);
+      if (end == key.c_str() || *end || cell >= s.blocks.size()) continue;
+      auto extra = readBlockEntity(*data->asCompound());
+      if (!extra.items.empty() || !extra.text.empty() || extra.color >= 0) s.blockExtras[cell] = std::move(extra);
+    }
   return s;
 }
 

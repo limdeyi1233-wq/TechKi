@@ -109,8 +109,11 @@
 
 ### 平躺掉落物（单独的模组：TechKi 平躺掉落物）
 
-- 掉在地上的物品不再上下浮动、不再转圈，平躺在地上，每个物品朝向随机（像 Java 版的物品物理模组那样，但没有真的物理碰撞）
-- 模组菜单里可以关掉「平躺」，只保留不转不浮；物品浮在半空或陷进地里时调「离地高度」
+- 掉在地上的物品不再上下浮动、不再转圈，平躺在地上，正面朝上，每个物品朝向随机（像 Java 版的物品物理模组那样，但没有真的物理碰撞）
+- 掉落、扔出去的时候在空中翻滚，落地后转回平躺
+- 石头、泥土这类画成立体方块的物品不放倒，立着贴地
+- 碰到火和岩浆烧掉、在水里浮起来是原版本来就有的，没改
+- 模组菜单里可以分别关掉「平躺」（关掉就只是不转不浮）和「空中翻滚」；物品浮在半空或陷进地里时调「平躺物品离地高度」「方块离地高度」
 - 只改画面，不影响捡东西和物品实际位置；只支持 1.26.66，版本对不上时什么都不改
 
 ### 设置与调试
@@ -126,7 +129,7 @@
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。
-5. 想让掉落物平躺的话，导入 **[techki-itemflat-1.0.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.0.0.levipack)**（模组菜单里叫“TechKi 平躺掉落物”）。
+5. 想让掉落物平躺的话，导入 **[techki-itemflat-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.1.0.levipack)**（模组菜单里叫“TechKi 平躺掉落物”）。
 
 从 BedrockHolo 升级（只是改了名字）：**先在 LeviLauncher 里删掉 BedrockHolo，再导入 TechKi**（两个一起运行会冲突）。结构文件、材质、设置、路标和形状放在 `Android/media/org.levimc.launcher/BedrockHolo/`，不在模组文件夹里，删模组不会删掉它们；TechKi 第一次启动时会把这个文件夹整个改名成 `TechKi`，东西都还在。
 
@@ -200,7 +203,7 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/game/Textures.*`、`src/assets/` | 原版和导入材质包的方块贴图（zip / mcpack / png） |
 | `src/LamiumMod.cpp` | 模组入口：模组菜单、文件列表、屏幕绘制 |
 | `bot/`、`src/bot/`、`tools/port_bot.py` | 假人模组（单独的 .levipack）：入口和每个版本的地址表、/bot 指令解析、给新版本找地址的脚本 |
-| `itemflat/` | 平躺掉落物模组（单独的 .levipack）：挂 ItemRenderer::render 和 glm::rotate，改掉浮动的 sin |
+| `itemflat/` | 平躺掉落物模组（单独的 .levipack）：挂 ItemRenderer::render 和 glm::rotate，改掉浮动的 sin；按位置变化判断在空中翻滚 |
 | `tests/Tests.cpp` | 电脑上跑的单元测试 |
 
 模组通过 LeviLauncher 的 [preloader-android](https://github.com/LiteLDev/preloader-android) 接口加载、注册菜单、绘制屏幕覆盖层。编译时会自动下载启动器所用的同一版本。

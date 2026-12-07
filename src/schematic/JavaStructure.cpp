@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <climits>
 #include <fstream>
+#include <optional>
 #include <unordered_map>
 
 #include "assets/Image.h"
@@ -82,6 +84,19 @@ public:
     return mWater;
   }
 
+  /** Adds a block that is already in Bedrock form. */
+  std::int32_t addBedrock(BlockSpec block) {
+    mS.palette.push_back(std::move(block));
+    return std::int32_t(mS.palette.size() - 1);
+  }
+
+  /** Puts a block in the second (liquid) layer. */
+  void setExtra(std::size_t cell, std::int32_t block) {
+    if (block < 0) return;
+    if (mS.waterLayer.empty()) mS.waterLayer.assign(mS.blocks.size(), McStructure::kVoid);
+    mS.waterLayer[cell] = block;
+  }
+
   void set(std::size_t cell, std::int32_t block, bool wet) {
     mS.blocks[cell] = block;
     if (!wet) return;
@@ -123,7 +138,8 @@ std::vector<std::uint8_t> readFile(const std::filesystem::path &path) {
 bool isStructureFile(const std::filesystem::path &path) {
   auto ext = path.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-  return ext == ".mcstructure" || ext == ".litematic" || ext == ".schem" || ext == ".schematic" || ext == ".nbt";
+  return ext == ".mcstructure" || ext == ".litematic" || ext == ".schem" || ext == ".schematic" || ext == ".nbt" ||
+         ext == ".sgpk";
 }
 
 std::vector<std::uint8_t> gunzipIfNeeded(std::vector<std::uint8_t> data) {
@@ -309,6 +325,408 @@ McStructure parseJavaNbtStructure(std::span<const std::uint8_t> data) {
   return s;
 }
 
+// ---- StructGenPack (.sgpk) ----
+// Format: https://github.com/Cascatelle/StructGenPack (docs/format.md, MIT). Written here from that description and
+// its Python reference reader; nothing is linked from it.
+
+namespace {
+
+std::uint32_t crc32(std::span<const std::uint8_t> data) {
+  static const auto table = [] {
+    std::array<std::uint32_t, 256> t{};
+    for (std::uint32_t i = 0; i < 256; i++) {
+      std::uint32_t c = i;
+      for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+      t[i] = c;
+    }
+    return t;
+  }();
+  std::uint32_t c = 0xFFFFFFFFu;
+  for (const auto b : data) c = table[(c ^ b) & 0xFF] ^ (c >> 8);
+  return c ^ 0xFFFFFFFFu;
+}
+
+[[noreturn]] void sgpkBroken() { throw LoadError("SGPK 文件已损坏（数据不完整）"); }
+
+/** Little-endian reads that throw on running past the end. */
+class Cursor {
+public:
+  explicit Cursor(std::span<const std::uint8_t> d, std::size_t pos = 0) : mD(d), mPos(pos) {
+    if (pos > d.size()) sgpkBroken();
+  }
+  std::uint64_t le(std::size_t bytes) {
+    need(bytes);
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < bytes; i++) v |= std::uint64_t(mD[mPos + i]) << (8 * i);
+    mPos += bytes;
+    return v;
+  }
+  std::uint8_t u8() { return std::uint8_t(le(1)); }
+  std::uint16_t u16() { return std::uint16_t(le(2)); }
+  std::uint32_t u32() { return std::uint32_t(le(4)); }
+  std::int32_t i32() { return std::int32_t(u32()); }
+  std::uint64_t varint() {
+    std::uint64_t v = 0;
+    for (int shift = 0; shift < 64; shift += 7) {
+      const auto b = u8();
+      v |= std::uint64_t(b & 0x7F) << shift;
+      if (!(b & 0x80)) return v;
+    }
+    sgpkBroken();
+  }
+  std::span<const std::uint8_t> bytes(std::uint64_t n) {
+    need(n);
+    const auto out = mD.subspan(mPos, std::size_t(n));
+    mPos += std::size_t(n);
+    return out;
+  }
+  std::string str() {
+    const auto b = bytes(u16());
+    return {reinterpret_cast<const char *>(b.data()), b.size()};
+  }
+  [[nodiscard]] bool done() const { return mPos == mD.size(); }
+
+private:
+  void need(std::uint64_t n) const {
+    if (n > mD.size() - mPos) sgpkBroken();
+  }
+  std::span<const std::uint8_t> mD;
+  std::size_t mPos;
+};
+
+struct SgpkState {
+  std::string key, value;
+  std::uint8_t type = 8; // NBT tag type: 1 byte, 3 int, 8 string
+};
+struct SgpkItem {
+  std::string name;
+  std::vector<SgpkState> states;
+};
+struct SgpkChunk {
+  std::int64_t cx, cy, cz;
+  std::uint64_t pack, offset;
+};
+struct SgpkStructure {
+  std::array<int, 3> min{}, size{};
+  bool flat = false;
+  std::uint64_t flatPack = 0, flatOffset = 0;
+  std::vector<SgpkChunk> chunks;
+  std::vector<SgpkItem> palette;
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> liquids; // (cell, palette id)
+};
+
+std::vector<std::vector<SgpkItem>> sgpkPalettes(std::span<const std::uint8_t> raw) {
+  std::vector<std::vector<SgpkItem>> out;
+  std::vector<std::uint8_t> previous;
+  Cursor c(raw);
+  while (!c.done()) {
+    const auto count = c.u32();
+    if (count > raw.size()) sgpkBroken();
+    auto &items = out.emplace_back();
+    for (std::uint32_t i = 0; i < count; i++) {
+      const auto common = c.varint();
+      const auto suffix = c.bytes(c.varint());
+      if (common > previous.size()) sgpkBroken();
+      previous.resize(std::size_t(common));
+      previous.insert(previous.end(), suffix.begin(), suffix.end());
+      Cursor e(previous);
+      SgpkItem item;
+      item.name = e.str();
+      for (auto n = e.u16(); n > 0; n--) {
+        SgpkState st;
+        st.key = e.str();
+        st.type = e.u8();
+        st.value = e.str();
+        item.states.push_back(std::move(st));
+      }
+      if (!e.done()) sgpkBroken();
+      items.push_back(std::move(item));
+    }
+  }
+  return out;
+}
+
+std::int64_t floor16(std::int64_t v) { return v >= 0 ? v / 16 : -((15 - v) / 16); }
+
+std::vector<SgpkStructure> sgpkManifest(std::span<const std::uint8_t> raw) {
+  Cursor c(raw);
+  if (c.u16() != 1) throw LoadError("SGPK 版本太新，暂不支持");
+  c.u16();
+  std::vector<SgpkStructure> out(c.u16());
+  for (auto &s : out) {
+    c.str(); // name
+    for (auto &v : s.min) v = c.i32();
+    for (auto &v : s.size) {
+      v = c.i32();
+      if (v <= 0 || v > 100000) throw LoadError("SGPK 结构大小不对");
+    }
+    c.le(8); // non-default cell count
+    const auto flags = c.u8();
+    const auto chunkCount = c.u32();
+    if (flags & 1) {
+      s.flat = true;
+      s.flatPack = c.varint();
+      s.flatOffset = c.varint();
+      continue;
+    }
+    std::int64_t c0[3], g[3];
+    for (int a = 0; a < 3; a++) {
+      c0[a] = floor16(s.min[a]);
+      g[a] = floor16(std::int64_t(s.min[a]) + s.size[a] - 1) - c0[a] + 1;
+    }
+    const std::uint64_t bits = std::uint64_t(g[0] * g[1] * g[2]);
+    const auto bitmap = c.bytes((bits + 7) / 8);
+    std::uint64_t prevPack = 0, prevOff = 0;
+    for (std::uint64_t bit = 0; bit < bits; bit++) {
+      if (!((bitmap[bit >> 3] >> (bit & 7)) & 1)) continue;
+      const auto delta = c.varint(), off = c.varint();
+      const auto pack = prevPack + delta;
+      const auto at = delta ? off : prevOff + off;
+      const std::int64_t rest = std::int64_t(bit) / g[0];
+      s.chunks.push_back({c0[0] + std::int64_t(bit) % g[0], c0[1] + rest / g[2], c0[2] + rest % g[2], pack, at});
+      prevPack = pack;
+      prevOff = at;
+    }
+    if (s.chunks.size() != chunkCount) sgpkBroken();
+  }
+  if (!c.done()) sgpkBroken();
+  return out;
+}
+
+/** Reads `count` values of `width` bits, low bits first. */
+template <class F> void sgpkUnpack(Cursor &c, std::uint64_t count, unsigned width, F &&put) {
+  if (width > 32) sgpkBroken();
+  const std::uint64_t mask = (1ull << width) - 1;
+  std::uint64_t acc = 0;
+  unsigned bits = 0;
+  for (std::uint64_t i = 0; i < count; i++) {
+    while (bits < width) {
+      acc |= std::uint64_t(c.u8()) << bits;
+      bits += 8;
+    }
+    put(i, std::uint32_t(acc & mask));
+    acc >>= width;
+    bits -= width;
+  }
+}
+
+/** Follows a mode-4 reference to the record it repeats. */
+Cursor sgpkRecord(const std::vector<std::vector<std::uint8_t>> &packs, std::uint64_t pack, std::uint64_t offset) {
+  if (pack >= packs.size() || offset >= packs[pack].size()) sgpkBroken();
+  const auto &p = packs[pack];
+  if (p[offset] == 4) {
+    Cursor ref(p, std::size_t(offset) + 1);
+    offset = ref.varint();
+    if (offset >= p.size() || p[offset] == 4) sgpkBroken();
+  }
+  return Cursor(p, std::size_t(offset));
+}
+
+/** Global palette ids of one chunk record (y, then z, then x), and its size. */
+std::vector<std::uint32_t> sgpkChunk(Cursor c, int &dx, int &dy, int &dz) {
+  const auto mode = c.u8();
+  dx = c.u8();
+  dy = c.u8();
+  dz = c.u8();
+  if (dx > 16 || dy > 16 || dz > 16) sgpkBroken();
+  const std::size_t cells = std::size_t(dx) * dy * dz;
+  std::vector<std::uint32_t> out(cells, 0);
+  switch (mode) {
+  case 0: // one value
+    std::fill(out.begin(), out.end(), c.u32());
+    return out;
+  case 6: // sparse
+    for (auto n = c.u16(); n > 0; n--) {
+      const auto i = c.varint(), v = c.varint();
+      if (i >= cells) sgpkBroken();
+      out[std::size_t(i)] = std::uint32_t(v);
+    }
+    return out;
+  case 7: // global ids, bit packed
+    sgpkUnpack(c, cells, c.u8(), [&](std::uint64_t i, std::uint32_t v) { out[i] = v; });
+    return out;
+  case 1:
+  case 2:
+  case 3:
+    break;
+  default:
+    throw LoadError("SGPK 里有不认识的数据（可能是新版格式）");
+  }
+  std::vector<std::uint32_t> table(c.u16());
+  for (auto &t : table) t = std::uint32_t(c.varint());
+  auto local = [&](std::uint64_t i) {
+    if (i >= table.size()) sgpkBroken();
+    return table[std::size_t(i)];
+  };
+  if (mode == 1) {
+    sgpkUnpack(c, cells, c.u8(), [&](std::uint64_t i, std::uint32_t v) { out[i] = local(v); });
+  } else if (mode == 2) { // runs
+    for (std::size_t i = 0; i < cells;) {
+      const std::uint64_t run = c.varint();
+      const auto v = local(c.varint());
+      if (run == 0 || run > cells - i) sgpkBroken();
+      std::fill_n(out.begin() + std::ptrdiff_t(i), std::size_t(run), v);
+      i += std::size_t(run);
+    }
+  } else { // runs along each (z, x) column
+    for (int z = 0; z < dz; z++)
+      for (int x = 0; x < dx; x++)
+        for (int y = 0; y < dy;) {
+          const std::uint64_t run = c.varint();
+      const auto v = local(c.varint());
+          if (run == 0 || run > std::uint64_t(dy - y)) sgpkBroken();
+          for (std::uint64_t k = 0; k < run; k++, y++) out[(std::size_t(y) * dz + z) * dx + x] = v;
+        }
+  }
+  return out;
+}
+
+} // namespace
+
+McStructure parseSgpk(std::span<const std::uint8_t> data) {
+  if (data.size() < 64) throw LoadError("不是 SGPK 文件");
+  Cursor head(data);
+  const auto magic = head.bytes(4);
+  if (!std::equal(magic.begin(), magic.end(), "SGPK")) throw LoadError("不是 SGPK 文件");
+  if (head.u16() != 1) throw LoadError("SGPK 版本太新，暂不支持");
+  head.u16(); // minor: only adds things
+  if (head.u32() != 64) sgpkBroken();
+  head.u32();
+  if (head.le(8) != data.size()) sgpkBroken();
+  const auto sectionCount = head.u32();
+  std::array<std::uint8_t, 60> headCopy;
+  std::copy_n(data.begin(), 60, headCopy.begin());
+  std::fill_n(headCopy.begin() + 48, 4, std::uint8_t(0));
+  if (crc32(headCopy) != Cursor(data, 48).u32()) throw LoadError("SGPK 文件已损坏（头部校验失败）");
+  if (sectionCount > (data.size() - 64) / 40) sgpkBroken();
+
+  std::optional<std::vector<std::uint8_t>> manifest, palette, liquid;
+  std::vector<std::vector<std::uint8_t>> packs;
+  for (std::uint32_t i = 0; i < sectionCount; i++) {
+    Cursor e(data, 64 + std::size_t(i) * 40);
+    const auto type = e.u32();
+    e.u32();
+    const auto offset = e.le(8), stored = e.le(8), raw = e.le(8);
+    const auto crc = e.u32();
+    if (offset > data.size() || stored > data.size() - offset) sgpkBroken();
+    if (type != 1 && type != 2 && type != 4 && type != 6) continue; // block entities etc.: not needed
+    const auto blob = data.subspan(std::size_t(offset), std::size_t(stored));
+    if (crc32(blob) != crc) throw LoadError("SGPK 文件已损坏（第 " + std::to_string(i + 1) + " 段校验失败）");
+    auto out = raw == 0 ? std::optional<std::vector<std::uint8_t>>(std::vector<std::uint8_t>{})
+                        : assets::inflateRaw(blob, raw, kMaxUnpacked);
+    if (!out || out->size() != raw) throw LoadError("SGPK 解压失败（文件损坏或太大）");
+    if (type == 1) manifest = std::move(out);
+    else if (type == 2) palette = std::move(out);
+    else if (type == 4) packs.push_back(std::move(*out));
+    else liquid = std::move(out);
+  }
+  if (!manifest || !palette) throw LoadError("SGPK 缺少结构清单或方块列表");
+  auto structures = sgpkManifest(*manifest);
+  auto palettes = sgpkPalettes(*palette);
+  if (structures.empty()) throw LoadError("SGPK 里没有结构");
+  if (palettes.size() != structures.size()) sgpkBroken();
+  for (std::size_t i = 0; i < structures.size(); i++) structures[i].palette = std::move(palettes[i]);
+  if (liquid) {
+    Cursor c(*liquid);
+    for (auto &s : structures)
+      for (auto n = c.u32(); n > 0; n--) {
+        const auto cell = c.varint(), id = c.varint();
+        s.liquids.emplace_back(cell, id);
+      }
+    if (!c.done()) sgpkBroken();
+  }
+
+  // Several structures go into one, each at its own corner, like Litematica regions.
+  std::array<std::int64_t, 3> lo{INT_MAX, INT_MAX, INT_MAX}, hi{INT_MIN, INT_MIN, INT_MIN};
+  for (const auto &st : structures)
+    for (int a = 0; a < 3; a++) {
+      lo[a] = std::min<std::int64_t>(lo[a], st.min[a]);
+      hi[a] = std::max<std::int64_t>(hi[a], std::int64_t(st.min[a]) + st.size[a]);
+    }
+  for (int a = 0; a < 3; a++)
+    if (hi[a] - lo[a] > 100000) throw LoadError("SGPK 里的结构相隔太远");
+
+  // Bedrock names and typed states (what its .mcstructure converter writes as is), or Java names and properties.
+  bool bedrock = false;
+  for (const auto &st : structures)
+    for (const auto &item : st.palette)
+      for (const auto &state : item.states)
+        if (state.type != 8 || state.key.find(':') != std::string::npos) bedrock = true;
+
+  McStructure s;
+  if (!bedrock) s.javaFormat = "SGPK";
+  s.size = {int(hi[0] - lo[0]), int(hi[1] - lo[1]), int(hi[2] - lo[2])};
+  checkSize(s.size);
+  s.blocks.assign(std::size_t(s.size.volume()), McStructure::kVoid);
+  Builder b(s);
+
+  for (const auto &st : structures) {
+    std::vector<std::int32_t> map(st.palette.size());
+    std::vector<char> wet(st.palette.size());
+    for (std::size_t i = 1; i < st.palette.size(); i++) { // 0 is the default (air): left as it is
+      const auto &item = st.palette[i];
+      if (bedrock) {
+        BlockSpec spec;
+        spec.name = item.name;
+        for (const auto &state : item.states) {
+          if (state.type == 8) {
+            spec.states.emplace(state.key, state.value);
+            continue;
+          }
+          std::int64_t v = 0;
+          const auto *end = state.value.data() + state.value.size();
+          if (std::from_chars(state.value.data(), end, v).ptr != end) sgpkBroken();
+          spec.states.emplace(state.key, std::int32_t(v));
+        }
+        map[i] = b.addBedrock(std::move(spec));
+      } else {
+        JavaBlock java;
+        java.name = item.name.find(':') == std::string::npos ? "minecraft:" + item.name : item.name;
+        for (const auto &state : item.states) java.props.emplace(state.key, state.value);
+        bool w = false;
+        map[i] = b.add(java, &w);
+        wet[i] = w;
+      }
+    }
+    const int ox = int(st.min[0] - lo[0]), oy = int(st.min[1] - lo[1]), oz = int(st.min[2] - lo[2]);
+    auto put = [&](int x, int y, int z, std::uint32_t id) {
+      if (id == 0 || id >= map.size()) return;
+      b.set(s.index(ox + x, oy + y, oz + z), map[id], wet[id]);
+    };
+    const std::uint64_t sy = std::uint64_t(st.size[1]), sz = std::uint64_t(st.size[2]);
+    const std::uint64_t volume = std::uint64_t(st.size[0]) * sy * sz;
+    if (st.flat) {
+      auto c = sgpkRecord(packs, st.flatPack, st.flatOffset);
+      if (c.u8() != 5) sgpkBroken();
+      sgpkUnpack(c, volume, c.u8(), [&](std::uint64_t i, std::uint32_t v) {
+        put(int(i / (sy * sz)), int(i / sz % sy), int(i % sz), v);
+      });
+    }
+    for (const auto &ch : st.chunks) {
+      int dx = 0, dy = 0, dz = 0;
+      const auto ids = sgpkChunk(sgpkRecord(packs, ch.pack, ch.offset), dx, dy, dz);
+      const std::int64_t bx = ch.cx * 16 - st.min[0], by = ch.cy * 16 - st.min[1], bz = ch.cz * 16 - st.min[2];
+      const std::int64_t xs = std::max<std::int64_t>(0, -bx), ys = std::max<std::int64_t>(0, -by),
+                         zs = std::max<std::int64_t>(0, -bz);
+      std::size_t cell = 0;
+      for (std::int64_t y = ys; y < ys + dy; y++)
+        for (std::int64_t z = zs; z < zs + dz; z++)
+          for (std::int64_t x = xs; x < xs + dx; x++) {
+            const auto id = ids[cell++];
+            if (id == 0) continue;
+            const auto wx = bx + x, wy = by + y, wz = bz + z;
+            if (wx < 0 || wy < 0 || wz < 0 || wx >= st.size[0] || wy >= st.size[1] || wz >= st.size[2]) sgpkBroken();
+            put(int(wx), int(wy), int(wz), id);
+          }
+    }
+    for (const auto &[cell, id] : st.liquids) {
+      if (cell >= volume || id == 0 || id >= map.size()) continue;
+      b.setExtra(s.index(ox + int(cell / (sy * sz)), oy + int(cell / sz % sy), oz + int(cell % sz)), map[id]);
+    }
+  }
+  return s;
+}
+
 McStructure loadStructure(const std::filesystem::path &path) {
   auto ext = path.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -317,6 +735,7 @@ McStructure loadStructure(const std::filesystem::path &path) {
   if (ext == ".litematic") return parseLitematic(data);
   if (ext == ".schem" || ext == ".schematic") return parseSpongeSchematic(data);
   if (ext == ".nbt") return parseJavaNbtStructure(data);
+  if (ext == ".sgpk") return parseSgpk(data);
   throw LoadError("不认识的文件类型 " + ext);
 }
 

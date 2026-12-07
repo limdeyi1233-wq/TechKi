@@ -727,6 +727,59 @@ static void testJavaBlocks() {
   CHECK(!javaToBedrock(parseJavaState("somemod:machine")));
 }
 
+static void testSgpk(const char *dir) {
+  std::printf("  sgpk_sample.sgpk\n");
+  // StructGenPack's conformance file: two 9x5x7 structures at (0,0,0) and (100,-20,7), Bedrock states.
+  const auto s = schematic::loadStructure(std::string(dir) + "/sgpk_sample.sgpk");
+  CHECK(s.javaFormat.empty());
+  CHECK(s.size.x == 109 && s.size.y == 25 && s.size.z == 14);
+  CHECK(s.palette.size() == 6 && s.palette[0].name == "minecraft:stone");
+  CHECK(s.palette[1].name == "minecraft:oak_stairs" &&
+        std::get<std::int32_t>(s.palette[1].states.at("weirdo_direction")) == 2 &&
+        std::get<std::int32_t>(s.palette[1].states.at("upside_down_bit")) == 1);
+  CHECK(std::get<std::string>(s.palette[2].states.at("variant")) == "demo");
+  // The reference grid hash: palette ids as in the file (ours + 1, then + 1 - 3 for the second), -1 for empty.
+  auto hash = [&](int ox, int oy, int oz, int shift) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (int x = 0; x < 9; x++)
+      for (int y = 0; y < 5; y++)
+        for (int z = 0; z < 7; z++) {
+          const auto i = s.at(ox + x, oy + y, oz + z);
+          const auto raw = std::uint32_t(i < 0 ? -1 : i + 1 - shift);
+          for (int b = 0; b < 32; b += 8) {
+            h ^= (raw >> b) & 0xFF;
+            h *= 1099511628211ull;
+          }
+        }
+    return h;
+  };
+  CHECK(hash(0, 20, 0, 0) == 0x251709607b4dd9b6ull);
+  CHECK(hash(100, 0, 7, 3) == 0x251709607b4dd9b6ull);
+  CHECK(s.at(50, 10, 3) < 0);
+  CHECK(schematic::isStructureFile("a.SGPK"));
+
+  // Java names and properties, one whole-volume record, and water in the liquid layer.
+  const auto j = schematic::loadStructure(std::string(dir) + "/sgpk_java.sgpk");
+  auto name = [&](int x, int y, int z) {
+    const auto i = j.at(x, y, z);
+    return i < 0 ? std::string("void") : j.palette[std::size_t(i)].name;
+  };
+  CHECK(j.javaFormat == "SGPK" && j.size.x == 3 && j.size.y == 2 && j.size.z == 2);
+  CHECK(name(0, 0, 0) == "minecraft:stone" && name(1, 1, 1) == "minecraft:stone");
+  CHECK(name(2, 0, 1) == "minecraft:oak_slab" && j.extraAt(2, 0, 1) >= 0);
+  CHECK(name(2, 0, 0) == "void" && j.extraAt(2, 0, 0) >= 0 &&
+        j.palette[std::size_t(j.extraAt(2, 0, 0))].name == "minecraft:water");
+  CHECK(name(2, 1, 1) == "void" && j.javaUnknown.empty());
+  std::vector<std::uint8_t> bad(100, 0);
+  bool threw = false;
+  try {
+    (void)schematic::parseSgpk(bad);
+  } catch (const schematic::LoadError &) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 static void testJavaFiles(const char *dir) {
   for (const char *name : {"java_test.litematic", "java_test.schem", "java_test.nbt"}) {
     std::printf("  %s\n", name);
@@ -1397,6 +1450,7 @@ int main(int argc, char **argv) {
     testSampleFile(argv[1]);
     testZip(argv[1]);
     testJavaFiles(argv[1]);
+    testSgpk(argv[1]);
   }
   testCameraScan();
   testJavaBlocks();

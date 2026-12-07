@@ -1,5 +1,5 @@
 // Java edition structure files, converted to Bedrock blocks: Litematica (.litematic), Sponge / WorldEdit
-// (.schem, and .schematic files in that format) and the structure block's .nbt.
+// (.schem, and .schematic files in that format), the structure block's .nbt, and StructGenPack's .sgpk.
 #pragma once
 
 #include <cstdint>
@@ -21,6 +21,8 @@ std::vector<std::uint8_t> gunzipIfNeeded(std::vector<std::uint8_t> data);
 McStructure parseLitematic(std::span<const std::uint8_t> nbt);
 McStructure parseSpongeSchematic(std::span<const std::uint8_t> nbt);
 McStructure parseJavaNbtStructure(std::span<const std::uint8_t> nbt);
+/** StructGenPack (.sgpk): Bedrock or Java palettes, several structures merged at their corners. */
+McStructure parseSgpk(std::span<const std::uint8_t> data);
 
 /** Reads any supported structure file, by its extension. Throws LoadError. */
 McStructure loadStructure(const std::filesystem::path &path);

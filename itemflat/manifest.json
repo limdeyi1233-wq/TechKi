@@ -1,0 +1,8 @@
+{
+  "type": "preload-native",
+  "name": "TechKi 平躺掉落物",
+  "author": "limdeyi1233-wq",
+  "version": "1.0.0",
+  "entry": "libtechki_itemflat.so",
+  "minecraft_versions": []
+}

@@ -2,13 +2,13 @@
 
 - 用中文回复。不要创建 PR；只推送到 `claude/dreamy-ritchie-jig1ds`（默认分支，仓库 `limdeyi1233-wq/TechKi`）。
 - 不能用 gh 创建 GitHub Release（403），用户自己发。不要访问别的 GitHub 仓库。
-- 两个模组：TechKi 本体（`src/`，入口 `src/LamiumMod.cpp`）和假人（`bot/BotMod.cpp`、`src/bot/`）。
+- 三个模组：TechKi 本体（`src/`，入口 `src/LamiumMod.cpp`）、假人（`bot/BotMod.cpp`、`src/bot/`）、平躺掉落物（`itemflat/`，文件名 techki-itemflat-<版本>.levipack，版本在 kVersion 和 itemflat/manifest.json；地址只有 1.26.66，没有移植脚本）。
   游戏 1.26.66 arm64（库里 build_version = 1.26.66.01；以前误写成 1.26.20，那只是资源格式版本号。build-id e96ddd68…66c51232）。锁版本的代码（灵魂出窍、假人）按 build-id 检查，不对就不装钩子。
 
 ## 编译和测试
 
 - NDK r27c（r30 不行）：没有的话下载 `https://dl.google.com/android/repository/android-ndk-r27c-linux.zip` 解压到草稿目录。
-- `tools/build.sh <ndk>` → `dist/techki.levipack`、`dist/techki-bot.levipack`
+- `tools/build.sh <ndk>` → `dist/techki.levipack`、`dist/techki-bot.levipack`、`dist/techki-itemflat.levipack`
 - 电脑上的测试：`cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/lamium_tests tests/data`
 
 ## 发布流程（本体；假人同理，文件名 techki-bot-<版本>.levipack，版本在 bot/BotMod.cpp 的 kVersion 和 bot/manifest.json）

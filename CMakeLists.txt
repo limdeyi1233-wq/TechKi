@@ -89,3 +89,10 @@ target_include_directories(techki_bot PRIVATE src "${PRELOADER_ANDROID_ROOT}/inc
 target_link_libraries(techki_bot PRIVATE preloader fmt::fmt ${LOG_LIB})
 target_compile_options(techki_bot PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
 target_link_options(techki_bot PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+
+# TechKi 平躺掉落物：单独一个小模组
+add_library(techki_itemflat SHARED itemflat/ItemFlatMod.cpp)
+target_include_directories(techki_itemflat PRIVATE "${PRELOADER_ANDROID_ROOT}/include")
+target_link_libraries(techki_itemflat PRIVATE preloader fmt::fmt ${LOG_LIB})
+target_compile_options(techki_itemflat PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(techki_itemflat PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)

@@ -36,8 +36,8 @@ public:
 
   /** Handles of every state of the blocks whose name passes keep. */
   [[nodiscard]] std::vector<std::uintptr_t> handlesWhere(bool (*keep)(std::string_view name)) const;
-  /** The name of the block with this handle ("" if not one of them); goes through every block. */
-  [[nodiscard]] std::string nameOf(std::uintptr_t handle) const;
+  /** The name of the block with this handle ("" if not one of them). */
+  [[nodiscard]] const std::string &nameOf(std::uintptr_t handle) const;
 
 private:
   struct Entry {
@@ -45,6 +45,7 @@ private:
     std::uintptr_t handle;
   };
   std::unordered_map<std::string, std::vector<Entry>> mByName;
+  std::unordered_map<std::uintptr_t, const std::string *> mNameOf; // keys of mByName (stable)
   std::size_t mCount = 0;
 };
 

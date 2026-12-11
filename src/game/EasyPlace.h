@@ -27,12 +27,15 @@ struct Plan {
 
 /** worker 线程；装好或确定装不了返回 true。 */
 bool install(std::string &status);
+/** worker 线程，每圈调：需要时重读一次内存表（不在放方块的时候读，免得卡一下）。 */
+void workerUpdate();
 
 struct Options {
   bool on = false;
   bool protect = true; // 拦下放错的
   bool fix = true;     // 单人：放下后把方向改成投影的
   bool air = true;     // 旁边没有方块时直接放在空中
+  int perSecond = 20;  // 按住放置键时每秒最多放几个（游戏自己大约 5 个；<= 5 不改）
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

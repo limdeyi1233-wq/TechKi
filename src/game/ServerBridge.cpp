@@ -1345,7 +1345,7 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
     const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.first));
     if (!have) return false;
     if (have == f.first.block) return true;
-    const auto name = pal.nameOf(have);
+    const auto &name = pal.nameOf(have);
     if (name.empty() || name != pal.nameOf(f.first.block)) return false; // not there yet
     setBlock(src, f.first, kFlagsPrint);
     return true;

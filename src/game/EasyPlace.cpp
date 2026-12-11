@@ -1,5 +1,6 @@
 #include "game/EasyPlace.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -48,6 +49,10 @@ constexpr Anchor kAnchors[] = {
 constexpr std::uintptr_t kBuildBlock = 0x1009eed4;
 // GameMode::useItem(ItemStack&, …)：第 12 格（对着空中用东西）。
 constexpr std::uintptr_t kUseItem = 0x100a0c94;
+// GameMode::continueBuildBlock(BlockPos const&, FacingID, HandSlot, float buildDelayScale)：按住放置键时一直调，
+// 离上次放（mLastBuildTime，+0x88，steady_clock 纳秒）过了 200 毫秒（潜行 300、走动最多 180）才调 buildBlock。
+constexpr std::uintptr_t kContinueBuild = 0x1009f440;
+constexpr std::size_t kLastBuildTimeOff = 0x88;
 // Actor：Level 在 +0x1f0；isClientSide 包装（Level 的 vtable +0x9f0）；
 // getDimensionBlockSourceConst；拿手上的 ItemStack（hand 1 = 副手）。
 constexpr std::size_t kLevelOff = 0x1f0;
@@ -69,17 +74,20 @@ struct BlockPos {
 };
 using BuildFn = bool (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim);
 using UseItemFn = bool (*)(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3);
+using ContinueFn = void (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale);
 using PtrFn = void *(*)(void *);
 using BoolFn = bool (*)(void *);
 using CarriedFn = void *(*)(void *, std::uint32_t);
 using GetBlockFn = const void *(*)(const void *, const BlockPos *);
 
 std::uintptr_t gBase = 0;
-void *gBuildOrig = nullptr, *gUseOrig = nullptr;
+void *gBuildOrig = nullptr, *gUseOrig = nullptr, *gContinueOrig = nullptr;
 std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
 std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true};
+std::atomic_int gHoldMs{50}; // 按住连放的间隔，0 = 游戏自己的
+std::int64_t gHoldLast = 0;  // 上次按住连放的时间（纳秒；只在客户端线程）
 std::mutex gMutex; // gPlan, gNote, gNoteAt, gCounts
 std::shared_ptr<const Plan> gPlan;
 std::optional<Note> gNote;
@@ -91,10 +99,11 @@ std::string gLast;
 
 thread_local bool tBusy = false;
 
-// 只在游戏的客户端线程用（钩子里）。
+// 只在游戏的客户端线程用（钩子里）；内存表在 worker 线程重读后换进来。
 std::mutex gReadMutex;
 ReadableMap gMap;
-Clock::time_point gMapAt{};
+Clock::time_point gMapAt{};         // worker 线程
+std::atomic_bool gWantMap{false};   // 有东西读不到：worker 线程重读一次内存表
 BlockTagReader gTags;
 std::unordered_map<std::uintptr_t, std::string> gBlockNames; // Block* -> 名字
 std::unordered_map<std::uintptr_t, std::string> gItemNames;  // Item* -> 名字
@@ -124,11 +133,9 @@ bool checkVersion(std::string &why) {
   return true;
 }
 
-void reloadMap(bool force) {
-  const auto now = Clock::now();
-  if (!force && now - gMapAt < std::chrono::seconds(1)) return;
-  gMap.load();
-  gMapAt = now;
+/** 第一次用到时（worker 线程还没读过）才在钩子里读内存表。 */
+void ensureMap() {
+  if (gMap.empty()) gMap.load();
 }
 
 const std::string *blockName(const void *block) {
@@ -137,8 +144,8 @@ const std::string *blockName(const void *block) {
   if (auto it = gBlockNames.find(b); it != gBlockNames.end()) return &it->second;
   BlockInfo info;
   if (!gTags.read(gMap, b, info)) {
-    reloadMap(false);
-    if (!gTags.read(gMap, b, info)) return nullptr;
+    gWantMap = true; // 不在这里重读（要几毫秒，会卡手）
+    return nullptr;
   }
   return &gBlockNames.emplace(b, std::move(info.name)).first->second;
 }
@@ -150,23 +157,21 @@ std::string itemName(const void *stack) {
   if (auto it = gItemNames.find(item); it != gItemNames.end()) return it->second;
   // Item 里第一个 "minecraft:…" 字符串就是它的名字（同 ServerBridge）。
   std::string name, other;
-  for (int pass = 0; pass < 2 && name.empty() && other.empty(); pass++) {
-    if (pass) reloadMap(false);
-    for (std::size_t o = 8; o < 0x400 && name.empty(); o += 8) {
-      auto s = readCxxString(gMap, item + o);
-      if (!s || s->size() < 3) continue;
-      const auto colon = s->find(':');
-      if (colon == std::string::npos || colon == 0 || colon + 1 == s->size()) continue;
-      bool ok = true;
-      for (char c : *s)
-        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.')) ok = false;
-      if (!ok) continue;
-      if (s->rfind("minecraft:", 0) == 0) name = *s;
-      else if (other.empty()) other = *s;
-    }
+  for (std::size_t o = 8; o < 0x400 && name.empty(); o += 8) {
+    auto s = readCxxString(gMap, item + o);
+    if (!s || s->size() < 3) continue;
+    const auto colon = s->find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == s->size()) continue;
+    bool ok = true;
+    for (char c : *s)
+      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.')) ok = false;
+    if (!ok) continue;
+    if (s->rfind("minecraft:", 0) == 0) name = *s;
+    else if (other.empty()) other = *s;
   }
   if (name.empty()) name = other;
-  if (!name.empty()) gItemNames.emplace(item, name);
+  if (name.empty()) gWantMap = true;
+  else gItemNames.emplace(item, name);
   return name;
 }
 
@@ -324,7 +329,7 @@ std::shared_ptr<const Plan> currentPlan() {
 
 se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q) {
   std::lock_guard lock(gReadMutex);
-  if (gMap.empty()) reloadMap(true);
+  ensureMap();
   q.protect = gProtect.load(std::memory_order_relaxed);
   q.airPlace = gAir.load(std::memory_order_relaxed);
   return se::decide(
@@ -334,7 +339,7 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q) {
 
 std::string heldName(void *player, std::uint8_t hand) {
   std::lock_guard lock(gReadMutex);
-  if (gMap.empty()) reloadMap(true);
+  ensureMap();
   return itemName(reinterpret_cast<CarriedFn>(at(kCarried))(player, hand));
 }
 
@@ -374,7 +379,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   q.hitBlock = false;
   {
     std::lock_guard lock(gReadMutex);
-    if (gMap.empty()) reloadMap(true);
+    ensureMap();
     q.held = itemName(stack);
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
@@ -383,7 +388,55 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   return orig(gm, stack, a2, a3);
 }
 
+/**
+ * 按住放置键：有投影时不等游戏的 200 毫秒，按设的速度放。到点了就把 mLastBuildTime 清零再交给游戏
+ * （它自己算的等待就算过了）；放了的话游戏会记下新的时间，没放就改回去。
+ */
+void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
+  const auto orig = reinterpret_cast<ContinueFn>(gContinueOrig);
+  const int ms = gHoldMs.load(std::memory_order_relaxed);
+  if (tBusy || !gOn.load(std::memory_order_relaxed) || ms <= 0 || !gm || !pos) return orig(gm, pos, face, hand, scale);
+  bool planned;
+  {
+    std::lock_guard lock(gMutex);
+    planned = gPlan && gPlan->structure;
+  }
+  void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
+  if (!planned || !player || !reinterpret_cast<BoolFn>(at(kIsClientSide))(player))
+    return orig(gm, pos, face, hand, scale);
+  const std::int64_t now =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+  auto *last = reinterpret_cast<std::int64_t *>(reinterpret_cast<std::uintptr_t>(gm) + kLastBuildTimeOff);
+  const std::int64_t saved = *last;
+  // 帧和游戏刻对不齐：差 8 毫秒以内也算到了
+  const bool due = now - gHoldLast >= std::int64_t(ms) * 1000000 - 8000000;
+  // 到点：游戏的等待算过了；没到：让它再等（走动时它把时间往前记，不拦会每帧都放）
+  const std::int64_t mine = due ? 0 : now + 1000000000;
+  *last = mine;
+  orig(gm, pos, face, hand, scale);
+  if (*last != mine) gHoldLast = now; // 放了：游戏记下了新的时间
+  else *last = saved;
+}
+
 } // namespace
+
+void workerUpdate() {
+  if (!gHooked) return;
+  bool empty;
+  {
+    std::lock_guard lock(gReadMutex);
+    empty = gMap.empty();
+  }
+  if (!empty && !gWantMap.load(std::memory_order_relaxed)) return;
+  const auto now = Clock::now();
+  if (!empty && now - gMapAt < std::chrono::seconds(1)) return;
+  gMapAt = now;
+  gWantMap = false;
+  ReadableMap map;
+  map.load(); // 在 worker 线程读，换进去只要一下
+  std::lock_guard lock(gReadMutex);
+  gMap = std::move(map);
+}
 
 bool install(std::string &status) {
   if (gHooked) {
@@ -407,8 +460,13 @@ bool install(std::string &status) {
                        &gUseOrig) != 0 ||
       !gUseOrig)
     gUseOrig = nullptr;
+  if (pl::memory::hook(reinterpret_cast<void *>(at(kContinueBuild)), reinterpret_cast<void *>(&continueDetour),
+                       &gContinueOrig) != 0 ||
+      !gContinueOrig)
+    gContinueOrig = nullptr;
   gHooked = true;
-  gInstallNote = gUseOrig ? "轻松放置：已接上" : "轻松放置：已接上（点空中的那条没挂上）";
+  gInstallNote = std::string("轻松放置：已接上") + (gUseOrig ? "" : "（点空中的那条没挂上）") +
+                 (gContinueOrig ? "" : "（按住连放的那条没挂上）");
   status = gInstallNote;
   return true;
 }
@@ -418,6 +476,7 @@ void set(const Options &o) {
   gProtect = o.protect;
   gFix = o.fix;
   gAir = o.air;
+  gHoldMs = o.perSecond > 5 ? 1000 / std::min(o.perSecond, 20) : 0;
 }
 
 void setPlan(std::shared_ptr<const Plan> plan) {

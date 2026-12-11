@@ -890,6 +890,8 @@ void testPaletteIndex() {
   auto rep = idx.replaceable();
   std::sort(rep.begin(), rep.end());
   CHECK(rep.size() == 2 && rep[0] == 1 && rep[1] == 2);
+  CHECK(idx.nameOf(103) == "minecraft:oak_stairs" && idx.nameOf(201) == "minecraft:oak_leaves");
+  CHECK(idx.nameOf(1) == "minecraft:air" && idx.nameOf(999).empty());
 
   idx.add("minecraft:rail", StateMap{{"rail_direction", 0}}, 300);
   idx.add("minecraft:golden_rail", StateMap{{"rail_direction", 1}, {"rail_data_bit", 0}}, 301);

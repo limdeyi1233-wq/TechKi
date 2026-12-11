@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.39.3）
+## 功能（0.39.4）
 
 模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
@@ -26,6 +26,7 @@
   - 方向尽量按投影：原木/柱子按轴向选面，半砖和楼梯、活板门按上下半选点击位置，火把、梯子、按钮、墙上的告示牌、末地烛、漏斗、紫水晶等按贴哪面选面；旁边没有合适的面时先随便贴一面放上，一个方块都没有时直接放在空中（「对着空气也能放」，可关）；跟着人的朝向走的（楼梯、熔炉、活塞……）在单人或本机开的世界放下后自动改成投影的方向，服务器上改不了
   - 准星对着时，会放的那一格画白框，「准星指向的方块」面板也说这一格（已经放好的水看得穿，停在真方块上）；刚放下的格子闪绿框，被拦下的闪红框，提示里带坐标
   - 拦下放错的：手上的方块不是这一格要的、或者会放到投影里该空着或该是水的地方时不放，提示「由轻松放置模式阻止的操作」和这一格要什么；空手和点箱子、门、按钮这类方块不拦；投影外面照常
+  - 按住放置键连续放：游戏自己每 0.2 秒才放一个（潜行 0.3 秒），开着轻松放置、有投影时改成「按住连放速度」设的每秒几个（默认 20，拉到 5 就是原样）
   - 服务器的反作弊可能不认这种点击，被踢或者放不上时就关掉
 - **投影：建造**（单人）
   - 报错模式：放错方块时在屏幕中间提醒，并闪烁框出那一格
@@ -131,7 +132,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[techki-0.39.3.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.39.3.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.39.4.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.39.4.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。
@@ -203,7 +204,7 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/game/CameraProbe.*` | 从游戏渲染器读取相机 |
 | `src/game/BlockReader.*` | 在渲染线程读取世界里的方块（含第二层） |
 | `src/game/ServerBridge.*` | 服务端：放方块、背包、打印机、粘贴、自动拿方块 |
-| `src/schematic/EasyPlace.*`、`src/game/EasyPlace.*` | 轻松放置：找目标格、选点哪个面（和游戏无关的部分有测试）；挂 GameMode::buildBlock / useItem |
+| `src/schematic/EasyPlace.*`、`src/game/EasyPlace.*` | 轻松放置：找目标格、选点哪个面（和游戏无关的部分有测试）；挂 GameMode::buildBlock / useItem / continueBuildBlock |
 | `src/game/GhostGL.*` | 用 OpenGL ES 把材质方块画进游戏画面 |
 | `src/game/ItemNbt.*` | 读取潜影盒里的物品 |
 | `src/game/SoulFreecam.*`、`src/game/SoulLogic.h` | 灵魂出窍（/fc 自由视角） |

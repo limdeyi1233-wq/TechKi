@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.3";
+constexpr const char *kVersion = "0.39.4";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -971,6 +971,8 @@ private:
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放，提示「由轻松放置模式阻止的操作」"},
         {"build", "轻松放置", "easyAir", "对着空气也能放", ConfigType::Toggle, b(s.easyAir), "", "",
          "目标格旁边一个方块都没有时直接放在空中；服务器的反作弊可能会拦"},
+        {"build", "轻松放置", "easySpeed", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easySpeed),
+         "5", "20", "按住放置键连续放的速度；游戏自己大约每秒 5 个，拉到 5 就是原样；服务器的反作弊可能嫌快"},
         {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
@@ -1375,6 +1377,8 @@ private:
       mSettings.easyFix = parseBool(value);
     } else if (key == "easyAir") {
       mSettings.easyAir = parseBool(value);
+    } else if (key == "easySpeed") {
+      if (auto v = parseInt(value)) mSettings.easySpeed = std::clamp(*v, 5, 20);
     } else if (key == "printer") {
       mSettings.printer = parseBool(value);
     } else if (key == "printerSpeed") {
@@ -1814,6 +1818,7 @@ private:
           if (status.find("用不了") != std::string::npos) notice(status);
         }
       }
+      if (easyDone) game::easy::workerUpdate();
       if (hooked && !shulkerDone && steady_clock::now() >= nextShulkerInstall) {
         bool want;
         {
@@ -1907,7 +1912,7 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
-        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir});
+        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easySpeed});
         if (auto n = game::easy::takeNote()) {
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";

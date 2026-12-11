@@ -87,6 +87,7 @@ struct Settings {
   bool autoSelect = false;  // C: hold the item for the missing block under the crosshair
   bool printer = false;     // B: place missing blocks within reach with items from the inventory
   int printerSpeed = 8;     // blocks per second
+  bool printerHand = true;  // the printer taps like the player (arm, sound, one at a time); off: blocks set directly
   float reach = 4.5f;       // printer reach from the eye, blocks
   bool pasteAir = false;    // A: also clear cells the structure keeps empty
   // Easy place (single player and servers): a tap on a missing projection cell puts its block there.

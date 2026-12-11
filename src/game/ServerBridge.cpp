@@ -180,6 +180,7 @@ std::vector<std::size_t> gPrintedEntities; // server -> worker
 bool gAutoSelect = false;
 bool gRestock = false;
 std::string gWanted;
+bool gReselect = false; // requestSelect: once, even with auto select off or the same item
 std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
 std::atomic<std::uint64_t> gFixesDone{0};
 std::atomic_bool gActive{false};
@@ -1500,7 +1501,7 @@ void serverTick(void *self) {
   std::string entityKey;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
-  bool stop, printerOn, autoSelect, restock, toolGuard, preview, autoElytra;
+  bool stop, printerOn, autoSelect, reselect, restock, toolGuard, preview, autoElytra;
   int rate, guardLeft, elytraLeft;
   std::shared_ptr<const schematic::PaletteIndex> pal;
   std::string wanted;
@@ -1517,6 +1518,7 @@ void serverTick(void *self) {
     autoSelect = gAutoSelect;
     restock = gRestock;
     wanted = gWanted;
+    reselect = std::exchange(gReselect, false);
     replaceable = gReplaceable;
     rails = gRails;
     toolGuard = gToolGuard;
@@ -1565,7 +1567,8 @@ void serverTick(void *self) {
   std::uint64_t printed = 0;
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
   if (printerOn) runEntityPrinter(src, entityOps, entityKey, rails.get(), replaceable.get(), missing, printed);
-  if (autoSelect && S.inventory) runSelect(wanted, note);
+  if (reselect) S.lastWanted = "\n"; // not an item: runSelect looks again
+  if ((autoSelect || reselect) && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
   std::optional<Restocked> restocked;
   if (restock && S.inventory && gCode.sendInventory && !creative()) runRestock(restocked);
@@ -1934,6 +1937,12 @@ std::optional<Restocked> takeRestocked() {
 void setWantedItem(const std::string &item) {
   std::lock_guard lock(gMutex);
   if (gWanted != item) gWanted = item;
+}
+
+void requestSelect(const std::string &item) {
+  std::lock_guard lock(gMutex);
+  gWanted = item;
+  gReselect = true;
 }
 
 bool inLocalWorld() {

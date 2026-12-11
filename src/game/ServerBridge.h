@@ -65,6 +65,8 @@ std::vector<std::size_t> takePrintedEntities();
 /** C: puts this item in the hand (from the hotbar, or swapped in from the inventory) when it changes. */
 void setAutoSelect(bool on);
 void setWantedItem(const std::string &item);
+/** Puts item in the hand once (the printer's hand mode), whether auto select is on or not. */
+void requestSelect(const std::string &item);
 
 /** Refills the hand from the inventory when its stack runs out (survival; single player / hosted worlds). */
 void setRestock(bool on);

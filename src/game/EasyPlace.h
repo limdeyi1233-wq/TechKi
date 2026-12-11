@@ -5,9 +5,11 @@
 // 地址只对 1.26.66（build-id e96ddd68…66c51232）成立，版本不对就不装钩子。
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -46,6 +48,27 @@ std::vector<std::size_t> placedEntities();
 std::vector<std::size_t> takePlacedEntities();
 /** 存着的、以前放下的（这个结构和摆放的）：不再放。 */
 void addPlacedEntities(const std::vector<int> &indices);
+
+/**
+ * 打印机「像手放一样」：游戏每刻在客户端点一下，和玩家自己点的一样（挥手、放置声音、扣物品、发给服务器），
+ * 放 ops 里第一个现在放得下的；手上拿着的那种先放，都不是就让服务器那边把下一种拿到手上。
+ * 方向不对的放下后改（单人，同轻松放置的改方向）。
+ */
+struct HandOp {
+  schematic::Vec3i cell;  // 方块：放进去的格子；实体：矿车那格（铁轨）、盔甲架站的那格
+  int palette = -1;       // 方块：调色板序号；-1 是实体
+  std::string item;       // 要拿在手上的
+  std::size_t entity = 0; // 实体：结构里的序号
+  bool onRail = false;
+};
+void setHandPrinter(bool on, int perSecond);
+/** 近的、低的在前（worker 线程，约每 0.1 秒）。 */
+void setHandOps(std::vector<HandOp> ops);
+/** 每刻的钩子挂上了：没挂上时打印机照旧在服务器那边直接放。 */
+bool handReady();
+std::string handStatus();
+/** 点了两次游戏都没放的方块格子（种子要耕地这类）：打印机改成直接放。换了结构或摆放就清掉。 */
+std::set<std::array<int, 3>> handGaveUp();
 
 /** 被拦下的一次（最多每 0.4 秒一条）；取一次就清掉。 */
 struct Note {

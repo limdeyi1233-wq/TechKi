@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.46.0";
+constexpr const char *kVersion = "0.47.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1108,6 +1108,9 @@ private:
          "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
         {"build", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
          "1", "20", ""},
+        {"build", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
+         "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
+         "方向不对的放下后改；水、双层台阶、床还是直接放。关：直接把方块放进世界（没有声音，更快）"},
         {"build", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
          "从眼睛算"},
         {"build", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
@@ -1509,6 +1512,8 @@ private:
       if (auto v = parseInt(value)) mSettings.easyRate = std::clamp(*v, 5, 20);
     } else if (key == "printer") {
       mSettings.printer = parseBool(value);
+    } else if (key == "printerHand") {
+      mSettings.printerHand = parseBool(value);
     } else if (key == "printerSpeed") {
       if (auto v = parseInt(value)) mSettings.printerSpeed = std::clamp(*v, 1, 40);
     } else if (key == "reach") {
@@ -1939,7 +1944,7 @@ private:
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = mSettings.easyPlace;
+          want = mSettings.easyPlace || (mSettings.printer && mSettings.printerHand);
         }
         if (want) { // hooked only when used
           std::string status;
@@ -2044,6 +2049,7 @@ private:
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
         game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate});
+        game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         if (auto n = game::easy::takeNote(); n && s.errorAlert) { // 报错模式关着：拦下也不提示
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";
@@ -2247,6 +2253,10 @@ private:
     if (s.easyPlace) {
       y += 22;
       text(out, x, y, game::easy::status(), kGreen, 18);
+    }
+    if (handPrinting(s)) {
+      y += 22;
+      text(out, x, y, game::easy::handStatus(), kGreen, 18);
     }
     if (const auto soulLine = game::soulcam::statusLine(); !soulLine.empty()) {
       y += 26;
@@ -3923,6 +3933,7 @@ private:
       if (mPlanned) {
         game::server::setPrinterPlan({});
         game::server::setPrinterEntities("", {});
+        game::easy::setHandOps({});
         game::server::setWantedItem("");
         mPlanned = false;
       }
@@ -3937,7 +3948,8 @@ private:
     const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
     const auto snap = game::blockSnapshot();
 
-    if (s.autoSelect) {
+    const bool hand = handPrinting(s);
+    if (s.autoSelect && !(s.printer && hand)) { // the hand printer picks the items itself
       std::string wanted;
       const double flip = s.flipForward ? -1.0 : 1.0;
       const auto cells = render::rayCells({ex, ey, ez}, {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip},
@@ -3971,9 +3983,12 @@ private:
         int y;
         double d2;
         bool liquid; // poured last, once the blocks that hold it are in
+        int palette = -1;
+        bool hand = false; // tapped in by the hand printer (not set directly)
       };
       std::vector<Cand> cands;
       const double r2 = double(s.reach) * s.reach;
+      const auto handGaveUp = hand ? game::easy::handGaveUp() : std::set<std::array<int, 3>>{};
       for (const auto &c : mChecks) {
         const auto &want = mExpected[std::size_t(c.palette)];
         // A rail the game turned toward its neighbours when it or a later rail went in: set it again.
@@ -4012,6 +4027,11 @@ private:
           if (!mWaterHandle) continue;
           cand.op.place.block = mWaterHandle;
         }
+        // Tapped in by hand: one item, one block. Double slabs, beds (turning one moves its head), liquids and rails
+        // turned back are still set directly.
+        cand.palette = c.palette;
+        cand.hand = hand && !handGaveUp.count({c.x, c.y, c.z}) && !fix && n == 1 && !cand.liquid && !isBubbleColumn(want) &&
+                    !want.states.count("head_piece_bit") && item.find("bucket") == std::string::npos;
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
           const int j = expectedAt(s, st, x, y, z);
@@ -4037,19 +4057,45 @@ private:
       std::size_t blocks = 0, liquids = 0;
       std::erase_if(cands, [&](const Cand &c) { return c.liquid ? ++liquids > 32 : ++blocks > 64; });
       std::vector<game::server::PrintOp> plan;
+      std::vector<game::easy::HandOp> handOps;
       plan.reserve(cands.size());
-      for (auto &c : cands) plan.push_back(std::move(c.op));
+      for (auto &c : cands) {
+        if (!c.hand) {
+          plan.push_back(std::move(c.op));
+          continue;
+        }
+        game::easy::HandOp op;
+        op.cell = {c.op.place.x, c.op.place.y, c.op.place.z};
+        op.palette = c.palette;
+        op.item = std::move(c.op.item);
+        handOps.push_back(std::move(op));
+      }
       game::server::setPrinterPlan(std::move(plan));
-      planPrinterEntities(s, st, snap.get(), ex, ey, ez);
+      auto entities = planPrinterEntities(s, st, snap.get(), ex, ey, ez);
+      if (hand) {
+        for (auto &e : entities) {
+          game::easy::HandOp op;
+          op.cell = {e.x, e.y + (e.onRail ? 0 : 1), e.z}; // the rail, or the cell the stand stands in
+          op.item = std::move(e.item);
+          op.entity = e.index;
+          op.onRail = e.onRail;
+          handOps.push_back(std::move(op));
+        }
+        entities.clear();
+      }
+      game::server::setPrinterEntities(s.placedEntitiesFor, std::move(entities));
+      game::easy::setHandOps(std::move(handOps));
     } else {
       game::server::setPrinterPlan({});
       game::server::setPrinterEntities("", {});
+      game::easy::setHandOps({});
     }
   }
 
   /** The printer's minecarts, armour stands and end crystals within reach that were not put down yet, nearest first. */
-  void planPrinterEntities(const Settings &s, const schematic::McStructure &st, const game::BlockSnapshot *snap,
-                           double ex, double ey, double ez) {
+  std::vector<game::server::EntityPrintOp> planPrinterEntities(const Settings &s, const schematic::McStructure &st,
+                                                               const game::BlockSnapshot *snap, double ex, double ey,
+                                                               double ez) {
     const auto &pl = s.placement;
     const std::set<int> done(s.placedEntities.begin(), s.placedEntities.end());
     const double r2 = double(s.reach) * s.reach;
@@ -4087,7 +4133,7 @@ private:
     std::vector<game::server::EntityPrintOp> ops;
     ops.reserve(found.size());
     for (auto &f : found) ops.push_back(std::move(f.second));
-    game::server::setPrinterEntities(s.placedEntitiesFor, std::move(ops));
+    return ops;
   }
 
   /**
@@ -4124,8 +4170,12 @@ private:
   }
 
   /** 轻松放置：把当前投影交给钩子（投影、摆放、分层或游戏方块表变了才换）。 */
+  /** The printer taps like the player (Easy Place's hooks are in). */
+  static bool handPrinting(const Settings &s) { return s.printer && s.printerHand && game::easy::handReady(); }
+
   void planEasy(const Settings &s, const LoadedFile &lf) {
-    if (!s.easyPlace || !lf.structure || !projectionShown()) {
+    const bool hand = handPrinting(s);
+    if (!(s.easyPlace || hand) || !lf.structure || !projectionShown()) {
       if (mEasyPlanned) {
         game::easy::setPlan(nullptr);
         mEasyPlanned = false;
@@ -4133,9 +4183,9 @@ private:
       return;
     }
     ensureExpected(s, lf);
-    if (s.easyFix) ensureHandles();
+    if (s.easyFix || hand) ensureHandles();
     const auto &p = s.placement;
-    const bool handles = s.easyFix && mHandles.size() == mExpected.size();
+    const bool handles = (s.easyFix || hand) && mHandles.size() == mExpected.size();
     char buf[96];
     std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d:%d|%p|%d", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode),
                   p.layer, handles ? static_cast<const void *>(mHandlesFrom.get()) : nullptr, int(handles));

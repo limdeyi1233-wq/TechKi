@@ -18,6 +18,8 @@
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
 #include "render/Projection.h"
+#include "schematic/Materials.h"
+#include "schematic/Verify.h"
 
 namespace lamium::game::easy {
 
@@ -280,6 +282,20 @@ void note(const se::Decision &d, se::Why why) {
   gNote = Note{why, d.item, d.target};
 }
 
+/**
+ * 单人：放下后让服务器那边把方向改成投影的（只改同一种方块的朝向、轴、上下半这些，见 runFixes）。
+ * 门、床、高的植物有两半：只改一半会坏，不动。
+ */
+bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette) {
+  if (!gFix.load(std::memory_order_relaxed) || palette < 0 || std::size_t(palette) >= plan.handles.size() ||
+      std::size_t(palette) >= plan.expected.size() || !plan.handles[std::size_t(palette)])
+    return false;
+  const auto &want = plan.expected[std::size_t(palette)];
+  if (want.states.count("upper_block_bit") || want.states.count("head_piece_bit")) return false;
+  server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]});
+  return true;
+}
+
 /** 改成点 d.click：HitResult 暂时改成点中那个方块的那一面，调原来的 buildBlock，再改回去。 */
 bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, std::uint8_t hand, bool sim) {
   std::uint8_t saved[kHrPatched];
@@ -302,16 +318,8 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
     gLast = std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," + std::to_string(d.target.z) +
             (r ? "" : "（游戏没放）");
   }
-  bool fixing = false;
-  if (r && gFix.load(std::memory_order_relaxed) && d.palette >= 0 && std::size_t(d.palette) < plan.handles.size() &&
-      plan.handles[std::size_t(d.palette)]) {
-    const auto &want = plan.expected[std::size_t(d.palette)];
-    // 门、床、高的植物有两半：只改一半会坏，不动。
-    if (!want.states.count("upper_block_bit") && !want.states.count("head_piece_bit")) {
-      server::fixPlaced({d.target.x, d.target.y, d.target.z, plan.handles[std::size_t(d.palette)]});
-      fixing = true;
-    }
-  }
+  // 游戏说没放也交给服务器那边看着：它会等方块真出现再改
+  const bool fixing = queueFix(plan, d.target, d.palette);
   if (r && !d.click.exact && !fixing) note(d, se::Why::Turned);
   return r;
 }
@@ -360,8 +368,25 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   switch (d.action) {
   case se::Action::Redirect: return redirect(gm, c, *plan, d, hand, sim);
   case se::Action::Block: note(d, d.why); return false;
-  default: return orig(gm, pos, face, hand, sim);
+  default: break;
   }
+  // 照原样放的（点着箱子、漏斗这类方块放的……）：放进投影里的格子也改方向
+  int cellIdx = -1;
+  schematic::Vec3i cell{};
+  if (gFix.load(std::memory_order_relaxed) && !plan->handles.empty() && !q.held.empty()) {
+    std::lock_guard lock(gReadMutex);
+    const auto *at = blockName(worldBlock(c, pos->x, pos->y, pos->z));
+    // 点的方块能被替换（草、雪、水）时放在它这一格，否则放在点的那一面外面
+    cell = at && schematic::isReplaceable(*at)
+               ? schematic::Vec3i{pos->x, pos->y, pos->z}
+               : schematic::Vec3i{pos->x + se::kFaceDir[face][0], pos->y + se::kFaceDir[face][1],
+                                  pos->z + se::kFaceDir[face][2]};
+    cellIdx = expectedAt(*plan, cell.x, cell.y, cell.z);
+    if (cellIdx >= 0 && schematic::heldItemFor(plan->expected[std::size_t(cellIdx)]).first != q.held) cellIdx = -1;
+  }
+  const bool r = orig(gm, pos, face, hand, sim);
+  if (cellIdx >= 0) queueFix(*plan, cell, cellIdx);
+  return r;
 }
 
 bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
@@ -499,7 +524,8 @@ std::string status() {
   std::lock_guard lock(gMutex);
   std::string s = gInstallNote;
   if (gHooked)
-    s += "  放了 " + std::to_string(gRedirects) + " 次，拦了 " + std::to_string(gBlocked) + " 次" +
+    s += "  放了 " + std::to_string(gRedirects) + " 次，拦了 " + std::to_string(gBlocked) + " 次，改方向 " +
+         std::to_string(server::fixesDone()) + " 次" +
          (gLast.empty() ? "" : "，最后一格 " + gLast);
   return s;
 }

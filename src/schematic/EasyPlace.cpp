@@ -1,6 +1,8 @@
 #include "schematic/EasyPlace.h"
 
 #include <array>
+#include <optional>
+#include <string_view>
 #include <variant>
 
 #include "schematic/Materials.h"
@@ -238,6 +240,43 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.click = *c;
   }
   return d;
+}
+
+bool sameKind(std::string_view a, std::string_view b) {
+  auto kind = [](std::string_view n) {
+    n = shortOf(n);
+    for (std::string_view p : {"unpowered_", "powered_", "unlit_", "lit_"})
+      if (n.starts_with(p)) return n.substr(p.size());
+    return n;
+  };
+  return kind(a) == kind(b);
+}
+
+bool isTurnState(std::string_view key) {
+  static constexpr std::array<std::string_view, 18> kKeys = {
+      "facing_direction",       "minecraft:cardinal_direction", "minecraft:facing_direction", "direction",
+      "weirdo_direction",       "pillar_axis",                  "torch_facing_direction",     "upside_down_bit",
+      "minecraft:vertical_half", "minecraft:block_face",        "lever_direction",            "ground_sign_direction",
+      "orientation",            "coral_direction",              "hanging",                    "attachment",
+      "repeater_delay",         "output_subtract_bit"};
+  for (auto k : kKeys)
+    if (key == k) return true;
+  return false;
+}
+
+std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want) {
+  if (!sameKind(have.name, want.name)) return std::nullopt;
+  BlockSpec out = have;
+  bool changed = false;
+  for (const auto &[key, value] : want.states) {
+    if (!isTurnState(key)) continue;
+    auto it = out.states.find(key);
+    if (it == out.states.end() || it->second == value) continue; // 世界里没有这个状态：名字变过，不乱加
+    it->second = value;
+    changed = true;
+  }
+  if (!changed) return std::nullopt;
+  return out;
 }
 
 } // namespace lamium::schematic::easy

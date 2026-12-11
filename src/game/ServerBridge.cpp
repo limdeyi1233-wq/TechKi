@@ -24,6 +24,7 @@
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "game/SoulFreecam.h"
+#include "schematic/EasyPlace.h"
 #include "schematic/Verify.h"
 
 namespace lamium::game::server {
@@ -168,6 +169,7 @@ bool gAutoSelect = false;
 bool gRestock = false;
 std::string gWanted;
 std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
+std::atomic<std::uint64_t> gFixesDone{0};
 std::atomic_bool gActive{false};
 bool gPaletteFailed = false;
 bool gCreative = false;
@@ -355,7 +357,13 @@ struct Server {
   std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
   std::uint64_t nextInfo = 0;
   // easy place: placed blocks to turn the structure's way, until a tick
-  std::vector<std::pair<PlaceOp, std::uint64_t>> fixes;
+  struct Fix {
+    PlaceOp op;
+    std::uint64_t until = 0; // tick
+    std::uintptr_t seen = 0; // the block there when last looked
+    int sets = 0;
+  };
+  std::vector<Fix> fixes;
 } S;
 PlayerInfo gPlayerInfo; // under gMutex
 
@@ -1339,16 +1347,31 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
  * Easy place: the player placed these by hand (the game turned them by where the player looked); once the block
  * is in, the same block in the structure's state goes in its place. Something else there: left alone.
  */
+/**
+ * Easy place: once the block is there and is the structure's block turned another way (by where the player
+ * looked), its turn states (facing, axis, half, repeater delay…) become the structure's; powered/lit and the like
+ * stay. Watched for two seconds, so it is also turned when the game places it late or turns it back.
+ */
 void runFixes(void *src, const schematic::PaletteIndex &pal) {
-  std::erase_if(S.fixes, [&](const std::pair<PlaceOp, std::uint64_t> &f) {
-    if (S.ticks > f.second) return true;
-    const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.first));
-    if (!have) return false;
-    if (have == f.first.block) return true;
-    const auto &name = pal.nameOf(have);
-    if (name.empty() || name != pal.nameOf(f.first.block)) return false; // not there yet
-    setBlock(src, f.first, kFlagsPrint);
-    return true;
+  std::erase_if(S.fixes, [&](Server::Fix &f) {
+    if (S.ticks > f.until) return true;
+    const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.op));
+    if (!have || have == f.seen) return false;
+    f.seen = have;
+    if (have == f.op.block || f.sets >= 3) return false;
+    const auto haveSpec = pal.specOf(have), wantSpec = pal.specOf(f.op.block);
+    if (!haveSpec || !wantSpec) return false;
+    const auto turned = schematic::easy::turnedLike(*haveSpec, *wantSpec);
+    if (!turned) return false; // not there yet, another block, or nothing to turn
+    const auto m = pal.find(*turned);
+    if (!m || m->handle == have) return false;
+    PlaceOp op = f.op;
+    op.block = m->handle;
+    if (!setBlock(src, op, kFlagsPrint)) return false;
+    f.sets++;
+    f.seen = m->handle;
+    gFixesDone.fetch_add(1, std::memory_order_relaxed);
+    return false;
   });
 }
 
@@ -1414,7 +1437,11 @@ void serverTick(void *self) {
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
     pal = gPalette;
-    for (const auto &op : gFixQueue) S.fixes.emplace_back(op, S.ticks + 40);
+    for (const auto &op : gFixQueue) {
+      // the same cell again: watch it from now
+      std::erase_if(S.fixes, [&](const Server::Fix &f) { return f.op.x == op.x && f.op.y == op.y && f.op.z == op.z; });
+      if (S.fixes.size() < 256) S.fixes.push_back({op, S.ticks + 40});
+    }
     gFixQueue.clear();
   }
   if (!S.fixes.empty() && pal) runFixes(src, *pal);
@@ -1772,6 +1799,8 @@ void fixPlaced(const PlaceOp &op) {
   std::lock_guard lock(gMutex);
   if (gFixQueue.size() < 64) gFixQueue.push_back(op);
 }
+
+std::uint64_t fixesDone() { return gFixesDone.load(std::memory_order_relaxed); }
 
 void setAutoSelect(bool on) {
   std::lock_guard lock(gMutex);

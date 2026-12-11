@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.4";
+constexpr const char *kVersion = "0.39.5";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -3564,7 +3564,23 @@ private:
     plan->structure = lf.structure;
     plan->placement = p;
     plan->expected = mExpected;
-    if (handles) plan->handles = mHandles;
+    if (handles) {
+      plan->handles = mHandles;
+      // 改方向只用朝向对得上的：投影里的状态名和游戏的不一样（旧文件）时那一种是猜的，不拿它去改
+      if (auto pal = game::server::palette())
+        for (std::size_t i = 0; i < plan->handles.size(); i++) {
+          if (!plan->handles[i]) continue;
+          const auto got = pal->specOf(plan->handles[i]);
+          bool ok = got.has_value();
+          for (const auto &[key, value] : mExpected[i].states) {
+            if (!ok) break;
+            if (!schematic::easy::isTurnState(key)) continue;
+            const auto it = got->states.find(key);
+            ok = it != got->states.end() && it->second == value;
+          }
+          if (!ok) plan->handles[i] = 0;
+        }
+    }
     game::easy::setPlan(std::move(plan));
     mEasyKey = key;
     mEasyPlanned = true;

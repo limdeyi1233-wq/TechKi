@@ -38,6 +38,8 @@ public:
   [[nodiscard]] std::vector<std::uintptr_t> handlesWhere(bool (*keep)(std::string_view name)) const;
   /** The name of the block with this handle ("" if not one of them). */
   [[nodiscard]] const std::string &nameOf(std::uintptr_t handle) const;
+  /** The block with this handle, as a spec; nullopt if not one of them. */
+  [[nodiscard]] std::optional<BlockSpec> specOf(std::uintptr_t handle) const;
 
 private:
   struct Entry {
@@ -45,7 +47,9 @@ private:
     std::uintptr_t handle;
   };
   std::unordered_map<std::string, std::vector<Entry>> mByName;
-  std::unordered_map<std::uintptr_t, const std::string *> mNameOf; // keys of mByName (stable)
+  // handle -> its node in mByName (nodes stay put when the map grows) and its index there
+  std::unordered_map<std::uintptr_t, std::pair<const std::pair<const std::string, std::vector<Entry>> *, std::size_t>>
+      mByHandle;
   std::size_t mCount = 0;
 };
 

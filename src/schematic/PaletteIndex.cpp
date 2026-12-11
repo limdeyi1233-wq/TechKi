@@ -9,7 +9,7 @@ namespace lamium::schematic {
 void PaletteIndex::add(std::string name, StateMap states, std::uintptr_t handle) {
   auto it = mByName.try_emplace(std::move(name)).first;
   it->second.push_back({std::move(states), handle});
-  mNameOf.try_emplace(handle, &it->first);
+  mByHandle.try_emplace(handle, &*it, it->second.size() - 1);
   mCount++;
 }
 
@@ -47,8 +47,15 @@ std::vector<std::uintptr_t> PaletteIndex::handlesWhere(bool (*keep)(std::string_
 
 const std::string &PaletteIndex::nameOf(std::uintptr_t handle) const {
   static const std::string kNone;
-  const auto it = mNameOf.find(handle);
-  return it == mNameOf.end() ? kNone : *it->second;
+  const auto it = mByHandle.find(handle);
+  return it == mByHandle.end() ? kNone : it->second.first->first;
+}
+
+std::optional<BlockSpec> PaletteIndex::specOf(std::uintptr_t handle) const {
+  const auto it = mByHandle.find(handle);
+  if (it == mByHandle.end()) return std::nullopt;
+  const auto &[node, index] = it->second;
+  return BlockSpec{node->first, node->second[index].states};
 }
 
 } // namespace lamium::schematic

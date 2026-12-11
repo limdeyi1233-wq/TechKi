@@ -81,10 +81,12 @@ PlayerInfo playerInfo();
 
 /**
  * Easy place (single player / hosted worlds): the player just placed a block at op's position by hand; once it is
- * there and is the same block as op.block in another state (turned by where the player looked), op.block goes in
- * its place. Given up after two seconds.
+ * there and is the same kind of block as op.block turned another way (by where the player looked), it gets
+ * op.block's facing, axis, half and the like. Watched for two seconds.
  */
 void fixPlaced(const PlaceOp &op);
+/** Blocks turned by fixPlaced so far. */
+std::uint64_t fixesDone();
 
 /** Whether any feature is wanted: the server side only looks for the game objects then. */
 void setActive(bool active);

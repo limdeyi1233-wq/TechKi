@@ -168,6 +168,10 @@ std::optional<Converted> javaToBedrock(const JavaBlock &java) {
   }
   if (!target || *target >= t.targets.size()) return std::nullopt;
   out.block = t.targets[*target];
+  // 表里漏斗反了：Java 的 enabled=true（没被红石锁住）是基岩版的 toggle_bit=0
+  if (name == "hopper")
+    if (auto it = java.props.find("enabled"); it != java.props.end())
+      out.block.states["toggle_bit"] = std::int32_t(it->second == "false" ? 1 : 0);
   if (out.block.name == "minecraft:water" || out.block.name == "minecraft:flowing_water") out.waterlogged = false;
   return out;
 }

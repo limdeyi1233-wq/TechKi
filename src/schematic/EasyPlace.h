@@ -100,4 +100,14 @@ int findTarget(const std::vector<Vec3i> &ray, const std::vector<BlockSpec> &pale
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world);
 
+/** 两个方块名算不算同一种：充能/没充能、亮/不亮的变体（中继器、红石火把、熔炉……）算一种。 */
+bool sameKind(std::string_view a, std::string_view b);
+/** 管朝向的状态：朝向、轴、上下半、贴哪面，还有中继器档位、比较器模式。 */
+bool isTurnState(std::string_view key);
+/**
+ * 单人改方向：世界里放下的 have 和投影要的 want 是同一种方块时，把 want 里管朝向的状态换到 have 上
+ * （名字和充能、开关这类状态留世界里的）；不用改或不是同一种时 nullopt。
+ */
+std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want);
+
 } // namespace lamium::schematic::easy

@@ -892,6 +892,11 @@ void testPaletteIndex() {
   CHECK(rep.size() == 2 && rep[0] == 1 && rep[1] == 2);
   CHECK(idx.nameOf(103) == "minecraft:oak_stairs" && idx.nameOf(201) == "minecraft:oak_leaves");
   CHECK(idx.nameOf(1) == "minecraft:air" && idx.nameOf(999).empty());
+  {
+    const auto spec = idx.specOf(201);
+    CHECK((spec && spec->name == "minecraft:oak_leaves" && std::get<std::int32_t>(spec->states.at("persistent_bit")) == 1));
+    CHECK(!idx.specOf(999));
+  }
 
   idx.add("minecraft:rail", StateMap{{"rail_direction", 0}}, 300);
   idx.add("minecraft:golden_rail", StateMap{{"rail_direction", 1}, {"rail_data_bit", 0}}, 301);
@@ -1610,6 +1615,37 @@ static void testEasyPlace() {
   placed[{3, 0, 0}] = "minecraft:chest";
   d = decide(q, pal, expected, world);
   CHECK((d.action == Action::Redirect && d.click.support == Vec3i{2, -1, 0} && !d.click.exact));
+  // 单人改方向：同一种方块只换朝向这类状态
+  {
+    CHECK(sameKind("minecraft:powered_repeater", "minecraft:unpowered_repeater"));
+    CHECK(sameKind("minecraft:lit_furnace", "minecraft:furnace"));
+    CHECK(sameKind("minecraft:unlit_redstone_torch", "minecraft:redstone_torch"));
+    CHECK(!sameKind("minecraft:chest", "minecraft:trapped_chest"));
+    const auto have = spec("minecraft:unpowered_repeater",
+                           {{"minecraft:cardinal_direction", std::string("north")}, {"repeater_delay", 0}});
+    const auto want = spec("minecraft:powered_repeater",
+                           {{"minecraft:cardinal_direction", std::string("east")}, {"repeater_delay", 2}});
+    const auto t = turnedLike(have, want);
+    CHECK((t && t->name == "minecraft:unpowered_repeater" &&
+           std::get<std::string>(t->states.at("minecraft:cardinal_direction")) == "east" &&
+           std::get<std::int32_t>(t->states.at("repeater_delay")) == 2));
+    CHECK(!turnedLike(want, want)); // 一样：不用改
+    CHECK(!turnedLike(spec("minecraft:piston", {{"facing_direction", 1}}),
+                      spec("minecraft:chest", {{"minecraft:cardinal_direction", std::string("south")}})));
+    // 充能、开关这类留世界里的
+    const auto o = turnedLike(
+        spec("minecraft:observer", {{"minecraft:facing_direction", std::string("up")}, {"powered_bit", 1}}),
+        spec("minecraft:observer", {{"minecraft:facing_direction", std::string("west")}, {"powered_bit", 0}}));
+    CHECK((o && std::get<std::string>(o->states.at("minecraft:facing_direction")) == "west" &&
+           std::get<std::int32_t>(o->states.at("powered_bit")) == 1));
+  }
+  {
+    const auto h = javaToBedrock(parseJavaState("minecraft:hopper[enabled=true,facing=down]"));
+    CHECK((h && std::get<std::int32_t>(h->block.states.at("toggle_bit")) == 0));
+    const auto l = javaToBedrock(parseJavaState("minecraft:hopper[enabled=false,facing=east]"));
+    CHECK((l && std::get<std::int32_t>(l->block.states.at("toggle_bit")) == 1 &&
+           std::get<std::int32_t>(l->block.states.at("facing_direction")) == 5));
+  }
 }
 
 int main(int argc, char **argv) {

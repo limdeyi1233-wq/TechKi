@@ -54,6 +54,22 @@ Vec3i toPlaced(int x, int y, int z, const Size &size, const Transform &t) {
   }
 }
 
+std::array<double, 3> toPlacedPoint(double x, double y, double z, const Size &size, const Transform &t) {
+  const double sx = size.x, sz = size.z;
+  if (t.mirrorX) x = sx - x;
+  if (t.mirrorZ) z = sz - z;
+  switch (t.rot & 3) {
+  case 0:
+    return {x, y, z};
+  case 1:
+    return {sz - z, y, x};
+  case 2:
+    return {sx - x, y, sz - z};
+  default:
+    return {z, y, sx - x};
+  }
+}
+
 bool layerShown(const Placement &p, int y) {
   switch (p.layerMode) {
   case LayerMode::Single:

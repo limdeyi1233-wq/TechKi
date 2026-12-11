@@ -12,6 +12,7 @@
 #include "assets/Image.h"
 #include "nbt/Nbt.h"
 #include "schematic/BlockEntities.h"
+#include "schematic/Entities.h"
 #include "schematic/JavaBlocks.h"
 
 namespace lamium::schematic {
@@ -277,6 +278,14 @@ McStructure parseLitematic(std::span<const std::uint8_t> data) {
           if (x < 0 || y < 0 || z < 0 || x >= g.size[0] || y >= g.size[1] || z >= g.size[2]) continue;
           b.blockEntity(s.index(int(g.min[0] - lo[0] + x), int(g.min[1] - lo[1] + y), int(g.min[2] - lo[2] + z)), *c);
         }
+    // Entities: Pos from the region's Position corner.
+    if (const List *ents = listAt(*g.c, "Entities")) {
+      const Compound &pos = *compoundAt(*g.c, "Position");
+      const std::array<double, 3> origin{double(lo[0] - intAt(pos, "x")), double(lo[1] - intAt(pos, "y")),
+                                         double(lo[2] - intAt(pos, "z"))};
+      for (const auto &t : ents->items)
+        if (const Compound *c = t->asCompound()) addEntity(s, *c, origin);
+    }
   }
   return s;
 }
@@ -331,6 +340,10 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
           const Compound *d = compoundAt(*c, "Data");
           b.blockEntity(s.index((*pos)[0], (*pos)[1], (*pos)[2]), d ? *d : *c);
         }
+  // Entities: Pos from the lowest corner.
+  if (const List *ents = listAt(*top, "Entities"))
+    for (const auto &t : ents->items)
+      if (const Compound *c = t->asCompound()) addEntity(s, *c, {0, 0, 0});
   return s;
 }
 
@@ -374,6 +387,11 @@ McStructure parseJavaNbtStructure(std::span<const std::uint8_t> data) {
     b.set(s.index(x, y, z), map[std::size_t(state)], wet[std::size_t(state)]);
     if (const Compound *be = compoundAt(*c, "nbt")) b.blockEntity(s.index(x, y, z), *be);
   }
+  // Entities: {pos: [x, y, z] from the lowest corner, blockPos, nbt: {id, …}}.
+  if (const List *ents = listAt(top, "entities"))
+    for (const auto &t : ents->items)
+      if (const Compound *c = t->asCompound())
+        if (const Compound *n = compoundAt(*c, "nbt"); n && listAt(*c, "pos")) addEntity(s, *n, {0, 0, 0}, listAt(*c, "pos"));
   return s;
 }
 

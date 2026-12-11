@@ -3,6 +3,7 @@
 // above) in quarter turns. `origin` is the minimum corner of the turned footprint.
 #pragma once
 
+#include <array>
 #include <optional>
 #include <string>
 
@@ -43,6 +44,9 @@ std::optional<Vec3i> toLocal(int u, int y, int v, const Size &size, const Transf
 
 /** Cell in the structure -> offset inside the placed footprint. */
 Vec3i toPlaced(int x, int y, int z, const Size &size, const Transform &t);
+
+/** A point in the structure (0..size on each axis, not a cell) -> the same point in the placed footprint. */
+std::array<double, 3> toPlacedPoint(double x, double y, double z, const Size &size, const Transform &t);
 
 /** Whether a structure layer (0 = bottom) is shown under the placement's layer mode. */
 bool layerShown(const Placement &p, int y);

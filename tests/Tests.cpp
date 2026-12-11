@@ -31,6 +31,7 @@
 #include "schematic/EasyPlace.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
+#include "schematic/Entities.h"
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
@@ -89,9 +90,34 @@ static std::vector<std::uint8_t> makeStructure(int sx, int sy, int sz, const std
     w.put<std::int32_t>(std::int32_t(indices.size()));
     for (std::size_t i = 0; i < indices.size(); i++) w.put<std::int32_t>(-1);
 
+    // Entities, at absolute positions (the origin below is 3, 0, 0).
     w.head(9, "entities");
     w.put<std::uint8_t>(10);
-    w.put<std::int32_t>(0);
+    w.put<std::int32_t>(4);
+    auto entity = [&](const char *id, float x, float y, float z) {
+      w.head(8, "identifier");
+      w.str(id);
+      w.head(9, "Pos");
+      w.put<std::uint8_t>(5);
+      w.put<std::int32_t>(3);
+      w.put<float>(x);
+      w.put<float>(y);
+      w.put<float>(z);
+    };
+    entity("minecraft:hopper_minecart", 4.5f, 0.0f, 2.5f);
+    w.end();
+    entity("minecraft:item", 3.5f, 1.0f, 0.5f);
+    w.head(10, "Item");
+    w.head(8, "Name");
+    w.str("minecraft:diamond");
+    w.end();
+    w.end();
+    entity("minecraft:chicken", 100.0f, 0.0f, 0.0f); // far outside: left out
+    w.end();
+    entity("minecraft:chicken", 3.5f, 2.0f, 3.5f);
+    w.head(8, "CustomName");
+    w.str("小黄");
+    w.end();
 
     w.head(10, "palette");
     w.head(10, "default");
@@ -131,7 +157,7 @@ static std::vector<std::uint8_t> makeStructure(int sx, int sy, int sz, const std
   w.head(9, "structure_world_origin");
   w.put<std::uint8_t>(3);
   w.put<std::int32_t>(3);
-  w.put<std::int32_t>(0);
+  w.put<std::int32_t>(3);
   w.put<std::int32_t>(0);
   w.put<std::int32_t>(0);
   w.end(); // root
@@ -158,6 +184,25 @@ static void testParse() {
   CHECK(std::get<std::int32_t>(s.palette[2].states.at("upside_down_bit")) == 1);
   CHECK(std::get<std::int32_t>(s.palette[2].states.at("weirdo_direction")) == 0);
   CHECK(s.waterLayer.size() == idx.size());
+  CHECK(s.entities.size() == 3);
+  if (s.entities.size() == 3) {
+    const auto &cart = s.entities[0];
+    CHECK((cart.x == 1.5 && cart.y == 0 && cart.z == 2.5));
+    CHECK(schematic::entityName(cart) == "漏斗矿车");
+    CHECK(schematic::entitySize(cart.id).first > 0.9);
+    CHECK(schematic::entityName(s.entities[1]) == "掉落物（钻石）");
+    CHECK(schematic::entityName(s.entities[2]) == "鸡「小黄」");
+    auto named = [](const char *id) {
+      schematic::EntityInfo e;
+      e.id = id;
+      return schematic::entityName(e);
+    };
+    CHECK(named("minecraft:allay") == "悦灵");
+    CHECK(named("minecraft:villager_v2") == "村民");
+    CHECK(named("minecraft:armor_stand") == "盔甲架");
+    CHECK(named("minecraft:chicken") == "鸡");
+    CHECK(named("minecraft:something_new") == "something_new");
+  }
 
   // Truncated data must fail cleanly.
   data.resize(data.size() / 2);
@@ -168,6 +213,20 @@ static void testParse() {
     threw = true;
   }
   CHECK(threw);
+}
+
+static void testPointTransform() {
+  const schematic::Size size{3, 2, 5};
+  for (int rot = 0; rot < 4; rot++)
+    for (int m = 0; m < 4; m++) {
+      const schematic::Transform t{rot, bool(m & 1), bool(m & 2)};
+      for (int x = 0; x < size.x; x++)
+        for (int z = 0; z < size.z; z++) {
+          const auto cell = schematic::toPlaced(x, 1, z, size, t);
+          const auto point = schematic::toPlacedPoint(x + 0.5, 1, z + 0.5, size, t);
+          CHECK((point[0] == cell.x + 0.5 && point[1] == 1 && point[2] == cell.z + 0.5));
+        }
+    }
 }
 
 static void testTransforms() {
@@ -750,6 +809,45 @@ static void testSampleFile(const char *dir) {
   CHECK(total == s.blockCount());
 }
 
+template <typename V> static nbt::TagPtr tagOf(nbt::TagType t, V v) {
+  auto p = std::make_unique<nbt::Tag>();
+  p->type = t;
+  p->value = std::move(v);
+  return p;
+}
+
+static void testJavaEntities() {
+  using nbt::TagType;
+  schematic::McStructure s;
+  s.size = {4, 4, 4};
+  auto doubles = [](double x, double y, double z) {
+    nbt::List l;
+    l.elementType = TagType::Double;
+    for (double d : {x, y, z}) l.items.push_back(tagOf(TagType::Double, d));
+    return l;
+  };
+  // Java 结构方块: nbt {id, CustomName (JSON), Pos in the world}, pos from the corner beside it.
+  nbt::Compound villager;
+  villager.entries.emplace("id", tagOf(TagType::String, std::string("minecraft:villager")));
+  villager.entries.emplace("CustomName", tagOf(TagType::String, std::string("{\"text\":\"老王\"}")));
+  villager.entries.emplace("Pos", tagOf(TagType::List, doubles(1000, 64, 1000)));
+  const auto pos = doubles(0.5, 1, 2.5);
+  schematic::addEntity(s, villager, {0, 0, 0}, &pos);
+  // WorldEdit 3: {Id, Pos, Data{…}}.
+  nbt::Compound stand, data;
+  data.entries.emplace("id", tagOf(TagType::String, std::string("minecraft:armor_stand")));
+  stand.entries.emplace("Id", tagOf(TagType::String, std::string("minecraft:armor_stand")));
+  stand.entries.emplace("Pos", tagOf(TagType::List, doubles(3.5, 0, 3.5)));
+  stand.entries.emplace("Data", tagOf(TagType::Compound, std::move(data)));
+  schematic::addEntity(s, stand, {0, 0, 0});
+  CHECK(s.entities.size() == 2);
+  if (s.entities.size() == 2) {
+    CHECK((s.entities[0].x == 0.5 && s.entities[0].z == 2.5));
+    CHECK(schematic::entityName(s.entities[0]) == "村民「老王」");
+    CHECK(schematic::entityName(s.entities[1]) == "盔甲架");
+  }
+}
+
 static void testUpgradeBedrock() {
   using schematic::BlockSpec;
   auto up = [](BlockSpec b) {
@@ -782,6 +880,25 @@ static void testUpgradeBedrock() {
   auto [wall, c10] = up({"minecraft:cobblestone_wall", {{"wall_block_type", std::string("mossy_cobblestone")},
                                                         {"wall_post_bit", 1}}});
   CHECK((c10 && wall.name == "minecraft:mossy_cobblestone_wall" && wall.states.size() == 1));
+  // 更早的写法：stone_block_slab、珊瑚扇、末地石砖墙
+  auto [s4, c11] = up({"minecraft:stone_block_slab4", {{"stone_slab_type_4", std::string("smooth_quartz")},
+                                                       {"minecraft:vertical_half", std::string("top")}}});
+  CHECK((c11 && s4.name == "minecraft:smooth_quartz_slab" && str(s4, "minecraft:vertical_half") == "top" &&
+         s4.states.size() == 1));
+  auto [ds, c12] = up({"minecraft:double_stone_block_slab", {{"stone_slab_type", std::string("quartz")},
+                                                            {"minecraft:vertical_half", std::string("bottom")}}});
+  CHECK((c12 && ds.name == "minecraft:quartz_double_slab"));
+  auto [ds2, c13] = up({"minecraft:double_stone_block_slab3", {{"stone_slab_type_3", std::string("end_stone_brick")}}});
+  CHECK((c13 && ds2.name == "minecraft:end_stone_brick_double_slab"));
+  auto [fan, c14] = up({"minecraft:coral_fan_hang2", {{"coral_direction", 0}, {"coral_hang_type_bit", 1}, {"dead_bit", 1}}});
+  CHECK((c14 && fan.name == "minecraft:dead_fire_coral_wall_fan" && fan.states.size() == 1 &&
+         std::get<std::int32_t>(fan.states.at("coral_direction")) == 0));
+  auto [live, c15] = up({"minecraft:coral_fan_hang", {{"coral_direction", 2}, {"coral_hang_type_bit", 0}, {"dead_bit", 0}}});
+  CHECK((c15 && live.name == "minecraft:tube_coral_wall_fan"));
+  auto [endWall, c16] = up({"minecraft:cobblestone_wall", {{"wall_block_type", std::string("end_brick")}}});
+  CHECK((c16 && endWall.name == "minecraft:end_stone_brick_wall" && endWall.states.empty()));
+  auto [grass, c17] = up({"minecraft:grass", {}});
+  CHECK((c17 && grass.name == "minecraft:grass_block"));
   // 已经是现在的名字：不动
   for (const BlockSpec &now : {BlockSpec{"minecraft:hopper", {{"facing_direction", 3}, {"toggle_bit", 0}}},
                                BlockSpec{"minecraft:beehive", {{"direction", 1}, {"honey_level", 0}}},
@@ -1847,6 +1964,8 @@ int main(int argc, char **argv) {
   testCameraScan();
   testJavaBlocks();
   testUpgradeBedrock();
+  testJavaEntities();
+  testPointTransform();
   testMaterials();
   testPaletteIndex();
   testHeldItem();

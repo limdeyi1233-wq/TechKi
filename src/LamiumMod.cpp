@@ -41,6 +41,7 @@
 #include "game/ServerBridge.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
+#include "schematic/Entities.h"
 #include "render/Shapes.h"
 #include "render/Figures.h"
 #include "game/GhostGL.h"
@@ -65,7 +66,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.42.1";
+constexpr const char *kVersion = "0.43.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -583,6 +584,7 @@ private:
   std::uintptr_t mWaterHandle = 0; // the game's still water: the second layer of bubble columns
   std::size_t mInexact = 0, mUnknown = 0;
   std::string mInexactNote, mUnknownNote; // an example of each: "unpowered_repeater 的 direction"
+  std::string mEntitySummary, mEntitySummaryFor; // the panel's entity line, and the LoadedFile::id() it is for
   std::chrono::steady_clock::time_point mNextPlan{};
   bool mPlanned = false;
   // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
@@ -1074,6 +1076,8 @@ private:
         {"view", "屏幕上的信息", "preview", "右上角结构预览", ConfigType::Toggle, b(s.preview), "", "", ""},
         {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置；容器里的东西也算"},
         {"view", "屏幕上的信息", "signText", "告示牌文字", ConfigType::Toggle, b(s.signText), "", "", "结构文件里告示牌写的字，显示在投影上"},
+        {"view", "屏幕上的信息", "entities", "实体", ConfigType::Toggle, b(s.entities), "", "",
+         "结构文件里存的生物、矿车、盔甲架、掉落物等：在投影上画框、标名字。只是显示，打印机和粘贴不会放"},
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
@@ -1617,6 +1621,8 @@ private:
       mSettings.materials = parseBool(value);
     } else if (key == "signText") {
       mSettings.signText = parseBool(value);
+    } else if (key == "entities") {
+      mSettings.entities = parseBool(value);
     } else if (key == "preview") {
       mSettings.preview = parseBool(value);
     } else if (key == "radius") {
@@ -2184,6 +2190,10 @@ private:
         y += 24;
         text(out, x, y, line, st.javaUnknown.empty() && st.javaInexact == 0 ? kGrey : kYellow, 18);
       }
+      if (!st.entities.empty()) {
+        y += 24;
+        text(out, x, y, entitySummary(lf) + (s.entities ? "：投影上标出，不会放" : "（显示已关：显示 → 实体）"), kGrey, 18);
+      }
     } else {
       text(out, x, y, lf.error.empty() ? "读取中…" : "结构：" + lf.error, kRed, 24);
       if (lf.name.empty()) {
@@ -2388,6 +2398,7 @@ private:
     if (s.containerPreview) drawContainer(out, s, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
+    if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.signText) drawSigns(out, s, *lf.structure, cam, W, H);
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
     game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
@@ -2675,17 +2686,14 @@ private:
     text(out, W / 2 - textWidth(why, 20) / 2, H - 200, why, kYellow, 20);
   }
 
-  /** Projection in the world: placement frame, the outer faces' block outlines near the camera, alignment box. */
-  /** The structure's sign text over the signs near the camera (nearest 12 within 16 blocks). */
-  void drawSigns(std::vector<DrawCommand> &out, const Settings &s, const schematic::McStructure &st,
-                 const game::CameraState &cam, float W, float H) {
-    if (st.blockExtras.empty()) return;
+  /** The overlay's camera: the game's eye, look direction and field of view (or the settings' when unknown). */
+  static render::Camera overlayCamera(const Settings &s, const game::CameraState &cam, float W, float H) {
     render::Camera c;
     c.eye = {cam.position[0], cam.position[1], cam.position[2]};
     c.useForward = true;
     const double flip = s.flipForward ? -1.0 : 1.0;
     c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
-    if (cam.fov > 0 && s.fovSource != 1) {
+    if (cam.fov > 0 && s.fovSource != 1) { // from the game's projection matrix: vertical
       c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
       c.fovHorizontal = false;
     } else {
@@ -2694,7 +2702,91 @@ private:
     }
     c.width = W;
     c.height = H;
-    render::Projector proj(c);
+    return c;
+  }
+
+  /** "实体 5 个（悦灵 ×2、漏斗矿车 ×3）", worked out once per loaded structure. */
+  const std::string &entitySummary(const LoadedFile &lf) {
+    if (mEntitySummaryFor == lf.id()) return mEntitySummary;
+    const auto &st = *lf.structure;
+    std::map<std::string, int> count;
+    for (const auto &e : st.entities) {
+      auto e2 = e;
+      e2.customName.clear(), e2.carries.clear();
+      count[schematic::entityName(e2)]++;
+    }
+    std::vector<std::pair<std::string, int>> byCount(count.begin(), count.end());
+    std::stable_sort(byCount.begin(), byCount.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    mEntitySummary = "实体 " + std::to_string(st.entities.size()) + " 个（";
+    for (std::size_t i = 0; i < byCount.size() && i < 4; i++)
+      mEntitySummary += (i ? "、" : "") + byCount[i].first + " ×" + std::to_string(byCount[i].second);
+    mEntitySummary += byCount.size() > 4 ? " 等）" : "）";
+    mEntitySummaryFor = lf.id();
+    return mEntitySummary;
+  }
+
+  /** The structure's entities near the camera (within 48 blocks): a box each, the nearest 16 with their names. */
+  void drawEntities(std::vector<DrawCommand> &out, const Settings &s, const schematic::McStructure &st,
+                    const game::CameraState &cam, float W, float H) {
+    if (st.entities.empty()) return;
+    const render::Camera c = overlayCamera(s, cam, W, H);
+    const render::Projector proj(c);
+    const auto &p = s.placement;
+    struct Seen {
+      double d2;
+      render::Vec3 lo, hi;
+      const schematic::EntityInfo *e;
+    };
+    std::vector<Seen> seen;
+    for (const auto &e : st.entities) {
+      if (!schematic::layerShown(p, std::clamp(int(std::floor(e.y)), 0, st.size.y - 1))) continue;
+      const auto w = schematic::toPlacedPoint(e.x, e.y, e.z, st.size, p.transform);
+      const auto [width, height] = schematic::entitySize(e.id);
+      const render::Vec3 feet{p.origin.x + w[0], p.origin.y + w[1], p.origin.z + w[2]};
+      const double dx = feet.x - c.eye.x, dy = feet.y + height / 2 - c.eye.y, dz = feet.z - c.eye.z;
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > 48.0 * 48.0) continue;
+      seen.push_back({d2, {feet.x - width / 2, feet.y, feet.z - width / 2},
+                      {feet.x + width / 2, feet.y + height, feet.z + width / 2}, &e});
+    }
+    std::sort(seen.begin(), seen.end(), [](const Seen &a, const Seen &b) { return a.d2 < b.d2; }); // near first
+    if (seen.size() > 96) seen.resize(96);
+    constexpr std::uint32_t kEntity = 0xFFFFB347u;
+    for (const auto &v : seen)
+      for (const auto &edge : render::boxEdges(v.lo, v.hi))
+        if (auto l = proj.segment(edge[0], edge[1])) line(out, *l, kEntity, std::max(1.0f, s.lineWidth - 0.5f));
+    int named = 0;
+    for (const auto &v : seen) {
+      if (named >= 16) break;
+      const render::Vec3 top{(v.lo.x + v.hi.x) / 2, v.hi.y + 0.25, (v.lo.z + v.hi.z) / 2};
+      if (proj.depth(top) < 0.3) continue;
+      const auto pt = proj.point(top);
+      if (!pt) continue;
+      const std::string name = schematic::entityName(*v.e);
+      const float size = std::clamp(float(24.0 * 4.0 / std::max(4.0, std::sqrt(v.d2))), 13.0f, 24.0f);
+      const float w = textWidth(name, size) + size, h = size * 1.5f;
+      const float x = (*pt)[0] - w / 2, y = (*pt)[1] - h;
+      if (x > W || y > H || x + w < 0 || y + h < 0) continue;
+      DrawCommand bg;
+      bg.type = DrawCommandType::RectFilled;
+      bg.x = x;
+      bg.y = y;
+      bg.w = w;
+      bg.h = h;
+      bg.color = 0xA0201810u;
+      bg.x3 = 6;
+      out.push_back(bg);
+      text(out, x + size / 2, y + size * 1.1f, name, kEntity, size);
+      named++;
+    }
+  }
+
+  /** The structure's sign text over the signs near the camera (nearest 12 within 16 blocks). */
+  void drawSigns(std::vector<DrawCommand> &out, const Settings &s, const schematic::McStructure &st,
+                 const game::CameraState &cam, float W, float H) {
+    if (st.blockExtras.empty()) return;
+    const render::Camera c = overlayCamera(s, cam, W, H);
+    const render::Projector proj(c);
     const auto &p = s.placement;
     struct Sign {
       double d2;
@@ -2752,20 +2844,7 @@ private:
 
   void drawWorld(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, const game::CameraState &cam,
                  float W, float H) {
-    render::Camera c;
-    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
-    c.useForward = true;
-    const double flip = s.flipForward ? -1.0 : 1.0;
-    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
-    if (cam.fov > 0 && s.fovSource != 1) { // from the game's projection matrix: vertical
-      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
-      c.fovHorizontal = false;
-    } else {
-      c.fovYDeg = s.fovY;
-      c.fovHorizontal = s.fovHorizontal;
-    }
-    c.width = W;
-    c.height = H;
+    const render::Camera c = overlayCamera(s, cam, W, H);
     render::Projector proj(c);
     const float lw = s.lineWidth;
 

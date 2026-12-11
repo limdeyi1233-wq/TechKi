@@ -39,6 +39,14 @@ struct BlockExtra {
   int color = -1;                                          // beds and banners: 0..15 in Java dye order
 };
 
+/** An entity saved with the structure (mob, minecart, armour stand…): shown on the projection, never placed. */
+struct EntityInfo {
+  std::string id;             // "minecraft:allay", as the file has it (Java files keep Java ids)
+  double x = 0, y = 0, z = 0; // feet, in the structure's own frame (0..size on each axis)
+  std::string customName;     // name tag
+  std::string carries;        // the item of a dropped item / item frame, the block of a falling block
+};
+
 class McStructure {
 public:
   static constexpr std::int32_t kVoid = -1;
@@ -54,6 +62,7 @@ public:
   std::vector<std::string> javaUnknown; // Java blocks with no Bedrock equivalent: left out (kept as void)
   int javaInexact = 0;                  // Java states whose properties did not all match: closest state taken
   std::map<std::size_t, BlockExtra> blockExtras; // by cell index; only block entities with something to show
+  std::vector<EntityInfo> entities;
 
   [[nodiscard]] std::size_t index(int x, int y, int z) const {
     return (std::size_t(x) * size.y + y) * size.z + z;

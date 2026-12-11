@@ -123,14 +123,17 @@ bool alwaysWet(std::string_view n) {
 struct Flatten {
   std::string_view from, key, pattern;
   std::vector<std::pair<std::string_view, std::string_view>> values; // value -> what goes in "{}"
+  std::string_view bit = {}, prefix = {}; // a bit state that puts prefix in front (stripped_, dead_)
 };
 
-const std::array<Flatten, 34> &flattenRules() {
-  static const std::vector<std::pair<std::string_view, std::string_view>> kColor = {{"silver", "light_gray"}};
-  static const std::vector<std::pair<std::string_view, std::string_view>> kSlab = {
-      {"wood", "petrified_oak"}, {"prismarine_rough", "prismarine"}, {"prismarine_dark", "dark_prismarine"},
-      {"stone", "normal_stone"}};
-  static const std::array<Flatten, 34> kRules = {{
+const std::vector<Flatten> &flattenRules() {
+  using Values = std::vector<std::pair<std::string_view, std::string_view>>;
+  static const Values kColor = {{"silver", "light_gray"}};
+  static const Values kSlab = {{"wood", "petrified_oak"}, {"prismarine_rough", "prismarine"},
+                               {"prismarine_dark", "dark_prismarine"}, {"stone", "normal_stone"}};
+  static const Values kCoral = {{"blue", "tube"}, {"pink", "brain"}, {"purple", "bubble"}, {"red", "fire"},
+                                {"yellow", "horn"}};
+  static const std::vector<Flatten> kRules = {
       {"wool", "color", "{}_wool", kColor},
       {"carpet", "color", "{}_carpet", kColor},
       {"concrete", "color", "{}_concrete", kColor},
@@ -148,7 +151,7 @@ const std::array<Flatten, 34> &flattenRules() {
       {"leaves", "old_leaf_type", "{}_leaves", {}},
       {"leaves2", "new_leaf_type", "{}_leaves", {}},
       {"sapling", "sapling_type", "{}_sapling", {}},
-      {"wood", "wood_type", "{}_wood", {}},
+      {"wood", "wood_type", "{}_wood", {}, "stripped_bit", "stripped_"},
       {"stone", "stone_type", "{}",
        {{"granite_smooth", "polished_granite"}, {"diorite_smooth", "polished_diorite"},
         {"andesite_smooth", "polished_andesite"}}},
@@ -169,27 +172,60 @@ const std::array<Flatten, 34> &flattenRules() {
       {"purpur_block", "chisel_type", "{}", {{"default", "purpur_block"}, {"lines", "purpur_pillar"}}},
       {"prismarine", "prismarine_block_type", "{}",
        {{"default", "prismarine"}, {"dark", "dark_prismarine"}, {"bricks", "prismarine_bricks"}}},
-      {"cobblestone_wall", "wall_block_type", "{}_wall", {}},
+      {"cobblestone_wall", "wall_block_type", "{}_wall", {{"end_brick", "end_stone_brick"}}},
       {"stone_slab", "stone_slab_type", "{}_slab", kSlab},
       {"stone_slab2", "stone_slab_type_2", "{}_slab", kSlab},
       {"stone_slab3", "stone_slab_type_3", "{}_slab", kSlab},
       {"stone_slab4", "stone_slab_type_4", "{}_slab", kSlab},
+      {"stone_block_slab", "stone_slab_type", "{}_slab", kSlab},
+      {"stone_block_slab2", "stone_slab_type_2", "{}_slab", kSlab},
+      {"stone_block_slab3", "stone_slab_type_3", "{}_slab", kSlab},
+      {"stone_block_slab4", "stone_slab_type_4", "{}_slab", kSlab},
       {"anvil", "damage", "{}",
        {{"undamaged", "anvil"}, {"slightly_damaged", "chipped_anvil"}, {"very_damaged", "damaged_anvil"}}},
       {"red_flower", "flower_type", "{}",
        {{"orchid", "blue_orchid"}, {"houstonia", "azure_bluet"}, {"tulip_red", "red_tulip"},
         {"tulip_orange", "orange_tulip"}, {"tulip_white", "white_tulip"}, {"tulip_pink", "pink_tulip"},
         {"oxeye", "oxeye_daisy"}}},
-  }};
+      {"coral", "coral_color", "{}_coral", kCoral, "dead_bit", "dead_"},
+      {"coral_block", "coral_color", "{}_coral_block", kCoral, "dead_bit", "dead_"},
+      {"coral_fan", "coral_color", "{}_coral_fan", kCoral},
+      {"coral_fan_dead", "coral_color", "dead_{}_coral_fan", kCoral},
+      {"coral_fan_hang", "coral_hang_type_bit", "{}_coral_wall_fan", {{"0", "tube"}, {"1", "brain"}}, "dead_bit",
+       "dead_"},
+      {"coral_fan_hang2", "coral_hang_type_bit", "{}_coral_wall_fan", {{"0", "bubble"}, {"1", "fire"}}, "dead_bit",
+       "dead_"},
+      {"coral_fan_hang3", "coral_hang_type_bit", "{}_coral_wall_fan", {{"0", "horn"}, {"1", "horn"}}, "dead_bit",
+       "dead_"},
+      {"monster_egg", "monster_egg_stone_type", "infested_{}",
+       {{"stone_brick", "stone_bricks"}, {"mossy_stone_brick", "mossy_stone_bricks"},
+        {"cracked_stone_brick", "cracked_stone_bricks"}, {"chiseled_stone_brick", "chiseled_stone_bricks"}}},
+      {"sponge", "sponge_type", "{}", {{"dry", "sponge"}, {"wet", "wet_sponge"}}},
+      {"double_plant", "double_plant_type", "{}",
+       {{"syringa", "lilac"}, {"grass", "tall_grass"}, {"fern", "large_fern"}, {"rose", "rose_bush"},
+        {"paeonia", "peony"}}},
+      {"tallgrass", "tall_grass_type", "{}",
+       {{"default", "short_grass"}, {"tall", "short_grass"}, {"snow", "short_grass"}, {"fern", "fern"}}},
+  };
   return kRules;
 }
 
 /** The double slabs of the old stone slabs: the same as the slabs, "double_" in front of their name. */
 std::string_view doubleSlabOf(std::string_view n) {
-  if (n == "double_stone_slab") return "stone_slab";
-  if (n == "double_stone_slab2") return "stone_slab2";
-  if (n == "double_stone_slab3") return "stone_slab3";
-  if (n == "double_stone_slab4") return "stone_slab4";
+  for (std::string_view base : {"stone_slab", "stone_block_slab"})
+    if (n.starts_with("double_") && n.substr(7).starts_with(base) &&
+        (n.size() == 7 + base.size() || (n.size() == 8 + base.size() && n.back() >= '2' && n.back() <= '4')))
+      return n.substr(7);
+  return {};
+}
+
+/** Old names of blocks that only changed name. */
+std::string_view plainRename(std::string_view n) {
+  if (n == "grass") return "grass_block";
+  if (n == "yellow_flower") return "dandelion";
+  if (n == "seaLantern") return "sea_lantern";
+  if (n == "invisibleBedrock") return "invisible_bedrock";
+  if (n == "tripWire") return "trip_wire";
   return {};
 }
 
@@ -205,28 +241,37 @@ bool upgradeBedrockBlock(BlockSpec &b) {
   };
   // One name per kind: when the table does not know the name, or the name no longer has the kind's state.
   std::string name(stripNs(b.name));
+  if (const auto other = plainRename(name); !other.empty() && !keysOf(name) && keysOf(other)) {
+    name = std::string(other);
+    b.name = std::string(kNs) + name;
+    changed = true;
+  }
   const auto single = doubleSlabOf(name);
   for (const auto &rule : flattenRules()) {
     if (rule.from != (single.empty() ? std::string_view(name) : single)) continue;
     const auto st = b.states.find(rule.key);
-    const auto *value = st == b.states.end() ? nullptr : std::get_if<std::string>(&st->second);
+    if (st == b.states.end()) break;
     const auto *now = keysOf(name);
-    if (!value || (now && now->contains(std::string(rule.key)))) break;
-    std::string part = *value;
+    if (now && now->contains(std::string(rule.key))) break;
+    std::string part;
+    if (const auto *text = std::get_if<std::string>(&st->second)) part = *text;
+    else part = std::to_string(std::get<std::int32_t>(st->second));
     for (const auto &[from, to] : rule.values)
-      if (part == from) part = std::string(to);
+      if (part == from) {
+        part = std::string(to);
+        break;
+      }
     std::string candidate(rule.pattern);
     candidate.replace(candidate.find("{}"), 2, part);
     if (!single.empty()) candidate.replace(candidate.size() - 5, 5, "_double_slab"); // "_slab"
-    bool stripped = false;
-    if (auto sb = b.states.find("stripped_bit"); rule.from == "wood" && sb != b.states.end()) {
-      const auto *bit = std::get_if<std::int32_t>(&sb->second);
-      stripped = bit && *bit;
-      if (stripped) candidate = "stripped_" + candidate;
-    }
+    if (!rule.bit.empty())
+      if (auto bit = b.states.find(rule.bit); bit != b.states.end()) {
+        const auto *on = std::get_if<std::int32_t>(&bit->second);
+        if (on && *on) candidate = std::string(rule.prefix) + candidate;
+      }
     if (!keysOf(candidate)) break;
     b.states.erase(st);
-    if (rule.from == "wood") b.states.erase("stripped_bit");
+    if (!rule.bit.empty()) b.states.erase(std::string(rule.bit));
     name = candidate;
     b.name = std::string(kNs) + candidate;
     changed = true;

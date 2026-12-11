@@ -11,6 +11,7 @@ add_library(lamium_core STATIC
     src/schematic/McStructure.cpp
     src/schematic/JavaStructure.cpp
     src/schematic/BlockEntities.cpp
+    src/schematic/Entities.cpp
     src/schematic/JavaBlocks.cpp
     src/schematic/JavaBlocksData.cpp
     src/schematic/Placement.cpp

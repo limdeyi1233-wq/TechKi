@@ -5,6 +5,7 @@
 
 #include "nbt/Nbt.h"
 #include "schematic/BlockEntities.h"
+#include "schematic/Entities.h"
 
 namespace lamium::schematic {
 
@@ -121,6 +122,15 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
       auto extra = readBlockEntity(*data->asCompound());
       if (!extra.items.empty() || !extra.text.empty() || extra.color >= 0) s.blockExtras[cell] = std::move(extra);
     }
+  // Entities: absolute positions; the structure's lowest corner was at structure_world_origin when it was saved.
+  if (const Tag *t = structure.find("entities"); t && t->asList()) {
+    std::array<double, 3> origin{};
+    if (const Tag *o = top.find("structure_world_origin"))
+      if (const List *l = o->asList(); l && l->elementType == TagType::Int && l->ints.size() == 3)
+        origin = {double(l->ints[0]), double(l->ints[1]), double(l->ints[2])};
+    for (const auto &e : t->asList()->items)
+      if (const Compound *c = e->asCompound()) addEntity(s, *c, origin);
+  }
   return s;
 }
 

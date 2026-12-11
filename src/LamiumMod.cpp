@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.7";
+constexpr const char *kVersion = "0.39.8";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -606,6 +606,25 @@ private:
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
   std::vector<Check> mChecks;                  // cells near the camera
+  std::vector<Check> mCells;                   // the same, not classified yet (rebuilt when the camera moves a block)
+  std::string mCellsKey, mCompareKey;
+  bool mClassified = false;
+  std::uint64_t mChecksGen = 0; // counts the times mChecks was redone
+  std::uint64_t mSceneChecks = ~0ull; // mChecksGen the 3D ghost mesh was last looked at with
+  struct GhostCell {
+    int x, y, z;
+    int d2;
+    int priority; // 0 drawn first
+    std::uint32_t color;
+    int palette;
+  };
+  std::vector<GhostCell> mCand; // cells to outline or draw as ghosts, in drawing order, before the view's culling
+  std::uint64_t mCandChecks = ~0ull;
+  int mCandAt[3] = {0, 0, 0};
+  std::uint64_t mSceneTextures = ~0ull;
+  std::shared_ptr<const game::BlockSnapshot> mUsedSnap, mUsedWater, mUsedNear;
+  bool mUsedShowExtra = false, mUsedAlert = false;
+  std::unordered_map<std::uint64_t, std::pair<schematic::CellStatus, bool>> mCompared;
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
@@ -2691,68 +2710,71 @@ private:
     // Cells to outline, near the camera and in front of it. Correct blocks are not drawn; missing ones are
     // drawn on the outside of the structure and wherever the block below is already there (the next layer
     // to build); wrong blocks, wrong states and extra blocks always.
-    struct Cell {
-      int x, y, z;
-      int d2;
-      int priority; // 0 drawn first
-      std::uint32_t color;
-      int palette;
-    };
+    using Cell = GhostCell;
     using schematic::CellStatus;
-    std::unordered_map<std::uint64_t, const Check *> byPos;
-    byPos.reserve(mChecks.size());
-    for (const auto &c : mChecks) byPos[game::packPos(c.x, c.y, c.z)] = &c;
-    auto solidAt = [&](int x, int y, int z) {
-      auto it = byPos.find(game::packPos(x, y, z));
-      return it != byPos.end() && it->second->worldSolid;
-    };
-    // A world block with real blocks on all six sides cannot be seen: not outlined (outlines show through).
-    auto buried = [&](const Check &c) {
-      return c.worldSolid && solidAt(c.x + 1, c.y, c.z) && solidAt(c.x - 1, c.y, c.z) && solidAt(c.x, c.y + 1, c.z) &&
-             solidAt(c.x, c.y - 1, c.z) && solidAt(c.x, c.y, c.z + 1) && solidAt(c.x, c.y, c.z - 1);
-    };
-    auto pending = [&](int x, int y, int z) {
-      auto it = byPos.find(game::packPos(x, y, z));
-      if (it == byPos.end()) return false;
-      return it->second->status == CellStatus::Missing ||
-             (it->second->status == CellStatus::Unknown && !mExpected.empty()); // unknown cells: not built
-    };
     const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
               cz = int(std::floor(cam.position[2]));
-    std::vector<Cell> cells;
-    for (const auto &c : mChecks) {
-      const auto &want = mExpected[std::size_t(c.palette)];
-      std::uint32_t color = kGhost;
-      int priority = 1;
-      switch (c.status) {
-      case CellStatus::Correct: continue;
-      case CellStatus::WrongBlock:
-        if (buried(c)) continue;
-        color = kWrong, priority = 0;
-        break;
-      case CellStatus::WrongState:
-        if (buried(c)) continue;
-        color = kState, priority = 0;
-        break;
-      case CellStatus::Extra:
-        if (buried(c)) continue;
-        color = kExtra, priority = 0;
-        break;
-      case CellStatus::Missing:
-        if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
-        break;
-      case CellStatus::Unknown:
-        if (want.isAir()) continue;
-        if (!c.exposed && p.layerMode != schematic::LayerMode::Single) continue;
-        break;
+    // Which cells to draw and in what order only change with the reads and the camera's block.
+    if (mCandChecks != mChecksGen || mCandAt[0] != cx || mCandAt[1] != cy || mCandAt[2] != cz) {
+      mCandChecks = mChecksGen;
+      mCandAt[0] = cx, mCandAt[1] = cy, mCandAt[2] = cz;
+      mCand.clear();
+      std::unordered_map<std::uint64_t, const Check *> byPos;
+      byPos.reserve(mChecks.size());
+      for (const auto &c : mChecks) byPos[game::packPos(c.x, c.y, c.z)] = &c;
+      auto solidAt = [&](int x, int y, int z) {
+        auto it = byPos.find(game::packPos(x, y, z));
+        return it != byPos.end() && it->second->worldSolid;
+      };
+      // A world block with real blocks on all six sides cannot be seen: not outlined (outlines show through).
+      auto buried = [&](const Check &c) {
+        return c.worldSolid && solidAt(c.x + 1, c.y, c.z) && solidAt(c.x - 1, c.y, c.z) &&
+               solidAt(c.x, c.y + 1, c.z) && solidAt(c.x, c.y - 1, c.z) && solidAt(c.x, c.y, c.z + 1) &&
+               solidAt(c.x, c.y, c.z - 1);
+      };
+      auto pending = [&](int x, int y, int z) {
+        auto it = byPos.find(game::packPos(x, y, z));
+        if (it == byPos.end()) return false;
+        return it->second->status == CellStatus::Missing ||
+               (it->second->status == CellStatus::Unknown && !mExpected.empty()); // unknown cells: not built
+      };
+      for (const auto &c : mChecks) {
+        const auto &want = mExpected[std::size_t(c.palette)];
+        std::uint32_t color = kGhost;
+        int priority = 1;
+        switch (c.status) {
+        case CellStatus::Correct: continue;
+        case CellStatus::WrongBlock:
+          if (buried(c)) continue;
+          color = kWrong, priority = 0;
+          break;
+        case CellStatus::WrongState:
+          if (buried(c)) continue;
+          color = kState, priority = 0;
+          break;
+        case CellStatus::Extra:
+          if (buried(c)) continue;
+          color = kExtra, priority = 0;
+          break;
+        case CellStatus::Missing:
+          if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
+          break;
+        case CellStatus::Unknown:
+          if (want.isAir()) continue;
+          if (!c.exposed && p.layerMode != schematic::LayerMode::Single) continue;
+          break;
+        }
+        const int dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
+        mCand.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz, priority, color, c.palette});
       }
-      if (proj.depth({c.x + 0.5, c.y + 0.5, c.z + 0.5}) < -1.0) continue;
-      const int dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
-      cells.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz, priority, color, c.palette});
+      std::sort(mCand.begin(), mCand.end(), [](const Cell &a, const Cell &b) {
+        return a.priority != b.priority ? a.priority < b.priority : a.d2 < b.d2;
+      });
     }
-    std::sort(cells.begin(), cells.end(), [](const Cell &a, const Cell &b) {
-      return a.priority != b.priority ? a.priority < b.priority : a.d2 < b.d2;
-    });
+    std::vector<Cell> cells; // in front of the camera
+    cells.reserve(mCand.size());
+    for (const auto &c : mCand)
+      if (proj.depth({c.x + 0.5, c.y + 0.5, c.z + 0.5}) >= -1.0) cells.push_back(c);
 
     // Shared edges are drawn once. Key: min corner relative to the origin + axis.
     std::unordered_set<std::uint64_t> seen;
@@ -2893,6 +2915,15 @@ private:
       }
       return;
     }
+    const auto view = glView(s, s.ghostAlpha, W, H);
+    // The cells were not classified again (nothing read changed): the same mesh.
+    const auto textures = std::uint64_t(mTextureGen.load());
+    if (mScene && mSceneChecks == mChecksGen && mSceneTextures == textures) {
+      game::ghostgl::setScene(mScene, view);
+      return;
+    }
+    mSceneChecks = mChecksGen;
+    mSceneTextures = textures;
     const auto &st = *lf.structure;
     const auto &p = s.placement;
     using schematic::CellStatus;
@@ -2922,7 +2953,6 @@ private:
       cells.push_back(&c);
       mix(game::packPos(c.x, c.y, c.z) * 31 + std::uint64_t(c.palette));
     }
-    const auto view = glView(s, s.ghostAlpha, W, H);
     if (key == mSceneKey && mScene) {
       game::ghostgl::setScene(mScene, view);
       return;
@@ -3138,14 +3168,22 @@ private:
 
   /**
    * Chooses the cells to read near the camera (when the camera moves a few blocks or the placement changes),
-   * then classifies them with the latest reads.
+   * then classifies them with the latest reads. Runs on the frame: nothing is redone while the reads, the cells
+   * and the settings are the same (mChecksGen counts the times it was).
    */
   void verify(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
-    mChecks.clear();
-    mCounts.fill(0);
-    mMissingNear.clear();
-    mNeedWater.clear();
-    if (!lf.structure || !cam.valid) return;
+    if (!lf.structure || !cam.valid) {
+      if (!mCellsKey.empty() || !mChecks.empty()) {
+        mCellsKey.clear();
+        mCells.clear();
+        mChecks.clear();
+        mCounts.fill(0);
+        mMissingNear.clear();
+        mNeedWater.clear();
+        mChecksGen++;
+      }
+      return;
+    }
     const auto &st = *lf.structure;
     const auto &p = s.placement;
     ensureExpected(s, lf);
@@ -3157,40 +3195,74 @@ private:
     // Re-query when the camera has moved a quarter of the radius.
     const int q = std::max(2, R / 4);
     auto div = [q](int v) { return v >= 0 ? v / q : (v - q + 1) / q; };
-    const std::string key = mExpectedKey + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," +
-                            std::to_string(o.z) + "|" + std::to_string(R) + "|" + std::to_string(int(p.layerMode)) +
-                            ":" + std::to_string(p.layer) + "|" + std::to_string(div(cx)) + "," +
-                            std::to_string(div(cy)) + "," + std::to_string(div(cz));
-    const int RQ = R + q; // read a margin so moving inside the step stays covered
-    std::vector<schematic::Vec3i> queries, waterQueries;
-    for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++) {
-      if (!schematic::layerShown(p, y - o.y)) continue;
-      for (int z = std::max(o.z, cz - RQ); z <= std::min(o.z + fp.z - 1, cz + RQ); z++)
-        for (int x = std::max(o.x, cx - RQ); x <= std::min(o.x + fp.x - 1, cx + RQ); x++) {
-          auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
-          if (!local) continue;
-          const auto idx = st.at(local->x, local->y, local->z);
-          if (idx < 0 || std::size_t(idx) >= st.palette.size() || st.palette[std::size_t(idx)].isVoid()) continue;
-          const int dx = x - cx, dy = y - cy, dz = z - cz;
-          const bool inRange = dx * dx + dy * dy + dz * dz <= R * R;
-          const auto water = schematic::waterIn(st, local->x, local->y, local->z);
-          if (key != mQueryKey && dx * dx + dy * dy + dz * dz <= RQ * RQ) {
-            queries.push_back({x, y, z});
-            if (water >= 0) waterQueries.push_back({x, y, z});
+    const std::string key = lf.id() + "|" + mExpectedKey + "|" + std::to_string(o.x) + "," + std::to_string(o.y) +
+                            "," + std::to_string(o.z) + "|" + std::to_string(R) + "|" +
+                            std::to_string(int(p.layerMode)) + ":" + std::to_string(p.layer) + "|" +
+                            std::to_string(div(cx)) + "," + std::to_string(div(cy)) + "," + std::to_string(div(cz));
+    const std::string cellsKey =
+        key + "|" + std::to_string(cx) + "," + std::to_string(cy) + "," + std::to_string(cz);
+    if (cellsKey != mCellsKey) {
+      mCellsKey = cellsKey;
+      mCells.clear();
+      mClassified = false;
+      const int RQ = R + q; // read a margin so moving inside the step stays covered
+      std::vector<schematic::Vec3i> queries, waterQueries;
+      for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++) {
+        if (!schematic::layerShown(p, y - o.y)) continue;
+        for (int z = std::max(o.z, cz - RQ); z <= std::min(o.z + fp.z - 1, cz + RQ); z++)
+          for (int x = std::max(o.x, cx - RQ); x <= std::min(o.x + fp.x - 1, cx + RQ); x++) {
+            auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
+            if (!local) continue;
+            const auto idx = st.at(local->x, local->y, local->z);
+            if (idx < 0 || std::size_t(idx) >= st.palette.size() || st.palette[std::size_t(idx)].isVoid()) continue;
+            const int dx = x - cx, dy = y - cy, dz = z - cz;
+            const bool inRange = dx * dx + dy * dy + dz * dz <= R * R;
+            const auto water = schematic::waterIn(st, local->x, local->y, local->z);
+            if (key != mQueryKey && dx * dx + dy * dy + dz * dz <= RQ * RQ) {
+              queries.push_back({x, y, z});
+              if (water >= 0) waterQueries.push_back({x, y, z});
+            }
+            if (!inRange) continue;
+            const bool exposed = lf.exposed.empty() || lf.exposed[st.index(local->x, local->y, local->z)];
+            mCells.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, water, false});
           }
-          if (!inRange) continue;
-          const bool exposed = lf.exposed.empty() || lf.exposed[st.index(local->x, local->y, local->z)];
-          mChecks.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, water, false});
-        }
-    }
-    if (key != mQueryKey) {
-      mQueryKey = key;
-      if (queries.size() > 60000) queries.resize(60000);
-      if (waterQueries.size() > 20000) waterQueries.resize(20000);
-      game::setBlockQueries(std::move(queries), std::move(waterQueries));
+      }
+      if (key != mQueryKey) {
+        mQueryKey = key;
+        if (queries.size() > 60000) queries.resize(60000);
+        if (waterQueries.size() > 20000) waterQueries.resize(20000);
+        game::setBlockQueries(std::move(queries), std::move(waterQueries));
+      }
     }
     const auto snap = game::blockSnapshot();
     const auto waterSnap = game::extraSnapshot();
+    const auto nearSnap = game::nearSnapshot();
+    if (mClassified && snap == mUsedSnap && waterSnap == mUsedWater && nearSnap == mUsedNear &&
+        s.showExtra == mUsedShowExtra && s.errorAlert == mUsedAlert)
+      return;
+    mClassified = true;
+    mUsedSnap = snap, mUsedWater = waterSnap, mUsedNear = nearSnap;
+    mUsedShowExtra = s.showExtra, mUsedAlert = s.errorAlert;
+    mChecksGen++;
+    mChecks = mCells;
+    mCounts.fill(0);
+    mMissingNear.clear();
+    mNeedWater.clear();
+    if (mCompareKey != mExpectedKey) { // the palette changed: what its indices mean too
+      mCompareKey = mExpectedKey;
+      mCompared.clear();
+    }
+    // (palette, block read) -> status and whether the world's block is solid; the same pairs come up again and again.
+    auto compare = [&](int palette, const game::BlockInfo &have) -> std::pair<schematic::CellStatus, bool> {
+      const auto k = std::uint64_t(reinterpret_cast<std::uintptr_t>(&have)) << 16 ^ std::uint64_t(palette);
+      if (palette < 0xFFFF)
+        if (auto it = mCompared.find(k); it != mCompared.end()) return it->second;
+      std::pair<schematic::CellStatus, bool> r{
+          schematic::compareBlock(mExpected[std::size_t(palette)], have.name, have.states),
+          !schematic::isReplaceable(have.name)};
+      if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
+      return r;
+    };
     // 报错模式: compare each cell with the previous read pass once per pass.
     if (!s.errorAlert || mLastStatus.size() > 800'000) {
       mLastStatus.clear();
@@ -3199,30 +3271,38 @@ private:
     if (!s.errorAlert) mAlerts.clear();
     const bool alertPass = s.errorAlert && snap && snap != mAlertSnap;
     if (alertPass) mAlertSnap = snap;
+    std::vector<std::int64_t> missing(mExpected.size(), 0); // by palette: blocks (and water) still to place
     for (auto &c : mChecks) {
       const auto &want = mExpected[std::size_t(c.palette)];
-      if (snap) {
-        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) {
-          c.status = schematic::compareBlock(want, it->second->name, it->second->states);
-          c.worldSolid = !schematic::isReplaceable(it->second->name);
-          if (alertPass) {
-            auto [last, fresh] = mLastStatus.try_emplace(game::packPos(c.x, c.y, c.z), c.status);
-            if (!fresh) {
-              const auto before = std::exchange(last->second, c.status);
-              alertIfWrong(s, c, want, *it->second, before);
-            }
+      const auto pos = game::packPos(c.x, c.y, c.z);
+      const game::BlockInfo *have = nullptr;
+      if (nearSnap)
+        if (auto it = nearSnap->find(pos); it != nearSnap->end()) have = it->second;
+      const game::BlockInfo *passHave = nullptr;
+      if (snap)
+        if (auto it = snap->find(pos); it != snap->end()) passHave = it->second;
+      if (!have) have = passHave;
+      if (have) {
+        std::tie(c.status, c.worldSolid) = compare(c.palette, *have);
+        if (alertPass && passHave) {
+          const auto passStatus = passHave == have ? c.status : compare(c.palette, *passHave).first;
+          auto [last, fresh] = mLastStatus.try_emplace(pos, passStatus);
+          if (!fresh) {
+            const auto before = std::exchange(last->second, passStatus);
+            Check seen = c;
+            seen.status = passStatus;
+            alertIfWrong(s, seen, want, *passHave, before);
           }
         }
       }
       if (c.status == schematic::CellStatus::Extra && !s.showExtra) c.status = schematic::CellStatus::Correct;
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
-        if (auto it = waterSnap->find(game::packPos(c.x, c.y, c.z)); it != waterSnap->end()) {
-          const auto &w = mExpected[std::size_t(c.water)];
-          if (schematic::compareBlock(w, it->second->name, it->second->states) != schematic::CellStatus::Correct) {
+        if (auto it = waterSnap->find(pos); it != waterSnap->end()) {
+          if (compare(c.water, *it->second).first != schematic::CellStatus::Correct) {
             c.needWater = true;
-            mNeedWater.insert(game::packPos(c.x, c.y, c.z));
+            mNeedWater.insert(pos);
             mCounts[std::size_t(schematic::CellStatus::Missing)]++;
-            if (auto [item, n] = schematic::itemFor(w); n) mMissingNear[item] += n;
+            missing[std::size_t(c.water)]++;
             continue;
           }
         }
@@ -3231,11 +3311,12 @@ private:
         continue;
       }
       mCounts[std::size_t(c.status)]++;
-      if (c.status == schematic::CellStatus::Missing || c.status == schematic::CellStatus::WrongBlock) {
-        auto [item, n] = schematic::itemFor(want);
-        if (n) mMissingNear[item] += n;
-      }
+      if (c.status == schematic::CellStatus::Missing || c.status == schematic::CellStatus::WrongBlock)
+        missing[std::size_t(c.palette)]++;
     }
+    for (std::size_t i = 0; i < missing.size(); i++)
+      if (missing[i])
+        if (auto [item, n] = schematic::itemFor(mExpected[i]); n) mMissingNear[item] += n * missing[i];
   }
 
   /** 报错模式: a cell that just went wrong (it was empty, or air that should stay air, in the last pass). */
@@ -3549,6 +3630,7 @@ private:
     std::vector<schematic::Vec3i> ray;
     for (std::size_t i = 1; i < cells.size(); i++) ray.push_back({cells[i].x, cells[i].y, cells[i].z});
     const auto snap = game::blockSnapshot();
+    const auto nearSnap = game::nearSnapshot(); // newer: a block just placed is there at once
     static const std::string kAir = "minecraft:air";
     schematic::Vec3i at;
     const int idx = schematic::easy::findTarget(
@@ -3556,6 +3638,8 @@ private:
         [&](int x, int y, int z) -> const std::string * {
           const int i = expectedAt(s, st, x, y, z);
           if (i < 0 || mExpected[std::size_t(i)].isVoid()) return &kAir; // 没读：当作空的
+          if (nearSnap)
+            if (auto it = nearSnap->find(game::packPos(x, y, z)); it != nearSnap->end()) return &it->second->name;
           if (snap)
             if (auto it = snap->find(game::packPos(x, y, z)); it != snap->end()) return &it->second->name;
           return nullptr;
@@ -3656,7 +3740,13 @@ private:
     const auto &p = s.placement;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
-    const auto snap = game::blockSnapshot();
+    const auto snap = game::blockSnapshot(), nearSnap = game::nearSnapshot();
+    auto readAt = [&](int x, int y, int z) -> const game::BlockInfo * {
+      for (const auto *sn : {nearSnap.get(), snap.get()})
+        if (sn)
+          if (auto it = sn->find(game::packPos(x, y, z)); it != sn->end()) return it->second;
+      return nullptr;
+    };
     const double flip = s.flipForward ? -1.0 : 1.0;
     const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},
                                         {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip}, 48.0);
@@ -3672,8 +3762,7 @@ private:
       if (!local) continue;
       const auto idx = st.at(local->x, local->y, local->z);
       const game::BlockInfo *info = nullptr;
-      if (snap)
-        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) info = it->second;
+      if (const auto *read = readAt(c.x, c.y, c.z)) info = read;
       const bool expects = idx >= 0 && std::size_t(idx) < mExpected.size() && !mExpected[std::size_t(idx)].isAir() &&
                            !mExpected[std::size_t(idx)].isVoid();
       const bool worldSolid = info && !schematic::isReplaceable(info->name);
@@ -3688,8 +3777,7 @@ private:
       const auto &c = mEasyPreview->first;
       want = &mExpected[std::size_t(mEasyPreview->second)];
       have = nullptr;
-      if (snap)
-        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) have = it->second;
+      if (const auto *read = readAt(c.x, c.y, c.z)) have = read;
       at = {c.x, c.y, c.z};
       layer = c.y - o.y;
     }

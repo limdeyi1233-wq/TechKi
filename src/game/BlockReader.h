@@ -36,6 +36,12 @@ std::shared_ptr<const BlockSnapshot> blockSnapshot();
 /** The second layer at the `extra` positions, from the same pass. */
 std::shared_ptr<const BlockSnapshot> extraSnapshot();
 
+/**
+ * The positions within a few blocks of the camera, read again every few frames (a whole pass takes up to a
+ * second): newer than blockSnapshot there. A new snapshot only when something in it changed.
+ */
+std::shared_ptr<const BlockSnapshot> nearSnapshot();
+
 /** One-line status for the overlay. */
 std::string blockReaderStatus();
 

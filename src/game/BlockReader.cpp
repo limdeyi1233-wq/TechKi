@@ -50,6 +50,17 @@ std::vector<schematic::Vec3i> gWork, gExtraWork;
 std::uint64_t gWorkGen = ~0ull;
 std::size_t gCursor = 0; // over gWork, then gExtraWork
 std::shared_ptr<BlockSnapshot> gPending, gPendingExtra;
+// The cells of gWork near the camera, read again every few frames so a block just placed or broken shows at once.
+constexpr int kNearRadius = 6;
+constexpr std::size_t kNearMax = 2500;
+std::vector<schematic::Vec3i> gNearWork;
+std::uint64_t gNearWorkGen = ~0ull;
+int gNearAt[3] = {0, 0, 0};
+unsigned gNearFrame = 0;
+bool gPassChanged = false; // the pass in progress read something the published one does not have
+std::vector<std::pair<std::uint64_t, const BlockInfo *>> gNearRead;
+std::shared_ptr<const BlockSnapshot> gNearLast;     // render thread's copy of gNearSnapshot
+std::shared_ptr<const BlockSnapshot> gNearSnapshot; // under gMutex
 std::uint64_t gFramesSinceSearch = 0;
 std::string gFeetName;
 
@@ -626,6 +637,11 @@ std::shared_ptr<const BlockSnapshot> blockSnapshot() {
   return gSnapshot;
 }
 
+std::shared_ptr<const BlockSnapshot> nearSnapshot() {
+  std::lock_guard lock(gMutex);
+  return gNearSnapshot;
+}
+
 std::string blockReaderStatus() {
   std::lock_guard lock(gMutex);
   return gStatus;
@@ -634,6 +650,45 @@ std::string blockReaderStatus() {
 std::string blockReaderReport() {
   std::lock_guard lock(gMutex);
   return gReport;
+}
+
+/** Every third frame: the cells near the camera again; published when one changed, and put in the pass too. */
+static void readNear(const ReadableMap &map, const float *cameraPos) {
+  if (++gNearFrame % 3 != 0) return;
+  const int at[3] = {int(std::floor(cameraPos[0])), int(std::floor(cameraPos[1])), int(std::floor(cameraPos[2]))};
+  if (gNearWorkGen != gWorkGen || at[0] != gNearAt[0] || at[1] != gNearAt[1] || at[2] != gNearAt[2]) {
+    gNearWorkGen = gWorkGen;
+    std::copy(at, at + 3, gNearAt);
+    gNearWork.clear();
+    for (const auto &q : gWork) {
+      const int dx = q.x - at[0], dy = q.y - at[1], dz = q.z - at[2];
+      if (dx * dx + dy * dy + dz * dz <= kNearRadius * kNearRadius) gNearWork.push_back(q);
+      if (gNearWork.size() >= kNearMax) break;
+    }
+  }
+  gNearRead.clear();
+  bool changed = !gNearLast;
+  for (const auto &q : gNearWork) {
+    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z)));
+    if (!info) continue;
+    const auto key = packPos(q.x, q.y, q.z);
+    gNearRead.emplace_back(key, info);
+    if (!changed) {
+      auto it = gNearLast->find(key);
+      changed = it == gNearLast->end() || it->second != info;
+    }
+    // A pass that read this cell before the change would show the old block for another second.
+    if (gPending)
+      if (auto it = gPending->find(key); it != gPending->end() && it->second != info) {
+        it->second = info;
+        gPassChanged = true;
+      }
+  }
+  if (!changed && gNearLast->size() == gNearRead.size()) return;
+  auto snap = std::make_shared<BlockSnapshot>(gNearRead.begin(), gNearRead.end());
+  gNearLast = snap;
+  std::lock_guard lock(gMutex);
+  gNearSnapshot = std::move(snap);
 }
 
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
@@ -650,9 +705,12 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gSurf = SurfaceState{};
     gRawSearched = false;
     gRawBrightness = nullptr;
+    gNearWorkGen = ~0ull;
+    gNearLast.reset();
     std::lock_guard lock(gMutex);
     gSnapshot.reset();
     gExtraSnapshot.reset();
+    gNearSnapshot.reset();
     gPowerSnap.reset();
     gSurfSnap.reset();
   }
@@ -712,7 +770,10 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
   edgeFrame(map, cameraPos);
 
-  if (!gPending) gPending = std::make_shared<BlockSnapshot>();
+  if (!gPending) {
+    gPending = std::make_shared<BlockSnapshot>();
+    gPassChanged = false;
+  }
   if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();
   std::size_t done = 0, failed = 0;
   const std::size_t total = gWork.size() + gExtraWork.size();
@@ -724,12 +785,22 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       failed++;
       continue;
     }
-    (*(extra ? gPendingExtra : gPending))[packPos(q.x, q.y, q.z)] = info;
+    const auto key = packPos(q.x, q.y, q.z);
+    (*(extra ? gPendingExtra : gPending))[key] = info;
+    if (!gPassChanged) { // only this thread writes the published snapshots: no lock to read them
+      const auto &before = extra ? gExtraSnapshot : gSnapshot;
+      auto it = before ? before->find(key) : BlockSnapshot::const_iterator{};
+      gPassChanged = !before || it == before->end() || it->second != info;
+    }
   }
+  readNear(map, cameraPos);
   std::lock_guard lock(gMutex);
-  if (gCursor >= total) { // pass complete: publish and start over
-    gSnapshot = std::move(gPending);
-    gExtraSnapshot = std::move(gPendingExtra);
+  if (gCursor >= total) { // pass complete: publish (when something is new) and start over
+    if (gPassChanged || !gSnapshot || !gExtraSnapshot || gPending->size() != gSnapshot->size() ||
+        gPendingExtra->size() != gExtraSnapshot->size()) {
+      gSnapshot = std::move(gPending);
+      gExtraSnapshot = std::move(gPendingExtra);
+    }
     gPending.reset();
     gPendingExtra.reset();
     gCursor = 0;

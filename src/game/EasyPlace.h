@@ -35,7 +35,7 @@ struct Options {
   bool protect = true; // 拦下放错的
   bool fix = true;     // 单人：放下后把方向改成投影的
   bool air = true;     // 旁边没有方块时直接放在空中
-  int perSecond = 20;  // 按住放置键时每秒最多放几个（游戏自己大约 5 个；<= 5 不改）
+  int perSecond = 10;  // 按住放置键时，准星扫过的投影格子每秒最多放几个（游戏自己大约 5 个；<= 5 不改）
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

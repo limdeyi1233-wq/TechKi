@@ -176,6 +176,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   if (ti >= 0) {
     const auto &w = palette[std::size_t(ti)];
     d.palette = ti;
+    d.onRay = true;
     d.item = heldItemFor(w).first;
     if (q.held != d.item) {
       if (q.redirectOnly || !q.protect || q.held.empty()) return d;

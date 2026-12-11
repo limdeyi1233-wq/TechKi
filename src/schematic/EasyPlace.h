@@ -72,6 +72,7 @@ struct Decision {
   int palette = -1;   // 目标格在结构调色板里的序号
   Click click;        // Redirect
   std::string item;   // 这格要的物品
+  bool onRay = false; // 目标格是准星射线直接穿过的（不是点中那面外面的格子）
 };
 
 struct Query {

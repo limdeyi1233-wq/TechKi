@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
@@ -88,8 +89,19 @@ std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
 std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true};
-std::atomic_int gHoldMs{50}; // 按住连放的间隔，0 = 游戏自己的
-std::int64_t gHoldLast = 0;  // 上次按住连放的时间（纳秒；只在客户端线程）
+std::atomic_int gHoldMs{100}; // 按住连放的间隔，0 = 游戏自己的
+std::int64_t gHoldLast = 0;   // 按住时上次放下的时间（纳秒；只在客户端线程）
+constexpr std::int64_t kGameHoldMs = 200; // 游戏自己按住时的间隔（不放投影里的格子时照这个）
+// 按住放置键时 continueDetour 设、buildDetour 取走：这次放不放按节奏定
+thread_local bool tHold = false;
+thread_local std::int64_t tHoldNow = 0;
+
+/** 按住时这次能不能放：投影里准星对着的格子按设的速度，别的按游戏自己的。 */
+bool holdDue(bool easy) {
+  const std::int64_t ms = easy ? gHoldMs.load(std::memory_order_relaxed) : kGameHoldMs;
+  return tHoldNow - gHoldLast >= ms * 1000000 - 8000000; // 帧和游戏刻对不齐：差 8 毫秒以内也算到了
+}
+
 std::mutex gMutex; // gPlan, gNote, gNoteAt, gCounts
 std::shared_ptr<const Plan> gPlan;
 std::optional<Note> gNote;
@@ -353,11 +365,14 @@ std::string heldName(void *player, std::uint8_t hand) {
 
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
-  if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5) return orig(gm, pos, face, hand, sim);
+  const bool hold = std::exchange(tHold, false);
+  if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5)
+    return hold && !holdDue(false) ? false : orig(gm, pos, face, hand, sim);
   Busy busy;
   Ctx c;
   const auto plan = currentPlan();
-  if (!plan || !plan->structure || !context(gm, c)) return orig(gm, pos, face, hand, sim);
+  if (!plan || !plan->structure || !context(gm, c))
+    return hold && !holdDue(false) ? false : orig(gm, pos, face, hand, sim);
   se::Query q;
   q.ray = rayOf(c, 6.0);
   q.hitBlock = true;
@@ -365,11 +380,20 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   q.hitFace = face;
   q.held = heldName(c.player, hand);
   const auto d = decideFor(c, *plan, q);
+  // 点一下放的也算进节奏：点完接着按住，下一个隔一拍再放
+  auto stamp = [&](bool placed) {
+    if (placed && !hold)
+      gHoldLast = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    return placed;
+  };
   switch (d.action) {
-  case se::Action::Redirect: return redirect(gm, c, *plan, d, hand, sim);
+  case se::Action::Redirect:
+    if (hold && !holdDue(d.onRay)) return false;
+    return stamp(redirect(gm, c, *plan, d, hand, sim));
   case se::Action::Block: note(d, d.why); return false;
   default: break;
   }
+  if (hold && !holdDue(false)) return false;
   // 照原样放的（点着箱子、漏斗这类方块放的……）：放进投影里的格子也改方向
   int cellIdx = -1;
   schematic::Vec3i cell{};
@@ -386,7 +410,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   }
   const bool r = orig(gm, pos, face, hand, sim);
   if (cellIdx >= 0) queueFix(*plan, cell, cellIdx);
-  return r;
+  return stamp(r);
 }
 
 bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
@@ -414,8 +438,9 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
 }
 
 /**
- * 按住放置键：有投影时不等游戏的 200 毫秒，按设的速度放。到点了就把 mLastBuildTime 清零再交给游戏
- * （它自己算的等待就算过了）；放了的话游戏会记下新的时间，没放就改回去。
+ * 按住放置键：游戏每隔 200 毫秒才调一次 buildBlock。有投影时让它每次都调（mLastBuildTime 清零），
+ * 放不放由 buildDetour 按节奏定：准星射线穿过的投影格子按设的速度，别的（投影外、贴着刚放的方块往外长）
+ * 还是游戏自己的 200 毫秒。放了的话游戏会记下新的时间，没放就改回去。
  */
 void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
   const auto orig = reinterpret_cast<ContinueFn>(gContinueOrig);
@@ -433,13 +458,12 @@ void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
   auto *last = reinterpret_cast<std::int64_t *>(reinterpret_cast<std::uintptr_t>(gm) + kLastBuildTimeOff);
   const std::int64_t saved = *last;
-  // 帧和游戏刻对不齐：差 8 毫秒以内也算到了
-  const bool due = now - gHoldLast >= std::int64_t(ms) * 1000000 - 8000000;
-  // 到点：游戏的等待算过了；没到：让它再等（走动时它把时间往前记，不拦会每帧都放）
-  const std::int64_t mine = due ? 0 : now + 1000000000;
-  *last = mine;
+  *last = 0;
+  tHold = true;
+  tHoldNow = now;
   orig(gm, pos, face, hand, scale);
-  if (*last != mine) gHoldLast = now; // 放了：游戏记下了新的时间
+  tHold = false;
+  if (*last != 0) gHoldLast = now; // 放了：游戏记下了新的时间
   else *last = saved;
 }
 

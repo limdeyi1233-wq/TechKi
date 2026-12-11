@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.57.0";
+constexpr const char *kVersion = "0.58.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1096,40 +1096,37 @@ private:
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
          "打开：放错的方块标红框、方向/状态不对的标橙框、多余的标紫框，刚放错时在屏幕中间提醒并闪烁框出，轻松放置拦下时也提示；关闭：都不显示"},
-        {"build", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
+        {"easy", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
-        {"build", "轻松放置", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
+        {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）"},
-        {"build", "轻松放置", "easyAir", "对着空气也能放", ConfigType::Toggle, b(s.easyAir), "", "",
-         "目标格旁边一个方块都没有时直接放在空中；服务器的反作弊可能会拦"},
-        {"build", "轻松放置", "easyPick", "自动换物品", ConfigType::Toggle, b(s.easyPick), "", "",
-         "像 Java 版投影：准星对着投影里缺的格子时，手上不是它要的（或空手）就自动把要的拿到手上并放进去，"
-         "按住放置键扫过去一路放；手上拿着剑、吃的、工具这类投影里用不到的不换（只在单人或本机开的世界）"},
-        {"build", "轻松放置", "easyNear", "点歪了也能放", ConfigType::Toggle, b(s.easyNear), "", "",
+        {"easy", "瞄准", "easyNear", "点歪了也能放", ConfigType::Toggle, b(s.easyNear), "", "",
          "手机点不准：准星没正对着投影里缺的格子时，离准星一格以内最近的缺的格子也放（点的是投影里的、或点向空中时）；"
          "按住扫过去时，扫过的旁边的格子也一路放"},
-        {"build", "轻松放置", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
+        {"easy", "瞄准", "easyAir", "对着空气也能放", ConfigType::Toggle, b(s.easyAir), "", "",
+         "目标格旁边一个方块都没有时直接放在空中；服务器的反作弊可能会拦"},
+        {"easy", "换物品和速度", "easyPick", "自动换物品", ConfigType::Toggle, b(s.easyPick), "", "",
+         "像 Java 版投影：准星对着投影里缺的格子时，手上不是它要的（或空手）就自动把要的拿到手上并放进去，"
+         "按住放置键扫过去一路放；手上拿着剑、吃的、工具这类投影里用不到的不换（只在单人或本机开的世界）"},
+        {"easy", "换物品和速度", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
          "5", "40", "按住放置键时，准星扫过的投影格子每秒最多放几个（最多到帧率）；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
-        {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
+        {"easy", "放对", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
-        {"build", "半自动", "noInteract", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
-         "手上拿着方块、没潜行时点熔炉、箱子、漏斗、工作台、中继器这类方块，不打开界面，像潜行那样把方块放在点的"
-         "那一面外面，人不用蹲（只在单人或本机开的世界）；门、拉杆、按钮、花盆这类照旧互动，空手或拿着别的东西也照旧"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
-        {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
+        {"printer", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
          "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
-        {"build", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
+        {"printer", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
          "1", "60", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
-        {"build", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
+        {"printer", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
          "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
          "方向不对的放下后改；水、双层台阶、床还是直接放。关：直接把方块放进世界（没有声音，更快）"},
-        {"build", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
+        {"printer", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
          "从眼睛算"},
-        {"build", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
+        {"printer", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
          "直接改世界，按两次确认，先备份存档"},
-        {"build", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
-        {"build", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
+        {"printer", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
+        {"printer", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
          "结构里是空气的位置"},
         // Settings, lining up with the game, and debugging.
         {"align", "通用", "chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames), "", "",
@@ -1214,6 +1211,9 @@ private:
         {"player", "物品", "autoElytraDurability", "剩多少耐久时换新", ConfigType::SliderInt,
          std::to_string(s.autoElytraDurability), "0", "1000",
          "鞘翅总耐久 432。设成 0：只要胸甲位置不是鞘翅（比如穿着胸甲或空着），就换上背包里的鞘翅"},
+        {"player", "放置", "noInteract", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
+         "手上拿着方块、没潜行时点熔炉、箱子、漏斗、工作台、中继器这类方块，不打开界面，像潜行那样把方块放在点的"
+         "那一面外面，人不用蹲（只在单人或本机开的世界）；门、拉杆、按钮、花盆这类照旧互动，空手或拿着别的东西也照旧"},
         {"assist", "查看容器", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
          "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
         {"assist", "查看容器", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
@@ -1304,19 +1304,21 @@ private:
     schema.category("place", "投影：结构与位置", "选文件，摆好位置和方向")
         .category("layer", "投影：分层", "一层一层地搭")
         .category("view", "投影：显示", "缺的方块怎么画，屏幕上显示什么")
-        .category("build", "投影：建造", "报错模式、自动拿方块、打印机、一键粘贴（单人或本机开的世界）")
+        .category("easy", "投影：轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品")
+        .category("printer", "投影：打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）")
+        .category("build", "投影：建造", "报错模式、自动拿方块")
         .category("shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle +
                                        "，按世界分开保存")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
         .category("hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用")
         .category("assist", "视觉", "夜视、区块边界、红石能量、容器和潜影盒内容")
-        .category("player", "玩家", "移动、自动点击、挖掘、物品：替你按键、换工具、补货、换鞘翅")
+        .category("player", "玩家", "移动、自动点击、挖掘、物品、放置：替你按键、换工具、补货、换鞘翅、站着往熔炉上放方块")
         .category("soul", "灵魂出窍", "/fc 让视角离开身体自由飞（自由视角），身体留在原地")
         .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
         .defaultCategory("place");
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
-      static constexpr std::string_view kTabs[] = {"place", "layer", "view", "build", "shape",
-                                                   "wp",    "hud",   "assist", "player", "soul",  "align"};
+      static constexpr std::string_view kTabs[] = {"place", "layer", "view",   "easy",   "printer", "build", "shape",
+                                                   "wp",    "hud",   "assist", "player", "soul",    "align"};
       const auto tab = [](std::string_view c) {
         for (std::size_t i = 0; i < std::size(kTabs); i++)
           if (c == kTabs[i]) return i;

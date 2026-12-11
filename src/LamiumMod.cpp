@@ -65,7 +65,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.42.0";
+constexpr const char *kVersion = "0.42.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -74,6 +74,8 @@ constexpr const char *kSwitchId = "techki.projection.switch.toggle";
 constexpr const char *kMatSwitchModule = "techki.projection.matswitch";
 constexpr const char *kMatSwitchId = "techki.projection.matswitch.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
+// A block just placed hides its ghost this long, or until a read shows it (one that never came back: shown again).
+constexpr int kPlacedHideMs = 3000;
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
 constexpr std::uint32_t kGrey = 0xFFB0B0B0u;
@@ -627,6 +629,7 @@ private:
   std::uint64_t mSceneTextures = ~0ull;
   std::shared_ptr<const game::BlockSnapshot> mUsedSnap, mUsedWater, mUsedNear;
   bool mUsedShowExtra = false, mUsedAlert = false;
+  std::uint64_t mUsedPlaced = 0; // the just-placed cells the last classification hid
   std::unordered_map<std::uint64_t, std::pair<schematic::CellStatus, bool>> mCompared;
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
@@ -3341,12 +3344,19 @@ private:
     const auto snap = game::blockSnapshot();
     const auto waterSnap = game::extraSnapshot();
     const auto nearSnap = game::nearSnapshot();
+    // Cells a block was just put in: no ghost there from that frame on, before the reads see the block.
+    std::unordered_set<std::uint64_t> placed;
+    std::uint64_t placedKey = 0;
+    for (const auto &c : game::easy::recentlyPlaced(kPlacedHideMs)) {
+      const auto pos = game::packPos(c.x, c.y, c.z);
+      if (placed.insert(pos).second) placedKey = (placedKey ^ pos) * 0x100000001B3ull + 1;
+    }
     if (mClassified && snap == mUsedSnap && waterSnap == mUsedWater && nearSnap == mUsedNear &&
-        s.showExtra == mUsedShowExtra && s.errorAlert == mUsedAlert)
+        s.showExtra == mUsedShowExtra && s.errorAlert == mUsedAlert && placedKey == mUsedPlaced)
       return;
     mClassified = true;
     mUsedSnap = snap, mUsedWater = waterSnap, mUsedNear = nearSnap;
-    mUsedShowExtra = s.showExtra, mUsedAlert = s.errorAlert;
+    mUsedShowExtra = s.showExtra, mUsedAlert = s.errorAlert, mUsedPlaced = placedKey;
     mChecksGen++;
     mChecks = mCells;
     mCounts.fill(0);
@@ -3400,6 +3410,11 @@ private:
         }
       }
       if (c.status == schematic::CellStatus::Extra && !s.showExtra) c.status = schematic::CellStatus::Correct;
+      if ((c.status == schematic::CellStatus::Missing || c.status == schematic::CellStatus::Unknown) &&
+          !want.isAir() && placed.count(pos)) { // just placed: taken as done until a read says otherwise
+        c.status = schematic::CellStatus::Correct;
+        c.worldSolid = true;
+      }
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
         if (auto it = waterSnap->find(pos); it != waterSnap->end()) {
           if (compare(c.water, *it->second).first != schematic::CellStatus::Correct) {

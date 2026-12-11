@@ -125,6 +125,13 @@ Clock::time_point gNoteAt{};
 std::uint64_t gRedirects = 0, gBlocked = 0, gCalls = 0;
 Mark gMark;
 Clock::time_point gMarkAt{};
+std::vector<std::pair<schematic::Vec3i, Clock::time_point>> gPlaced; // 刚放下的投影格子（最多 64 个）
+
+/** 记下放了方块的格子（拿着 gMutex）。 */
+void notePlacedLocked(const schematic::Vec3i &cell) {
+  if (gPlaced.size() >= 64) gPlaced.erase(gPlaced.begin());
+  gPlaced.emplace_back(cell, Clock::now());
+}
 std::string gLast;
 
 thread_local bool tBusy = false;
@@ -365,6 +372,7 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
     if (r) {
       gMark = {d.target, true};
       gMarkAt = Clock::now();
+      notePlacedLocked(d.target);
     }
     gLast = std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," + std::to_string(d.target.z) +
             (r ? "" : "（游戏没放）");
@@ -437,6 +445,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   // 照原样放的（准星正对着要放的格子、点着箱子漏斗这类方块放的……）：放进投影里的格子和改道放的同一个节奏，
   // 也改方向
   int cellIdx = -1;
+  bool inPlan = false; // 放进投影里的格子（手上的东西对不对都算）
   schematic::Vec3i cell{};
   if (!q.held.empty()) {
     std::lock_guard lock(gReadMutex);
@@ -447,10 +456,15 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
                : schematic::Vec3i{pos->x + se::kFaceDir[face][0], pos->y + se::kFaceDir[face][1],
                                   pos->z + se::kFaceDir[face][2]};
     cellIdx = expectedAt(*plan, cell.x, cell.y, cell.z);
+    inPlan = cellIdx >= 0;
     if (cellIdx >= 0 && schematic::heldItemFor(plan->expected[std::size_t(cellIdx)]).first != q.held) cellIdx = -1;
   }
   if (!due(cellIdx >= 0, hold, now)) return false;
   const bool r = orig(gm, pos, face, hand, sim);
+  if (r && inPlan) {
+    std::lock_guard lock(gMutex);
+    notePlacedLocked(cell);
+  }
   if (cellIdx >= 0) queueFix(*plan, cell, cellIdx);
   return stamp(r);
 }
@@ -595,6 +609,16 @@ std::optional<Mark> lastMark() {
   std::lock_guard lock(gMutex);
   if (gMarkAt == Clock::time_point{} || Clock::now() - gMarkAt > std::chrono::milliseconds(1500)) return std::nullopt;
   return gMark;
+}
+
+std::vector<schematic::Vec3i> recentlyPlaced(int ms) {
+  std::lock_guard lock(gMutex);
+  const auto from = Clock::now() - std::chrono::milliseconds(ms);
+  std::erase_if(gPlaced, [&](const auto &p) { return p.second < from; });
+  std::vector<schematic::Vec3i> out;
+  out.reserve(gPlaced.size());
+  for (const auto &[cell, at] : gPlaced) out.push_back(cell);
+  return out;
 }
 
 std::string status() {

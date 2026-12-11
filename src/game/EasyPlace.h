@@ -55,6 +55,11 @@ struct Mark {
 };
 std::optional<Mark> lastMark();
 
+/**
+ * 最近 ms 毫秒里放下了方块的投影格子（轻松放置改道放的、照原样点着放的）：方块读取还没看到之前，虚影就先不画。
+ */
+std::vector<schematic::Vec3i> recentlyPlaced(int ms);
+
 /** 一行状态：装上没有、改了几次、拦了几次。 */
 std::string status();
 

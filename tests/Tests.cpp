@@ -871,6 +871,20 @@ static void testBlockEntities(const char *dir) {
         schematic::plainText("{\"color\":\"red\",\"text\":\"x\"}") == "x");
   const auto house = schematic::loadStructure(std::string(dir) + "/test_house.mcstructure");
   (void)house;
+
+  // Another extension (a download saved as .bin, "x.litematic (1)"): read by content.
+  const auto tmp = std::filesystem::temp_directory_path();
+  for (const char *name : {"test_house.mcstructure", "java_test.litematic", "java_test.schem", "java_test.nbt",
+                           "sgpk_sample.sgpk"}) {
+    const auto renamed = tmp / (std::string(name) + " (1)");
+    std::filesystem::copy_file(std::string(dir) + "/" + name, renamed, std::filesystem::copy_options::overwrite_existing);
+    CHECK(schematic::looksLikeStructure(renamed));
+    const auto a = schematic::loadStructure(renamed), b = schematic::loadStructure(std::string(dir) + "/" + name);
+    CHECK((a.size.x == b.size.x && a.size.y == b.size.y && a.size.z == b.size.z && a.palette.size() == b.palette.size()));
+    std::filesystem::remove(renamed);
+  }
+  CHECK(!schematic::looksLikeStructure(std::string(dir) + "/sample.zip"));
+  CHECK(!schematic::looksLikeStructure(std::string(dir) + "/sgpk_sample.LICENSE"));
 }
 
 static void testJavaFiles(const char *dir) {

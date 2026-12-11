@@ -165,6 +165,18 @@ bool isStructureFile(const std::filesystem::path &path) {
          ext == ".sgpk";
 }
 
+bool looksLikeStructure(const std::filesystem::path &path) {
+  const auto name = path.filename().string();
+  if (name.empty() || name.front() == '.') return false;
+  if (isStructureFile(path)) return true;
+  std::ifstream in(path, std::ios::binary);
+  unsigned char b[4] = {};
+  if (!in.read(reinterpret_cast<char *>(b), 4)) return false;
+  if (b[0] == 0x1f && b[1] == 0x8b) return true;                         // gzip: the Java formats
+  if (b[0] == 'S' && b[1] == 'G' && b[2] == 'P' && b[3] == 'K') return true; // StructGenPack
+  return b[0] == 0x0a && (b[1] == 0 || b[2] == 0);                         // an NBT compound with a short name
+}
+
 std::vector<std::uint8_t> gunzipIfNeeded(std::vector<std::uint8_t> data) {
   if (data.size() < 18 || data[0] != 0x1f || data[1] != 0x8b) return data;
   if (data[2] != 8) throw LoadError("不支持的压缩方式");
@@ -793,12 +805,25 @@ McStructure loadAny(const std::filesystem::path &path) {
   auto ext = path.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
   if (ext == ".mcstructure") return loadMcStructure(path);
-  const auto data = gunzipIfNeeded(readFile(path));
+  auto raw = readFile(path);
+  const bool gzip = raw.size() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
+  const bool sgpk = raw.size() >= 4 && std::equal(raw.begin(), raw.begin() + 4, "SGPK");
+  const auto data = gunzipIfNeeded(std::move(raw));
   if (ext == ".litematic") return parseLitematic(data);
   if (ext == ".schem" || ext == ".schematic") return parseSpongeSchematic(data);
   if (ext == ".nbt") return parseJavaNbtStructure(data);
   if (ext == ".sgpk") return parseSgpk(data);
-  throw LoadError("不认识的文件类型 " + ext);
+  // Another extension: whichever format reads it. Bedrock's little-endian NBT first (never gzipped).
+  if (sgpk) return parseSgpk(data);
+  if (!gzip) try {
+      return parseMcStructure(data);
+    } catch (const std::exception &) {
+    }
+  for (auto parse : {parseLitematic, parseSpongeSchematic, parseJavaNbtStructure}) try {
+      return parse(data);
+    } catch (const std::exception &) {
+    }
+  throw LoadError("认不出这个文件是哪种结构（支持 .mcstructure / .litematic / .schem / .nbt / .sgpk）");
 }
 
 } // namespace

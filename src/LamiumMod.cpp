@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.40.1";
+constexpr const char *kVersion = "0.40.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -561,6 +561,7 @@ private:
   std::shared_ptr<LoadedFile> mLoaded;
   std::uint64_t mLoadGeneration = 0;            // worker thread only
   std::optional<FileStamp> mPendingStamp;       // hot reload: the shown file's new stamp, seen once (worker only)
+  std::unordered_set<std::string> mOthersNoted;  // hot reload: files that are not structures, noted once (worker only)
   std::atomic_bool mModuleOn{true};
   std::atomic_bool mRunning{false};
   std::atomic_bool mRescan{false};
@@ -712,7 +713,7 @@ private:
     int n = 0;
     for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != decltype(it){} && n < limit;
          it.increment(ec))
-      if (it->is_regular_file(ec) && schematic::isStructureFile(it->path())) n++;
+      if (it->is_regular_file(ec) && schematic::looksLikeStructure(it->path())) n++;
     return n;
   }
 
@@ -733,6 +734,18 @@ private:
         }
         if (fs::create_directories(home / "schematics", ec); fs::is_directory(home / "schematics", ec)) return home;
         break;
+      }
+    // A launcher that keeps its mods inside the app (not under Android/media): the media folder by package name,
+    // where a file manager can put files.
+    std::string package;
+    if (std::ifstream cmd("/proc/self/cmdline", std::ios::binary); cmd) std::getline(cmd, package, '\0');
+    if (const auto colon = package.find(':'); colon != std::string::npos) package.resize(colon);
+    if (!package.empty() && package.find('/') == std::string::npos)
+      for (const char *storage : {"/storage/emulated/0", "/sdcard"}) {
+        const auto media = fs::path(storage) / "Android" / "media" / package;
+        if (!fs::is_directory(media, ec)) continue;
+        const auto home = media / "TechKi";
+        if (fs::create_directories(home / "schematics", ec); fs::is_directory(home / "schematics", ec)) return home;
       }
     return mSelf.getDataDir();
   }
@@ -808,17 +821,34 @@ private:
   }
 
   /** The structure files under the schematics folder, relative and sorted. */
-  std::vector<std::string> listFiles() const {
+  std::vector<std::string> listFiles(std::vector<std::string> *others = nullptr) const {
     std::vector<std::string> files;
     std::error_code ec;
     const auto root = schematicsDir();
     for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-      if (it->is_regular_file(ec) && schematic::isStructureFile(it->path()))
-        files.push_back(std::filesystem::relative(it->path(), root, ec).generic_string());
+      if (!it->is_regular_file(ec)) continue;
+      auto name = std::filesystem::relative(it->path(), root, ec).generic_string();
+      if (schematic::looksLikeStructure(it->path())) files.push_back(std::move(name));
+      else if (others && !it->path().filename().string().starts_with(".")) others->push_back(std::move(name));
     }
     std::sort(files.begin(), files.end());
     return files;
+  }
+
+  /** Files in the folder that are not structures (a zip, a picture…), said once each. */
+  void noteOthers(const std::vector<std::string> &others) {
+    std::vector<std::string> fresh;
+    for (const auto &o : others)
+      if (mOthersNoted.insert(o).second) fresh.push_back(o);
+    if (fresh.empty()) return;
+    const bool zip = std::any_of(fresh.begin(), fresh.end(), [](const std::string &f) {
+      auto lower = f;
+      std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+      return lower.ends_with(".zip") || lower.ends_with(".rar") || lower.ends_with(".7z");
+    });
+    notice("「" + fresh.front() + "」" + (fresh.size() > 1 ? "等 " + std::to_string(fresh.size()) + " 个文件" : "") +
+           "不是结构文件，没加进列表" + (zip ? "（压缩包要先解压）" : "（要 .mcstructure / .litematic / .schem / .nbt / .sgpk）"));
   }
 
   void scanFiles() {
@@ -834,7 +864,9 @@ private:
    * read half-written).
    */
   void hotReload() {
-    auto files = listFiles();
+    std::vector<std::string> others;
+    auto files = listFiles(&others);
+    noteOthers(others);
     std::vector<std::string> added;
     bool listChanged = false;
     {

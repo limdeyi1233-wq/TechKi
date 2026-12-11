@@ -26,6 +26,7 @@
 #include "game/ServerBridge.h"
 #include "render/Projection.h"
 #include "schematic/Entities.h"
+#include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
 #include "schematic/Verify.h"
 
@@ -554,7 +555,7 @@ const Plan *gPlanItemsFor = nullptr;
 std::atomic<std::uint64_t> gSwitches{0};    // 快捷栏直接切换的次数
 
 // 我们按的使用键（客户端线程）：按下时记下，游戏接着调的 buildBlock / useItem 按它来放
-enum class Tap : std::uint8_t { None, Pick, Hand };
+enum class Tap : std::uint8_t { None, Pick, Hand, Sneak };
 bool gTapConsumed = true;   // 客户端线程：上一下有没有走到我们的钩子
 Tap gLastTap = Tap::None;   // 客户端线程：上一下是为什么按的
 int gHandMisses = 0;        // 客户端线程：打印机按了游戏却没调放方块的次数（连续）
@@ -732,6 +733,7 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
 /** 这次 buildBlock / useItem 是我们按的使用键引起的：照它来放（不照准星），true 时 r 是结果。 */
 bool ourTap(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, bool &r) {
   const std::int64_t now = nowNs();
+  if (gTap.load() == Tap::Sneak) return false; // sneakTap 的
   const Tap tap = gTap.exchange(Tap::None);
   if (now - gTapAt.load() > 250000000) return false; // 太久了：不是它引起的
   gTapConsumed = true;
@@ -749,18 +751,95 @@ bool tapDetour(void *gm, std::uint8_t hand, bool sim, bool &r) {
   return ourTap(gm, c, *plan, hand, sim, r);
 }
 
+// ---- 站立时不和熔炉这类方块互动：替玩家按住潜行，再按一下使用键，游戏自己像潜行那样放 ----
+
+std::atomic_bool gNoInteract{false};
+struct SneakJob {
+  BlockPos pos{};
+  std::uint8_t face = 0;
+  std::int64_t at = 0, doneAt = 0;
+  int stage = 0; // 0 没有；1 按着潜行等它生效；2 按了使用键等游戏调；3 放完了，过一会儿松开潜行
+};
+SneakJob gSneak; // 客户端线程
+std::atomic<std::uint64_t> gSneakPlaced{0}, gSneakFailed{0};
+std::string gSneakNote; // gMutex
+
+void sneakNote(std::string s) {
+  std::lock_guard lock(gMutex);
+  gSneakNote = std::move(s);
+}
+
+/** 站着点它会打开界面、改状态的方块里，拿着方块时该放而不是互动的（门、拉杆、按钮、放东西进去的照旧）。 */
+bool noInteractBlock(std::string_view name) {
+  if (!se::isInteractive(name)) return false;
+  const auto n = name.substr(name.find(':') + 1);
+  for (std::string_view keep : {"door", "fence_gate", "button", "lever", "flower_pot", "composter", "cauldron",
+                                "campfire", "decorated_pot", "frame", "chiseled_bookshelf", "cake", "respawn_anchor",
+                                "vault", "trial_spawner", "end_portal_frame", "lectern", "jukebox"})
+    if (n.find(keep) != std::string_view::npos) return false;
+  return true;
+}
+
+/**
+ * 玩家自己点的这一下（不是我们的）：拿着方块、站着、点的是熔炉这类时不让游戏互动（true），按住潜行后再按一下
+ * 放（tapPoll 接着做）。
+ */
+bool noInteract(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool hold) {
+  if (!gNoInteract.load(std::memory_order_relaxed) || !pos || face > 5 || hand != 0 || !input::sneakReady())
+    return false;
+  Ctx c;
+  if (!context(gm, c)) return false; // 服务器那边的
+  const auto held = heldName(c.player, hand);
+  if (held.empty() || held.find("bucket") != std::string::npos || !schematic::isBlockItem(held)) return false;
+  {
+    std::lock_guard lock(gReadMutex);
+    ensureMap();
+    const auto *n = blockName(worldBlock(c, pos->x, pos->y, pos->z));
+    if (!n || !noInteractBlock(*n)) return false;
+  }
+  if (gSneak.stage != 0 || hold) return true; // 正在放上一个，或按住不放：不互动，等这一个放完
+  if (input::sneaking() != 0) return false;  // 已经潜行着（游戏自己会放），或读不到
+  gSneak = {*pos, face, nowNs(), 0, 1};
+  input::setForceSneak(true);
+  return true;
+}
+
+/** 我们按的那一下（潜行着）：准星还对着那一面就照游戏的放，不对就不放。 */
+bool sneakTap(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim, bool &r) {
+  if (gTap.load(std::memory_order_relaxed) != Tap::Sneak || gSneak.stage != 2) return false;
+  const std::int64_t now = nowNs();
+  if (now - gTapAt.load() > 250000000) return false;
+  gTap = Tap::None;
+  gTapConsumed = true;
+  gSneak.stage = 3;
+  gSneak.doneAt = now;
+  if (pos && pos->x == gSneak.pos.x && pos->y == gSneak.pos.y && pos->z == gSneak.pos.z && face == gSneak.face) {
+    Busy busy;
+    r = reinterpret_cast<BuildFn>(gBuildOrig)(gm, pos, face, hand, sim);
+  } else {
+    r = false;
+    sneakNote("准星移开了，没放");
+  }
+  (r ? gSneakPlaced : gSneakFailed)++;
+  return true;
+}
+
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
+  if (bool r; sneakTap(gm, pos, face, hand, sim, r)) return r;
   if (bool r; tapDetour(gm, hand, sim, r)) return r;
   const bool hold = std::exchange(tHold, false);
   const std::int64_t now = hold ? tHoldNow : nowNs();
+  const bool own = tBusy; // 我们自己调的（改道放的）：照原样
+  // 照原样交给游戏的：点着熔炉这类的，站着时不让它互动
+  auto vanilla = [&] { return !own && noInteract(gm, pos, face, hand, hold) ? false : orig(gm, pos, face, hand, sim); };
   if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5)
-    return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    return !due(false, hold, now) ? false : vanilla();
   Busy busy;
   Ctx c;
   const auto plan = currentPlan();
   if (!plan || !plan->structure || !context(gm, c))
-    return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    return !due(false, hold, now) ? false : vanilla();
   se::Query q;
   q.ray = rayOf(c, 6.0);
   q.hitBlock = true;
@@ -770,7 +849,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   // 矿车、盔甲架这类：点到投影里那个实体的铁轨 / 脚下；附近没有就照原样，不拦
   if (schematic::isEntityItem(q.held)) {
     const auto t = findEntityTarget(c, plan, q.held);
-    if (!t) return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    if (!t) return !due(false, hold, now) ? false : vanilla();
     if (!due(true, hold, now)) return false;
     const bool r = placeEntity(gm, c, *t, hand, sim);
     if (r) gHoldLast = now;
@@ -817,7 +896,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     if (cellIdx >= 0 && schematic::heldItemFor(plan->expected[std::size_t(cellIdx)]).first != q.held) cellIdx = -1;
   }
   if (!due(cellIdx >= 0, hold, now)) return false;
-  const bool r = orig(gm, pos, face, hand, sim);
+  const bool r = vanilla();
   if (r && inPlan) {
     std::lock_guard lock(gMutex);
     notePlacedLocked(cell);
@@ -828,6 +907,15 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
 
 bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
   const auto orig = reinterpret_cast<UseItemFn>(gUseOrig);
+  if (gTap.load(std::memory_order_relaxed) == Tap::Sneak && gSneak.stage == 2) { // 准星移到空中了：不放
+    gTap = Tap::None;
+    gTapConsumed = true;
+    gSneak.stage = 3;
+    gSneak.doneAt = nowNs();
+    gSneakFailed++;
+    sneakNote("准星移开了，没放");
+    return false;
+  }
   if (bool r; tapDetour(gm, 0, false, r)) return r;
   if (tBusy || !gOn.load(std::memory_order_relaxed)) return orig(gm, stack, a2, a3);
   Busy busy;
@@ -1077,8 +1165,12 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
 
 /** InputAssist 每个输入刻问一次（客户端线程）：现在要不要替玩家按一下使用键。 */
 bool tapPoll(bool live) {
-  if (!live || !gHooked) return false;
   const std::int64_t now = nowNs();
+  if (gSneak.stage && (!live || !gHooked)) { // 开了界面、切出去：不放了
+    input::setForceSneak(false);
+    gSneak.stage = 0;
+  }
+  if (!live || !gHooked) return false;
   if (now - gTapAt.load(std::memory_order_relaxed) < 50000000) return false; // 上一下还没完
   if (gLastTap != Tap::None) { // 上一下：游戏调没调放方块（准星对着生物、开着界面时不调）
     if (!gTapConsumed && gLastTap == Tap::Hand && ++gHandMisses >= 3) {
@@ -1090,6 +1182,32 @@ bool tapPoll(bool live) {
       gHandMisses = 0;
     }
     gLastTap = Tap::None;
+  }
+  if (gSneak.stage) { // 站着点了熔炉这类：按住潜行 → 生效了按一下使用键 → 放完过一会儿松开
+    auto stop = [&](const char *why) {
+      input::setForceSneak(false);
+      gSneak.stage = 0;
+      if (why) {
+        gSneakFailed++;
+        sneakNote(why);
+      }
+    };
+    if (gSneak.stage == 3) {
+      if (now - gSneak.doneAt >= 100000000) stop(nullptr); // 服务器那边也看到潜行着放下了
+    } else if (gSneak.stage == 2) {
+      if (now - gTapAt.load() > 300000000) stop("按了使用键游戏没反应");
+    } else if (now - gSneak.at > 1000000000) {
+      stop(input::sneaking() == 1 ? "一直按着使用键" : "按了潜行没生效");
+    } else if (now - gSneak.at >= 150000000 && input::sneaking() == 1 &&
+               now - gUserHoldAt.load(std::memory_order_relaxed) >= 200000000) {
+      gSneak.stage = 2;
+      gTap = Tap::Sneak;
+      gTapAt = now;
+      gLastTap = Tap::Sneak;
+      gTapConsumed = false;
+      return true;
+    }
+    return false;
   }
   if (now - gUserHoldAt.load(std::memory_order_relaxed) < 200000000) return false; // 玩家自己按着
   Tap tap = Tap::None;
@@ -1122,6 +1240,21 @@ bool tapPoll(bool live) {
 void setHandPrinter(bool on, int perSecond) {
   gHandOn = on && handReady();
   gHandRate = std::clamp(perSecond, 1, 60);
+}
+
+void setNoInteract(bool on) { gNoInteract = on && noInteractReady(); }
+
+bool noInteractReady() { return gHooked && input::sneakReady(); }
+
+std::string noInteractStatus() {
+  std::string s = "站立不互动：";
+  if (!gHooked) return s + "没挂上（这个游戏版本不支持）";
+  if (!input::sneakReady()) return s + "等自动按键（潜行、使用键）可用";
+  if (gSneakPlaced.load() + gSneakFailed.load() == 0) return {}; // 还没用过：不占一行
+  s += "替你潜行放了 " + std::to_string(gSneakPlaced.load()) + " 个，没放成 " + std::to_string(gSneakFailed.load()) + " 个";
+  std::lock_guard lock(gMutex);
+  if (!gSneakNote.empty()) s += "  " + gSneakNote;
+  return s;
 }
 
 void setHandOps(std::vector<HandOp> ops) {

@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.54.0";
+constexpr const char *kVersion = "0.55.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1109,6 +1109,9 @@ private:
          "5", "40", "按住放置键时，准星扫过的投影格子每秒最多放几个（最多到帧率）；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
         {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
+        {"build", "半自动", "noInteract", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
+         "手上拿着方块、没潜行时点熔炉、箱子、漏斗、工作台、中继器这类方块，不打开界面，像潜行那样把方块放在点的"
+         "那一面外面（替你按一下潜行，单人和服务器都能用）；门、拉杆、按钮、花盆这类照旧互动，空手或拿着别的东西也照旧"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
@@ -1515,6 +1518,8 @@ private:
       mSettings.easyFix = parseBool(value);
     } else if (key == "easyPick") {
       mSettings.easyPick = parseBool(value);
+    } else if (key == "noInteract") {
+      mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
       mSettings.easyAir = parseBool(value);
     } else if (key == "easyRate") {
@@ -1940,7 +1945,8 @@ private:
         {
           std::lock_guard lock(mMutex);
           want = mSettings.autoSprint || mSettings.edgeGuard || (mSettings.printer && mSettings.printerHand) ||
-                 (mSettings.easyPlace && mSettings.easyPick); // the printer and Easy Place tap use through it
+                 (mSettings.easyPlace && mSettings.easyPick) || // the printer and Easy Place tap use through it
+                 mSettings.noInteract;                          // and sneak
         }
         want = want || mAutoAttack || mHoldAttack || mAutoUse;
         if (want) { // hooked only when used
@@ -1954,7 +1960,7 @@ private:
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = mSettings.easyPlace || (mSettings.printer && mSettings.printerHand);
+          want = mSettings.easyPlace || (mSettings.printer && mSettings.printerHand) || mSettings.noInteract;
         }
         if (want) { // hooked only when used
           std::string status;
@@ -2060,6 +2066,7 @@ private:
         game::server::setRestock(s.restock);
         game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
+        game::easy::setNoInteract(s.noInteract);
         if (auto n = game::easy::takeNote(); n && s.errorAlert) { // 报错模式关着：拦下也不提示
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";
@@ -2274,6 +2281,11 @@ private:
       y += 22;
       text(out, x, y, game::easy::handStatus(), kGreen, 18);
     }
+    if (s.noInteract)
+      if (const auto line = game::easy::noInteractStatus(); !line.empty()) {
+        y += 22;
+        text(out, x, y, line, kGreen, 18);
+      }
     if (const auto soulLine = game::soulcam::statusLine(); !soulLine.empty()) {
       y += 26;
       text(out, x, y, soulLine, kCyan, 22);

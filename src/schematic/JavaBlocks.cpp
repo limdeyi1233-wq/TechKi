@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "assets/Image.h"
+#include "schematic/Materials.h"
 
 namespace lamium::schematic {
 
@@ -233,6 +234,20 @@ std::string_view plainRename(std::string_view n) {
 }
 
 } // namespace
+
+bool isBlockItem(std::string_view item) {
+  static std::unordered_set<std::string> items;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    const auto &t = table();
+    for (const auto &[name, keys] : t.bedrockKeys) {
+      BlockSpec b;
+      b.name = std::string(kNs) + name;
+      if (auto held = heldItemFor(b).first; !held.empty()) items.insert(std::move(held));
+    }
+  });
+  return items.count(std::string(item)) > 0;
+}
 
 bool upgradeBedrockBlock(BlockSpec &b) {
   const auto &t = table();

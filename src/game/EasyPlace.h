@@ -70,6 +70,14 @@ void setHandOps(std::vector<HandOp> ops);
 /** 每刻的钩子挂上了：没挂上时打印机照旧在服务器那边直接放。 */
 bool handReady();
 std::string handStatus();
+
+/**
+ * 站立时不和熔炉、箱子这类方块互动：手上拿着方块点它们时，替玩家按住潜行、再按一下使用键，像潜行那样放在
+ * 点的那一面外面（游戏自己放的，服务器上也行）。门、拉杆、按钮、花盆这类照旧互动。
+ */
+void setNoInteract(bool on);
+bool noInteractReady();
+std::string noInteractStatus();
 /** 点了两次游戏都没放的方块格子（种子要耕地这类）：打印机改成直接放。换了结构或摆放就清掉。 */
 std::set<std::array<int, 3>> handGaveUp();
 

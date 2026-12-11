@@ -951,6 +951,9 @@ static void testUpgradeBedrock() {
   CHECK((c5 && wool.name == "minecraft:light_gray_wool" && wool.states.empty()));
   auto [chain, c5b] = up({"minecraft:chain", {{"pillar_axis", std::string("y")}}});
   CHECK((c5b && chain.name == "minecraft:iron_chain" && str(chain, "pillar_axis") == "y"));
+  CHECK((schematic::isBlockItem("minecraft:stone") && schematic::isBlockItem("minecraft:redstone") &&
+         schematic::isBlockItem("minecraft:repeater") && schematic::isBlockItem("minecraft:iron_chain") &&
+         !schematic::isBlockItem("minecraft:diamond_sword") && !schematic::isBlockItem("minecraft:bread")));
   auto [log, c6] = up({"minecraft:log", {{"old_log_type", std::string("spruce")}, {"pillar_axis", std::string("x")}}});
   CHECK((c6 && log.name == "minecraft:spruce_log" && str(log, "pillar_axis") == "x" && log.states.size() == 1));
   auto [slab, c7] = up({"minecraft:stone_slab", {{"stone_slab_type", std::string("stone_brick")}, {"top_slot_bit", 1}}});

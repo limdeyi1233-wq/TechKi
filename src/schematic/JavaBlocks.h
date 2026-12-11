@@ -41,6 +41,9 @@ std::optional<Converted> javaToBedrock(const JavaBlock &java);
  */
 bool upgradeBedrockBlock(BlockSpec &b);
 
+/** The item puts a block down ("minecraft:stone", "minecraft:redstone", "minecraft:repeater"…), by the table. */
+bool isBlockItem(std::string_view item);
+
 namespace detail {
 extern const unsigned char kJavaBlocksDeflated[];
 extern const unsigned long kJavaBlocksDeflatedSize;

@@ -37,6 +37,13 @@ void setTapPoll(TapPoll poll);
 /** Hooked and the use button's handlers found: taps work. */
 bool tapsReady();
 
+/** Holds sneak down while on (Easy Place: a block put against a furnace, chest… as if sneaking). */
+void setForceSneak(bool on);
+/** The local player's sneak input or sneaking flag at the last move update: 1 sneaking, 0 not, -1 unknown. */
+int sneaking();
+/** Sneak can be pressed and read back. */
+bool sneakReady();
+
 /** One line for the overlay. */
 std::string status();
 

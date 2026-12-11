@@ -71,6 +71,9 @@ std::string gStatus = "自动按键：等待游戏加载";
 void *gOriginal = nullptr, *gMoveOriginal = nullptr;
 std::atomic_bool gMoveHooked{false};
 std::atomic<std::thread::id> gClientThread{};
+std::atomic_bool gForceSneak{false}, gSneakUsable{false};
+std::atomic<int> gSneakSeen{-1};             // the local player sneaking at the last move update (-1 not seen)
+std::atomic<std::int64_t> gSneakSeenAt{0};   // steady clock, nanoseconds
 std::atomic<float> gMargin{0.15f};
 std::atomic<std::uint64_t> gGuarded{0};
 std::uintptr_t gCodeLo = 0, gCodeHi = 0;
@@ -189,6 +192,7 @@ void afterTick(void *self, void *client) {
     gStatus = buf;
   }
   gTapsUsable = st.usable && st.counts[3] > 0;
+  gSneakUsable = st.usable && st.counts[1] > 0 && st.counts[3] > 0 && gMoveHooked;
   if (!st.usable) return;
 
   // Only while the world is drawn: menus and loading screens pause everything.
@@ -209,7 +213,7 @@ void afterTick(void *self, void *client) {
     st.sprintDown = false;
   }
 
-  const bool sneak = live && gWantSneak.load() && !gMoveHooked && edgeState() == 1;
+  const bool sneak = live && ((gWantSneak.load() && !gMoveHooked && edgeState() == 1) || gForceSneak.load());
   if (sneak != st.sneakDown) {
     press(self, client, kSneak, sneak, 0);
     st.sneakDown = sneak;
@@ -320,6 +324,17 @@ struct Motion { // the player's speed, from the camera between ticks (client thr
 
 Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking) {
   const Vec2 out = reinterpret_cast<MoveFn>(gMoveOriginal)(state, flying, flags, inWater, sneaking);
+  if (state && flags && std::this_thread::get_id() == gClientThread.load(std::memory_order_relaxed)) {
+    // Sneak input (MoveInputState bits 0 and 18: held, toggled) or the sneaking flag (ActorDataFlagComponent bit 1),
+    // what GameMode::useItemOn and this function look at.
+    std::uint32_t input;
+    std::uint64_t actorFlags;
+    std::memcpy(&input, state, 4);
+    std::memcpy(&actorFlags, flags, 8);
+    gSneakSeen.store((input & 0x40001u) || (actorFlags >> 1 & 1) ? 1 : 0, std::memory_order_relaxed);
+    gSneakSeenAt.store(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count(),
+                       std::memory_order_relaxed);
+  }
   if (!gWantSneak.load(std::memory_order_relaxed) || flying || inWater || !state ||
       std::this_thread::get_id() != gClientThread.load(std::memory_order_relaxed))
     return out;
@@ -447,6 +462,16 @@ std::string status() {
 }
 
 void setTapPoll(TapPoll poll) { gTapPoll = poll; }
+
+void setForceSneak(bool on) { gForceSneak = on; }
+
+int sneaking() {
+  const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+  if (now - gSneakSeenAt.load(std::memory_order_relaxed) > 400000000) return -1; // not seen lately
+  return gSneakSeen.load(std::memory_order_relaxed);
+}
+
+bool sneakReady() { return gSneakUsable.load(); }
 
 bool tapsReady() {
   std::lock_guard lock(gMutex);

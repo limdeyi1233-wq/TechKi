@@ -95,6 +95,7 @@ struct Settings {
   bool easyProtect = true;  // stop placements that do not match the projection
   bool easyFix = true;      // single player: turn placed blocks the projection's way
   bool easyAir = true;      // place in mid-air when nothing is next to the cell
+  bool noInteract = true;   // standing: a block in hand goes against furnaces, chests… instead of opening them
   bool easyPick = true;     // put the item the cell under the crosshair needs in the hand, then place it
   int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)
 };

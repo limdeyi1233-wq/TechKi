@@ -96,7 +96,7 @@ struct Settings {
   bool easyFix = true;      // single player: turn placed blocks the projection's way
   bool easyAir = true;      // place in mid-air when nothing is next to the cell
   bool easyPick = true;     // put the item the cell under the crosshair needs in the hand, then place it
-  int easyRate = 10;        // blocks per second while the place button is held (5 = the game's own pace)
+  int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)
 };
 
 Settings loadSettings(const std::filesystem::path &file);

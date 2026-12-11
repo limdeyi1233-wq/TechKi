@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.53.0";
+constexpr const char *kVersion = "0.54.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1106,7 +1106,7 @@ private:
          "像 Java 版投影：准星对着投影里缺的格子时，手上不是它要的（或空手）就自动把要的拿到手上并放进去，"
          "按住放置键扫过去一路放；手上拿着剑、吃的、工具这类投影里用不到的不换（只在单人或本机开的世界）"},
         {"build", "轻松放置", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
-         "5", "20", "按住放置键时，准星扫过的投影格子每秒最多放几个；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
+         "5", "40", "按住放置键时，准星扫过的投影格子每秒最多放几个（最多到帧率）；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
         {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
@@ -1114,7 +1114,7 @@ private:
         {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
          "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
         {"build", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
-         "1", "40", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
+         "1", "60", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
         {"build", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
          "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
          "方向不对的放下后改；水、双层台阶、床还是直接放。关：直接把方块放进世界（没有声音，更快）"},
@@ -1518,13 +1518,13 @@ private:
     } else if (key == "easyAir") {
       mSettings.easyAir = parseBool(value);
     } else if (key == "easyRate") {
-      if (auto v = parseInt(value)) mSettings.easyRate = std::clamp(*v, 5, 20);
+      if (auto v = parseInt(value)) mSettings.easyRate = std::clamp(*v, 5, 40);
     } else if (key == "printer") {
       mSettings.printer = parseBool(value);
     } else if (key == "printerHand") {
       mSettings.printerHand = parseBool(value);
     } else if (key == "printerSpeed") {
-      if (auto v = parseInt(value)) mSettings.printerSpeed = std::clamp(*v, 1, 40);
+      if (auto v = parseInt(value)) mSettings.printerSpeed = std::clamp(*v, 1, 60);
     } else if (key == "reach") {
       mSettings.reach = std::clamp(float(std::atof(std::string(value).c_str())), 2.0f, 8.0f);
     } else if (key == "pasteAir") {

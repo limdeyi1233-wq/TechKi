@@ -1121,7 +1121,7 @@ bool tapPoll(bool live) {
 
 void setHandPrinter(bool on, int perSecond) {
   gHandOn = on && handReady();
-  gHandRate = std::clamp(perSecond, 1, 40);
+  gHandRate = std::clamp(perSecond, 1, 60);
 }
 
 void setHandOps(std::vector<HandOp> ops) {
@@ -1203,7 +1203,7 @@ void set(const Options &o) {
   gFix = o.fix;
   gAir = o.air;
   gPick = o.pick;
-  gHoldMs = o.perSecond > 5 ? 1000 / std::min(o.perSecond, 20) : 0;
+  gHoldMs = o.perSecond > 5 ? 1000 / std::min(o.perSecond, 40) : 0;
 }
 
 void setPlan(std::shared_ptr<const Plan> plan) {

@@ -1983,7 +1983,7 @@ void stopPaste() {
 void setPrinter(bool on, int blocksPerSecond) {
   std::lock_guard lock(gMutex);
   gPrinterOn = on;
-  gPrinterRate = std::clamp(blocksPerSecond, 1, 40);
+  gPrinterRate = std::clamp(blocksPerSecond, 1, 60);
   if (!on) gPrintMissing.clear();
 }
 

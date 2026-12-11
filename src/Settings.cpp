@@ -113,9 +113,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.easyFix = j.value("easyFix", s.easyFix);
   s.easyAir = j.value("easyAir", s.easyAir);
   s.easyPick = j.value("easyPick", s.easyPick);
-  s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 20);
+  s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 40);
   s.printer = j.value("printer", s.printer);
-  s.printerSpeed = std::clamp(j.value("printerSpeed", s.printerSpeed), 1, 40);
+  s.printerSpeed = std::clamp(j.value("printerSpeed", s.printerSpeed), 1, 60);
   s.printerHand = j.value("printerHand", s.printerHand);
   s.reach = std::clamp(j.value("reach", s.reach), 2.0f, 8.0f);
   s.pasteAir = j.value("pasteAir", s.pasteAir);

@@ -949,6 +949,8 @@ static void testUpgradeBedrock() {
   // 旧的方块名：颜色、木头、石台阶
   auto [wool, c5] = up({"minecraft:wool", {{"color", std::string("silver")}}});
   CHECK((c5 && wool.name == "minecraft:light_gray_wool" && wool.states.empty()));
+  auto [chain, c5b] = up({"minecraft:chain", {{"pillar_axis", std::string("y")}}});
+  CHECK((c5b && chain.name == "minecraft:iron_chain" && str(chain, "pillar_axis") == "y"));
   auto [log, c6] = up({"minecraft:log", {{"old_log_type", std::string("spruce")}, {"pillar_axis", std::string("x")}}});
   CHECK((c6 && log.name == "minecraft:spruce_log" && str(log, "pillar_axis") == "x" && log.states.size() == 1));
   auto [slab, c7] = up({"minecraft:stone_slab", {{"stone_slab_type", std::string("stone_brick")}, {"top_slot_bit", 1}}});

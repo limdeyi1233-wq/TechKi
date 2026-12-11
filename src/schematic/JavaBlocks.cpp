@@ -111,6 +111,8 @@ std::string_view renamed(std::string_view n) {
   if (n == "grass_path") return "dirt_path";
   if (n == "dirt_path") return "grass_path";
   if (n == "short_grass") return "grass";
+  if (n == "chain") return "iron_chain"; // 1.21.9: copper chains came, the chain became the iron chain
+  if (n == "iron_chain") return "chain";
   return {};
 }
 
@@ -226,6 +228,7 @@ std::string_view plainRename(std::string_view n) {
   if (n == "seaLantern") return "sea_lantern";
   if (n == "invisibleBedrock") return "invisible_bedrock";
   if (n == "tripWire") return "trip_wire";
+  if (n == "chain") return "iron_chain"; // copper chains came, the chain became the iron chain
   return {};
 }
 

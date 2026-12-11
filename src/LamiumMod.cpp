@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.49.0";
+constexpr const char *kVersion = "0.50.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1087,7 +1087,7 @@ private:
         {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置；容器里的东西也算"},
         {"view", "屏幕上的信息", "signText", "告示牌文字", ConfigType::Toggle, b(s.signText), "", "", "结构文件里告示牌写的字，显示在投影上"},
         {"view", "屏幕上的信息", "entities", "实体", ConfigType::Toggle, b(s.entities), "", "",
-         "结构文件里存的生物、矿车、盔甲架、掉落物等：在投影上画框、标名字。只是显示，打印机和粘贴不会放"},
+         "结构文件里存的生物、矿车、盔甲架、掉落物等：在投影上画出来、标名字。矿车、盔甲架、末影水晶轻松放置和打印机会放，生物不会"},
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
@@ -2223,8 +2223,8 @@ private:
       if (!st.entities.empty()) {
         y += 24;
         text(out, x, y, entitySummary(lf) + (!s.entities ? "（显示已关：显示 → 实体）"
-                                                : s.gl3d ? "：投影上画出模型，不会放"
-                                                         : "：投影上画框，不会放（打开「3D 绘制材质方块」能画出模型）"), kGrey, 18);
+                                                : s.gl3d ? "：投影上画出模型"
+                                                         : "：投影上画框（打开「3D 绘制材质方块」能画出模型）"), kGrey, 18);
       }
     } else {
       text(out, x, y, lf.error.empty() ? "读取中…" : "结构：" + lf.error, kRed, 24);
@@ -2257,8 +2257,13 @@ private:
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
     updateEntityScene(s, lf, cam, W, H);
     if (s.easyPlace) {
-      y += 22;
-      text(out, x, y, game::easy::status(), kGreen, 18);
+      const auto st = game::easy::status();
+      for (std::size_t from = 0; from <= st.size();) {
+        const auto to = std::min(st.find('\n', from), st.size());
+        y += 22;
+        text(out, x, y, st.substr(from, to - from), kGreen, 18);
+        from = to + 1;
+      }
     }
     if (handPrinting(s)) {
       y += 22;

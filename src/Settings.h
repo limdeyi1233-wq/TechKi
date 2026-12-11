@@ -87,6 +87,7 @@ struct Settings {
   bool easyPlace = false;
   bool easyProtect = true;  // stop placements that do not match the projection
   bool easyFix = true;      // single player: turn placed blocks the projection's way
+  bool easyAir = true;      // place in mid-air when nothing is next to the cell
 };
 
 Settings loadSettings(const std::filesystem::path &file);

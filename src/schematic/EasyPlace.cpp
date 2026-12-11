@@ -97,7 +97,8 @@ bool isInteractive(std::string_view name) {
 }
 
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
-                                 const std::function<bool(int, int, int)> &canClick, int preferFace) {
+                                 const std::function<bool(int, int, int)> &canClick, int preferFace,
+                                 bool allowAir) {
   const Rule r = ruleFor(want);
   auto allowed = [&](int f) {
     if (!(r.faces >> f & 1)) return false;
@@ -124,6 +125,18 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
       if (f >= 2) c.hit[1] = float(s.y) + (r.half == Half::Top ? 0.75f : r.half == Half::Bottom ? 0.25f : 0.5f);
       return c;
     }
+  }
+  if (allowAir) {
+    // 游戏（BlockItem::calculatePlacePos）发现被点的格子能被替换（空气）时，就放在这一格，面当作顶面。
+    Click c;
+    c.support = target;
+    c.face = 1;
+    c.air = true;
+    c.exact = allowed(1);
+    c.hit[0] = float(target.x) + 0.5f;
+    c.hit[1] = float(target.y) + 1.0f;
+    c.hit[2] = float(target.z) + 0.5f;
+    return c;
   }
   return std::nullopt;
 }
@@ -172,7 +185,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     if (q.hitBlock)
       for (int f = 0; f < 6; f++)
         if (Vec3i{q.hit.x + kFaceDir[f][0], q.hit.y + kFaceDir[f][1], q.hit.z + kFaceDir[f][2]} == d.target) prefer = f;
-    if (auto c = chooseClick(w, d.target, canClick, prefer)) {
+    if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace)) {
       d.action = Action::Redirect;
       d.click = *c;
     } else if (!q.redirectOnly) {

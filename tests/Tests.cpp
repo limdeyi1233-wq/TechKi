@@ -1549,6 +1549,11 @@ static void testEasyPlace() {
   q.ray = {{0, 1, 0}};
   q.held = "minecraft:oak_log";
   CHECK((decide(q, pal, expected, world).why == Why::NoSupport));
+  q.airPlace = true; // nothing around: click the air cell itself
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Redirect && d.click.air && d.click.support == Vec3i{0, 1, 0} && d.click.face == 1 &&
+         !d.click.exact && std::fabs(d.click.hit[1] - 2.0f) < 1e-6f));
+  q.airPlace = false;
   placed[{0, 0, 0}] = stone;
   d = decide(q, pal, expected, world);
   CHECK((d.action == Action::Redirect && d.click.face == 1 && !d.click.exact));

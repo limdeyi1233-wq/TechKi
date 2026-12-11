@@ -32,6 +32,7 @@ struct Options {
   bool on = false;
   bool protect = true; // 拦下放错的
   bool fix = true;     // 单人：放下后把方向改成投影的
+  bool air = true;     // 旁边没有方块时直接放在空中
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

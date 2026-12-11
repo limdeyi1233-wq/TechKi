@@ -79,7 +79,7 @@ void *gBuildOrig = nullptr, *gUseOrig = nullptr;
 std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
-std::atomic_bool gOn{false}, gProtect{true}, gFix{true};
+std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true};
 std::mutex gMutex; // gPlan, gNote, gNoteAt, gCounts
 std::shared_ptr<const Plan> gPlan;
 std::optional<Note> gNote;
@@ -326,6 +326,7 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q) {
   std::lock_guard lock(gReadMutex);
   if (gMap.empty()) reloadMap(true);
   q.protect = gProtect.load(std::memory_order_relaxed);
+  q.airPlace = gAir.load(std::memory_order_relaxed);
   return se::decide(
       q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
       [&](int x, int y, int z) { return blockName(worldBlock(c, x, y, z)); });
@@ -416,6 +417,7 @@ void set(const Options &o) {
   gOn = o.on && gHooked;
   gProtect = o.protect;
   gFix = o.fix;
+  gAir = o.air;
 }
 
 void setPlan(std::shared_ptr<const Plan> plan) {

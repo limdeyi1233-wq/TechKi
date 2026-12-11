@@ -37,15 +37,18 @@ struct Click {
   int face = 1;
   float hit[3]{};
   bool exact = true; // 点这一面放出来的状态和投影一样（false：没有合适的面，随便贴了一面）
+  bool air = false;  // 点的是目标格本身（空气）：游戏把方块放进被点的可替换格子里，当作点了顶面
 };
 
 /**
  * 选一个能点的邻居。canClick(x,y,z)：世界里那格的方块能点着放（实心、不是会打开的方块）。
  * preferFace：先试这一面（-1 没有），一般是玩家实际点的方块贴着目标格的那一面。
  * 先找放出来和投影一样的面；没有就随便贴一面（exact = false），方向之后再改。
+ * allowAir：旁边一个方块都没有时，直接点目标格本身（空中放置）。
  */
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
-                                 const std::function<bool(int, int, int)> &canClick, int preferFace = -1);
+                                 const std::function<bool(int, int, int)> &canClick, int preferFace = -1,
+                                 bool allowAir = false);
 
 enum class Action : std::uint8_t {
   Vanilla,  // 照原样放
@@ -79,6 +82,7 @@ struct Query {
   std::string held;        // 手上的物品（"" 空手）
   bool protect = true;     // 拦下放错的
   bool redirectOnly = false; // 只在能改成放对时动手，其他一律照原样（点空中时用：吃东西、扔东西不受影响）
+  bool airPlace = false;   // 目标格旁边没有方块时直接放在空中
 };
 
 /** 投影里这格要什么：调色板序号，-1 不在投影里（外面、隐藏的层、结构空位）。 */

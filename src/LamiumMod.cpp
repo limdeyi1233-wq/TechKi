@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.2";
+constexpr const char *kVersion = "0.39.3";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -969,6 +969,8 @@ private:
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"build", "轻松放置", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放，提示「由轻松放置模式阻止的操作」"},
+        {"build", "轻松放置", "easyAir", "对着空气也能放", ConfigType::Toggle, b(s.easyAir), "", "",
+         "目标格旁边一个方块都没有时直接放在空中；服务器的反作弊可能会拦"},
         {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
@@ -1371,6 +1373,8 @@ private:
       mSettings.easyProtect = parseBool(value);
     } else if (key == "easyFix") {
       mSettings.easyFix = parseBool(value);
+    } else if (key == "easyAir") {
+      mSettings.easyAir = parseBool(value);
     } else if (key == "printer") {
       mSettings.printer = parseBool(value);
     } else if (key == "printerSpeed") {
@@ -1903,7 +1907,7 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
-        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix});
+        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir});
         if (auto n = game::easy::takeNote()) {
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";

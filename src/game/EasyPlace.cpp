@@ -915,7 +915,7 @@ void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8
 // ---- 打印机「像手放一样」：按设的速度按使用键（InputAssist），每按一下放 ops 里一个 ----
 
 std::atomic_bool gHandOn{false};
-std::atomic<std::int64_t> gHandGapNs{125000000};
+std::atomic_int gHandRate{8}; // 每秒放几个
 std::shared_ptr<const std::vector<HandOp>> gHandOps; // gMutex
 std::uint64_t gHandPlaced = 0, gHandFailed = 0;      // gMutex
 std::unordered_map<std::uint64_t, int> gHandFails;  // gMutex：格子（handKey）点了几次游戏没放
@@ -923,7 +923,8 @@ std::unordered_set<std::uint64_t> gHandGaveUp;       // gMutex：不再点的
 std::set<std::array<int, 3>> gHandGaveUpCells;       // gMutex：其中的方块格子
 std::string gHandNote;                               // gMutex：在等什么
 // 只在客户端线程：
-std::int64_t gHandLast = 0;
+double gHandBudget = 0;          // 攒下能放的份数（按设的速度攒，最多 0.25 秒的量）
+std::int64_t gHandBudgetAt = 0;
 std::string gHandWant;      // 叫服务器那边拿到手上的
 std::int64_t gHandWantAt = 0;
 std::unordered_map<std::string, std::int64_t> gHandSkip; // 拿不到手上的物品：到这个时间前先放别的
@@ -961,26 +962,15 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
  * 我们按的一下：ops 里第一个放得下、要的物品在手上的放进去；都不在手上就把第一个放得下的那种换上
  * （快捷栏里的马上切，这一下就放；背包里的叫服务器那边拿，下一下再放）。
  */
-bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now) {
-  std::shared_ptr<const std::vector<HandOp>> ops;
-  std::set<std::size_t> done;
-  std::unordered_set<std::uint64_t> gaveUp;
-  {
-    std::lock_guard lock(gMutex);
-    ops = gHandOps;
-    done = gDone;
-    gaveUp = gHandGaveUp;
-  }
-  if (!ops || ops->empty()) {
-    gHandIdleUntil = now + 1000000000;
-    return false;
-  }
-  std::string held = heldName(c.player, hand);
-  std::erase_if(gHandTried, [&](const auto &p) { return now - p.second > 1500000000; });
-  std::erase_if(gHandSkip, [&](const auto &p) { return p.second < now; });
+enum class HandStep : std::uint8_t { Placed, Failed, Waiting, Nothing };
+
+/** 放一个：手上的能放的先放；没有就把第一个放得下的那种换上（快捷栏的马上切；背包的叫服务器拿，Waiting）。 */
+HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now,
+                 const std::vector<HandOp> &ops, const std::set<std::size_t> &done,
+                 const std::unordered_set<std::uint64_t> &gaveUp, std::string &held, std::string &note) {
   const HandOp *pick = nullptr, *next = nullptr; // 手上的能放的；第一个放得下但手上不是它的
   se::Click pickClick, nextClick;
-  for (const auto &op : *ops) {
+  for (const auto &op : ops) {
     if (gHandSkip.count(op.item) || gHandTried.count(handKey(op)) || gaveUp.count(handKey(op))) continue;
     if (op.palette < 0 && done.count(op.entity)) continue;
     se::Click click;
@@ -999,11 +989,11 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
       nextClick = click;
     }
   }
-  std::string note;
   if (!pick && next) {
     if (hand == 0 && bringToHand(c, next->item, now)) { // 快捷栏里有：已经切到手上
       pick = next;
       pickClick = nextClick;
+      held = next->item;
       gHandWant.clear();
     } else {
       if (gHandWant != next->item) {
@@ -1014,16 +1004,10 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
         gHandWant.clear();
       }
       note = "等 " + next->item + " 拿到手上";
+      return HandStep::Waiting;
     }
   }
-  if (!pick) {
-    // 等服务器那边拿过来：过一会儿再按；附近一个都放不了：歇一秒，不白按
-    gHandIdleUntil = now + (next ? 250000000 : 1000000000);
-    if (!next) note = "附近现在没有能放的";
-    std::lock_guard lock(gMutex);
-    gHandNote = std::move(note);
-    return false;
-  }
+  if (!pick) return HandStep::Nothing;
   bool r;
   if (pick->palette < 0) {
     EntityTarget t;
@@ -1042,22 +1026,60 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
     r = redirect(gm, c, plan, d, hand, sim, true);
   }
   gHandTried[handKey(*pick)] = now;
-  gHandLast = now;
   std::lock_guard lock(gMutex);
   (r ? gHandPlaced : gHandFailed)++;
   if (!r && ++gHandFails[handKey(*pick)] >= 2 && gHandGaveUp.size() < 4096) {
     gHandGaveUp.insert(handKey(*pick));
     if (pick->palette >= 0) gHandGaveUpCells.insert({pick->cell.x, pick->cell.y, pick->cell.z});
   }
-  gHandNote.clear();
-  return r;
+  return r ? HandStep::Placed : HandStep::Failed;
+}
+
+/**
+ * 我们按的一下：攒下的份数（按设的速度攒）放几个，可以一路换快捷栏里的物品；要从背包拿的等下一下。
+ * 一下放好几个，和 Java 版打印机一刻放好几个一样。
+ */
+bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now) {
+  std::shared_ptr<const std::vector<HandOp>> ops;
+  std::set<std::size_t> done;
+  std::unordered_set<std::uint64_t> gaveUp;
+  {
+    std::lock_guard lock(gMutex);
+    ops = gHandOps;
+    done = gDone;
+    gaveUp = gHandGaveUp;
+  }
+  if (!ops || ops->empty()) {
+    gHandIdleUntil = now + 1000000000;
+    return false;
+  }
+  std::erase_if(gHandTried, [&](const auto &p) { return now - p.second > 1500000000; });
+  std::erase_if(gHandSkip, [&](const auto &p) { return p.second < now; });
+  std::string held, note;
+  bool any = false;
+  HandStep last = HandStep::Nothing;
+  for (int n = std::max(1, int(gHandBudget)); n > 0; n--) {
+    held = heldName(c.player, hand); // 放完一组手上可能空了
+    last = handOne(gm, c, plan, hand, sim, now, *ops, done, gaveUp, held, note);
+    if (last != HandStep::Placed && last != HandStep::Failed) break;
+    gHandBudget = std::max(0.0, gHandBudget - 1);
+    any |= last == HandStep::Placed;
+  }
+  if (last == HandStep::Waiting) gHandIdleUntil = now + 150000000; // 服务器那边拿过来要一两刻
+  else if (last == HandStep::Nothing && !any) {
+    gHandIdleUntil = now + 1000000000; // 附近一个都放不了：歇一秒，不白按
+    note = "附近现在没有能放的";
+  }
+  std::lock_guard lock(gMutex);
+  gHandNote = std::move(note);
+  return any;
 }
 
 /** InputAssist 每个输入刻问一次（客户端线程）：现在要不要替玩家按一下使用键。 */
 bool tapPoll(bool live) {
   if (!live || !gHooked) return false;
   const std::int64_t now = nowNs();
-  if (now - gTapAt.load(std::memory_order_relaxed) < 100000000) return false; // 上一下还没完
+  if (now - gTapAt.load(std::memory_order_relaxed) < 50000000) return false; // 上一下还没完
   if (gLastTap != Tap::None) { // 上一下：游戏调没调放方块（准星对着生物、开着界面时不调）
     if (!gTapConsumed && gLastTap == Tap::Hand && ++gHandMisses >= 3) {
       gHandMisses = 0;
@@ -1075,8 +1097,15 @@ bool tapPoll(bool live) {
     if (now - gPending.at > 1500000000) gPendingSet = false;
     else tap = Tap::Pick; // 物品到没到手由 placePending 看：没到就这一下不放，过 0.1 秒再按
   }
-  if (tap == Tap::None && gHandOn.load(std::memory_order_relaxed) && now >= gHandIdleUntil &&
-      now - gHandLast >= gHandGapNs.load(std::memory_order_relaxed) - 8000000) {
+  if (gHandOn.load(std::memory_order_relaxed)) { // 按速度攒份数
+    const int rate = gHandRate.load(std::memory_order_relaxed);
+    const double dt = gHandBudgetAt ? double(now - gHandBudgetAt) / 1e9 : 0;
+    gHandBudget = std::min(gHandBudget + rate * std::min(dt, 0.5), std::max(2.0, rate * 0.25));
+  } else {
+    gHandBudget = 0;
+  }
+  gHandBudgetAt = now;
+  if (tap == Tap::None && gHandOn.load(std::memory_order_relaxed) && now >= gHandIdleUntil && gHandBudget >= 1) {
     std::lock_guard lock(gMutex);
     if (gHandOps && !gHandOps->empty() && gPlan && gPlan->structure) tap = Tap::Hand;
   }
@@ -1092,7 +1121,7 @@ bool tapPoll(bool live) {
 
 void setHandPrinter(bool on, int perSecond) {
   gHandOn = on && handReady();
-  gHandGapNs = 1000000000 / std::clamp(perSecond, 1, 20);
+  gHandRate = std::clamp(perSecond, 1, 40);
 }
 
 void setHandOps(std::vector<HandOp> ops) {

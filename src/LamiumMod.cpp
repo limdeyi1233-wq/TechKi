@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.50.0";
+constexpr const char *kVersion = "0.51.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1110,7 +1110,7 @@ private:
         {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
          "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
         {"build", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
-         "1", "20", ""},
+         "1", "40", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
         {"build", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
          "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
          "方向不对的放下后改；水、双层台阶、床还是直接放。关：直接把方块放进世界（没有声音，更快）"},

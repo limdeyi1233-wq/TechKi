@@ -99,7 +99,7 @@ void *gTickOrig = nullptr, *gSurvivalTickOrig = nullptr;
 std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
-std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true};
+std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true}, gPick{true};
 std::atomic_int gHoldMs{100}; // 按住连放的间隔，0 = 游戏自己的
 std::int64_t gHoldLast = 0;   // 按住时上次放下的时间（纳秒；只在客户端线程）
 constexpr std::int64_t kGameHoldMs = 200; // 游戏自己按住时的间隔（放到投影外面时照这个）
@@ -539,6 +539,90 @@ std::string heldName(void *player, std::uint8_t hand) {
   return itemName(reinterpret_cast<CarriedFn>(at(kCarried))(player, hand));
 }
 
+// ---- 自动换物品：准星对着的格子要的不在手上，叫服务器那边拿到手上，到手的那一刻（下一刻的 tick）放进去 ----
+
+struct Pending {
+  schematic::Vec3i target;
+  int palette = -1;
+  std::string item;
+  std::int64_t at = 0;
+};
+Pending gPending;                         // 只在客户端线程
+std::atomic_bool gPendingSet{false};      // tick 钩子（两边线程都会进）先看这个
+std::string gPickAsked;                   // 客户端线程：上次叫拿的
+std::int64_t gPickAskedAt = 0;
+std::unordered_set<std::string> gPlanItems; // 客户端线程：投影里用得到的物品（gPlanItemsFor 的）
+const Plan *gPlanItemsFor = nullptr;
+
+/** 手上的是不是投影里用得到的（空手也算）：是的话才替玩家换，剑、吃的、工具不动。 */
+bool buildingItem(const Plan &plan, const std::string &held) {
+  if (held.empty()) return true;
+  if (gPlanItemsFor != &plan) {
+    gPlanItemsFor = &plan;
+    gPlanItems.clear();
+    for (const auto &spec : plan.expected)
+      if (auto item = schematic::heldItemFor(spec).first; !item.empty()) gPlanItems.insert(std::move(item));
+  }
+  return gPlanItems.count(held) > 0;
+}
+
+/** d 要的物品不在手上、能替玩家换：叫服务器那边拿到手上，记下等它到手。 */
+bool pickFor(const Plan &plan, const se::Decision &d, const std::string &held, std::int64_t now) {
+  if (!gPick.load(std::memory_order_relaxed) || d.palette < 0 || d.item.empty() || d.item == held) return false;
+  const bool wrongItem = d.action == se::Action::Block && d.why == se::Why::WrongItem;
+  if (!wrongItem && !(d.action == se::Action::Vanilla && d.onRay)) return false;
+  if (schematic::isEntityItem(d.item) || d.item.find("bucket") != std::string::npos) return false;
+  if (!buildingItem(plan, held) || !server::inLocalWorld()) return false;
+  if (d.item != gPickAsked || now - gPickAskedAt > 400000000) {
+    server::requestSelect(d.item);
+    gPickAsked = d.item;
+    gPickAskedAt = now;
+  }
+  gPending = {d.target, d.palette, d.item, now};
+  gPendingSet = true;
+  return true;
+}
+
+/** 等的物品到手了：那一格还空着就放进去（同改道放的点法）。 */
+void pendingTick(void *gm) {
+  if (!gPendingSet.load(std::memory_order_relaxed) || tBusy || !gOn.load(std::memory_order_relaxed)) return;
+  Ctx c;
+  if (!context(gm, c)) return; // 服务器那边的 GameMode
+  const std::int64_t now = nowNs();
+  if (now - gPending.at > 800000000) {
+    gPendingSet = false;
+    return;
+  }
+  const auto plan = currentPlan();
+  if (!plan || !plan->structure) return;
+  Busy busy;
+  if (heldName(c.player, 0) != gPending.item) return; // 还没到手
+  gPendingSet = false;
+  std::optional<se::Click> click;
+  {
+    std::lock_guard lock(gReadMutex);
+    ensureMap();
+    const auto &t = gPending.target;
+    const auto *in = blockName(worldBlock(c, t.x, t.y, t.z));
+    if (!in || !schematic::isReplaceable(*in) || expectedAt(*plan, t.x, t.y, t.z) != gPending.palette) return;
+    click = se::chooseClick(
+        plan->expected[std::size_t(gPending.palette)], t,
+        [&](int x, int y, int z) {
+          const auto *n = blockName(worldBlock(c, x, y, z));
+          return n && !schematic::isReplaceable(*n) && !se::isInteractive(*n);
+        },
+        -1, gAir.load(std::memory_order_relaxed));
+  }
+  if (!click) return;
+  se::Decision d;
+  d.action = se::Action::Redirect;
+  d.target = gPending.target;
+  d.palette = gPending.palette;
+  d.click = *click;
+  d.item = gPending.item;
+  if (redirect(gm, c, *plan, d, 0, false)) gHoldLast = now;
+}
+
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
   const bool hold = std::exchange(tHold, false);
@@ -566,6 +650,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     return r;
   }
   const auto d = decideFor(c, *plan, q);
+  if (hand == 0 && pickFor(*plan, d, q.held, now)) return false; // 换上要的，到手再放
   // 放了就记下时间：下一个（按住的、点的、对着空中的）隔一拍再放
   auto stamp = [&](bool placed) {
     if (placed) gHoldLast = now;
@@ -636,6 +721,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
   const auto d = decideFor(c, *plan, q);
+  if (pickFor(*plan, d, q.held, nowNs())) return false; // 换上要的，到手再放
   if (d.action == se::Action::Redirect) {
     const std::int64_t now = nowNs();
     if (gAirLast && now - gAirLast < 1000000000) {
@@ -810,11 +896,13 @@ void handTick(void *gm) {
 
 void tickDetour(void *gm) {
   reinterpret_cast<TickFn>(gTickOrig)(gm);
+  pendingTick(gm);
   handTick(gm);
 }
 
 void survivalTickDetour(void *gm) {
   reinterpret_cast<TickFn>(gSurvivalTickOrig)(gm);
+  pendingTick(gm);
   handTick(gm);
 }
 
@@ -910,6 +998,7 @@ void set(const Options &o) {
   gProtect = o.protect;
   gFix = o.fix;
   gAir = o.air;
+  gPick = o.pick;
   gHoldMs = o.perSecond > 5 ? 1000 / std::min(o.perSecond, 20) : 0;
 }
 

@@ -112,6 +112,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.easyProtect = j.value("easyProtect", s.easyProtect);
   s.easyFix = j.value("easyFix", s.easyFix);
   s.easyAir = j.value("easyAir", s.easyAir);
+  s.easyPick = j.value("easyPick", s.easyPick);
   s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 20);
   s.printer = j.value("printer", s.printer);
   s.printerSpeed = std::clamp(j.value("printerSpeed", s.printerSpeed), 1, 40);
@@ -212,6 +213,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"easyProtect", s.easyProtect},
       {"easyFix", s.easyFix},
       {"easyAir", s.easyAir},
+      {"easyPick", s.easyPick},
       {"easyRate", s.easyRate},
       {"printer", s.printer},
       {"printerSpeed", s.printerSpeed},

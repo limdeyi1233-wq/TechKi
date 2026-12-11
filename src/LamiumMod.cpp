@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.47.0";
+constexpr const char *kVersion = "0.48.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1098,6 +1098,9 @@ private:
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）"},
         {"build", "轻松放置", "easyAir", "对着空气也能放", ConfigType::Toggle, b(s.easyAir), "", "",
          "目标格旁边一个方块都没有时直接放在空中；服务器的反作弊可能会拦"},
+        {"build", "轻松放置", "easyPick", "自动换物品", ConfigType::Toggle, b(s.easyPick), "", "",
+         "像 Java 版投影：准星对着投影里缺的格子时，手上不是它要的（或空手）就自动把要的拿到手上并放进去，"
+         "按住放置键扫过去一路放；手上拿着剑、吃的、工具这类投影里用不到的不换（只在单人或本机开的世界）"},
         {"build", "轻松放置", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
          "5", "20", "按住放置键时，准星扫过的投影格子每秒最多放几个；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
         {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
@@ -1506,6 +1509,8 @@ private:
       mSettings.easyProtect = parseBool(value);
     } else if (key == "easyFix") {
       mSettings.easyFix = parseBool(value);
+    } else if (key == "easyPick") {
+      mSettings.easyPick = parseBool(value);
     } else if (key == "easyAir") {
       mSettings.easyAir = parseBool(value);
     } else if (key == "easyRate") {
@@ -2048,7 +2053,7 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
-        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate});
+        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         if (auto n = game::easy::takeNote(); n && s.errorAlert) { // 报错模式关着：拦下也不提示
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
@@ -2096,7 +2101,7 @@ private:
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && s.easyFix) || s.materials || s.restock ||
+        game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && (s.easyFix || s.easyPick)) || s.materials || s.restock ||
                                 s.toolSwitch || s.toolGuard ||
                                 s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown ||

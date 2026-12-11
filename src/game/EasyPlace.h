@@ -38,6 +38,9 @@ struct Options {
   bool fix = true;     // 单人：放下后把方向改成投影的
   bool air = true;     // 旁边没有方块时直接放在空中
   int perSecond = 10;  // 按住放置键时，准星扫过的投影格子每秒最多放几个（游戏自己大约 5 个；<= 5 不改）
+  // 单人：手上不是准星对着的格子要的（或空手）时，自动把要的拿到手上，到手的那一刻放进去（像 Java 版投影的
+  // 轻松放置）。手上拿着投影外的东西（剑、吃的、工具……）时不换
+  bool pick = true;
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

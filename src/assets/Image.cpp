@@ -55,17 +55,6 @@ std::optional<std::vector<std::uint8_t>> inflateRaw(std::span<const std::uint8_t
   return out;
 }
 
-std::optional<std::vector<std::uint8_t>> inflateRawAny(std::span<const std::uint8_t> data, std::uint64_t maxSize) {
-  if (data.size() > maxSize || data.size() >= 0x7fffffff) return std::nullopt;
-  int n = 0;
-  char *out = stbi_zlib_decode_noheader_malloc(reinterpret_cast<const char *>(data.data()), int(data.size()), &n);
-  if (!out) return std::nullopt;
-  std::optional<std::vector<std::uint8_t>> r;
-  if (n >= 0 && std::uint64_t(n) <= maxSize) r.emplace(reinterpret_cast<std::uint8_t *>(out), reinterpret_cast<std::uint8_t *>(out) + n);
-  STBI_FREE(out);
-  return r;
-}
-
 Image iconFrom(const Image &t, int size) {
   Image out;
   out.width = out.height = size;

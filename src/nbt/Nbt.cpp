@@ -48,8 +48,6 @@ public:
     for (std::size_t i = 0; i < n; i++) std::reverse(b + i * sizeof(T), b + (i + 1) * sizeof(T));
   }
 
-  [[nodiscard]] std::size_t pos() const { return mPos; }
-
   std::string readString() {
     auto len = read<std::uint16_t>();
     need(len);
@@ -170,18 +168,12 @@ private:
 } // namespace
 
 NamedRoot parse(std::span<const std::uint8_t> data, Endian endian) {
-  std::size_t used = 0;
-  return parse(data, endian, used);
-}
-
-NamedRoot parse(std::span<const std::uint8_t> data, Endian endian, std::size_t &used) {
   Reader r(data, endian);
   auto type = static_cast<TagType>(r.read<std::uint8_t>());
   if (type != TagType::Compound) throw ParseError("root is not a compound");
   NamedRoot root;
   root.name = r.readString();
   root.tag = r.readPayload(type, 0);
-  used = r.pos();
   return root;
 }
 

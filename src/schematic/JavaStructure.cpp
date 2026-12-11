@@ -11,7 +11,6 @@
 
 #include "assets/Image.h"
 #include "nbt/Nbt.h"
-#include "schematic/BedrockWorld.h"
 #include "schematic/BlockEntities.h"
 #include "schematic/JavaBlocks.h"
 
@@ -163,7 +162,7 @@ bool isStructureFile(const std::filesystem::path &path) {
   auto ext = path.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
   return ext == ".mcstructure" || ext == ".litematic" || ext == ".schem" || ext == ".schematic" || ext == ".nbt" ||
-         ext == ".sgpk" || ext == ".mcworld" || ext == ".mctemplate";
+         ext == ".sgpk";
 }
 
 bool looksLikeStructure(const std::filesystem::path &path) {
@@ -806,7 +805,6 @@ McStructure loadAny(const std::filesystem::path &path) {
   auto ext = path.extension().string();
   std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
   if (ext == ".mcstructure") return loadMcStructure(path);
-  if (ext == ".mcworld" || ext == ".mctemplate") return loadBedrockWorld(path);
   auto raw = readFile(path);
   const bool gzip = raw.size() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
   const bool sgpk = raw.size() >= 4 && std::equal(raw.begin(), raw.begin() + 4, "SGPK");
@@ -825,7 +823,7 @@ McStructure loadAny(const std::filesystem::path &path) {
       return parse(data);
     } catch (const std::exception &) {
     }
-  throw LoadError("认不出这个文件是哪种结构（支持 .mcstructure / .litematic / .schem / .nbt / .sgpk / .mcworld / .mctemplate）");
+  throw LoadError("认不出这个文件是哪种结构（支持 .mcstructure / .litematic / .schem / .nbt / .sgpk）");
 }
 
 } // namespace

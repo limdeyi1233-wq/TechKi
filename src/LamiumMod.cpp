@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.40.2";
+constexpr const char *kVersion = "0.40.3";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -820,20 +820,73 @@ private:
     }
   }
 
-  /** The structure files under the schematics folder, relative and sorted. */
+  /** Where the list's "下载/…" entries are: the phone's Download folder (QQ and WeChat save in it too). */
+  static constexpr std::string_view kDownloadPrefix = "下载/";
+  static std::filesystem::path downloadDir() { return "/storage/emulated/0/Download"; }
+
+  /** The file behind a name of the list. */
+  [[nodiscard]] std::filesystem::path pathOf(const std::string &file) const {
+    if (file.starts_with(kDownloadPrefix)) return downloadDir() / file.substr(kDownloadPrefix.size());
+    return schematicsDir() / file;
+  }
+
+  /**
+   * The structure files under the schematics folder, relative and sorted, then those in the Download folder
+   * (when the launcher may read it; known extensions only, and one folder down) as "下载/…".
+   */
   std::vector<std::string> listFiles(std::vector<std::string> *others = nullptr) const {
+    namespace fs = std::filesystem;
     std::vector<std::string> files;
     std::error_code ec;
     const auto root = schematicsDir();
-    for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+    for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
       if (!it->is_regular_file(ec)) continue;
-      auto name = std::filesystem::relative(it->path(), root, ec).generic_string();
+      auto name = fs::relative(it->path(), root, ec).generic_string();
       if (schematic::looksLikeStructure(it->path())) files.push_back(std::move(name));
       else if (others && !it->path().filename().string().starts_with(".")) others->push_back(std::move(name));
     }
     std::sort(files.begin(), files.end());
+    std::vector<std::string> downloads;
+    ec.clear();
+    int seen = 0;
+    for (auto it = fs::recursive_directory_iterator(downloadDir(), fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator() && seen < 4000; it.increment(ec), seen++) {
+      if (it.depth() >= 1) it.disable_recursion_pending(); // Download/x and Download/QQ/x
+      if (it->path().filename().string().starts_with(".")) {
+        if (it->is_directory(ec)) it.disable_recursion_pending();
+        continue;
+      }
+      if (it->is_regular_file(ec) && schematic::isStructureFile(it->path()))
+        downloads.push_back(std::string(kDownloadPrefix) + fs::relative(it->path(), downloadDir(), ec).generic_string());
+    }
+    std::sort(downloads.begin(), downloads.end());
+    files.insert(files.end(), downloads.begin(), downloads.end());
     return files;
+  }
+
+  /**
+   * Structure files left next to the schematics folder (in TechKi or the launcher's folder): moved into it, as
+   * the folder the panel names is easy to miss.
+   */
+  void adoptStrays() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<fs::path> places{mHome};
+    if (mHome.parent_path().parent_path().filename() == "media") places.push_back(mHome.parent_path());
+    std::vector<std::string> moved;
+    for (const auto &dir : places)
+      for (const auto &entry : fs::directory_iterator(dir, ec)) {
+        std::error_code e2;
+        if (!entry.is_regular_file(e2) || !schematic::isStructureFile(entry.path())) continue;
+        const auto to = schematicsDir() / entry.path().filename();
+        if (fs::exists(to, e2)) continue;
+        fs::rename(entry.path(), to, e2);
+        if (!e2) moved.push_back(entry.path().filename().string());
+      }
+    if (!moved.empty())
+      notice("「" + moved.front() + "」" + (moved.size() > 1 ? "等 " + std::to_string(moved.size()) + " 个文件" : "") +
+             "放在了 schematics 外面，已移进 " + schematicsDir().string());
   }
 
   /** Files in the folder that are not structures (a zip, a picture…), said once each. */
@@ -852,6 +905,7 @@ private:
   }
 
   void scanFiles() {
+    adoptStrays();
     auto files = listFiles();
     std::lock_guard lock(mMutex);
     mFiles = std::move(files);
@@ -864,6 +918,7 @@ private:
    * read half-written).
    */
   void hotReload() {
+    adoptStrays();
     std::vector<std::string> others;
     auto files = listFiles(&others);
     noteOthers(others);
@@ -892,7 +947,7 @@ private:
       lf = mLoaded;
     }
     if (!lf || lf->name.empty()) return;
-    const auto now = stampOf(schematicsDir() / lf->name);
+    const auto now = stampOf(pathOf(lf->name));
     if (!now || now == lf->stamp) {
       mPendingStamp.reset();
       return;
@@ -972,7 +1027,9 @@ private:
     std::vector<Item> items = {
         // Structure and where it goes.
         {"place", "结构文件", "file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions, "", ""},
-        {"place", "结构文件", "rescan", "重新扫描文件夹", ConfigType::Button, "", "", "", "结构文件和导入的材质"},
+        {"place", "结构文件", "rescan", "重新扫描文件夹", ConfigType::Button, "", "", "",
+         "结构文件放在 " + schematicsDir().string() +
+             "（可以建子文件夹；压缩包先解压）。手机「Download」文件夹里的也会列出来（前面带「下载/」，启动器能读到时）"},
         {"place", "结构文件", "hotReload", "热加载", ConfigType::Toggle, b(s.hotReload), "", "",
          "打开：放进新的结构文件会自动出现在列表里，正在用的文件被改过或换掉会自动重新读取（每 2 秒查一次）"},
         {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "", ""},
@@ -1605,13 +1662,13 @@ private:
     auto lf = std::make_shared<LoadedFile>();
     lf->name = file;
     lf->generation = ++mLoadGeneration;
-    if (!file.empty()) lf->stamp = stampOf(schematicsDir() / file);
+    if (!file.empty()) lf->stamp = stampOf(pathOf(file));
     if (file.empty()) {
       lf->error = "还没有结构文件";
     } else {
       try {
         auto t0 = std::chrono::steady_clock::now();
-        auto s = std::make_shared<schematic::McStructure>(schematic::loadStructure(schematicsDir() / file));
+        auto s = std::make_shared<schematic::McStructure>(schematic::loadStructure(pathOf(file)));
         computeShell(*s, *lf);
         lf->structure = std::move(s);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();

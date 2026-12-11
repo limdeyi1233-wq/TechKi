@@ -1579,6 +1579,26 @@ static void testEasyPlace() {
   d = decide(q, pal, expected, world);
   CHECK((d.action == Action::Redirect && d.click.face == 4 && std::fabs(d.click.hit[1] - 0.75f) < 1e-6f &&
         std::fabs(d.click.hit[0] - 3.0f) < 1e-6f));
+  // Water: looked through when it is there, and a block may not go where the structure wants water.
+  {
+    std::vector<BlockSpec> wpal = {spec("minecraft:water", {{"liquid_depth", 1}}), spec("minecraft:dirt")};
+    const std::string water = "minecraft:flowing_water";
+    WorldFn wet = [&](int, int y, int) -> const std::string * { return y < 0 ? &stone : &water; };
+    ExpectedFn wexp = [](int x, int y, int z) { return y == 0 && z == 0 ? (x == 5 ? 1 : 0) : -1; };
+    Vec3i t;
+    CHECK((findTarget({{4, 0, 0}, {5, 0, 0}, {5, -1, 0}}, wpal, wexp, wet, t) == 1 && t == Vec3i{5, 0, 0}));
+    CHECK((findTarget({{4, 0, 0}, {4, -1, 0}}, wpal, wexp, wet, t) == -1));
+    Query wq;
+    wq.ray = {{4, 0, 0}, {4, -1, 0}};
+    wq.hitBlock = true;
+    wq.hit = {4, -1, 0};
+    wq.hitFace = 1;
+    wq.held = "minecraft:oak_log";
+    auto wd = decide(wq, wpal, wexp, wet);
+    CHECK((wd.action == Action::Block && wd.why == Why::WantsLiquid && wd.item == "minecraft:water_bucket"));
+    wq.held = "minecraft:water_bucket";
+    CHECK((decide(wq, wpal, wexp, wet).action == Action::Vanilla));
+  }
   // A chest next to the target is not clicked.
   placed[{3, 0, 0}] = "minecraft:chest";
   d = decide(q, pal, expected, world);

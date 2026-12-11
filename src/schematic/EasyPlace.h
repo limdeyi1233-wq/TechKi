@@ -59,6 +59,7 @@ enum class Why : std::uint8_t {
   NoSupport, // 目标格旁边没有能贴着放的方块
   WantsAir,  // 投影里这格是空的
   Turned,    // 放了，但旁边没有合适的面，方向可能和投影不一样（不是拦下）
+  WantsLiquid, // 投影里这格是水或岩浆（item：对应的桶）
 };
 
 struct Decision {
@@ -84,6 +85,13 @@ struct Query {
 using ExpectedFn = std::function<int(int, int, int)>;
 /** 世界里这格的方块名；null 不知道。 */
 using WorldFn = std::function<const std::string *(int, int, int)>;
+
+/**
+ * 射线先穿过的、投影要放方块而世界里还空着的格子：返回调色板序号并写进 out，没有返回 -1。
+ * 射线停在世界里的真方块上；投影里已经有的水（和别的能直接放进去的东西）看得穿。
+ */
+int findTarget(const std::vector<Vec3i> &ray, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
+               const WorldFn &world, Vec3i &out);
 
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world);

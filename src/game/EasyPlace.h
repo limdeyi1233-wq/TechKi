@@ -40,8 +40,16 @@ void setPlan(std::shared_ptr<const Plan> plan);
 struct Note {
   schematic::easy::Why why = schematic::easy::Why::None;
   std::string item; // 这格要的物品
+  schematic::Vec3i cell;
 };
 std::optional<Note> takeNote();
+
+/** 最近 1.5 秒里动过的格子：放了（placed）或拦下，用来在世界里框出来。 */
+struct Mark {
+  schematic::Vec3i cell;
+  bool placed = false;
+};
+std::optional<Mark> lastMark();
 
 /** 一行状态：装上没有、改了几次、拦了几次。 */
 std::string status();

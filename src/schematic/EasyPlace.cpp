@@ -128,6 +128,22 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   return std::nullopt;
 }
 
+int findTarget(const std::vector<Vec3i> &ray, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
+               const WorldFn &world, Vec3i &out) {
+  for (const auto &c : ray) {
+    const auto *name = world(c.x, c.y, c.z);
+    if (!name || !isReplaceable(*name)) break; // 没读到，或者射线停在真方块上
+    const int i = expected(c.x, c.y, c.z);
+    if (i < 0 || std::size_t(i) >= palette.size()) continue;
+    const auto &w = palette[std::size_t(i)];
+    if (w.isAir() || w.isVoid() || !liquidFamily(w.name).empty() || heldItemFor(w).first.empty())
+      continue; // 空气、水、门的上半……
+    out = c;
+    return i;
+  }
+  return -1;
+}
+
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world) {
   Decision d;
@@ -140,19 +156,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     return n && !isReplaceable(*n) && !isInteractive(*n);
   };
 
-  // 射线先穿过的、投影要放方块而世界里还空着的格子。
-  int ti = -1;
-  for (const auto &c : q.ray) {
-    const auto *name = world(c.x, c.y, c.z);
-    if (!name || !isReplaceable(*name)) break; // 没读到，或者射线停在真方块上
-    const int i = at(c);
-    if (i < 0) continue;
-    const auto &w = palette[std::size_t(i)];
-    if (w.isAir() || isLiquidSource(w) || heldItemFor(w).first.empty()) continue; // 空气、水、门的上半……
-    d.target = c;
-    ti = i;
-    break;
-  }
+  const int ti = findTarget(q.ray, palette, expected, world, d.target);
 
   if (ti >= 0) {
     const auto &w = palette[std::size_t(ti)];
@@ -200,6 +204,14 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.why = Why::WantsAir;
     return d;
   }
+  if (const auto family = liquidFamily(pw.name); !family.empty()) { // 水、岩浆：只能用桶
+    d.item = "minecraft:" + std::string(family) + "_bucket";
+    if (q.held != d.item) {
+      d.action = Action::Block;
+      d.why = Why::WantsLiquid;
+    }
+    return d;
+  }
   d.item = heldItemFor(pw).first;
   if (d.item.empty()) return d; // 门的上半之类：跟着下半来
   if (q.held != d.item) {
@@ -207,7 +219,6 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.why = Why::WrongItem;
     return d;
   }
-  if (isLiquidSource(pw)) return d; // 桶：照原样
   // 东西对：按投影的方向放（必要时换一个邻居点）。
   if (auto c = chooseClick(pw, p, canClick, q.hitFace)) {
     d.action = Action::Redirect;

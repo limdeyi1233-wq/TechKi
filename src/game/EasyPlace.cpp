@@ -85,6 +85,8 @@ std::shared_ptr<const Plan> gPlan;
 std::optional<Note> gNote;
 Clock::time_point gNoteAt{};
 std::uint64_t gRedirects = 0, gBlocked = 0, gCalls = 0;
+Mark gMark;
+Clock::time_point gMarkAt{};
 std::string gLast;
 
 thread_local bool tBusy = false;
@@ -262,11 +264,15 @@ std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
 
 void note(const se::Decision &d, se::Why why) {
   std::lock_guard lock(gMutex);
-  if (why != se::Why::Turned) gBlocked++;
+  if (why != se::Why::Turned) {
+    gBlocked++;
+    gMark = {d.target, false};
+    gMarkAt = Clock::now();
+  }
   const auto now = Clock::now();
   if (now - gNoteAt < std::chrono::milliseconds(400)) return;
   gNoteAt = now;
-  gNote = Note{why, d.item};
+  gNote = Note{why, d.item, d.target};
 }
 
 /** 改成点 d.click：HitResult 暂时改成点中那个方块的那一面，调原来的 buildBlock，再改回去。 */
@@ -284,6 +290,10 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
   {
     std::lock_guard lock(gMutex);
     gRedirects++;
+    if (r) {
+      gMark = {d.target, true};
+      gMarkAt = Clock::now();
+    }
     gLast = std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," + std::to_string(d.target.z) +
             (r ? "" : "（游戏没放）");
   }
@@ -416,6 +426,12 @@ void setPlan(std::shared_ptr<const Plan> plan) {
 std::optional<Note> takeNote() {
   std::lock_guard lock(gMutex);
   return std::exchange(gNote, std::nullopt);
+}
+
+std::optional<Mark> lastMark() {
+  std::lock_guard lock(gMutex);
+  if (gMarkAt == Clock::time_point{} || Clock::now() - gMarkAt > std::chrono::milliseconds(1500)) return std::nullopt;
+  return gMark;
 }
 
 std::string status() {

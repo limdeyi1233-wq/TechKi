@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.1";
+constexpr const char *kVersion = "0.39.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -583,6 +583,8 @@ private:
   // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
   std::string mEasyKey;
   bool mEasyPlanned = false;
+  // 准星对着时轻松放置会放的格子（调色板序号）；每帧算。
+  std::optional<std::pair<schematic::Vec3i, int>> mEasyPreview;
   std::atomic_bool mDump{false};
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
   std::atomic_bool mSwitchOn{false};       // the on-screen switch is lit (starts off, as the launcher shows it)
@@ -1903,14 +1905,19 @@ private:
         game::server::setRestock(s.restock);
         game::easy::set({s.easyPlace, s.easyProtect, s.easyFix});
         if (auto n = game::easy::takeNote()) {
-          std::string t = "由轻松放置模式阻止的操作";
+          const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
+                                    std::to_string(n->cell.z) + "）";
+          std::string t = "由轻松放置模式阻止的操作：" + where;
           switch (n->why) {
           case schematic::easy::Why::WrongItem:
-            t += "：这一格要" + schematic::displayName(n->item, s.chineseNames);
+            t += "这一格要" + schematic::displayName(n->item, s.chineseNames);
             break;
-          case schematic::easy::Why::NoSupport: t += "：这一格旁边没有能贴着放的方块"; break;
-          case schematic::easy::Why::WantsAir: t += "：投影里这一格是空的"; break;
-          case schematic::easy::Why::Turned: t = "轻松放置：这一格旁边没有合适的面，方向可能和投影不一样"; break;
+          case schematic::easy::Why::NoSupport: t += "这一格旁边没有能贴着放的方块"; break;
+          case schematic::easy::Why::WantsAir: t += "投影里这一格是空的"; break;
+          case schematic::easy::Why::WantsLiquid:
+            t += "投影里这一格是" + std::string(n->item.find("lava") != std::string::npos ? "岩浆" : "水");
+            break;
+          case schematic::easy::Why::Turned: t = "轻松放置：" + where + "旁边没有合适的面，方向可能和投影不一样"; break;
           default: break;
           }
           std::lock_guard lock(mMutex);
@@ -2243,6 +2250,8 @@ private:
     }
     mIconBudget = 6;
     if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
+    mEasyPreview.reset();
+    if (s.easyPlace && cam.valid && lf.structure && projectionShown()) mEasyPreview = easyPreview(s, *lf.structure, cam);
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
     if (s.errorAlert) drawAlerts(out, W, H);
     if (s.containerPreview) drawContainer(out, s, W, H);
@@ -2646,6 +2655,17 @@ private:
       auto f = feetBlock(cam);
       box({double(f.x), double(f.y), double(f.z)}, {f.x + 1.0, f.y + 1.0, f.z + 1.0}, kYellow, lw + 1);
     }
+    // 轻松放置：准星对着时会放的格子（白框），刚放下 / 拦下的格子（绿 / 红框）。
+    if (mEasyPreview) {
+      const auto &c = mEasyPreview->first;
+      box({c.x - 0.03, c.y - 0.03, c.z - 0.03}, {c.x + 1.03, c.y + 1.03, c.z + 1.03}, kWhite, lw + 2);
+    }
+    if (s.easyPlace)
+      if (const auto m = game::easy::lastMark()) {
+        const auto &c = m->cell;
+        box({c.x - 0.06, c.y - 0.06, c.z - 0.06}, {c.x + 1.06, c.y + 1.06, c.z + 1.06}, m->placed ? kGreen : kRed,
+            lw + 3);
+      }
 
     const auto &p = s.placement;
     if (!lf.structure || !projectionShown()) return;
@@ -3483,6 +3503,36 @@ private:
     }
   }
 
+  /**
+   * 轻松放置：准星对着时会放进哪一格（和钩子同样的找法：看得穿投影里已经有的水，停在真方块上）。
+   * 投影外面的格子没读，当作空的。
+   */
+  std::optional<std::pair<schematic::Vec3i, int>> easyPreview(const Settings &s, const schematic::McStructure &st,
+                                                             const game::CameraState &cam) {
+    if (mExpected.size() != st.palette.size()) return std::nullopt;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    const double reach = game::server::creativeMode() ? 12.0 : 6.0;
+    const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},
+                                        {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip}, reach, 64);
+    std::vector<schematic::Vec3i> ray;
+    for (std::size_t i = 1; i < cells.size(); i++) ray.push_back({cells[i].x, cells[i].y, cells[i].z});
+    const auto snap = game::blockSnapshot();
+    static const std::string kAir = "minecraft:air";
+    schematic::Vec3i at;
+    const int idx = schematic::easy::findTarget(
+        ray, mExpected, [&](int x, int y, int z) { return expectedAt(s, st, x, y, z); },
+        [&](int x, int y, int z) -> const std::string * {
+          const int i = expectedAt(s, st, x, y, z);
+          if (i < 0 || mExpected[std::size_t(i)].isVoid()) return &kAir; // 没读：当作空的
+          if (snap)
+            if (auto it = snap->find(game::packPos(x, y, z)); it != snap->end()) return &it->second->name;
+          return nullptr;
+        },
+        at);
+    if (idx < 0) return std::nullopt;
+    return std::make_pair(at, idx);
+  }
+
   /** 轻松放置：把当前投影交给钩子（投影、摆放、分层或游戏方块表变了才换）。 */
   void planEasy(const Settings &s, const LoadedFile &lf) {
     if (!s.easyPlace || !lf.structure || !projectionShown()) {
@@ -3586,6 +3636,15 @@ private:
       layer = c.y - o.y;
       break;
     }
+    if (mEasyPreview) { // 轻松放置开着：说的是它要放的那一格
+      const auto &c = mEasyPreview->first;
+      want = &mExpected[std::size_t(mEasyPreview->second)];
+      have = nullptr;
+      if (snap)
+        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) have = it->second;
+      at = {c.x, c.y, c.z};
+      layer = c.y - o.y;
+    }
     if (!want && !have) return;
 
     const float panelW = std::min(W * 0.46f, 640.0f), x0 = (W - panelW) / 2, y0 = 124; // below the game's top buttons
@@ -3603,7 +3662,9 @@ private:
     if (wantBlock)
       if (auto id = iconFor(want->name); !id.empty()) image(out, x0 + 12, y0 + 12, 64, id);
     const float tx = x0 + 88;
-    text(out, tx, y0 + 30, wantBlock ? "应放：" + shortName(want->name) : "这里应是空气", kWhite, 22);
+    text(out, tx, y0 + 30,
+         (mEasyPreview ? "轻松放置会放：" : "应放：") + (wantBlock ? shortName(want->name) : std::string("空气")),
+         mEasyPreview ? kGreen : kWhite, 22);
     std::string states;
     if (wantBlock)
       for (const auto &[k, v] : want->states) {

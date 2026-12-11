@@ -42,6 +42,14 @@ if(NOT ANDROID)
     add_executable(lamium_tests tests/Tests.cpp)
     target_link_libraries(lamium_tests PRIVATE lamium_core)
     add_test(NAME lamium_tests COMMAND lamium_tests "${CMAKE_CURRENT_LIST_DIR}/tests/data")
+    # Entity models need nlohmann/json: the copy the Android build fetched, or the system's.
+    find_path(LAMIUM_JSON_INCLUDE nlohmann/json.hpp
+        HINTS "${CMAKE_CURRENT_LIST_DIR}/build-android/_deps/nlohmann_json-src/single_include")
+    if(LAMIUM_JSON_INCLUDE)
+        target_sources(lamium_tests PRIVATE src/render/EntityGeo.cpp)
+        target_include_directories(lamium_tests SYSTEM PRIVATE "${LAMIUM_JSON_INCLUDE}")
+        target_compile_definitions(lamium_tests PRIVATE LAMIUM_TEST_JSON=1)
+    endif()
     return()
 endif()
 
@@ -77,6 +85,8 @@ add_library(techki SHARED
     src/game/InputAssist.cpp
     src/game/ShulkerTip.cpp
     src/game/GhostGL.cpp
+    src/game/EntityModels.cpp
+    src/render/EntityGeo.cpp
     src/game/NightVision.cpp
     src/game/SoulFreecam.cpp
     src/game/EasyPlace.cpp

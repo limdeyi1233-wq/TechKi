@@ -22,6 +22,12 @@ void addEntity(McStructure &s, const nbt::Compound &c, const std::array<double, 
 /** What to call an entity: "悦灵", "漏斗矿车", "掉落物（钻石）", "盔甲架「门卫」". */
 std::string entityName(const EntityInfo &e);
 
+/** The Bedrock id of an entity, for its model ("minecraft:villager" from a Java file -> "minecraft:villager_v2"). */
+std::string bedrockEntityId(std::string_view id);
+
+/** Which way an entity faces once the structure is mirrored, then turned clockwise rot quarters (like toPlaced). */
+float placedYaw(float yaw, bool mirrorX, bool mirrorZ, int rot);
+
 /** Width and height of an entity's box, in blocks. */
 std::pair<double, double> entitySize(std::string_view id);
 

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -61,6 +62,12 @@ struct Library {
   std::string report; // one line per APK looked at, for the debug file
   int iconsOk = 0, iconsFailed = 0;
   std::string lastFail;
+  // .brarchive entries by their place in a pack: images, and the JSON of entities and models.
+  struct PackEntry {
+    std::string pack, path; // "vanilla", "textures/entity/cow/cow.png"
+    FileRef ref;
+  };
+  std::vector<PackEntry> archived;
 };
 
 std::mutex gMutex;
@@ -154,6 +161,26 @@ bool isImage(const std::string &name) {
 
 std::string stemOf(const std::string &name) { return fs::path(name).stem().string(); }
 
+/** "…/resource_packs/vanilla_1.21.0/textures/x.png" -> {"vanilla_1.21.0", "textures/x.png"}; pack "" outside one. */
+std::pair<std::string, std::string> packPath(const std::string &full) {
+  const auto at = full.find("resource_packs/");
+  if (at == std::string::npos) return {"", full};
+  const auto start = at + 15, slash = full.find('/', start);
+  if (slash == std::string::npos) return {"", full};
+  return {full.substr(start, slash - start), full.substr(slash + 1)};
+}
+
+/** Entity definitions and models: the JSON packFiles is asked for. Their archives are kept. */
+bool isModelJson(const std::string &path) {
+  return path.ends_with(".json") && (path.find("entity/") != std::string::npos || path.rfind("models/", 0) == 0);
+}
+
+/** Search order of packs: "vanilla" first, then the version overlays by name (later ones win). */
+bool packBefore(const std::string &a, const std::string &b) {
+  const bool av = a == "vanilla", bv = b == "vanilla";
+  return av != bv ? av : a < b;
+}
+
 /** Adds an image to a by-name index; a file under .../blocks/ wins over others of the same name. */
 void index(std::unordered_map<std::string, FileRef> &map, FileRef ref) {
   ref.blocks = ref.name.find("/blocks/") != std::string::npos;
@@ -244,22 +271,31 @@ void load(Library &lib) {
         continue;
       }
       const int a = int(lib.archives.size());
-      std::size_t images = 0;
+      std::size_t images = 0, models = 0;
       std::string sample;
+      const auto folder = name.substr(0, name.size() - std::string_view(".brarchive").size());
       for (const auto &e : *entries) {
         if (sample.size() < 160) sample += " " + e.name;
-        if (!isImage(e.name) || e.size == 0) continue;
+        if (e.size == 0) continue;
+        // Where the entry sits in its pack: the archive stands for a folder, unless the names carry the path.
+        auto [pack, path] = packPath(folder + "/" + e.name);
+        for (const char *top : {"textures/", "models/", "entity/"})
+          if (e.name.rfind(top, 0) == 0) path = e.name;
+        const bool image = isImage(e.name), model = isModelJson(path);
+        if (!image && !model) continue;
         FileRef ref{int(z), name + "/" + e.name};
         ref.archive = a;
         ref.offset = e.offset;
         ref.size = e.size;
-        index(lib.inApk, ref);
-        images++;
+        if (image) index(lib.inApk, ref), images++;
+        else models++;
+        lib.archived.push_back({pack, path, ref});
       }
+      if (models) lib.report += "brarchive " + name + ": " + std::to_string(models) + " 个实体/模型文件\n";
       archived += images;
       lib.report += "brarchive " + name + ": " + std::to_string(entries->size()) + " 项，" + std::to_string(images) +
                     " 张图：" + sample + "\n";
-      if (images) lib.archives.push_back(std::move(*data));
+      if (images || models) lib.archives.push_back(std::move(*data));
     }
   if (archived) kinds["（.brarchive 里的图片）"] = archived;
   for (const auto &[ext, n] : kinds) lib.apkImages += (lib.apkImages.empty() ? "" : "，") + ext + " " + std::to_string(n);
@@ -600,6 +636,45 @@ std::string texturesStatus() {
   std::string s = gLib.status + "；图标 " + std::to_string(gLib.iconsOk) + " 个成功";
   if (gLib.iconsFailed) s += "，" + std::to_string(gLib.iconsFailed) + " 个失败（最后：" + gLib.lastFail + "）";
   return s;
+}
+
+std::vector<PackFile> packFiles(const std::function<bool(const std::string &path)> &want) {
+  std::lock_guard lock(gMutex);
+  if (!gLib.loaded) load(gLib);
+  std::vector<PackFile> out;
+  for (std::size_t z = 0; z < gLib.gameZips; z++)
+    for (const auto &name : gLib.zips[z].list("")) {
+      auto [pack, path] = packPath(name);
+      if (pack.rfind("vanilla", 0) != 0 || !isModelJson(path) || !want(path)) continue;
+      if (auto data = gLib.zips[z].read(name, 16u << 20)) out.push_back({pack, path, std::move(*data)});
+    }
+  for (const auto &e : gLib.archived)
+    if ((e.pack.empty() || e.pack.rfind("vanilla", 0) == 0) && !isImage(e.path) && want(e.path))
+      if (auto data = readRef(gLib, e.ref)) out.push_back({e.pack, e.path, std::move(*data)});
+  std::stable_sort(out.begin(), out.end(), [](const PackFile &a, const PackFile &b) { return packBefore(a.pack, b.pack); });
+  return out;
+}
+
+std::optional<assets::Image> packImage(const std::string &path) {
+  std::lock_guard lock(gMutex);
+  if (!gLib.loaded) load(gLib);
+  for (const auto &[z, prefix] : gLib.packs) // newest overlay first
+    for (const char *ext : {".png", ".tga"})
+      if (auto data = gLib.zips[z].read(prefix + path + ext))
+        if (auto img = assets::decodeImage(*data)) return img;
+  const Library::PackEntry *best = nullptr;
+  for (const auto &e : gLib.archived) {
+    if (!isImage(e.path)) continue;
+    const auto dot = e.path.rfind('.');
+    const std::string_view bare(e.path.data(), dot == std::string::npos ? e.path.size() : dot);
+    if (bare != path && !(bare.ends_with(path) && bare.size() > path.size() && bare[bare.size() - path.size() - 1] == '/'))
+      continue;
+    if (!best || packBefore(best->pack, e.pack)) best = &e;
+  }
+  Miss miss = Miss::None;
+  if (best)
+    if (auto img = decodeRef(gLib, best->ref, miss)) return img;
+  return loadTexture(gLib, path, miss);
 }
 
 std::string texturesReport() {

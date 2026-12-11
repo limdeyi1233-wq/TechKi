@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.43.0）
+## 功能（0.44.0）
 
 模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
@@ -23,7 +23,7 @@
   - 旧版游戏导出的结构文件自动换成现在的方块名和状态名（羊毛/混凝土/玻璃等按颜色、木板/原木/台阶/珊瑚/虫蚀方块/大花等按种类分开的名字，更早的 stone_block_slab 写法也认；中继器、比较器、箱子、熔炉、侦测器的旧方向写法；台阶的上下半），虚影的朝向、轻松放置改方向、打印机和检查都照新名字来；还有对不上的，面板上写出是哪种方块的哪个状态，游戏里没有的方块也写出来
   - 材料清单：按潜影盒 / 组 / 个换算（告示牌 16 个一组，桶、床不叠加）；背包（含潜影盒里的东西）够了显示绿色，不够显示红色并写出还差多少，没收集够的排在前面；结构里箱子等容器装的东西（连同里面潜影盒装的）也算进清单
   - 告示牌文字：结构文件里告示牌写的字显示在投影上（16 格内最近的 12 块，正反面都有时用「--」隔开），可在「屏幕上的信息」里关掉
-  - 实体：结构文件里存的生物、矿车、盔甲架、掉落物等在投影上画橙色框、标中文名字（48 格内，最近的 16 个标名字；掉落物写出是什么，取了名字的写出名字），左上角写出有几个、都是什么；只是显示，打印机和粘贴不会放。可在「屏幕上的信息」里关掉
+  - 实体：结构文件里存的生物、矿车、盔甲架等，打开「3D 绘制材质方块」时用游戏自己的模型和贴图画出来（静止姿势，朝向照文件里的，跟着投影旋转/镜像；48 格内最近的 64 个），没有模型的（掉落物等）和没开 3D 时画橙色框；都标中文名字（最近的 16 个；掉落物写出是什么，取了名字的写出名字），左上角写出有几个、都是什么；只是显示，打印机和粘贴不会放。可在「屏幕上的信息」里关掉
   - 床和旗帜按结构文件里的颜色显示
 - **投影：轻松放置**（单人和服务器都能用；仿 Litematica 的 Easy Place；只支持 1.26.66）
   - 点投影里还没放的格子（准星或手指对着它），就把手上的方块放进那一格——游戏收到的是“点它旁边某个方块的某一面”，和手动放一样，所以服务器上也能用
@@ -136,7 +136,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[techki-0.43.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.43.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.44.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.44.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。
@@ -202,7 +202,9 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/schematic/Verify.*` | 对比结构和世界：缺少、放错、方向不对、多余；液体和含水方块 |
 | `src/schematic/Materials.*` | 材料清单、方块对应的物品、潜影盒 / 组换算 |
 | `src/schematic/BlockEntities.*` | 方块实体：容器物品、告示牌文字、床和旗帜颜色 |
-| `src/schematic/Entities.*` | 结构里的实体：读出位置、中文名、框的大小 |
+| `src/schematic/Entities.*` | 结构里的实体：读出位置、朝向、中文名、框的大小 |
+| `src/render/EntityGeo.*` | 基岩版实体模型（.geo.json 新旧两种写法）→ 带贴图坐标的面 |
+| `src/game/EntityModels.*` | 从游戏资源包读实体定义、模型和贴图 |
 | `src/schematic/PaletteIndex.*` | 按名称和状态找到游戏里的方块 |
 | `src/render/Projection.*` | 把 3D 线段投影到屏幕并裁剪 |
 | `src/render/Shapes.*` | 方块的真实形状（台阶、楼梯、门、铁轨、植物……） |

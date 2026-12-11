@@ -2,6 +2,7 @@
 #pragma once
 
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <cstdint>
 #include <string>
@@ -37,6 +38,22 @@ std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFa
 
 /** A block face's texture (the top square of animated strips); nullopt if the block has none. */
 std::optional<assets::Image> blockFaceImage(const std::string &blockName, BlockFace face);
+
+/** A file of the game's own packs: which pack ("vanilla", "vanilla_1.21.0") and where in it. */
+struct PackFile {
+  std::string pack, path; // path: "models/entity/cow.geo.json"
+  std::vector<std::uint8_t> data;
+};
+
+/**
+ * Entity definitions and models of the game's packs (path containing "entity/" or starting with "models/", .json)
+ * that pass want: plain APK entries and .brarchive entries, "vanilla" first, then the version overlays. Slow (reads
+ * the files): worker thread.
+ */
+std::vector<PackFile> packFiles(const std::function<bool(const std::string &path)> &want);
+
+/** An image by its place in the packs ("textures/entity/cow/cow"): the newest pack's, else by file name. */
+std::optional<assets::Image> packImage(const std::string &path);
 
 /** One line about where textures come from, for the debug text. */
 std::string texturesStatus();

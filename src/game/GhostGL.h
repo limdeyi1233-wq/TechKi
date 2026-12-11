@@ -92,6 +92,12 @@ void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view);
 /** The shapes to draw from the next frame on; null draws none. */
 void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view);
 
+/**
+ * The structure's entities to draw from the next frame on (null: none). Same vertices as the ghost blocks; the
+ * atlas is one square image (tile = width = height), so a vertex's local is its place in the whole atlas.
+ */
+void setEntities(std::shared_ptr<const Mesh> mesh, const View &view);
+
 /** Whether the frame swap is hooked. */
 bool installed();
 

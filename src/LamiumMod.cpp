@@ -38,6 +38,7 @@
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
 #include "game/EasyPlace.h"
+#include "game/EntityModels.h"
 #include "game/ServerBridge.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
@@ -66,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.43.0";
+constexpr const char *kVersion = "0.44.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -542,6 +543,7 @@ public:
   bool disable() {
     mRunning = false;
     if (mWorker.joinable()) mWorker.join();
+    if (mEntityLoader.joinable()) mEntityLoader.join();
     pl::modmenu::unregisterButton(kSwitchId);
     pl::modmenu::unregisterModule(kSwitchModule);
     pl::modmenu::unregisterButton(kMatSwitchId);
@@ -585,6 +587,14 @@ private:
   std::size_t mInexact = 0, mUnknown = 0;
   std::string mInexactNote, mUnknownNote; // an example of each: "unpowered_repeater 的 direction"
   std::string mEntitySummary, mEntitySummaryFor; // the panel's entity line, and the LoadedFile::id() it is for
+  // 3D entities: the models being read (own thread), and the mesh drawn.
+  std::thread mEntityLoader;
+  std::atomic_bool mEntityLoading{false};
+  std::vector<std::string> mEntityIds; // Bedrock ids of the structure's entities
+  std::string mEntityIdsFor;
+  std::chrono::steady_clock::time_point mEntityNextLoad{};
+  std::shared_ptr<const game::ghostgl::Mesh> mEntityScene;
+  std::uint64_t mEntityKey = 0;
   std::chrono::steady_clock::time_point mNextPlan{};
   bool mPlanned = false;
   // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
@@ -2029,6 +2039,7 @@ private:
           const int top = schematic::footprint(lf->structure->size, s.placement.transform.rot).y - 1;
           if (top >= 0 && mLayerMax.exchange(top) != top) mMenuDirty = true;
         }
+        if (lf->structure && s.entities && s.gl3d && !lf->structure->entities.empty()) requestEntityModels(*lf);
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
@@ -2094,6 +2105,11 @@ private:
           mScene.reset();
           mSceneKey = 0;
         }
+        if (mEntityScene) {
+          game::ghostgl::setEntities(nullptr, {});
+          mEntityScene.reset();
+          mEntityKey = 0;
+        }
         game::nightvision::set(false, 0);
         game::input::setSprint(false);
         game::input::setEdgeGuard(false, 0);
@@ -2126,6 +2142,7 @@ private:
     game::ghostgl::setScene(nullptr, {});
     game::ghostgl::setHelpers(nullptr, {});
     game::ghostgl::setShapes(nullptr, {});
+    game::ghostgl::setEntities(nullptr, {});
   }
 
   static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
@@ -2192,7 +2209,9 @@ private:
       }
       if (!st.entities.empty()) {
         y += 24;
-        text(out, x, y, entitySummary(lf) + (s.entities ? "：投影上标出，不会放" : "（显示已关：显示 → 实体）"), kGrey, 18);
+        text(out, x, y, entitySummary(lf) + (!s.entities ? "（显示已关：显示 → 实体）"
+                                                : s.gl3d ? "：投影上画出模型，不会放"
+                                                         : "：投影上画框，不会放（打开「3D 绘制材质方块」能画出模型）"), kGrey, 18);
       }
     } else {
       text(out, x, y, lf.error.empty() ? "读取中…" : "结构：" + lf.error, kRed, 24);
@@ -2223,6 +2242,7 @@ private:
     planAutoPlace(s, lf, cam);
     planEasy(s, lf);
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
+    updateEntityScene(s, lf, cam, W, H);
     if (s.easyPlace) {
       y += 22;
       text(out, x, y, game::easy::status(), kGreen, 18);
@@ -2310,6 +2330,10 @@ private:
           text(out, x, y, game::blockReaderStatus(), kGrey, 16);
           y += 20;
           text(out, x, y, game::texturesStatus(), kGrey, 16);
+          if (lf.structure && !lf.structure->entities.empty() && s.entities && s.gl3d) {
+            y += 20;
+            text(out, x, y, game::entityModelsStatus(), kGrey, 16);
+          }
         }
       }
     }
@@ -2752,8 +2776,10 @@ private:
     std::sort(seen.begin(), seen.end(), [](const Seen &a, const Seen &b) { return a.d2 < b.d2; }); // near first
     if (seen.size() > 96) seen.resize(96);
     constexpr std::uint32_t kEntity = 0xFFFFB347u;
+    const bool models = mEntityScene && game::ghostgl::active(); // drawn in 3D: no box
     for (const auto &v : seen)
-      for (const auto &edge : render::boxEdges(v.lo, v.hi))
+      if (!models || !game::entityModel(schematic::bedrockEntityId(v.e->id)))
+        for (const auto &edge : render::boxEdges(v.lo, v.hi))
         if (auto l = proj.segment(edge[0], edge[1])) line(out, *l, kEntity, std::max(1.0f, s.lineWidth - 0.5f));
     int named = 0;
     for (const auto &v : seen) {
@@ -2779,6 +2805,145 @@ private:
       text(out, x + size / 2, y + size * 1.1f, name, kEntity, size);
       named++;
     }
+  }
+
+  /** Reads the models of the structure's entities on a thread of their own (the first time takes a second or so). */
+  void requestEntityModels(const LoadedFile &lf) {
+    if (mEntityIdsFor != lf.id()) {
+      std::set<std::string> ids;
+      for (const auto &e : lf.structure->entities) ids.insert(schematic::bedrockEntityId(e.id));
+      mEntityIds.assign(ids.begin(), ids.end());
+      mEntityIdsFor = lf.id();
+      mEntityNextLoad = {};
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (mEntityLoading || now < mEntityNextLoad || !game::entityModelsPending(mEntityIds)) return;
+    mEntityNextLoad = now + std::chrono::seconds(5);
+    if (mEntityLoader.joinable()) mEntityLoader.join();
+    mEntityLoading = true;
+    mEntityLoader = std::thread([this, ids = mEntityIds] {
+      game::loadEntityModels(ids);
+      mEntityLoading = false;
+    });
+  }
+
+  /**
+   * 3D: the structure's entities near the camera (nearest 64 within 48 blocks) as the game's models in their rest
+   * pose, one mesh with their textures in one atlas. Those without a model keep the overlay's box.
+   */
+  void updateEntityScene(const Settings &s, const LoadedFile &lf, const game::CameraState &cam, float W, float H) {
+    const bool want = s.entities && s.gl3d && cam.valid && lf.structure && !lf.structure->entities.empty() &&
+                      projectionShown();
+    if (!want) {
+      if (mEntityScene) {
+        game::ghostgl::setEntities(nullptr, {});
+        mEntityScene.reset();
+        mEntityKey = 0;
+      }
+      return;
+    }
+    const auto &st = *lf.structure;
+    const auto &p = s.placement;
+    const auto &t = p.transform;
+    struct Pick {
+      double d2;
+      std::size_t i;
+      std::shared_ptr<const game::EntityModel> model;
+    };
+    std::vector<Pick> picks;
+    for (std::size_t i = 0; i < st.entities.size(); i++) {
+      const auto &e = st.entities[i];
+      if (!schematic::layerShown(p, std::clamp(int(std::floor(e.y)), 0, st.size.y - 1))) continue;
+      const auto w = schematic::toPlacedPoint(e.x, e.y, e.z, st.size, t);
+      const double dx = p.origin.x + w[0] - cam.position[0], dy = p.origin.y + w[1] - cam.position[1],
+                   dz = p.origin.z + w[2] - cam.position[2];
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 <= 48.0 * 48.0) picks.push_back({d2, i, nullptr});
+    }
+    std::sort(picks.begin(), picks.end(), [](const Pick &a, const Pick &b) { return a.d2 < b.d2; });
+    if (picks.size() > 64) picks.resize(64);
+    for (auto &pk : picks) pk.model = game::entityModel(schematic::bedrockEntityId(st.entities[pk.i].id));
+    std::erase_if(picks, [](const Pick &pk) { return !pk.model; });
+    std::uint64_t key = std::hash<std::string>{}(lf.id()) ^ (std::uint64_t(game::entityModelsGen()) << 40);
+    auto mix = [&key](std::uint64_t v) { key = (key ^ v) * 0x100000001B3ull; };
+    mix(std::uint64_t(std::uint32_t(p.origin.x)) << 32 | std::uint32_t(p.origin.z));
+    mix(std::uint64_t(std::uint32_t(p.origin.y)) | std::uint64_t(t.rot) << 32 | std::uint64_t(t.mirrorX) << 36 |
+        std::uint64_t(t.mirrorZ) << 37);
+    for (const auto &pk : picks) mix(pk.i + 1);
+    auto view = glView(s, s.ghostAlpha, W, H);
+    view.outlines = false;
+    if (key == mEntityKey && mEntityScene) {
+      game::ghostgl::setEntities(mEntityScene, view);
+      return;
+    }
+    mEntityKey = key;
+    if (picks.empty()) {
+      game::ghostgl::setEntities(nullptr, {});
+      mEntityScene.reset();
+      return;
+    }
+    // The atlas: each model's texture once, in rows; a square image (tile = its side).
+    std::vector<const game::EntityModel *> models;
+    for (const auto &pk : picks)
+      if (std::find(models.begin(), models.end(), pk.model.get()) == models.end()) models.push_back(pk.model.get());
+    std::sort(models.begin(), models.end(), [](const auto *a, const auto *b) { return a->texture.height > b->texture.height; });
+    int rowWidth = 256;
+    for (const auto *m : models) rowWidth = std::max(rowWidth, m->texture.width);
+    std::unordered_map<const game::EntityModel *, std::array<int, 2>> at;
+    int x = 0, y = 0, rowH = 0;
+    for (const auto *m : models) {
+      if (x + m->texture.width > rowWidth) x = 0, y += rowH, rowH = 0;
+      at[m] = {x, y};
+      x += m->texture.width;
+      rowH = std::max(rowH, m->texture.height);
+    }
+    const int side = std::max(rowWidth, y + rowH);
+    auto atlas = std::make_shared<game::ghostgl::Atlas>();
+    atlas->width = atlas->height = atlas->tile = side;
+    atlas->rgba.assign(std::size_t(side) * std::size_t(side) * 4, 0);
+    for (const auto *m : models) {
+      const auto [ox, oy] = at[m];
+      for (int row = 0; row < m->texture.height; row++)
+        std::memcpy(&atlas->rgba[(std::size_t(oy + row) * std::size_t(side) + std::size_t(ox)) * 4],
+                    &m->texture.rgba[std::size_t(row) * std::size_t(m->texture.width) * 4],
+                    std::size_t(m->texture.width) * 4);
+    }
+    auto mesh = std::make_shared<game::ghostgl::Mesh>();
+    mesh->origin[0] = p.origin.x, mesh->origin[1] = p.origin.y, mesh->origin[2] = p.origin.z;
+    mesh->atlas = atlas;
+    const float inv = 1.0f / float(side);
+    for (const auto &pk : picks) {
+      const auto &e = st.entities[pk.i];
+      const auto &m = *pk.model;
+      const auto feet = schematic::toPlacedPoint(e.x, e.y, e.z, st.size, t);
+      const double yaw = schematic::placedYaw(e.yaw, t.mirrorX, t.mirrorZ, t.rot) * 3.14159265358979 / 180.0;
+      const double c = std::cos(yaw), sn = std::sin(yaw), sc = m.scale;
+      // The model faces -z; an entity with yaw 0 faces +z (south), 90 faces -x (west).
+      auto place = [&](const render::Vec3 &q) -> render::Vec3 {
+        return {-c * q.x + sn * q.z, q.y, -sn * q.x - c * q.z};
+      };
+      const auto [ox, oy] = at[&m];
+      for (const auto &q : m.quads) {
+        const auto n = place(q.n);
+        const float shade = n.y > 0.5 ? 1.0f : n.y < -0.5 ? 0.5f : std::abs(n.z) > std::abs(n.x) ? 0.8f : 0.65f;
+        const auto base = std::uint32_t(mesh->vertices.size());
+        for (int k = 0; k < 4; k++) {
+          const auto &qp = q.p[std::size_t(k)];
+          const auto w = place({qp.x * sc, qp.y * sc, qp.z * sc});
+          game::ghostgl::Vertex v{};
+          v.pos[0] = float(feet[0] + w.x), v.pos[1] = float(feet[1] + w.y), v.pos[2] = float(feet[2] + w.z);
+          v.local[0] = (float(ox) + q.uv[std::size_t(k)][0] * float(m.texture.width)) * inv;
+          v.local[1] = (float(oy) + q.uv[std::size_t(k)][1] * float(m.texture.height)) * inv;
+          v.shade = shade;
+          v.edge[0] = v.edge[1] = 0.5f;
+          v.size[0] = v.size[1] = 1.0f;
+          mesh->vertices.push_back(v);
+        }
+        for (std::uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + k);
+      }
+    }
+    mEntityScene = mesh;
+    game::ghostgl::setEntities(mesh, view);
   }
 
   /** The structure's sign text over the signs near the camera (nearest 12 within 16 blocks). */

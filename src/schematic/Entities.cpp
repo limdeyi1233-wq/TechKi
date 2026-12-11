@@ -64,6 +64,11 @@ void addEntity(McStructure &s, const Compound &c, const std::array<double, 3> &o
     if (!number(*pos->items[std::size_t(a)], p[a])) return;
   e.x = p[0] - origin[0], e.y = p[1] - origin[1], e.z = p[2] - origin[2];
   if (e.x < -1 || e.y < -1 || e.z < -1 || e.x > s.size.x + 1 || e.y > s.size.y + 1 || e.z > s.size.z + 1) return;
+  if (const Tag *r = data->find("Rotation"))
+    if (const nbt::List *l = r->asList(); l && !l->items.empty()) {
+      double yaw = 0;
+      if (number(*l->items[0], yaw)) e.yaw = float(yaw);
+    }
   if (const Tag *n = data->find("CustomName")) {
     if (const auto *text = n->asString()) e.customName = plainText(*text);
     else if (const Compound *cc = n->asCompound())
@@ -104,6 +109,25 @@ std::string entityName(const EntityInfo &e) {
   if (!e.carries.empty()) name += "（" + displayName(e.carries) + "）";
   if (!e.customName.empty()) name += "「" + e.customName + "」";
   return name;
+}
+
+std::string bedrockEntityId(std::string_view id) {
+  const auto kind = shortOf(id);
+  static const std::unordered_map<std::string_view, std::string_view> kJava = {
+      {"villager", "villager_v2"},         {"zombie_villager", "zombie_villager_v2"},
+      {"end_crystal", "ender_crystal"},    {"zombified_piglin", "zombie_pigman"},
+      {"evoker", "evocation_illager"},     {"experience_orb", "xp_orb"},
+      {"firework_rocket", "fireworks_rocket"}, {"snow_golem", "snow_golem"}};
+  if (const auto it = kJava.find(kind); it != kJava.end()) return "minecraft:" + std::string(it->second);
+  if (kind.ends_with("_chest_boat") || kind.ends_with("_chest_raft")) return "minecraft:chest_boat";
+  if (kind.ends_with("_boat") || kind.ends_with("_raft")) return "minecraft:boat";
+  return "minecraft:" + std::string(kind);
+}
+
+float placedYaw(float yaw, bool mirrorX, bool mirrorZ, int rot) {
+  if (mirrorX) yaw = -yaw;
+  if (mirrorZ) yaw = 180 - yaw;
+  return yaw + 90.0f * float(rot & 3);
 }
 
 std::pair<double, double> entitySize(std::string_view id) {

@@ -43,6 +43,7 @@ struct BlockExtra {
 struct EntityInfo {
   std::string id;             // "minecraft:allay", as the file has it (Java files keep Java ids)
   double x = 0, y = 0, z = 0; // feet, in the structure's own frame (0..size on each axis)
+  float yaw = 0;              // degrees, 0 = facing +z (south), 90 = -x (west)
   std::string customName;     // name tag
   std::string carries;        // the item of a dropped item / item frame, the block of a falling block
 };

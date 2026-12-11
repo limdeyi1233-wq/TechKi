@@ -32,6 +32,9 @@
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Entities.h"
+#ifdef LAMIUM_TEST_JSON
+#include "render/EntityGeo.h"
+#endif
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
@@ -214,6 +217,71 @@ static void testParse() {
   }
   CHECK(threw);
 }
+
+#ifdef LAMIUM_TEST_JSON
+static void testEntityGeometry() {
+  render::GeometryLibrary lib;
+  // Old form, with a child that takes its parent's bones.
+  CHECK(lib.add(R"({"format_version": "1.8.0",
+    "geometry.base": {"texturewidth": 64, "textureheight": 32, "bones": [
+      {"name": "body", "pivot": [0, 24, 0], "cubes": [{"origin": [-4, 12, -2], "size": [8, 12, 4], "uv": [16, 16]}]},
+      {"name": "cape", "neverRender": true, "cubes": [{"origin": [0, 0, 0], "size": [1, 1, 1], "uv": [0, 0]}]}]},
+    "geometry.child:geometry.base": {"bones": [
+      {"name": "head", "parent": "body", "pivot": [0, 24, 0], "cubes": [{"origin": [-4, 24, -4], "size": [8, 8, 8], "uv": [0, 0]}]}]}
+  })") == 2);
+  const auto *child = lib.find("geometry.child");
+  CHECK(child && child->bones.size() == 3 && child->texWidth == 64 && child->texHeight == 32);
+  if (child) {
+    const auto quads = render::modelQuads(*child);
+    CHECK(quads.size() == 12); // body and head; the cape is hidden
+    bool front = false;
+    for (const auto &q : quads)
+      if (q.n.z < -0.5 && q.p[0].y < 1.6) { // the body's front: top-left corner at +x (the model faces -z)
+        front = true;
+        CHECK((std::abs(q.p[0].x - 0.25) < 1e-6 && std::abs(q.p[0].y - 1.5) < 1e-6 && std::abs(q.p[0].z + 0.125) < 1e-6));
+        CHECK((std::abs(q.uv[0][0] - 20.0f / 64) < 1e-6f && std::abs(q.uv[0][1] - 20.0f / 32) < 1e-6f));
+        CHECK((std::abs(q.uv[2][0] - 28.0f / 64) < 1e-6f && std::abs(q.uv[2][1] - 1.0f) < 1e-6f));
+      }
+    CHECK(front);
+  }
+  // New form: a turned bone, faces with their own UV, a flat cube.
+  CHECK(lib.add(R"({"format_version": "1.12.0", "minecraft:geometry": [{
+    "description": {"identifier": "geometry.turned", "texture_width": 16, "texture_height": 16},
+    "bones": [{"name": "arm", "pivot": [0, 0, 0], "rotation": [0, 90, 0], "cubes": [
+      {"origin": [0, 0, 0], "size": [1, 1, 4], "uv": {"up": {"uv": [0, 0], "uv_size": [1, 4]}}},
+      {"origin": [0, 4, 0], "size": [2, 2, 0], "uv": [0, 0]}]}]}]})") == 1);
+  const auto *turned = lib.find("geometry.turned");
+  CHECK(turned != nullptr);
+  if (turned) {
+    const auto quads = render::modelQuads(*turned);
+    CHECK(quads.size() == 3); // the up face, and the flat cube's two sides
+    if (!quads.empty()) {
+      double minX = 9, maxX = -9, minZ = 9, maxZ = -9;
+      for (const auto &p : quads[0].p) minX = std::min(minX, p.x), maxX = std::max(maxX, p.x), minZ = std::min(minZ, p.z), maxZ = std::max(maxZ, p.z);
+      CHECK((std::abs(maxX - minX - 0.25) < 1e-6 && std::abs(maxZ - minZ - 1.0 / 16) < 1e-6)); // 4 long along x now
+      CHECK((quads[0].n.y > 0.99 && std::abs(quads[0].uv[0][0] - 1.0f / 16) < 1e-6f && std::abs(quads[0].uv[0][1] - 0.25f) < 1e-6f));
+    }
+  }
+  // A cow as the game's old model has it: the body is turned 90° about x onto the legs (top at y 12), its front
+  // against the back of the head (z -8). The other way round it would float over the legs.
+  CHECK(lib.add(R"({"geometry.cow": {"texturewidth": 64, "textureheight": 32, "bones": [
+    {"name": "body", "pivot": [0, 19, 2], "bind_pose_rotation": [90, 0, 0],
+     "cubes": [{"origin": [-6, 11, -5], "size": [12, 18, 10], "uv": [18, 4]}]},
+    {"name": "head", "pivot": [0, 20, -8], "cubes": [{"origin": [-4, 16, -14], "size": [8, 8, 6], "uv": [0, 0]}]}]}})") == 1);
+  if (const auto *cow = lib.find("geometry.cow")) {
+    const auto quads = render::modelQuads(*cow);
+    double minY = 9, maxY = -9, minZ = 9, maxZ = -9;
+    for (std::size_t i = 0; i < 6 && i < quads.size(); i++) // the body's faces come first
+      for (const auto &p : quads[i].p) minY = std::min(minY, p.y), maxY = std::max(maxY, p.y), minZ = std::min(minZ, p.z), maxZ = std::max(maxZ, p.z);
+    CHECK((std::abs(minY - 12.0 / 16) < 1e-6 && std::abs(maxY - 22.0 / 16) < 1e-6));
+    CHECK((std::abs(minZ + 8.0 / 16) < 1e-6 && std::abs(maxZ - 10.0 / 16) < 1e-6));
+  } else {
+    CHECK(false);
+  }
+  CHECK(lib.find("geometry.missing") == nullptr);
+  CHECK(lib.add("not json") == 0);
+}
+#endif
 
 static void testPointTransform() {
   const schematic::Size size{3, 2, 5};
@@ -1966,6 +2034,11 @@ int main(int argc, char **argv) {
   testUpgradeBedrock();
   testJavaEntities();
   testPointTransform();
+#ifdef LAMIUM_TEST_JSON
+  testEntityGeometry();
+#else
+  std::printf("(entity models not tested: no nlohmann/json)\n");
+#endif
   testMaterials();
   testPaletteIndex();
   testHeldItem();

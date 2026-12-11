@@ -40,6 +40,8 @@ std::shared_ptr<const HelperMesh> gHelpers;
 View gHelperView;
 std::shared_ptr<const ShapeMesh> gShapes;
 View gShapeView;
+std::shared_ptr<const Mesh> gEntities;
+View gEntityView;
 std::string gStatus = "3D：未启动";
 std::atomic<std::int64_t> gLastDrawMs{0};
 std::atomic<std::uint64_t> gFrames{0};
@@ -190,17 +192,23 @@ void main() {
 }
 )";
 
-struct GL {
-  EGLContext ctx = EGL_NO_CONTEXT;
-  bool failed = false;
-  GLuint prog = 0, comp = 0, vao = 0, emptyVao = 0, vbo = 0, ibo = 0, atlasTex = 0;
-  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uScene = -1, uAlpha = -1, uKey = -1, uOut = -1;
-  GLuint fbo = 0, colorTex = 0, depthRb = 0;
-  int fbW = 0, fbH = 0;
+/** The buffers and texture of one textured mesh (the ghost blocks, the entities). */
+struct MeshSlot {
+  GLuint vao = 0, vbo = 0, ibo = 0, tex = 0;
   const Mesh *mesh = nullptr; // uploaded (kept alive by meshKeep)
   std::shared_ptr<const Mesh> meshKeep;
   const Atlas *atlas = nullptr;
   std::shared_ptr<const Atlas> atlasKeep;
+};
+
+struct GL {
+  EGLContext ctx = EGL_NO_CONTEXT;
+  bool failed = false;
+  GLuint prog = 0, comp = 0, emptyVao = 0;
+  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uScene = -1, uAlpha = -1, uKey = -1, uOut = -1;
+  GLuint fbo = 0, colorTex = 0, depthRb = 0;
+  int fbW = 0, fbH = 0;
+  MeshSlot ghosts, entities;
   // The helpers.
   GLuint help = 0, helpVao = 0, helpVbo = 0, helpIbo = 0, fontTex = 0;
   GLint uHelpMvp = -1, uFont = -1;
@@ -286,12 +294,18 @@ bool initGL() {
   gGL.uTex = glGetUniformLocation(gGL.prog, "uTex");
   gGL.uTileSize = glGetUniformLocation(gGL.prog, "uTileSize");
   gGL.uOutline = glGetUniformLocation(gGL.prog, "uOutline");
-  glGenVertexArrays(1, &gGL.vao);
-  glGenBuffers(1, &gGL.vbo);
-  glGenBuffers(1, &gGL.ibo);
-  glBindVertexArray(gGL.vao);
-  glBindBuffer(GL_ARRAY_BUFFER, gGL.vbo);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.ibo);
+  return true;
+}
+
+/** Buffers and texture for a mesh slot, made on first use. */
+void initSlot(MeshSlot &slot) {
+  if (slot.vao) return;
+  glGenVertexArrays(1, &slot.vao);
+  glGenBuffers(1, &slot.vbo);
+  glGenBuffers(1, &slot.ibo);
+  glBindVertexArray(slot.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.ibo);
   const auto stride = GLsizei(sizeof(Vertex));
   auto attr = [&](GLuint i, GLint n, std::size_t off) {
     glEnableVertexAttribArray(i);
@@ -303,8 +317,7 @@ bool initGL() {
   attr(3, 1, offsetof(Vertex, shade));
   attr(4, 2, offsetof(Vertex, edge));
   attr(5, 2, offsetof(Vertex, size));
-  glGenTextures(1, &gGL.atlasTex);
-  return true;
+  glGenTextures(1, &slot.tex);
 }
 
 bool initHelpers() {
@@ -593,24 +606,26 @@ void compositeHelpers(std::uint8_t kinds, int w, int h) {
   }
 }
 
-bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const View &view, const CameraState &cam,
+bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const View &view, const CameraState &cam,
             int w, int h) {
   if (!gGL.prog && !initGL()) return false;
-  if (gGL.mesh != &mesh) {
-    glBindVertexArray(gGL.vao);
-    glBindBuffer(GL_ARRAY_BUFFER, gGL.vbo);
+  initSlot(slot);
+  const Mesh &mesh = *meshPtr;
+  if (slot.mesh != &mesh) {
+    glBindVertexArray(slot.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(Vertex)), mesh.vertices.data(),
                  GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.ibo);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.ibo);
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
                  mesh.indices.data(), GL_STATIC_DRAW);
-    gGL.mesh = &mesh;
-    gGL.meshKeep = meshPtr;
+    slot.mesh = &mesh;
+    slot.meshKeep = meshPtr;
   }
-  if (gGL.atlas != mesh.atlas.get()) {
-    uploadTexture(gGL.atlasTex, *mesh.atlas);
-    gGL.atlas = mesh.atlas.get();
-    gGL.atlasKeep = mesh.atlas;
+  if (slot.atlas != mesh.atlas.get()) {
+    uploadTexture(slot.tex, *mesh.atlas);
+    slot.atlas = mesh.atlas.get();
+    slot.atlasKeep = mesh.atlas;
   }
   float mvp[16];
   if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
@@ -642,8 +657,8 @@ bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const 
   glUniform1f(gGL.uOutline, view.outlines ? 1.0f : 0.0f);
   glActiveTexture(GL_TEXTURE0);
   glBindSampler(0, 0);
-  glBindTexture(GL_TEXTURE_2D, gGL.atlasTex);
-  glBindVertexArray(gGL.vao);
+  glBindTexture(GL_TEXTURE_2D, slot.tex);
+  glBindVertexArray(slot.vao);
   glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
 
   composite(view.alpha, w, h);
@@ -763,11 +778,14 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   std::shared_ptr<const Mesh> mesh;
   std::shared_ptr<const HelperMesh> helpers;
   std::shared_ptr<const ShapeMesh> shapes;
-  View view, helperView, shapeView;
+  std::shared_ptr<const Mesh> entities;
+  View view, helperView, shapeView, entityView;
   {
     std::lock_guard lock(gMutex);
     mesh = gMesh;
     view = gView;
+    entities = gEntities;
+    entityView = gEntityView;
     helpers = gHelpers;
     helperView = gHelperView;
     shapes = gShapes;
@@ -778,8 +796,9 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
                   helpers->font->rgba.empty()))
     helpers.reset();
   if (shapes && shapes->indices.empty()) shapes.reset();
-  if (!mesh && !helpers && !shapes) return;
-  if (!mesh) view = helpers ? helperView : shapeView;
+  if (entities && (entities->indices.empty() || !entities->atlas || entities->atlas->rgba.empty())) entities.reset();
+  if (!mesh && !helpers && !shapes && !entities) return;
+  if (!mesh) view = helpers ? helperView : shapes ? shapeView : entityView;
   const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return;
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
@@ -807,20 +826,26 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   saved.save();
   bool ok = true;
   if (mesh) {
-    ok = render(*mesh, mesh, view, cam, w, h);
+    ok = render(gGL.ghosts, mesh, view, cam, w, h);
     if (!ok && !gGL.prog) gGL.failed = true;
+  }
+  if (entities && !gGL.failed) {
+    const auto ecam = entityView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(entityView.lagFrames);
+    const bool eok = ecam.valid && render(gGL.entities, entities, entityView, ecam, w, h);
+    if (!eok && !gGL.prog) gGL.failed = true;
+    ok = mesh ? ok : eok;
   }
   if (helpers && !gGL.failed) {
     const auto hcam = helperView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(helperView.lagFrames);
     const bool hok = hcam.valid && renderHelpers(*helpers, helpers, helperView, hcam, w, h);
     if (!hok && !gGL.help) gGL.failed = true;
-    ok = mesh ? ok : hok;
+    ok = mesh || entities ? ok : hok;
   }
   if (shapes && !gGL.failed) {
     const auto scam = shapeView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(shapeView.lagFrames);
     const bool sok = scam.valid && renderShapes(*shapes, shapes, shapeView, scam, w, h);
     if (!sok && !gGL.shape) gGL.failed = true;
-    ok = mesh || helpers ? ok : sok;
+    ok = mesh || entities || helpers ? ok : sok;
   }
   saved.restore();
   if (ok) {
@@ -949,6 +974,12 @@ void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view) {
   std::lock_guard lock(gMutex);
   gShapes = std::move(mesh);
   gShapeView = view;
+}
+
+void setEntities(std::shared_ptr<const Mesh> mesh, const View &view) {
+  std::lock_guard lock(gMutex);
+  gEntities = std::move(mesh);
+  gEntityView = view;
 }
 
 bool installed() { return gInstalled; }

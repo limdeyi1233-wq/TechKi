@@ -1,6 +1,6 @@
 // TechKi (formerly BedrockHolo, LitematicBE and Lamium Projection) for LeviLauncher (Android).
 //
-// Lists and reads structure files (.mcstructure, Java edition .litematic / .schem / .nbt, and .sgpk), keeps the placement settings in the
+// Lists and reads structure files (.mcstructure, Java edition .litematic / .schem / .nbt, .sgpk, worlds), keeps the placement settings in the
 // Mod Menu, and draws the projection over the game using the camera read from
 // LevelRendererPlayer (game/CameraProbe). Checking placed blocks comes later.
 
@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.40.3";
+constexpr const char *kVersion = "0.41.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -901,7 +901,7 @@ private:
       return lower.ends_with(".zip") || lower.ends_with(".rar") || lower.ends_with(".7z");
     });
     notice("「" + fresh.front() + "」" + (fresh.size() > 1 ? "等 " + std::to_string(fresh.size()) + " 个文件" : "") +
-           "不是结构文件，没加进列表" + (zip ? "（压缩包要先解压）" : "（要 .mcstructure / .litematic / .schem / .nbt / .sgpk）"));
+           "不是结构文件，没加进列表" + (zip ? "（压缩包要先解压）" : "（要 .mcstructure / .litematic / .schem / .nbt / .sgpk / .mcworld / .mctemplate）"));
   }
 
   void scanFiles() {
@@ -1256,7 +1256,7 @@ private:
 
     pl::modmenu::ModuleBuilder menu(kModuleId, "TechKi");
     menu.modId(mSelf.getId())
-        .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）和 StructGenPack 的 .sgpk。结构文件放在：" + schematicsDir().string() +
+        .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）、StructGenPack 的 .sgpk，还有基岩版存档 .mcworld 和世界模板 .mctemplate（读出里面的建筑）。结构文件放在：" + schematicsDir().string() +
                      "；材质包（.zip/.mcpack 或 png 图片）放在：" + texturesDir().string())
         .defaultEnabled(true)
         .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
@@ -2182,7 +2182,7 @@ private:
       text(out, x, y, lf.error.empty() ? "读取中…" : "结构：" + lf.error, kRed, 24);
       if (lf.name.empty()) {
         y += 26;
-        text(out, x, y, "把 .mcstructure / .litematic / .schem / .nbt / .sgpk 放到：" + schematicsDir().string(), kGrey, 18);
+        text(out, x, y, "把 .mcstructure / .litematic / .schem / .nbt / .sgpk / .mcworld / .mctemplate 放到：" + schematicsDir().string(), kGrey, 18);
         if (!mMigrateNote.empty()) {
           y += 22;
           text(out, x, y, mMigrateNote, kYellow, 18);

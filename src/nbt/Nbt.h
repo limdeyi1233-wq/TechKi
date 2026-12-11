@@ -74,5 +74,7 @@ enum class Endian { Little, Big };
 
 /** Parses one named root tag. Throws ParseError on malformed input. */
 NamedRoot parse(std::span<const std::uint8_t> data, Endian endian = Endian::Little);
+/** The same, saying how many bytes the tag took (several tags one after another). */
+NamedRoot parse(std::span<const std::uint8_t> data, Endian endian, std::size_t &used);
 
 } // namespace lamium::nbt

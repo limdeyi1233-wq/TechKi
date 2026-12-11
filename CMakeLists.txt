@@ -10,6 +10,7 @@ add_library(lamium_core STATIC
     src/nbt/Nbt.cpp
     src/schematic/McStructure.cpp
     src/schematic/JavaStructure.cpp
+    src/schematic/BedrockWorld.cpp
     src/schematic/BlockEntities.cpp
     src/schematic/JavaBlocks.cpp
     src/schematic/JavaBlocksData.cpp

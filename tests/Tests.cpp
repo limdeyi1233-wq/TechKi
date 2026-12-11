@@ -887,6 +887,32 @@ static void testBlockEntities(const char *dir) {
   CHECK(!schematic::looksLikeStructure(std::string(dir) + "/sgpk_sample.LICENSE"));
 }
 
+static void testBedrockWorld(const char *dir) {
+  // tests/make_bedrock_world.py: LevelDB tables and log, a rewrite, a deletion, a raw-deflate table.
+  const auto s = schematic::loadStructure(std::string(dir) + "/bedrock_world.mcworld");
+  CHECK((s.size.x == 32 && s.size.y == 28 && s.size.z == 16));
+  auto nameAt = [&](int x, int y, int z) {
+    const auto i = s.at(x, y, z);
+    return i < 0 ? std::string("void") : s.palette[std::size_t(i)].name;
+  };
+  CHECK(nameAt(2, 0, 3) == "minecraft:redstone_wire");
+  CHECK(nameAt(3, 0, 3) == "minecraft:piston");
+  CHECK(std::get<std::int32_t>(s.palette[std::size_t(s.at(3, 0, 3))].states.at("facing_direction")) == 3);
+  CHECK(nameAt(4, 0, 3) == "minecraft:chest");
+  CHECK(nameAt(5, 0, 3) == "minecraft:oak_slab");
+  CHECK((s.extraAt(5, 0, 3) >= 0 && s.palette[std::size_t(s.extraAt(5, 0, 3))].name == "minecraft:water"));
+  CHECK(s.extraAt(4, 0, 3) == schematic::McStructure::kVoid);
+  CHECK(nameAt(22, 0, 3) == "minecraft:glass");
+  CHECK(nameAt(0, 0, 0) == "minecraft:air");
+  CHECK((nameAt(0, 12, 0) == "minecraft:glass" && nameAt(16, 12, 0) == "minecraft:glass" &&
+         nameAt(31, 27, 15) == "minecraft:glass" && nameAt(15, 11, 15) == "minecraft:air"));
+  for (const auto &b : s.palette) CHECK((b.name != "minecraft:gold_block" && b.name != "minecraft:stone_bricks"));
+  const auto chest = s.blockExtras.find(s.index(4, 0, 3));
+  CHECK((chest != s.blockExtras.end() && chest->second.items.size() == 1 &&
+         chest->second.items[0].first == "minecraft:diamond" && chest->second.items[0].second == 5));
+  CHECK(schematic::looksLikeStructure(std::string(dir) + "/bedrock_world.mcworld"));
+}
+
 static void testJavaFiles(const char *dir) {
   for (const char *name : {"java_test.litematic", "java_test.schem", "java_test.nbt"}) {
     std::printf("  %s\n", name);
@@ -1797,6 +1823,7 @@ int main(int argc, char **argv) {
     testSampleFile(argv[1]);
     testZip(argv[1]);
     testJavaFiles(argv[1]);
+    testBedrockWorld(argv[1]);
     testSgpk(argv[1]);
     testBlockEntities(argv[1]);
   }

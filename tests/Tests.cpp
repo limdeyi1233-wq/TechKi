@@ -2034,6 +2034,10 @@ static void testEasyPlace() {
   }
 }
 
+#ifdef LAMIUM_TEST_JSON
+int testSettingsEntities(); // tests/SettingsTest.cpp: failures
+#endif
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -2049,6 +2053,7 @@ int main(int argc, char **argv) {
   testPointTransform();
 #ifdef LAMIUM_TEST_JSON
   testEntityGeometry();
+  gFailures += testSettingsEntities();
 #else
   std::printf("(entity models not tested: no nlohmann/json)\n");
 #endif

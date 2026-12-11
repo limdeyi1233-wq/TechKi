@@ -46,7 +46,7 @@ if(NOT ANDROID)
     find_path(LAMIUM_JSON_INCLUDE nlohmann/json.hpp
         HINTS "${CMAKE_CURRENT_LIST_DIR}/build-android/_deps/nlohmann_json-src/single_include")
     if(LAMIUM_JSON_INCLUDE)
-        target_sources(lamium_tests PRIVATE src/render/EntityGeo.cpp)
+        target_sources(lamium_tests PRIVATE src/render/EntityGeo.cpp src/Settings.cpp tests/SettingsTest.cpp)
         target_include_directories(lamium_tests SYSTEM PRIVATE "${LAMIUM_JSON_INCLUDE}")
         target_compile_definitions(lamium_tests PRIVATE LAMIUM_TEST_JSON=1)
     endif()

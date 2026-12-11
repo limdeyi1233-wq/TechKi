@@ -42,6 +42,10 @@ void setPlan(std::shared_ptr<const Plan> plan);
 
 /** 轻松放置放下了的实体（结构里的序号，这个结构和摆放的）：投影里就不画了。 */
 std::vector<std::size_t> placedEntities();
+/** 上次取过以后新放下的（给 worker 存进设置）；取一次就清掉。 */
+std::vector<std::size_t> takePlacedEntities();
+/** 存着的、以前放下的（这个结构和摆放的）：不再放。 */
+void addPlacedEntities(const std::vector<int> &indices);
 
 /** 被拦下的一次（最多每 0.4 秒一条）；取一次就清掉。 */
 struct Note {

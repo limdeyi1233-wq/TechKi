@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #include "schematic/Placement.h"
 
@@ -10,6 +11,10 @@ namespace lamium {
 
 struct Settings {
   schematic::Placement placement; // single placement for now
+  // Entities of the structure (by index) put down by Easy Place or the printer, for placedEntitiesFor (the file and
+  // placement): not put down again, not drawn.
+  std::string placedEntitiesFor;
+  std::vector<int> placedEntities;
   bool preview = true;            // rotating preview panel
   int maxBoxes = 1000;            // block outlines near the camera; the overlay also caps lines at 4096
   int radius = 16;

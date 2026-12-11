@@ -55,6 +55,12 @@ constexpr std::size_t kSlotCanDestroySpecial = 34, kSlotMaxDamage = 37, kSlotDes
 // BlockSource: getBlockEntity(BlockPos const&). Container: getItem(int), getContainerSize(), init() (not overridden).
 constexpr std::size_t kSlotGetBlockEntity = 4, kSlotContainerItem = 8, kSlotContainerSize = 21, kSlotContainerInit = 2;
 constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(BlockPos const&, uchar face, bool&)
+// GameMode::useItemOn(ItemStack&, BlockPos const&, uchar face, Vec3 const& hit, int hand, Block const* expected,
+// bool firstEvent) -> InteractionResult (bit 0: done): what the server runs when the player clicks a block with an
+// item. SurvivalMode's slot is a trial-mode check, then a tail call to it; it keeps hand, expected block and first
+// event on the stack first thing (str w7, [sp, #0x28]; str x6, [sp, #0x18]; str w5, [sp, #0x14]).
+constexpr std::size_t kSlotUseItemOn = 14;
+constexpr std::uint32_t kStrW7Sp28 = 0xB9002BE7, kStrX6Sp18 = 0xF9000FE6, kStrW5Sp14 = 0xB90017E5;
 // GameMode::continueDestroyBlock(BlockPos const&, uchar face, Vec3 const& playerPos, bool&): not overridden.
 constexpr std::size_t kSlotContinueDestroy = 4;
 // Actor::setArmor(ArmorSlot, ItemStack const&); Mob::getAllHandEquipment() / getAllEquipment(): the non-empty
@@ -108,6 +114,8 @@ using EquipmentFn = StackList (*)(const void *mob);
 using SetArmorFn = void (*)(void *actor, int slot, const void *stack);
 using GameDeleteFn = void (*)(void *);
 using StartDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed);
+using UseItemOnFn = std::uint32_t (*)(void *gameMode, void *stack, const void *pos, std::uint8_t face, const float *hit,
+                                      std::int32_t hand, const void *expected, bool firstEvent);
 using ContinueDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, const void *playerPos,
                                    bool *destroyed);
 using GetBlockFn = const void *(*)(void *source, const BlockPos *pos);
@@ -147,6 +155,7 @@ struct Code {
   std::uintptr_t startDestroy = 0;  // GameMode::startDestroyBlock (hooked when found)
   bool cooldown = false; // GameMode keeps the break cooldown where expected (mNoDestroyUntil +0x90, delay +0xa0)
   std::uintptr_t continueDestroy = 0; // GameMode::continueDestroyBlock (hooked when its cooldown check is found)
+  std::uintptr_t useItemOn = 0;       // GameMode::useItemOn (the printer's minecarts, armour stands)
   bool equipment = false; // the equipment list functions checked out
   bool sendArmor = false;
   std::uintptr_t stackCopy = 0, stackDtor = 0; // 0: put armor on by swapping bytes (the game misses the change)
@@ -165,6 +174,9 @@ bool gPasteStop = false;
 bool gPrinterOn = false;
 int gPrinterRate = 8;
 std::shared_ptr<const std::vector<PrintOp>> gPrintPlan;
+std::shared_ptr<const std::vector<EntityPrintOp>> gEntityOps;
+std::string gEntityKey;
+std::vector<std::size_t> gPrintedEntities; // server -> worker
 bool gAutoSelect = false;
 bool gRestock = false;
 std::string gWanted;
@@ -311,6 +323,11 @@ struct InvSlot {
 
 struct Server {
   void *player = nullptr;
+  // The printer's entities: put down for gEntityKey, tries per entity, next tick one may go.
+  std::string entityKey;
+  std::unordered_set<std::size_t> entityDone;
+  std::unordered_map<std::size_t, int> entityTries;
+  std::uint64_t entityNext = 0;
   Clock::time_point lastTick{};
   std::uint64_t ticks = 0, nextDiscover = 0;
   ReadableMap map;
@@ -873,6 +890,73 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
   if (changed) virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, false);
 }
 
+/**
+ * The printer's minecarts (on their rails), armour stands and end crystals (on the block under them): the player's own
+ * use of the item on that block (GameMode::useItemOn), at most one every 4 ticks, each tried 3 times at most.
+ */
+void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityPrintOp>> &ops, const std::string &key,
+                      const std::unordered_set<std::uintptr_t> *rails,
+                      const std::unordered_set<std::uintptr_t> *replaceable, std::string &missing,
+                      std::uint64_t &printed) {
+  if (key != S.entityKey) {
+    S.entityKey = key;
+    S.entityDone.clear();
+    S.entityTries.clear();
+  }
+  if (!ops || ops->empty() || !gCode.useItemOn || !S.gameModeOff || !S.inventory || !gCode.sendInventory ||
+      !replaceable || S.ticks < S.entityNext)
+    return;
+  const auto g = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.gameModeOff);
+  if (!heapPtr(g)) return;
+  auto inv = readInventory();
+  if (inv.empty()) return;
+  const bool free = creative();
+  const int selected = selectedSlot();
+  for (const auto &op : *ops) {
+    if (S.entityDone.count(op.index)) continue;
+    auto &tries = S.entityTries[op.index];
+    if (tries >= 3) continue;
+    PlaceOp at;
+    at.x = op.x, at.y = op.y, at.z = op.z;
+    const auto here = reinterpret_cast<std::uintptr_t>(getBlock(src, at));
+    if (op.onRail) {
+      if (!rails || !rails->count(here)) continue; // the rail is not in yet
+    } else {
+      at.y++;
+      if (replaceable->count(here) || !replaceable->count(reinterpret_cast<std::uintptr_t>(getBlock(src, at))))
+        continue; // nothing to stand on yet, or the place is taken
+    }
+    const int slot = findItem(inv, op.item, 1, selected);
+    if (slot < 0) {
+      if (missing.empty()) missing = op.item;
+      continue;
+    }
+    auto &used = inv[std::size_t(slot)];
+    auto *count = reinterpret_cast<std::uint8_t *>(used.stack) + gCode.stackValidOff - 1;
+    const int before = *count;
+    const BlockPos pos{op.x, op.y, op.z};
+    const float hit[3] = {0.5f, op.onRail ? 0.125f : 1.0f, 0.5f};
+    const auto r = reinterpret_cast<UseItemOnFn>(gCode.useItemOn)(reinterpret_cast<void *>(g),
+                                                                  reinterpret_cast<void *>(used.stack), &pos, 1, hit,
+                                                                  0, nullptr, true);
+    tries++;
+    S.entityNext = S.ticks + 4;
+    if (!(r & 1)) break;
+    S.entityDone.insert(op.index);
+    {
+      std::lock_guard lock(gMutex);
+      if (gPrintedEntities.size() < 4096) gPrintedEntities.push_back(op.index);
+    }
+    printed++;
+    if (!free) {
+      if (*count >= before) consume(used, 1); // the game did not take it from this stack: take it here
+      else if (*count == 0) consume(used, 1); // used up: an empty slot, as the game leaves it
+      virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, false);
+    }
+    break;
+  }
+}
+
 void runSelect(const std::string &wanted, std::string &note) {
   if (wanted == S.lastWanted) return;
   S.lastWanted = wanted;
@@ -1412,6 +1496,8 @@ void serverTick(void *self) {
 
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
   std::shared_ptr<const std::vector<PrintOp>> plan;
+  std::shared_ptr<const std::vector<EntityPrintOp>> entityOps;
+  std::string entityKey;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
   bool stop, printerOn, autoSelect, restock, toolGuard, preview, autoElytra;
@@ -1424,6 +1510,8 @@ void serverTick(void *self) {
     pasteGen = gPasteGen;
     stop = std::exchange(gPasteStop, false);
     plan = gPrintPlan;
+    entityOps = gEntityOps;
+    entityKey = gEntityKey;
     printerOn = gPrinterOn;
     rate = gPrinterRate;
     autoSelect = gAutoSelect;
@@ -1476,6 +1564,7 @@ void serverTick(void *self) {
   std::string missing, note;
   std::uint64_t printed = 0;
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
+  if (printerOn) runEntityPrinter(src, entityOps, entityKey, rails.get(), replaceable.get(), missing, printed);
   if (autoSelect && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
   std::optional<Restocked> restocked;
@@ -1705,6 +1794,19 @@ bool install(std::string &status) {
         cont && hasWord(*mod, cont, 400, 0xF9404A68u) && hasWord(*mod, cont, 400, 0xF9004A68u))
       c.continueDestroy = cont;
 
+  if (c.survivalVt) { // SurvivalMode::useItemOn: the tail call to GameMode::useItemOn
+    const auto fn = slotOf(c.survivalVt, kSlotUseItemOn);
+    for (std::size_t i = 0; i < 16 && mod->isCode(fn); i++) {
+      const auto w = word(fn + i * 4);
+      if ((w & 0xFC000000u) != 0x14000000u) continue;
+      const auto target = fn + i * 4 + std::uintptr_t(std::int64_t(std::int32_t(w << 6) >> 6) * 4);
+      if (mod->isCode(target) && hasWord(*mod, target, 16, kStrW7Sp28) && hasWord(*mod, target, 16, kStrX6Sp18) &&
+          hasWord(*mod, target, 16, kStrW5Sp14))
+        c.useItemOn = target;
+      break;
+    }
+  }
+
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
   if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
   gCode = c;
@@ -1725,9 +1827,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -1791,6 +1893,18 @@ void setPrinterPlan(std::vector<PrintOp> ops) {
   auto p = std::make_shared<const std::vector<PrintOp>>(std::move(ops));
   std::lock_guard lock(gMutex);
   gPrintPlan = std::move(p);
+}
+
+void setPrinterEntities(std::string key, std::vector<EntityPrintOp> ops) {
+  auto p = std::make_shared<const std::vector<EntityPrintOp>>(std::move(ops));
+  std::lock_guard lock(gMutex);
+  gEntityOps = std::move(p);
+  gEntityKey = std::move(key);
+}
+
+std::vector<std::size_t> takePrintedEntities() {
+  std::lock_guard lock(gMutex);
+  return std::exchange(gPrintedEntities, {});
 }
 
 void setActive(bool active) { gActive = active; }

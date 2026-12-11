@@ -30,6 +30,13 @@ Settings loadSettings(const std::filesystem::path &file) {
     p.layerMode = static_cast<schematic::LayerMode>(std::clamp(q.value("layerMode", 0), 0, 2));
     p.layer = std::max(0, q.value("layer", 0));
   }
+  if (auto it = j.find("placedEntities"); it != j.end() && it->is_object()) {
+    s.placedEntitiesFor = it->value("for", std::string());
+    if (auto d = it->find("done"); d != it->end() && d->is_array())
+      for (const auto &v : *d)
+        if (v.is_number_integer() && v.get<int>() >= 0 && s.placedEntities.size() < 4096)
+          s.placedEntities.push_back(v.get<int>());
+  }
   s.preview = j.value("preview", s.preview);
   s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 2000);
   s.radius = std::clamp(j.value("radius", s.radius), 2, 64);
@@ -128,6 +135,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
         {"visible", p.visible},
         {"layerMode", static_cast<int>(p.layerMode)},
         {"layer", p.layer}}},
+      {"placedEntities", {{"for", s.placedEntitiesFor}, {"done", s.placedEntities}}},
       {"preview", s.preview},
       {"maxBoxes", s.maxBoxes},
       {"radius", s.radius},

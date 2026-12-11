@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.45.0";
+constexpr const char *kVersion = "0.46.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2096,6 +2096,7 @@ private:
                                 s.containerPreview || mPasteShown ||
                                 nowMs < mPasteArmedUntil.load());
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
+        syncPlacedEntities(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
         auto cmds = buildFrame(s, *lf, t);
         pl::modmenu::submitDrawCommands(kModuleId, cmds);
@@ -2809,11 +2810,51 @@ private:
     }
   }
 
-  /** Entities Easy Place put down for this structure and placement: no longer drawn. */
+  /** Entities Easy Place or the printer put down for this structure and placement: no longer drawn. */
   static std::set<std::size_t> placedEntitySet(const Settings &s) {
-    if (!s.easyPlace) return {};
     const auto v = game::easy::placedEntities();
-    return {v.begin(), v.end()};
+    std::set<std::size_t> out(v.begin(), v.end());
+    for (int i : s.placedEntities) out.insert(std::size_t(i));
+    return out;
+  }
+
+  /** Which structure and placement Settings::placedEntities is for: the file, its entity count, where and how. */
+  static std::string placedEntitiesKey(const Settings &s, const LoadedFile &lf) {
+    const auto &p = s.placement;
+    return p.file + "|" + std::to_string(lf.structure ? lf.structure->entities.size() : 0) + "|" + p.dimension + "|" +
+           std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) + "," + std::to_string(p.origin.z) + "|" +
+           std::to_string(p.transform.rot) + (p.transform.mirrorX ? "x" : "") + (p.transform.mirrorZ ? "z" : "");
+  }
+
+  /**
+   * Keeps what Easy Place and the printer put down in the settings (the game's entities cannot be read back, so this is
+   * how one is not put down twice, also after leaving the world), and tells Easy Place about it.
+   */
+  void syncPlacedEntities(Settings &s, const LoadedFile &lf) {
+    auto fresh = game::easy::takePlacedEntities();
+    const auto printed = game::server::takePrintedEntities();
+    fresh.insert(fresh.end(), printed.begin(), printed.end());
+    const auto key = placedEntitiesKey(s, lf);
+    if (key != s.placedEntitiesFor || !fresh.empty()) {
+      std::lock_guard lock(mMutex);
+      bool changed = false;
+      if (mSettings.placedEntitiesFor != key) {
+        changed = !mSettings.placedEntities.empty() || !mSettings.placedEntitiesFor.empty();
+        mSettings.placedEntitiesFor = key;
+        mSettings.placedEntities.clear();
+      }
+      const std::size_t n = lf.structure ? lf.structure->entities.size() : 0;
+      for (auto i : fresh)
+        if (i < n && std::find(mSettings.placedEntities.begin(), mSettings.placedEntities.end(), int(i)) ==
+                         mSettings.placedEntities.end()) {
+          mSettings.placedEntities.push_back(int(i));
+          changed = true;
+        }
+      if (changed) saveSettings(settingsFile(), mSettings);
+      s.placedEntitiesFor = mSettings.placedEntitiesFor;
+      s.placedEntities = mSettings.placedEntities;
+    }
+    if (!s.placedEntities.empty()) game::easy::addPlacedEntities(s.placedEntities);
   }
 
   /** Reads the models of the structure's entities on a thread of their own (the first time takes a second or so). */
@@ -3881,6 +3922,7 @@ private:
     if (!(s.printer || s.autoSelect) || !lf.structure || !cam.valid || !projectionShown()) {
       if (mPlanned) {
         game::server::setPrinterPlan({});
+        game::server::setPrinterEntities("", {});
         game::server::setWantedItem("");
         mPlanned = false;
       }
@@ -3998,9 +4040,54 @@ private:
       plan.reserve(cands.size());
       for (auto &c : cands) plan.push_back(std::move(c.op));
       game::server::setPrinterPlan(std::move(plan));
+      planPrinterEntities(s, st, snap.get(), ex, ey, ez);
     } else {
       game::server::setPrinterPlan({});
+      game::server::setPrinterEntities("", {});
     }
+  }
+
+  /** The printer's minecarts, armour stands and end crystals within reach that were not put down yet, nearest first. */
+  void planPrinterEntities(const Settings &s, const schematic::McStructure &st, const game::BlockSnapshot *snap,
+                           double ex, double ey, double ez) {
+    const auto &pl = s.placement;
+    const std::set<int> done(s.placedEntities.begin(), s.placedEntities.end());
+    const double r2 = double(s.reach) * s.reach;
+    std::vector<std::pair<double, game::server::EntityPrintOp>> found;
+    for (std::size_t i = 0; i < st.entities.size(); i++) {
+      if (done.count(int(i))) continue;
+      const auto &e = st.entities[i];
+      const auto place = schematic::entityPlacement(e.id);
+      if (!place) continue;
+      auto cell = schematic::entityCell(e);
+      cell[0] = std::clamp(cell[0], 0, st.size.x - 1);
+      cell[1] = std::clamp(cell[1], 0, st.size.y - 1);
+      cell[2] = std::clamp(cell[2], 0, st.size.z - 1);
+      if (!schematic::layerShown(pl, cell[1])) continue;
+      const auto w = schematic::toPlaced(cell[0], cell[1], cell[2], st.size, pl.transform);
+      game::server::EntityPrintOp op;
+      op.x = pl.origin.x + w.x;
+      op.y = pl.origin.y + w.y - (place->onRail ? 0 : 1); // the rail itself, or the block under the stand
+      op.z = pl.origin.z + w.z;
+      op.onRail = place->onRail;
+      op.item = place->item;
+      op.index = i;
+      const double dx = op.x + 0.5 - ex, dy = op.y + 1.0 - ey, dz = op.z + 0.5 - ez;
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > r2) continue;
+      // Using an item on a chest, door or lever opens or flips it first: a stand on one is left to the player.
+      if (!op.onRail && snap)
+        if (auto it = snap->find(game::packPos(op.x, op.y, op.z));
+            it != snap->end() && schematic::easy::isInteractive(it->second->name))
+          continue;
+      found.emplace_back(d2, std::move(op));
+    }
+    std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    if (found.size() > 32) found.resize(32);
+    std::vector<game::server::EntityPrintOp> ops;
+    ops.reserve(found.size());
+    for (auto &f : found) ops.push_back(std::move(f.second));
+    game::server::setPrinterEntities(s.placedEntitiesFor, std::move(ops));
   }
 
   /**

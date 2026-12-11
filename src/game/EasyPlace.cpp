@@ -140,6 +140,7 @@ std::string gLast;
 // 放下了的实体（结构里的序号）：这个结构、这个摆放；换了就清掉。gMutex。
 std::set<std::size_t> gDone;
 std::string gDoneFor;
+std::vector<std::size_t> gNewlyPlaced;
 
 thread_local bool tBusy = false;
 
@@ -468,7 +469,9 @@ std::optional<EntityTarget> findEntityTarget(const Ctx &c, const std::shared_ptr
       if (!in || !schematic::isRail(*in)) continue; // 铁轨还没放
     } else {
       const auto *under = blockName(worldBlock(c, t.cell.x, t.cell.y - 1, t.cell.z));
-      if (!under || schematic::isReplaceable(*under) || (in && !schematic::isReplaceable(*in))) continue;
+      if (!under || schematic::isReplaceable(*under) || schematic::easy::isInteractive(*under) ||
+          (in && !schematic::isReplaceable(*in)))
+        continue; // 没有脚下的方块、点它会打开或切换、或者位置被占了
     }
     best = t;
     bestD2 = d2;
@@ -495,6 +498,7 @@ bool placeEntity(void *gm, const Ctx &c, const EntityTarget &t, std::uint8_t han
           (r ? "" : "（游戏没放）");
   if (r) {
     gDone.insert(t.index);
+    if (gNewlyPlaced.size() < 4096) gNewlyPlaced.push_back(t.index);
     gMark = {t.cell, true};
     gMarkAt = Clock::now();
   }
@@ -746,6 +750,17 @@ void setPlan(std::shared_ptr<const Plan> plan) {
 std::vector<std::size_t> placedEntities() {
   std::lock_guard lock(gMutex);
   return {gDone.begin(), gDone.end()};
+}
+
+std::vector<std::size_t> takePlacedEntities() {
+  std::lock_guard lock(gMutex);
+  return std::exchange(gNewlyPlaced, {});
+}
+
+void addPlacedEntities(const std::vector<int> &indices) {
+  std::lock_guard lock(gMutex);
+  for (int i : indices)
+    if (i >= 0) gDone.insert(std::size_t(i));
 }
 
 std::optional<Note> takeNote() {

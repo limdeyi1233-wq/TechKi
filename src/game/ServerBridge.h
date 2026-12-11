@@ -47,6 +47,21 @@ void stopPaste();
 void setPrinter(bool on, int blocksPerSecond);
 void setPrinterPlan(std::vector<PrintOp> ops);
 
+/**
+ * B, entities: a minecart, armour stand or end crystal the printer puts down as the player would, by using the item on
+ * the top of block x, y, z (the rail; the block under a stand).
+ */
+struct EntityPrintOp {
+  int x = 0, y = 0, z = 0;
+  bool onRail = false;
+  std::string item;      // "minecraft:hopper_minecart"
+  std::size_t index = 0; // the entity in the structure: reported by takePrintedEntities once it is down
+};
+/** Nearest first. key names the structure and placement: when it changes, what was put down is forgotten. */
+void setPrinterEntities(std::string key, std::vector<EntityPrintOp> ops);
+/** The entities the printer put down since the last call (EntityPrintOp::index). */
+std::vector<std::size_t> takePrintedEntities();
+
 /** C: puts this item in the hand (from the hotbar, or swapped in from the inventory) when it changes. */
 void setAutoSelect(bool on);
 void setWantedItem(const std::string &item);

@@ -312,14 +312,26 @@ void note(const se::Decision &d, se::Why why) {
 
 /**
  * 单人：放下后让服务器那边把方向改成投影的（只改同一种方块的朝向、轴、上下半这些，见 runFixes）。
- * 门、床、高的植物有两半：只改一半会坏，不动。
+ * 门的两半一起改；床改方向要挪床头，不动。
  */
 bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette) {
   if (!gFix.load(std::memory_order_relaxed) || palette < 0 || std::size_t(palette) >= plan.handles.size() ||
       std::size_t(palette) >= plan.expected.size() || !plan.handles[std::size_t(palette)])
     return false;
   const auto &want = plan.expected[std::size_t(palette)];
-  if (want.states.count("upper_block_bit") || want.states.count("head_piece_bit")) return false;
+  if (want.states.count("head_piece_bit")) return false; // 床：转方向就是换一格放床头，不动
+  if (auto half = want.states.find("upper_block_bit"); half != want.states.end()) {
+    // 门：两半都存着朝向和合页，一起改；高的植物没有方向，不用管
+    const auto *upper = std::get_if<std::int32_t>(&half->second);
+    if (!upper || *upper != 0 || !want.states.count("door_hinge_bit")) return false;
+    const int above = expectedAt(plan, cell.x, cell.y + 1, cell.z);
+    if (above < 0 || std::size_t(above) >= plan.handles.size() || !plan.handles[std::size_t(above)] ||
+        plan.expected[std::size_t(above)].name != want.name)
+      return false;
+    server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]});
+    server::fixPlaced({cell.x, cell.y + 1, cell.z, plan.handles[std::size_t(above)]});
+    return true;
+  }
   server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]});
   // 铁轨放下时游戏会把旁边（同高、高一格、低一格）已有的铁轨掰过来接上：投影里的这些也看着，弯了就改回去
   if (schematic::isRail(want.name))

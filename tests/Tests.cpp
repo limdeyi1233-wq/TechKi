@@ -1759,6 +1759,15 @@ static void testEasyPlace() {
                               spec("minecraft:golden_rail", {{"rail_direction", 0}, {"rail_data_bit", 0}}));
     CHECK((r && std::get<std::int32_t>(r->states.at("rail_direction")) == 0 &&
            std::get<std::int32_t>(r->states.at("rail_data_bit")) == 1));
+    // 门：朝向和合页改，开着关着不动
+    const auto door = turnedLike(
+        spec("minecraft:wooden_door", {{"minecraft:cardinal_direction", std::string("north")}, {"door_hinge_bit", 0},
+                                       {"open_bit", 1}, {"upper_block_bit", 1}}),
+        spec("minecraft:wooden_door", {{"minecraft:cardinal_direction", std::string("east")}, {"door_hinge_bit", 1},
+                                       {"open_bit", 0}, {"upper_block_bit", 1}}));
+    CHECK((door && std::get<std::string>(door->states.at("minecraft:cardinal_direction")) == "east" &&
+           std::get<std::int32_t>(door->states.at("door_hinge_bit")) == 1 &&
+           std::get<std::int32_t>(door->states.at("open_bit")) == 1));
   }
   {
     const auto h = javaToBedrock(parseJavaState("minecraft:hopper[enabled=true,facing=down]"));

@@ -126,6 +126,26 @@ void mergeInto(json &dst, const json &src) {
   for (auto it = src.begin(); it != src.end(); ++it) dst[it.key()] = it.value();
 }
 
+/**
+ * blocks.json of a later pack over an earlier one: a block's fields one by one, and the faces of its textures
+ * one by one (a version pack that only changes a sound or one face keeps the rest).
+ */
+void mergeBlocks(json &dst, const json &src) {
+  if (!src.is_object()) return;
+  for (auto it = src.begin(); it != src.end(); ++it) {
+    auto &d = dst[it.key()];
+    if (!d.is_object() || !it->is_object()) {
+      d = *it;
+      continue;
+    }
+    for (auto f = it->begin(); f != it->end(); ++f) {
+      auto &df = d[f.key()];
+      if (df.is_object() && f->is_object()) mergeInto(df, *f);
+      else df = *f;
+    }
+  }
+}
+
 bool isImage(const std::string &name) {
   auto lower = name;
   std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
@@ -265,7 +285,7 @@ void load(Library &lib) {
   for (const auto &[z, prefix] : packs) {
     if (auto data = lib.zips[z].read(prefix + "blocks.json")) {
       auto j = json::parse(data->begin(), data->end(), nullptr, false, true);
-      mergeInto(lib.blocks, j);
+      mergeBlocks(lib.blocks, j);
     }
     if (auto data = lib.zips[z].read(prefix + "textures/terrain_texture.json")) {
       auto j = json::parse(data->begin(), data->end(), nullptr, false, true);
@@ -432,6 +452,33 @@ std::optional<std::string> namedFaceKey(const Library &lib, const std::string &s
   return std::nullopt;
 }
 
+/**
+ * A block blocks.json does not have (or whose texture is missing): the textures named after it, by face
+ * ("dispenser_top", "dispenser_front_horizontal", "dispenser_side"…), from terrain_texture.json or by file name.
+ */
+std::optional<assets::Image> guessedImage(const Library &lib, const std::string &shortName, BlockFace face) {
+  std::vector<const char *> ends; // (an initializer_list assigned here would point at a temporary)
+  switch (face) {
+  case BlockFace::Up: ends = {"_top", "", "_side"}; break;
+  case BlockFace::Down: ends = {"_bottom", "_top", "", "_side"}; break;
+  case BlockFace::Front: ends = {"_front", "_front_horizontal", "_front_off", "_face", "_side", ""}; break;
+  case BlockFace::Back: ends = {"_back", "_side", ""}; break;
+  case BlockFace::North: ends = {"_north", "_top", "_side", ""}; break; // the barrel's lid
+  case BlockFace::South: ends = {"_south", "_bottom", "_side", ""}; break;
+  case BlockFace::East: ends = {"_east", "_front_vertical", "_side", ""}; break; // the dispenser facing up
+  case BlockFace::West: ends = {"_west", "_side", ""}; break;
+  default: ends = {"_side", "", "_top"}; break;
+  }
+  for (const char *end : ends) {
+    const std::string key = shortName + end;
+    Miss miss = Miss::None;
+    if (auto path = texturePath(lib, key))
+      if (auto img = loadTexture(lib, *path, miss)) return img;
+    if (auto img = loadTexture(lib, "textures/blocks/" + key, miss)) return img;
+  }
+  return std::nullopt;
+}
+
 /** The texture of a block face, looked up like the icons are. */
 std::optional<assets::Image> faceImage(const Library &lib, const std::string &shortName, BlockFace face) {
   Miss miss = Miss::None;
@@ -442,7 +489,7 @@ std::optional<assets::Image> faceImage(const Library &lib, const std::string &sh
   if (auto key = named ? named : textureKey(lib, shortName, order))
     if (auto path = texturePath(lib, *key))
       if (auto img = loadTexture(lib, *path, miss)) return img;
-  return loadTexture(lib, "textures/blocks/" + shortName, miss);
+  return guessedImage(lib, shortName, face);
 }
 
 std::set<std::string> gRegistered; // image ids given to the overlay (it refuses an id twice)
@@ -472,10 +519,11 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
       tried = "贴图名 " + *key + " 不在 terrain_texture.json";
     }
   }
-  if (!img) { // newer blocks named after their texture
+  if (!img) { // newer blocks named after their texture, or "<name>_side"…
     Miss m2 = Miss::None;
     img = loadTexture(lib, "textures/blocks/" + shortName, m2);
     if (miss == Miss::None) miss = m2;
+    if (!img) img = guessedImage(lib, shortName, BlockFace::Front);
   }
   if (!img) {
     if (miss == Miss::BadImage) return fail("图片解不开：" + tried);

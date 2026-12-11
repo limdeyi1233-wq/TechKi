@@ -115,6 +115,21 @@ StateValue transformOne(std::string_view name, const StateValue &value, const Tr
     return c < 0 ? v : kCardToFacing[std::size_t(mapCard(c, t))];
   }
   if (name == "direction" && v >= 0 && v < 4) return kCardToDir[std::size_t(mapCard(kDirToCard[std::size_t(v)], t))];
+  if (name == "rail_direction" && v >= 0 && v < 10) {
+    // 0 north-south, 1 east-west; 2..5 rising toward east, west, north, south; 6..9 curves joining
+    // south-east, south-west, north-west, north-east.
+    if (v <= 1) return (t.rot & 1) ? 1 - v : v;
+    if (v <= 5) {
+      constexpr int kRiseToCard[4] = {1, 3, 0, 2};
+      constexpr int kCardToRise[4] = {4, 2, 5, 3};
+      return kCardToRise[std::size_t(mapCard(kRiseToCard[v - 2], t))];
+    }
+    constexpr int kCurve[4][2] = {{2, 1}, {2, 3}, {0, 3}, {0, 1}};
+    const int a = mapCard(kCurve[v - 6][0], t), b = mapCard(kCurve[v - 6][1], t);
+    for (int i = 0; i < 4; i++)
+      if ((kCurve[i][0] == a && kCurve[i][1] == b) || (kCurve[i][0] == b && kCurve[i][1] == a)) return 6 + i;
+    return v;
+  }
   if (name == "weirdo_direction" && v >= 0 && v < 4)
     return kCardToWeirdo[std::size_t(mapCard(kWeirdoToCard[std::size_t(v)], t))];
   if (name == "ground_sign_direction" && v >= 0 && v < 16) {
@@ -131,7 +146,7 @@ StateValue transformOne(std::string_view name, const StateValue &value, const Tr
 } // namespace
 
 bool isUnturnableState(std::string_view name) {
-  return name == "rail_direction" || name == "vine_direction_bits" || name == "multi_face_direction_bits" ||
+  return name == "vine_direction_bits" || name == "multi_face_direction_bits" ||
          name == "huge_mushroom_bits" || name == "coral_direction" || name == "facing_direction_bits";
 }
 

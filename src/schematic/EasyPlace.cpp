@@ -254,12 +254,12 @@ bool sameKind(std::string_view a, std::string_view b) {
 }
 
 bool isTurnState(std::string_view key) {
-  static constexpr std::array<std::string_view, 18> kKeys = {
+  static constexpr std::array<std::string_view, 19> kKeys = {
       "facing_direction",       "minecraft:cardinal_direction", "minecraft:facing_direction", "direction",
       "weirdo_direction",       "pillar_axis",                  "torch_facing_direction",     "upside_down_bit",
       "minecraft:vertical_half", "minecraft:block_face",        "lever_direction",            "ground_sign_direction",
       "orientation",            "coral_direction",              "hanging",                    "attachment",
-      "repeater_delay",         "output_subtract_bit"};
+      "repeater_delay",         "output_subtract_bit",          "rail_direction"};
   for (auto k : kKeys)
     if (key == k) return true;
   return false;

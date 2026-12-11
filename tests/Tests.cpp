@@ -220,6 +220,22 @@ static void testStates() {
   CHECK(std::get<std::string>(schematic::transformStates(card, mz).at("minecraft:cardinal_direction")) == "south");
   CHECK(std::get<std::int32_t>(schematic::transformStates(sign, mz).at("ground_sign_direction")) == 8);
 
+  // Rails: straight ones swap axes on odd turns, slopes and curves turn with the placement.
+  auto rail = [](int v, const schematic::Transform &t) {
+    return std::get<std::int32_t>(schematic::transformStates({{"rail_direction", v}}, t).at("rail_direction"));
+  };
+  CHECK(rail(0, r1) == 1 && rail(1, r1) == 0);
+  CHECK(rail(4, r1) == 2 && rail(2, r1) == 5 && rail(5, r1) == 3 && rail(3, r1) == 4); // rising N->E->S->W
+  CHECK(rail(6, r1) == 7 && rail(7, r1) == 8 && rail(8, r1) == 9 && rail(9, r1) == 6); // SE -> SW -> NW -> NE
+  CHECK(rail(2, mx) == 3 && rail(6, mx) == 7 && rail(9, mx) == 8 && rail(0, mx) == 0);
+  CHECK(rail(4, mz) == 5 && rail(6, mz) == 9 && rail(8, mz) == 7);
+  for (int v = 0; v < 10; v++) {
+    int w = v;
+    for (int i = 0; i < 4; i++) w = rail(w, r1);
+    CHECK(w == v);
+  }
+  CHECK(!schematic::isUnturnableState("rail_direction"));
+
   // Four quarter turns are the identity.
   StateMap s = stairs;
   for (int i = 0; i < 4; i++) s = schematic::transformStates(s, r1);
@@ -1706,6 +1722,11 @@ static void testEasyPlace() {
         spec("minecraft:observer", {{"minecraft:facing_direction", std::string("west")}, {"powered_bit", 0}}));
     CHECK((o && std::get<std::string>(o->states.at("minecraft:facing_direction")) == "west" &&
            std::get<std::int32_t>(o->states.at("powered_bit")) == 1));
+    // 铁轨：游戏接成弯的，改回投影的方向；充能的位留着
+    const auto r = turnedLike(spec("minecraft:golden_rail", {{"rail_direction", 1}, {"rail_data_bit", 1}}),
+                              spec("minecraft:golden_rail", {{"rail_direction", 0}, {"rail_data_bit", 0}}));
+    CHECK((r && std::get<std::int32_t>(r->states.at("rail_direction")) == 0 &&
+           std::get<std::int32_t>(r->states.at("rail_data_bit")) == 1));
   }
   {
     const auto h = javaToBedrock(parseJavaState("minecraft:hopper[enabled=true,facing=down]"));

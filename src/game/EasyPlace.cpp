@@ -1,6 +1,7 @@
 #include "game/EasyPlace.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -91,12 +92,12 @@ std::string gInstallNote = "轻松放置：还没装";
 std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true};
 std::atomic_int gHoldMs{100}; // 按住连放的间隔，0 = 游戏自己的
 std::int64_t gHoldLast = 0;   // 按住时上次放下的时间（纳秒；只在客户端线程）
-constexpr std::int64_t kGameHoldMs = 200; // 游戏自己按住时的间隔（不放投影里的格子时照这个）
+constexpr std::int64_t kGameHoldMs = 200; // 游戏自己按住时的间隔（放到投影外面时照这个）
 // 按住放置键时 continueDetour 设、buildDetour 取走：这次放不放按节奏定
 thread_local bool tHold = false;
 thread_local std::int64_t tHoldNow = 0;
 
-/** 按住时这次能不能放：投影里准星对着的格子按设的速度，别的按游戏自己的。 */
+/** 按住时这次能不能放：放进投影里的都按设的速度（一个节奏），放到投影外面的按游戏自己的。 */
 bool holdDue(bool easy) {
   const std::int64_t ms = easy ? gHoldMs.load(std::memory_order_relaxed) : kGameHoldMs;
   return tHoldNow - gHoldLast >= ms * 1000000 - 8000000; // 帧和游戏刻对不齐：差 8 毫秒以内也算到了
@@ -305,6 +306,17 @@ bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette) {
   const auto &want = plan.expected[std::size_t(palette)];
   if (want.states.count("upper_block_bit") || want.states.count("head_piece_bit")) return false;
   server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]});
+  // 铁轨放下时游戏会把旁边（同高、高一格、低一格）已有的铁轨掰过来接上：投影里的这些也看着，弯了就改回去
+  if (schematic::isRail(want.name))
+    for (int dy = -1; dy <= 1; dy++)
+      for (const auto &d : {std::array{1, 0}, std::array{-1, 0}, std::array{0, 1}, std::array{0, -1}}) {
+        const int x = cell.x + d[0], y = cell.y + dy, z = cell.z + d[1];
+        const int i = expectedAt(plan, x, y, z);
+        if (i < 0 || std::size_t(i) >= plan.handles.size() || !plan.handles[std::size_t(i)] ||
+            !schematic::isRail(plan.expected[std::size_t(i)].name))
+          continue;
+        server::fixPlaced({x, y, z, plan.handles[std::size_t(i)]});
+      }
   return true;
 }
 
@@ -388,16 +400,16 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   };
   switch (d.action) {
   case se::Action::Redirect:
-    if (hold && !holdDue(d.onRay)) return false;
+    if (hold && !holdDue(true)) return false;
     return stamp(redirect(gm, c, *plan, d, hand, sim));
   case se::Action::Block: note(d, d.why); return false;
   default: break;
   }
-  if (hold && !holdDue(false)) return false;
-  // 照原样放的（点着箱子、漏斗这类方块放的……）：放进投影里的格子也改方向
+  // 照原样放的（准星正对着要放的格子、点着箱子漏斗这类方块放的……）：放进投影里的格子和改道放的同一个节奏，
+  // 也改方向
   int cellIdx = -1;
   schematic::Vec3i cell{};
-  if (gFix.load(std::memory_order_relaxed) && !plan->handles.empty() && !q.held.empty()) {
+  if (!q.held.empty()) {
     std::lock_guard lock(gReadMutex);
     const auto *at = blockName(worldBlock(c, pos->x, pos->y, pos->z));
     // 点的方块能被替换（草、雪、水）时放在它这一格，否则放在点的那一面外面
@@ -408,6 +420,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     cellIdx = expectedAt(*plan, cell.x, cell.y, cell.z);
     if (cellIdx >= 0 && schematic::heldItemFor(plan->expected[std::size_t(cellIdx)]).first != q.held) cellIdx = -1;
   }
+  if (hold && !holdDue(cellIdx >= 0)) return false;
   const bool r = orig(gm, pos, face, hand, sim);
   if (cellIdx >= 0) queueFix(*plan, cell, cellIdx);
   return stamp(r);
@@ -439,8 +452,8 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
 
 /**
  * 按住放置键：游戏每隔 200 毫秒才调一次 buildBlock。有投影时让它每次都调（mLastBuildTime 清零），
- * 放不放由 buildDetour 按节奏定：准星射线穿过的投影格子按设的速度，别的（投影外、贴着刚放的方块往外长）
- * 还是游戏自己的 200 毫秒。放了的话游戏会记下新的时间，没放就改回去。
+ * 放不放由 buildDetour 按节奏定：放进投影里的（改道的、照原样的）都按设的速度，放到投影外面的还是游戏
+ * 自己的 200 毫秒。放了的话游戏会记下新的时间，没放就改回去。
  */
 void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
   const auto orig = reinterpret_cast<ContinueFn>(gContinueOrig);

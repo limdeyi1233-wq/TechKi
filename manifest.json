@@ -2,7 +2,7 @@
   "type": "preload-native",
   "name": "TechKi",
   "author": "limdeyi1233-wq",
-  "version": "0.39.8",
+  "version": "0.39.9",
   "entry": "libtechki.so",
   "minecraft_versions": []
 }

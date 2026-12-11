@@ -109,18 +109,21 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   if (preferFace >= 0 && preferFace < 6) order[n++] = preferFace;
   for (int f : {1, 2, 3, 4, 5, 0})
     if (f != preferFace) order[n++] = f;
-  for (int i = 0; i < n; i++) {
-    const int f = order[i];
-    if (!allowed(f)) continue;
-    const Vec3i s{target.x - kFaceDir[f][0], target.y - kFaceDir[f][1], target.z - kFaceDir[f][2]};
-    if (!canClick(s.x, s.y, s.z)) continue;
-    Click c;
-    c.support = s;
-    c.face = f;
-    const int base[3] = {s.x, s.y, s.z};
-    for (int k = 0; k < 3; k++) c.hit[k] = float(base[k]) + 0.5f + 0.5f * float(kFaceDir[f][k]);
-    if (f >= 2) c.hit[1] = float(s.y) + (r.half == Half::Top ? 0.75f : r.half == Half::Bottom ? 0.25f : 0.5f);
-    return c;
+  for (const bool strict : {true, false}) {
+    for (int i = 0; i < n; i++) {
+      const int f = order[i];
+      if (strict && !allowed(f)) continue;
+      const Vec3i s{target.x - kFaceDir[f][0], target.y - kFaceDir[f][1], target.z - kFaceDir[f][2]};
+      if (!canClick(s.x, s.y, s.z)) continue;
+      Click c;
+      c.support = s;
+      c.face = f;
+      c.exact = allowed(f);
+      const int base[3] = {s.x, s.y, s.z};
+      for (int k = 0; k < 3; k++) c.hit[k] = float(base[k]) + 0.5f + 0.5f * float(kFaceDir[f][k]);
+      if (f >= 2) c.hit[1] = float(s.y) + (r.half == Half::Top ? 0.75f : r.half == Half::Bottom ? 0.25f : 0.5f);
+      return c;
+    }
   }
   return std::nullopt;
 }

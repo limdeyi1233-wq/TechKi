@@ -1544,15 +1544,17 @@ static void testEasyPlace() {
   q.redirectOnly = false;
   q.held.clear();
   CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
-  // The log above: only the x faces will do, and there is nothing to the side yet.
+  // The log above: only the x faces give its axis; with nothing to the side it goes on the block below,
+  // turned the wrong way (fixed afterwards in single player).
   q.ray = {{0, 1, 0}};
   q.held = "minecraft:oak_log";
+  CHECK((decide(q, pal, expected, world).why == Why::NoSupport));
   placed[{0, 0, 0}] = stone;
   d = decide(q, pal, expected, world);
-  CHECK((d.action == Action::Block && d.why == Why::NoSupport));
+  CHECK((d.action == Action::Redirect && d.click.face == 1 && !d.click.exact));
   placed[{-1, 1, 0}] = stone;
   d = decide(q, pal, expected, world);
-  CHECK((d.action == Action::Redirect && d.click.face == 5 && d.click.support == Vec3i{-1, 1, 0}));
+  CHECK((d.action == Action::Redirect && d.click.face == 5 && d.click.support == Vec3i{-1, 1, 0} && d.click.exact));
   // Placed stone: a click on its east face would put a block where the structure wants air.
   q.ray = {{-1, 0, 0}, {0, 0, 0}};
   q.hitBlock = true;
@@ -1567,18 +1569,20 @@ static void testEasyPlace() {
   // Outside the projection: as usual.
   q.hitFace = 3;
   CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
-  // The top slab at (2,0,0): its west neighbour is air, the floor gives a bottom slab, so only (3,0,0) will do.
+  // The top slab at (2,0,0): its west neighbour is air, the floor gives a bottom slab, so (3,0,0) is better.
   q.ray = {{2, 0, 0}};
   q.hitBlock = false;
   q.held = "minecraft:oak_slab";
-  CHECK((decide(q, pal, expected, world).why == Why::NoSupport));
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Redirect && d.click.face == 1 && !d.click.exact));
   placed[{3, 0, 0}] = stone;
   d = decide(q, pal, expected, world);
   CHECK((d.action == Action::Redirect && d.click.face == 4 && std::fabs(d.click.hit[1] - 0.75f) < 1e-6f &&
         std::fabs(d.click.hit[0] - 3.0f) < 1e-6f));
   // A chest next to the target is not clicked.
   placed[{3, 0, 0}] = "minecraft:chest";
-  CHECK((decide(q, pal, expected, world).why == Why::NoSupport));
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Redirect && d.click.support == Vec3i{2, -1, 0} && !d.click.exact));
 }
 
 int main(int argc, char **argv) {

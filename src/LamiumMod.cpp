@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.0";
+constexpr const char *kVersion = "0.39.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1910,6 +1910,7 @@ private:
             break;
           case schematic::easy::Why::NoSupport: t += "：这一格旁边没有能贴着放的方块"; break;
           case schematic::easy::Why::WantsAir: t += "：投影里这一格是空的"; break;
+          case schematic::easy::Why::Turned: t = "轻松放置：这一格旁边没有合适的面，方向可能和投影不一样"; break;
           default: break;
           }
           std::lock_guard lock(mMutex);

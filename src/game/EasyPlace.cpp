@@ -260,13 +260,13 @@ std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
   return out;
 }
 
-void note(const se::Decision &d) {
+void note(const se::Decision &d, se::Why why) {
   std::lock_guard lock(gMutex);
-  gBlocked++;
+  if (why != se::Why::Turned) gBlocked++;
   const auto now = Clock::now();
   if (now - gNoteAt < std::chrono::milliseconds(400)) return;
   gNoteAt = now;
-  gNote = Note{d.why, d.item};
+  gNote = Note{why, d.item};
 }
 
 /** 改成点 d.click：HitResult 暂时改成点中那个方块的那一面，调原来的 buildBlock，再改回去。 */
@@ -287,13 +287,17 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
     gLast = std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," + std::to_string(d.target.z) +
             (r ? "" : "（游戏没放）");
   }
+  bool fixing = false;
   if (r && gFix.load(std::memory_order_relaxed) && d.palette >= 0 && std::size_t(d.palette) < plan.handles.size() &&
       plan.handles[std::size_t(d.palette)]) {
     const auto &want = plan.expected[std::size_t(d.palette)];
     // 门、床、高的植物有两半：只改一半会坏，不动。
-    if (!want.states.count("upper_block_bit") && !want.states.count("head_piece_bit"))
+    if (!want.states.count("upper_block_bit") && !want.states.count("head_piece_bit")) {
       server::fixPlaced({d.target.x, d.target.y, d.target.z, plan.handles[std::size_t(d.palette)]});
+      fixing = true;
+    }
   }
+  if (r && !d.click.exact && !fixing) note(d, se::Why::Turned);
   return r;
 }
 
@@ -339,7 +343,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   const auto d = decideFor(c, *plan, q);
   switch (d.action) {
   case se::Action::Redirect: return redirect(gm, c, *plan, d, hand, sim);
-  case se::Action::Block: note(d); return false;
+  case se::Action::Block: note(d, d.why); return false;
   default: return orig(gm, pos, face, hand, sim);
   }
 }

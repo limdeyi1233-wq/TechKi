@@ -36,11 +36,13 @@ struct Click {
   Vec3i support;
   int face = 1;
   float hit[3]{};
+  bool exact = true; // 点这一面放出来的状态和投影一样（false：没有合适的面，随便贴了一面）
 };
 
 /**
  * 选一个能点的邻居。canClick(x,y,z)：世界里那格的方块能点着放（实心、不是会打开的方块）。
  * preferFace：先试这一面（-1 没有），一般是玩家实际点的方块贴着目标格的那一面。
+ * 先找放出来和投影一样的面；没有就随便贴一面（exact = false），方向之后再改。
  */
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace = -1);
@@ -56,6 +58,7 @@ enum class Why : std::uint8_t {
   WrongItem, // 手上不是这格要的物品（item）
   NoSupport, // 目标格旁边没有能贴着放的方块
   WantsAir,  // 投影里这格是空的
+  Turned,    // 放了，但旁边没有合适的面，方向可能和投影不一样（不是拦下）
 };
 
 struct Decision {

@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.55.0";
+constexpr const char *kVersion = "0.56.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1111,7 +1111,7 @@ private:
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
         {"build", "半自动", "noInteract", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
          "手上拿着方块、没潜行时点熔炉、箱子、漏斗、工作台、中继器这类方块，不打开界面，像潜行那样把方块放在点的"
-         "那一面外面（替你按一下潜行，单人和服务器都能用）；门、拉杆、按钮、花盆这类照旧互动，空手或拿着别的东西也照旧"},
+         "那一面外面，人不用蹲（只在单人或本机开的世界）；门、拉杆、按钮、花盆这类照旧互动，空手或拿着别的东西也照旧"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
@@ -1945,8 +1945,7 @@ private:
         {
           std::lock_guard lock(mMutex);
           want = mSettings.autoSprint || mSettings.edgeGuard || (mSettings.printer && mSettings.printerHand) ||
-                 (mSettings.easyPlace && mSettings.easyPick) || // the printer and Easy Place tap use through it
-                 mSettings.noInteract;                          // and sneak
+                 (mSettings.easyPlace && mSettings.easyPick); // the printer and Easy Place tap use through it
         }
         want = want || mAutoAttack || mHoldAttack || mAutoUse;
         if (want) { // hooked only when used

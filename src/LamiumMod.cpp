@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.6";
+constexpr const char *kVersion = "0.39.7";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2823,38 +2823,59 @@ private:
     return true;
   }
 
-  /** Texture atlas of every palette block's up, down and side faces (tile palette * 3 + face). */
-  std::shared_ptr<const game::ghostgl::Atlas> buildAtlas(const schematic::McStructure &st) {
+  /**
+   * Texture atlas of the faces the palette's blocks show (up, down, side, front…): tileOf[palette * kTexFaces +
+   * face]. Faces with the same picture share a tile.
+   */
+  std::shared_ptr<const game::ghostgl::Atlas> buildAtlas(const Settings &s, const schematic::McStructure &st) {
+    static_assert(int(game::BlockFace::Beside) + 1 == render::kTexFaces && int(render::TexFace::Beside) + 1 == render::kTexFaces);
     auto atlas = std::make_shared<game::ghostgl::Atlas>();
     constexpr int kTile = 16;
-    const int tiles = int(st.palette.size()) * 3;
-    const int cols = std::max(1, int(std::ceil(std::sqrt(double(std::max(tiles, 1))))));
-    const int rows = (tiles + cols - 1) / cols;
+    constexpr std::size_t kBytes = std::size_t(kTile) * kTile * 4;
+    std::vector<std::string> tiles; // kBytes each
+    std::unordered_map<std::string, int> byPixels;
+    atlas->tileOf.assign(st.palette.size() * render::kTexFaces, -1);
+    for (std::size_t p = 0; p < st.palette.size(); p++) {
+      bool used[render::kTexFaces] = {true, true, true}; // up, down, side: fences, panes and the 2D fallback
+      for (const auto &q : placedShape(s, st, int(p)).quads) used[int(q.tex)] = true;
+      for (int f = 0; f < render::kTexFaces; f++) {
+        if (!used[f]) continue;
+        const auto img = game::blockFaceImage(st.palette[p].name, game::BlockFace(f));
+        std::string tile(kBytes, '\0');
+        for (int y = 0; y < kTile; y++)
+          for (int x = 0; x < kTile; x++) {
+            auto *d = reinterpret_cast<std::uint8_t *>(&tile[(std::size_t(y) * kTile + std::size_t(x)) * 4]);
+            if (img) {
+              const int side = std::min(img->width, img->height);
+              const auto *px = &img->rgba[(std::size_t(y * side / kTile) * std::size_t(img->width) +
+                                           std::size_t(x * side / kTile)) * 4];
+              std::memcpy(d, px, 4);
+            } else { // no texture: the ghost colour
+              d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
+            }
+            if (const int dye = st.palette[p].color; dye >= 0) {
+              const auto c = dyeShade(dye, img ? d[0] : -1, d[1], d[2]);
+              d[0] = (c >> 16) & 255, d[1] = (c >> 8) & 255, d[2] = c & 255;
+              if (!img) d[3] = 255;
+            }
+          }
+        auto [it, added] = byPixels.emplace(tile, int(tiles.size()));
+        if (added) tiles.push_back(std::move(tile));
+        atlas->tileOf[p * render::kTexFaces + std::size_t(f)] = it->second;
+      }
+    }
+    const int count = std::max(1, int(tiles.size()));
+    const int cols = std::max(1, int(std::ceil(std::sqrt(double(count)))));
+    const int rows = (count + cols - 1) / cols;
     atlas->tile = kTile;
     atlas->width = cols * kTile;
-    atlas->height = std::max(1, rows) * kTile;
+    atlas->height = rows * kTile;
     atlas->rgba.assign(std::size_t(atlas->width) * std::size_t(atlas->height) * 4, 0);
-    const game::BlockFace faces[3] = {game::BlockFace::Up, game::BlockFace::Down, game::BlockFace::Side};
-    for (int i = 0; i < tiles; i++) {
-      const int ox = (i % cols) * kTile, oy = (i / cols) * kTile;
-      const auto img = game::blockFaceImage(st.palette[std::size_t(i / 3)].name, faces[i % 3]);
+    for (std::size_t i = 0; i < tiles.size(); i++) {
+      const int ox = int(i % std::size_t(cols)) * kTile, oy = int(i / std::size_t(cols)) * kTile;
       for (int y = 0; y < kTile; y++)
-        for (int x = 0; x < kTile; x++) {
-          auto *d = &atlas->rgba[(std::size_t(oy + y) * std::size_t(atlas->width) + std::size_t(ox + x)) * 4];
-          if (img) {
-            const int side = std::min(img->width, img->height);
-            const auto *p = &img->rgba[(std::size_t(y * side / kTile) * std::size_t(img->width) +
-                                        std::size_t(x * side / kTile)) * 4];
-            std::memcpy(d, p, 4);
-          } else { // no texture: the ghost colour
-            d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
-          }
-          if (const int dye = st.palette[std::size_t(i / 3)].color; dye >= 0) {
-            const auto c = dyeShade(dye, img ? d[0] : -1, d[1], d[2]);
-            d[0] = (c >> 16) & 255, d[1] = (c >> 8) & 255, d[2] = c & 255;
-            if (!img) d[3] = 255;
-          }
-        }
+        std::memcpy(&atlas->rgba[(std::size_t(oy + y) * std::size_t(atlas->width) + std::size_t(ox)) * 4],
+                    &tiles[i][std::size_t(y) * kTile * 4], std::size_t(kTile) * 4);
     }
     return atlas;
   }
@@ -2909,7 +2930,7 @@ private:
     mSceneKey = key;
     if (mAtlasKey != mExpectedKey + "#" + std::to_string(mTextureGen) || !mAtlas) {
       mAtlasKey = mExpectedKey + "#" + std::to_string(mTextureGen);
-      mAtlas = buildAtlas(st);
+      mAtlas = buildAtlas(s, st);
     }
     auto mesh = std::make_shared<game::ghostgl::Mesh>();
     mesh->origin[0] = p.origin.x, mesh->origin[1] = p.origin.y, mesh->origin[2] = p.origin.z;
@@ -2929,7 +2950,10 @@ private:
               it != ghosts.end() && render::hiddenBy(q, placedShape(s, st, it->second)))
             continue;
         }
-        const int tile = c->palette * 3 + (q.tex == render::TexFace::Up ? 0 : q.tex == render::TexFace::Down ? 1 : 2);
+        const std::size_t at = std::size_t(c->palette) * render::kTexFaces;
+        int tile = at + std::size_t(q.tex) < atlas.tileOf.size() ? atlas.tileOf[at + std::size_t(q.tex)] : -1;
+        if (tile < 0 && at + 2 < atlas.tileOf.size()) tile = atlas.tileOf[at + 2]; // the side
+        tile = std::max(tile, 0);
         const float tu = float((tile % cols) * atlas.tile) / float(atlas.width);
         const float tv = float((tile / cols) * atlas.tile) / float(atlas.height);
         const float bx = float(c->x - p.origin.x + q.o.x), by = float(c->y - p.origin.y + q.o.y),
@@ -2945,6 +2969,7 @@ private:
           v.pos[2] = bz + float(q.u.z) * a + float(q.v.z) * b;
           v.local[0] = q.t0u + (q.t1u - q.t0u) * a;
           v.local[1] = q.t0v + (q.t1v - q.t0v) * b;
+          render::turnTexture(v.local[0], v.local[1], q.texRot);
           v.tile[0] = tu, v.tile[1] = tv;
           v.shade = q.shade;
           v.edge[0] = outline ? lu * a : 0.5f, v.edge[1] = outline ? lv * b : 0.5f;
@@ -2975,9 +3000,9 @@ private:
     std::unordered_map<std::uint64_t, int> ghosts; // ghost cells -> palette (their faces hide the ones next to them)
     for (const auto &c : cells)
       if (c.priority != 0 && validPalette(c.palette)) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
-    std::unordered_map<int, std::vector<std::uint32_t>> colorCache; // (palette * 3 + face kind) * 32 + detail
+    std::unordered_map<int, std::vector<std::uint32_t>> colorCache; // (palette * faces + face) * 32 + detail
     auto colorsFor = [&](int palette, game::BlockFace kind, int d) -> const std::vector<std::uint32_t> & {
-      const int key = (palette * 3 + int(kind)) * 32 + d;
+      const int key = (palette * render::kTexFaces + int(kind)) * 32 + d;
       auto it = colorCache.find(key);
       if (it == colorCache.end()) {
         auto colors = palette >= 0 && std::size_t(palette) < mExpected.size()
@@ -3017,15 +3042,13 @@ private:
       std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
       for (const auto &[dist, qp] : order) {
         const auto &q = *qp;
-        const auto kind = q.tex == render::TexFace::Up     ? game::BlockFace::Up
-                          : q.tex == render::TexFace::Down ? game::BlockFace::Down
-                                                           : game::BlockFace::Side;
-        const auto &colors = colorsFor(cell.palette, kind, d);
+        const auto &colors = colorsFor(cell.palette, game::BlockFace(int(q.tex)), d);
         // As many pieces as texture pixels at this detail the quad shows (a carpet's edge: one row).
         const int nu = std::max(1, int(std::lround(d * std::abs(q.t1u - q.t0u))));
         const int nv = std::max(1, int(std::lround(d * std::abs(q.t1v - q.t0v))));
         auto texel = [&](int i, int j) {
-          const double tu = q.t0u + (i + 0.5) / nu * (q.t1u - q.t0u), tv = q.t0v + (j + 0.5) / nv * (q.t1v - q.t0v);
+          float tu = float(q.t0u + (i + 0.5) / nu * (q.t1u - q.t0u)), tv = float(q.t0v + (j + 0.5) / nv * (q.t1v - q.t0v));
+          render::turnTexture(tu, tv, q.texRot);
           const int tx = std::clamp(int(tu * d), 0, d - 1), ty = std::clamp(int(tv * d), 0, d - 1);
           return colors[std::size_t(ty * d + tx)];
         };

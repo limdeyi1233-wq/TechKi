@@ -290,12 +290,17 @@ constexpr const char *kSideFaces[] = {"side", "north", "south", "east", "west", 
 constexpr const char *kUpFaces[] = {"up", "side", "north", "down"};
 constexpr const char *kDownFaces[] = {"down", "side", "north", "up"};
 
-/** Texture key of a block's face: the first of `faces` it names, else any. */
-std::optional<std::string> textureKey(const Library &lib, const std::string &shortName,
-                                      Faces faces = kSideFaces) {
+const json *blockEntry(const Library &lib, const std::string &shortName) {
   const json *entry = nullptr;
   for (const auto &k : {shortName, "minecraft:" + shortName})
     if (auto it = lib.blocks.find(k); it != lib.blocks.end() && it->is_object()) entry = &*it;
+  return entry;
+}
+
+/** Texture key of a block's face: the first of `faces` it names, else any. */
+std::optional<std::string> textureKey(const Library &lib, const std::string &shortName,
+                                      Faces faces = kSideFaces) {
+  const json *entry = blockEntry(lib, shortName);
   if (!entry) return std::nullopt;
   const json *tex = nullptr;
   if (auto it = entry->find("carried_textures"); it != entry->end()) tex = &*it;
@@ -381,11 +386,60 @@ std::string whereIs(const Library &lib, const std::string &path) {
   return out.empty() ? "（APK 里也没有同名文件）" : "（APK 里有：" + out + "）";
 }
 
+/**
+ * Texture key of a named side (North … West) or of the front, the side opposite it or one beside it: the side
+ * whose texture is a front ("furnace_front_off", "pumpkin_face"; the observer's north is "observer_front"). The
+ * world textures first, the inventory ones (carried) lack the dispenser's front_vertical. Nullopt: use the side.
+ */
+std::optional<std::string> namedFaceKey(const Library &lib, const std::string &shortName, BlockFace face) {
+  const json *entry = blockEntry(lib, shortName);
+  if (!entry) return std::nullopt;
+  constexpr const char *kSides[4] = {"north", "south", "west", "east"}; // opposites: 0-1, 2-3
+  auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
+  for (const char *set : {"textures", "carried_textures"}) {
+    auto it = entry->find(set);
+    if (it == entry->end() || !it->is_object()) continue;
+    auto key = [&](int side) -> std::optional<std::string> {
+      if (auto k = it->find(kSides[side]); k != it->end() && k->is_string()) return k->get<std::string>();
+      return std::nullopt;
+    };
+    switch (face) {
+    case BlockFace::North: case BlockFace::South: case BlockFace::West: case BlockFace::East: {
+      const int side = face == BlockFace::North ? 0 : face == BlockFace::South ? 1 : face == BlockFace::West ? 2 : 3;
+      if (auto k = key(side)) return k;
+      break;
+    }
+    default: {
+      int front = -1;
+      for (int i = 0; i < 4 && front < 0; i++)
+        if (auto k = key(i); k && !has(*k, "vertical")) {
+          const auto path = texturePath(lib, *k).value_or("");
+          if (has(*k, "front") || has(*k, "face") || has(path, "front") || has(path, "face")) front = i;
+        }
+      if (front < 0) break;
+      if (face == BlockFace::Front) return key(front);
+      if (face == BlockFace::Back) {
+        if (auto k = key(front ^ 1)) return k;
+        break;
+      }
+      const int beside = front < 2 ? 2 : 0;
+      if (auto k = key(beside)) return k;
+      if (auto k = key(beside + 1)) return k;
+      break;
+    }
+    }
+  }
+  return std::nullopt;
+}
+
 /** The texture of a block face, looked up like the icons are. */
 std::optional<assets::Image> faceImage(const Library &lib, const std::string &shortName, BlockFace face) {
   Miss miss = Miss::None;
   const Faces order = face == BlockFace::Up ? Faces(kUpFaces) : face == BlockFace::Down ? Faces(kDownFaces) : Faces(kSideFaces);
-  if (auto key = textureKey(lib, shortName, order))
+  std::optional<std::string> named;
+  if (face != BlockFace::Up && face != BlockFace::Down && face != BlockFace::Side)
+    named = namedFaceKey(lib, shortName, face);
+  if (auto key = named ? named : textureKey(lib, shortName, order))
     if (auto path = texturePath(lib, *key))
       if (auto img = loadTexture(lib, *path, miss)) return img;
   return loadTexture(lib, "textures/blocks/" + shortName, miss);

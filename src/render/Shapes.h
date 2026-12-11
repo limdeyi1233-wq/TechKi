@@ -1,6 +1,7 @@
 // The shape of a block for the see-through ghost blocks: slabs, stairs, rails, plants… as textured quads.
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string_view>
 #include <vector>
@@ -10,8 +11,20 @@
 
 namespace lamium::render {
 
-/** Which of the block's textures a quad shows (blocks.json up / down / side). */
-enum class TexFace { Up, Down, Side };
+/**
+ * Which of the block's textures a quad shows: blocks.json up / down / side; north … west by name; and for blocks
+ * with a front (furnaces, chests, observers…) the front, the side opposite it and the sides beside it.
+ */
+enum class TexFace { Up, Down, Side, North, South, East, West, Front, Back, Beside };
+constexpr int kTexFaces = 10;
+
+/** Texture coordinates (s right, t down, 0..1) of a point of a face whose texture is turned rot quarters clockwise. */
+inline void turnTexture(float &s, float &t, int rot) {
+  for (int i = 0; i < (rot & 3); i++) {
+    const float s0 = s;
+    s = t, t = 1 - s0;
+  }
+}
 
 /**
  * A parallelogram in the cell (0..1 on each axis, min corner at 0): corner o, edges u and v. The texture
@@ -22,6 +35,7 @@ struct Quad {
   Vec3 n; // outward normal (culling, lighting)
   float t0u = 0, t0v = 0, t1u = 1, t1v = 1;
   TexFace tex = TexFace::Side;
+  std::uint8_t texRot = 0; // the texture turned this many quarters clockwise (pistons, logs lying down…)
   float shade = 1.0f;
   bool twoSided = false; // plants, rails: seen from both sides
   bool onSide = false;   // lies on the cell's side toward n: hidden by a full block there

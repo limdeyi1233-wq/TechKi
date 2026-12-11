@@ -23,6 +23,7 @@ struct Atlas {
   int width = 0, height = 0; // pixels
   int tile = 16;             // tile side in pixels
   std::vector<std::uint8_t> rgba;
+  std::vector<int> tileOf; // filled by the caller: which tile shows what (for the ghosts: palette * faces + face)
 };
 
 struct Mesh {

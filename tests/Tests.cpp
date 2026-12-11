@@ -993,6 +993,74 @@ void testShapes() {
   const auto powered = render::blockShape({"minecraft:golden_rail", StateMap{{"rail_direction", 0}, {"rail_data_bit", 1}}});
   CHECK(powered.quads[0].tex == TexFace::Up);
 
+  // Textures by facing: the face toward the facing shows the front, turned blocks turn their textures.
+  auto texToward = [](const Shape &s, int x, int y, int z) -> const Quad * {
+    for (const auto &q : s.quads)
+      if (std::lround(q.n.x) == x && std::lround(q.n.y) == y && std::lround(q.n.z) == z && q.onSide) return &q;
+    return nullptr;
+  };
+  const auto furnace = render::blockShape({"minecraft:furnace", {{"minecraft:cardinal_direction", std::string("east")}}});
+  CHECK(texToward(furnace, 1, 0, 0)->tex == TexFace::Front && texToward(furnace, -1, 0, 0)->tex == TexFace::Back);
+  CHECK(texToward(furnace, 0, 0, 1)->tex == TexFace::Beside && texToward(furnace, 0, 1, 0)->tex == TexFace::Up);
+  CHECK(texToward(furnace, 1, 0, 0)->texRot == 0); // upright
+  const auto beehive = render::blockShape({"minecraft:beehive", StateMap{{"direction", 2}}}); // north
+  CHECK(texToward(beehive, 0, 0, -1)->tex == TexFace::Front);
+  const auto observerUp = render::blockShape({"minecraft:observer", {{"minecraft:facing_direction", std::string("up")}}});
+  CHECK(texToward(observerUp, 0, 1, 0)->tex == TexFace::Front && texToward(observerUp, 0, -1, 0)->tex == TexFace::Back);
+  CHECK(texToward(observerUp, 1, 0, 0)->tex == TexFace::Beside && texToward(observerUp, 1, 0, 0)->texRot % 2 == 1);
+  CHECK(texToward(observerUp, 0, 0, 1)->tex == TexFace::Up || texToward(observerUp, 0, 0, 1)->tex == TexFace::Down);
+  { // the arrow on an observer's top (the top of its texture) points to its face
+    const auto obs = render::blockShape({"minecraft:observer", {{"minecraft:facing_direction", std::string("north")}}});
+    CHECK(texToward(obs, 0, 1, 0)->texRot == 0 && texToward(obs, 0, 0, -1)->tex == TexFace::Front);
+    const auto obsEast = render::blockShape({"minecraft:observer", {{"minecraft:facing_direction", std::string("east")}}});
+    CHECK(texToward(obsEast, 0, 1, 0)->texRot == 1); // texture top drawn on the east (right) edge
+    CHECK(texToward(observerUp, 0, 0, 1)->texRot == 0 || texToward(observerUp, 0, 0, -1)->texRot == 0);
+  }
+  // Piston facing_direction 3 is a head toward the north (Java north); its sides' texture tops point there.
+  const auto piston = render::blockShape({"minecraft:piston", StateMap{{"facing_direction", 3}}});
+  CHECK(texToward(piston, 0, 0, -1)->tex == TexFace::Up && texToward(piston, 0, 0, 1)->tex == TexFace::Down);
+  {
+    const auto *q = texToward(piston, 1, 0, 0); // east side: texture right is -z (north) when upright
+    CHECK(q->tex == TexFace::Side && q->texRot == 1);
+    float s = 0.5f, t = 0.0f; // the top middle of the face shows the left middle of the texture
+    render::turnTexture(s, t, 1);
+    CHECK(std::abs(s - 0.0f) < 1e-6 && std::abs(t - 0.5f) < 1e-6);
+  }
+  CHECK(texToward(render::blockShape({"minecraft:piston", StateMap{{"facing_direction", 1}}}), 0, 1, 0)->tex == TexFace::Up);
+  const auto dispenserUp = render::blockShape({"minecraft:dispenser", StateMap{{"facing_direction", 1}}});
+  CHECK(texToward(dispenserUp, 0, 1, 0)->tex == TexFace::East && texToward(dispenserUp, 1, 0, 0)->tex == TexFace::Up);
+  const auto dispenserWest = render::blockShape({"minecraft:dispenser", StateMap{{"facing_direction", 4}}});
+  CHECK(texToward(dispenserWest, -1, 0, 0)->tex == TexFace::Front);
+  const auto barrel = render::blockShape({"minecraft:barrel", StateMap{{"facing_direction", 5}}});
+  CHECK(texToward(barrel, 1, 0, 0)->tex == TexFace::North && texToward(barrel, -1, 0, 0)->tex == TexFace::South);
+  CHECK(texToward(barrel, 0, 1, 0)->tex == TexFace::East);
+  const auto log = render::blockShape({"minecraft:oak_log", {{"pillar_axis", std::string("x")}}});
+  CHECK(texToward(log, 1, 0, 0)->tex != TexFace::Side && texToward(log, 0, 1, 0)->tex == TexFace::Side);
+  CHECK(texToward(log, 0, 0, 1)->texRot % 2 == 1); // bark lines lying down
+  CHECK(texToward(render::blockShape({"minecraft:oak_log", {{"pillar_axis", std::string("y")}}}), 0, 1, 0)->tex == TexFace::Up);
+  {
+    // Repeater facing (input) north: the top of its texture (the output end) is drawn toward the south.
+    const auto rep = render::blockShape({"minecraft:unpowered_repeater", {{"minecraft:cardinal_direction", std::string("north")}}});
+    const Quad *top = nullptr;
+    for (const auto &q : rep.quads)
+      if (q.n.y > 0.9) top = &q;
+    CHECK(top && top->tex == TexFace::Up && top->texRot == 2);
+    const auto repSouth = render::blockShape({"minecraft:unpowered_repeater", {{"minecraft:cardinal_direction", std::string("south")}}});
+    for (const auto &q : repSouth.quads)
+      if (q.n.y > 0.9) CHECK(q.texRot == 0);
+  }
+  // Hopper: spout toward its facing.
+  {
+    const auto h = render::blockShape({"minecraft:hopper", StateMap{{"facing_direction", 2}}});
+    double lo2, hi2;
+    bounds(h, lo2, hi2, 'z');
+    CHECK(!h.full && lo2 < 1e-9);
+    const auto down = render::blockShape({"minecraft:hopper", StateMap{{"facing_direction", 0}}});
+    bounds(down, lo2, hi2, 'y');
+    CHECK(lo2 < 1e-9);
+  }
+  CHECK(texToward(stone, 1, 0, 0)->tex == TexFace::Side && texToward(stone, 1, 0, 0)->texRot == 0);
+
   // Plants cross, torches too.
   CHECK(render::blockShape({"minecraft:poppy", {}}).quads.size() == 2);
   CHECK(render::blockShape({"minecraft:oak_sapling", {}}).quads.size() == 2);

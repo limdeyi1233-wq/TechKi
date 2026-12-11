@@ -26,7 +26,8 @@ void setTextureImportDir(const std::filesystem::path &dir);
 /** Read the game's and the imported textures again on the next icon request. */
 void reloadTextures();
 
-enum class BlockFace { Up, Down, Side };
+/** Same order as render::TexFace: blocks.json up / down / side, a side by name, and front / back / beside it. */
+enum class BlockFace { Up, Down, Side, North, South, East, West, Front, Back, Beside };
 
 /**
  * A block face's texture averaged to detail x detail colours (0xAARRGGBB, rows from the top-left); empty if

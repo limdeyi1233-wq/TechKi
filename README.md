@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.39.6）
+## 功能（0.39.7）
 
 模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
@@ -14,7 +14,8 @@
 - **投影：结构与位置**：选结构文件（基岩版 .mcstructure，Java 版 .litematic / .schem / .nbt，StructGenPack 的 .sgpk）、重新扫描文件夹；热加载（新放进去的文件自动出现在列表里，正在用的文件改了自动重新读取）；一键移到脚下或手填坐标；旋转、镜像；锁定投影位置
 - **投影：分层**：全部 / 只显示一层 / 这一层及以下，上一层、下一层按钮
 - **投影：显示**
-  - 缺的方块画成线框，或带材质的半透明方块（楼梯、台阶、门、铁轨、栅栏、植物等按真实形状）
+  - 缺的方块画成线框，或带材质的半透明方块（楼梯、台阶、门、铁轨、栅栏、植物、漏斗等按真实形状）
+  - 半透明方块按朝向贴图：熔炉/烟熏炉/高炉、箱子、南瓜灯、蜂箱、织布机、讲台的正面，侦测器的脸和箭头，发射器/投掷器的口（朝上朝下也对），活塞头，木桶盖，中继器/比较器的箭头，横放的原木，漏斗的出口，都和放好后一样
   - 3D 绘制：用 OpenGL 直接画进游戏画面，有深度、不限数量；出错会自动关闭并提示
   - 放错的方块标红、方向/状态不对标橙、多余的方块标紫（可选）
   - 左上角信息面板、右上角结构预览、准星指向的方块
@@ -132,7 +133,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[techki-0.39.6.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.39.6.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.39.7.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.39.7.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。

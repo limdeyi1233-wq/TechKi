@@ -355,6 +355,183 @@ Shape vine(const BlockSpec &b) {
   return s;
 }
 
+// ---- textures of blocks that face somewhere ----
+
+using IVec = std::array<int, 3>;
+struct Mat {
+  int m[3][3];
+};
+
+IVec mul(const Mat &a, const IVec &v) {
+  IVec r{};
+  for (int i = 0; i < 3; i++) r[std::size_t(i)] = a.m[i][0] * v[0] + a.m[i][1] * v[1] + a.m[i][2] * v[2];
+  return r;
+}
+
+IVec mulT(const Mat &a, const IVec &v) { // by the inverse (the transpose)
+  IVec r{};
+  for (int i = 0; i < 3; i++) r[std::size_t(i)] = a.m[0][i] * v[0] + a.m[1][i] * v[1] + a.m[2][i] * v[2];
+  return r;
+}
+
+Mat mul(const Mat &a, const Mat &b) {
+  Mat r{};
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++) r.m[i][j] = a.m[i][0] * b.m[0][j] + a.m[i][1] * b.m[1][j] + a.m[i][2] * b.m[2][j];
+  return r;
+}
+
+IVec neg(const IVec &v) { return {-v[0], -v[1], -v[2]}; }
+
+/** Quarter turns about the x axis: north (-z) goes up. */
+Mat turnX(int k) {
+  Mat r{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  for (int i = 0; i < (k & 3); i++) r = mul(Mat{{{1, 0, 0}, {0, 0, -1}, {0, 1, 0}}}, r);
+  return r;
+}
+
+/** Quarter turns about the y axis, clockwise seen from above (north goes east), like transformShape. */
+Mat turnY(int k) {
+  Mat r{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+  for (int i = 0; i < (k & 3); i++) r = mul(Mat{{{0, 0, -1}, {0, 1, 0}, {1, 0, 0}}}, r);
+  return r;
+}
+
+// Faces in faceQuad's order: up, down, north, south, west, east.
+constexpr IVec kFaceDir[6] = {{0, 1, 0}, {0, -1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+// Where the top and the right of the texture are on each face (as faceQuad lays it).
+constexpr IVec kTexUp[6] = {{0, 0, -1}, {0, 0, 1}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}, {0, 1, 0}};
+constexpr IVec kTexRight[6] = {{1, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+
+int faceOf(const IVec &v) {
+  for (int d = 0; d < 6; d++)
+    if (kFaceDir[d] == v) return d;
+  return -1;
+}
+
+/** A turn taking direction `from` to `to`: about x first, then about y (like a block model's x and y). */
+Mat pointing(const IVec &from, const IVec &to) {
+  for (int kx = 0; kx < 4; kx++)
+    for (int ky = 0; ky < 4; ky++) {
+      const Mat r = mul(turnY(ky), turnX(kx));
+      if (mul(r, from) == to) return r;
+    }
+  return turnX(0);
+}
+
+/** Direction of "north", "up", …; {0, 0, 0} for anything else. */
+IVec namedDir(std::string_view n) {
+  if (n == "down") return kFaceDir[1];
+  if (n == "up") return kFaceDir[0];
+  if (n == "north") return kFaceDir[2];
+  if (n == "south") return kFaceDir[3];
+  if (n == "west") return kFaceDir[4];
+  if (n == "east") return kFaceDir[5];
+  return {0, 0, 0};
+}
+
+/** facing_direction: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east. */
+IVec facingDir(int v) {
+  constexpr std::string_view kNames[6] = {"down", "up", "north", "south", "west", "east"};
+  return v >= 0 && v < 6 ? namedDir(kNames[v]) : IVec{0, 0, 0};
+}
+
+/** Where a block faces: its cardinal or facing direction state, else the old direction (0 south … 3 east). */
+IVec facingOf(const BlockSpec &b) {
+  for (const char *key : {"minecraft:cardinal_direction", "minecraft:facing_direction"})
+    if (auto s = strState(b, key); !s.empty()) return namedDir(s);
+  if (const int f = intState(b, "facing_direction", -1); f >= 0) return facingDir(f);
+  if (const int d = intState(b, "direction", -1); d >= 0) {
+    constexpr std::string_view kNames[4] = {"south", "west", "north", "east"};
+    return namedDir(kNames[d & 3]);
+  }
+  return {0, 0, 0};
+}
+
+/**
+ * Gives every axis-aligned quad the texture of the model face it shows once the model is turned by r, and turns
+ * the texture with it. faceTex: model face (faceQuad's order) -> texture.
+ */
+template <class F> void orient(Shape &s, const Mat &r, F faceTex) {
+  for (auto &q : s.quads) {
+    const IVec n{int(std::lround(q.n.x)), int(std::lround(q.n.y)), int(std::lround(q.n.z))};
+    const int world = faceOf(n);
+    if (world < 0 || std::abs(q.n.x) + std::abs(q.n.y) + std::abs(q.n.z) > 1.01) continue;
+    const int model = faceOf(mulT(r, n));
+    if (model < 0) continue;
+    q.tex = faceTex(model);
+    const IVec up = mul(r, kTexUp[model]);
+    q.texRot = up == kTexUp[world] ? 0 : up == kTexRight[world] ? 1 : up == neg(kTexUp[world]) ? 2 : 3;
+  }
+}
+
+bool isFrontBlock(std::string_view n) {
+  static constexpr std::array<std::string_view, 19> kNames = {
+      "furnace", "lit_furnace", "blast_furnace", "lit_blast_furnace", "smoker", "lit_smoker", "chest",
+      "trapped_chest", "ender_chest", "carved_pumpkin", "lit_pumpkin", "lectern", "vault", "beehive", "bee_nest",
+      "loom", "observer", "dispenser", "dropper"};
+  for (auto k : kNames)
+    if (n == k) return true;
+  return false;
+}
+
+/** Textures by where the block faces, for blocks with a front, pistons, barrels, logs, repeaters. */
+void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
+  constexpr IVec kUp{0, 1, 0}, kSouth{0, 0, 1};
+  if (n == "piston" || n == "sticky_piston") { // the head; facing_direction is reversed east-west and north-south
+    const int f = intState(b, "facing_direction", 1);
+    constexpr int kHead[6] = {0, 1, 3, 2, 5, 4};
+    const IVec head = facingDir(f >= 0 && f < 6 ? kHead[f] : 1);
+    orient(s, pointing(kUp, head), [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : TexFace::Side; });
+    return;
+  }
+  if (n == "barrel") { // the lid: blocks.json has it on the north, the bottom south
+    orient(s, pointing(kUp, facingDir(intState(b, "facing_direction", 1))),
+           [](int m) { return m == 0 ? TexFace::North : m == 1 ? TexFace::South : TexFace::East; });
+    return;
+  }
+  if (n.ends_with("repeater") || n.ends_with("comparator")) {
+    // Facing the input; the top of the texture is the output.
+    const IVec in = namedDir(strState(b, "minecraft:cardinal_direction"));
+    if (in != IVec{0, 0, 0})
+      orient(s, pointing(kSouth, in), [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : TexFace::Side; });
+    return;
+  }
+  if (isFrontBlock(n)) {
+    const IVec front = facingOf(b);
+    if (front == IVec{0, 0, 0}) return;
+    if ((n == "dispenser" || n == "dropper") && front[1] != 0) { // up or down: the round front, stone around
+      orient(s, pointing(kUp, front), [](int m) { return m == 0 ? TexFace::East : TexFace::Up; });
+      return;
+    }
+    // Front on the model's south; the observer's on the north, so the arrow on its top points to its face.
+    const bool north = n == "observer";
+    orient(s, pointing(north ? IVec{0, 0, -1} : kSouth, front), [north](int m) {
+      return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == (north ? 2 : 3) ? TexFace::Front
+                                                         : m == (north ? 3 : 2) ? TexFace::Back : TexFace::Beside;
+    });
+    return;
+  }
+  if (const auto axis = strState(b, "pillar_axis"); axis == "x" || axis == "z")
+    orient(s, pointing(kUp, axis == "x" ? IVec{1, 0, 0} : kSouth),
+           [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : TexFace::Side; });
+}
+
+Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connects);
+
+/** Hopper: the bowl, the middle and the spout down or toward its facing_direction. */
+Shape hopper(const BlockSpec &b) {
+  std::vector<Box> list{{0, 10, 0, 16, 16, 16}, {4, 4, 4, 12, 10, 12}};
+  switch (intState(b, "facing_direction")) {
+  case 2: list.push_back({6, 4, 0, 10, 8, 4}); break;
+  case 3: list.push_back({6, 4, 12, 10, 8, 16}); break;
+  case 4: list.push_back({0, 4, 6, 4, 8, 10}); break;
+  case 5: list.push_back({12, 4, 6, 16, 8, 10}); break;
+  default: list.push_back({6, 0, 6, 10, 4, 10}); break;
+  }
+  return boxes(list);
+}
+
 } // namespace
 
 Family connectFamily(std::string_view name) {
@@ -381,6 +558,14 @@ bool isFullCube(const BlockSpec &b) {
 
 Shape blockShape(const BlockSpec &b, const ConnectFn &connects) {
   const auto n = shortName(b.name);
+  Shape s = plainShape(b, n, connects);
+  orientTextures(s, b, n);
+  return s;
+}
+
+namespace {
+
+Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connects) {
   if (isRailName(n)) return rail(b, n);
   if (const auto f = connectFamily(b.name); f != Family::None) return fence(f, connects);
   if (n.ends_with("_stairs")) return stairs(b);
@@ -445,9 +630,12 @@ Shape blockShape(const BlockSpec &b, const ConnectFn &connects) {
     s.quads.push_back(flat(1.0 / 64, TexFace::Up));
     return s;
   }
+  if (n == "hopper") return hopper(b);
   if (isCrossName(n)) return cross();
   return cube();
 }
+
+} // namespace
 
 bool hiddenBy(const Quad &q, const Shape &neighbour) {
   if (!q.onSide) return false;

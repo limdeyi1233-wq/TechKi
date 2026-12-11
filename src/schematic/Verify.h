@@ -31,8 +31,17 @@ bool isLiquidSource(const BlockSpec &b);
 /** Palette index of the water a waterlogged block holds (second layer, structure coordinates), or -1. */
 std::int32_t waterIn(const McStructure &s, int x, int y, int z);
 
-/** States that change by themselves in the world (leaf decay, updates), never compared. */
+/**
+ * States that change by themselves in the world (leaf decay, updates) or with the redstone (power, a powered
+ * rail, a locked hopper, an observer's pulse), never compared.
+ */
 bool isVolatileState(std::string_view key);
+
+/**
+ * The block's name with what the redstone or the machine running changes taken off: a lit furnace is a furnace,
+ * an unlit redstone torch a redstone torch, a powered repeater an unpowered one (without "minecraft:").
+ */
+std::string_view runningName(std::string_view name);
 
 /**
  * expected must already carry the placement's transformed states (transformStates).

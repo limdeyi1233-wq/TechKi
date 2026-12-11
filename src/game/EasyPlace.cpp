@@ -97,11 +97,26 @@ constexpr std::int64_t kGameHoldMs = 200; // 游戏自己按住时的间隔（�
 thread_local bool tHold = false;
 thread_local std::int64_t tHoldNow = 0;
 
-/** 按住时这次能不能放：放进投影里的都按设的速度（一个节奏），放到投影外面的按游戏自己的。 */
-bool holdDue(bool easy) {
-  const std::int64_t ms = easy ? gHoldMs.load(std::memory_order_relaxed) : kGameHoldMs;
-  return tHoldNow - gHoldLast >= ms * 1000000 - 8000000; // 帧和游戏刻对不齐：差 8 毫秒以内也算到了
+std::int64_t nowNs() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
+
+/**
+ * 这次能不能放：放进投影里的（按住的、点的、对着空中的）都和上一个隔开设的间隔，一个节奏——按住时准星在方块和
+ * 空中之间换来换去，游戏会换着调 buildBlock 和 useItem，各走各的就忽快忽慢。放到投影外面的：按住时按游戏
+ * 自己的 200 毫秒，点的照常。
+ */
+bool due(bool inProjection, bool hold, std::int64_t now) {
+  std::int64_t ms = 0;
+  if (inProjection) ms = gHoldMs.load(std::memory_order_relaxed);
+  else if (hold) ms = kGameHoldMs;
+  return ms <= 0 || now - gHoldLast >= ms * 1000000 - 8000000; // 帧和游戏刻对不齐：差 8 毫秒以内也算到了
+}
+
+// 对着空中按住时游戏多久调一次 useItem（看节奏用，只在客户端线程）
+std::int64_t gAirLast = 0;
+double gAirGapMs = 0;
+std::atomic_int gAirGapShow{0}; // 给状态行看的（别的线程读）
 
 std::mutex gMutex; // gPlan, gNote, gNoteAt, gCounts
 std::shared_ptr<const Plan> gPlan;
@@ -378,13 +393,14 @@ std::string heldName(void *player, std::uint8_t hand) {
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
   const bool hold = std::exchange(tHold, false);
+  const std::int64_t now = hold ? tHoldNow : nowNs();
   if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5)
-    return hold && !holdDue(false) ? false : orig(gm, pos, face, hand, sim);
+    return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
   Busy busy;
   Ctx c;
   const auto plan = currentPlan();
   if (!plan || !plan->structure || !context(gm, c))
-    return hold && !holdDue(false) ? false : orig(gm, pos, face, hand, sim);
+    return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
   se::Query q;
   q.ray = rayOf(c, 6.0);
   q.hitBlock = true;
@@ -392,17 +408,18 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   q.hitFace = face;
   q.held = heldName(c.player, hand);
   const auto d = decideFor(c, *plan, q);
-  // 点一下放的也算进节奏：点完接着按住，下一个隔一拍再放
+  // 放了就记下时间：下一个（按住的、点的、对着空中的）隔一拍再放
   auto stamp = [&](bool placed) {
-    if (placed && !hold)
-      gHoldLast = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    if (placed) gHoldLast = now;
     return placed;
   };
   switch (d.action) {
   case se::Action::Redirect:
-    if (hold && !holdDue(true)) return false;
+    if (!due(true, hold, now)) return false;
     return stamp(redirect(gm, c, *plan, d, hand, sim));
-  case se::Action::Block: note(d, d.why); return false;
+  case se::Action::Block:
+    if (!hold) note(d, d.why); // 按住时每帧都会来一次：只算按下去那一下
+    return false;
   default: break;
   }
   // 照原样放的（准星正对着要放的格子、点着箱子漏斗这类方块放的……）：放进投影里的格子和改道放的同一个节奏，
@@ -420,7 +437,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     cellIdx = expectedAt(*plan, cell.x, cell.y, cell.z);
     if (cellIdx >= 0 && schematic::heldItemFor(plan->expected[std::size_t(cellIdx)]).first != q.held) cellIdx = -1;
   }
-  if (hold && !holdDue(cellIdx >= 0)) return false;
+  if (!due(cellIdx >= 0, hold, now)) return false;
   const bool r = orig(gm, pos, face, hand, sim);
   if (cellIdx >= 0) queueFix(*plan, cell, cellIdx);
   return stamp(r);
@@ -446,7 +463,18 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
   const auto d = decideFor(c, *plan, q);
-  if (d.action == se::Action::Redirect) return redirect(gm, c, *plan, d, 0, false);
+  if (d.action == se::Action::Redirect) {
+    const std::int64_t now = nowNs();
+    if (gAirLast && now - gAirLast < 1000000000) {
+      gAirGapMs = gAirGapMs > 0 ? gAirGapMs * 0.8 + double(now - gAirLast) / 1e6 * 0.2 : double(now - gAirLast) / 1e6;
+      gAirGapShow.store(int(gAirGapMs + 0.5), std::memory_order_relaxed);
+    }
+    gAirLast = now;
+    if (!due(true, false, now)) return false; // 和点方块放的同一个节奏
+    const bool r = redirect(gm, c, *plan, d, 0, false);
+    if (r) gHoldLast = now;
+    return r;
+  }
   return orig(gm, stack, a2, a3);
 }
 
@@ -563,7 +591,10 @@ std::string status() {
   if (gHooked)
     s += "  放了 " + std::to_string(gRedirects) + " 次，拦了 " + std::to_string(gBlocked) + " 次，改方向 " +
          std::to_string(server::fixesDone()) + " 次" +
-         (gLast.empty() ? "" : "，最后一格 " + gLast);
+         (gLast.empty() ? "" : "，最后一格 " + gLast) +
+         (gAirGapShow.load(std::memory_order_relaxed) > 0
+              ? "，对着空中游戏约每 " + std::to_string(gAirGapShow.load(std::memory_order_relaxed)) + " 毫秒调一次"
+              : "");
   return s;
 }
 

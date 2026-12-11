@@ -1,6 +1,7 @@
 #include "schematic/Verify.h"
 
 #include <array>
+#include <utility>
 
 namespace lamium::schematic {
 
@@ -59,8 +60,34 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z) {
 }
 
 bool isVolatileState(std::string_view key) {
-  return key == "update_bit" || key == "persistent_bit" || key == "stability" || key == "stability_check" ||
-         key == "age_bit" || key == "drag_down"; // bubble columns follow the block under them
+  static constexpr std::array<std::string_view, 22> kKeys = {
+      "update_bit", "persistent_bit", "stability", "stability_check", "age_bit",
+      "drag_down", // bubble columns follow the block under them
+      // set by redstone and by the machine running, not by whoever built it
+      "redstone_signal", "rail_data_bit", "toggle_bit", "powered_bit", "triggered_bit", "output_lit_bit",
+      "button_pressed_bit", "crafting", "attached_bit", "sculk_sensor_phase", "bloom", "big_dripleaf_tilt",
+      "vault_state", "trial_spawner_state", "honey_level", "moisturized_amount"};
+  for (auto k : kKeys)
+    if (key == k) return true;
+  return false;
+}
+
+std::string_view runningName(std::string_view name) {
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 9> kSame = {{
+      {"lit_furnace", "furnace"},
+      {"lit_blast_furnace", "blast_furnace"},
+      {"lit_smoker", "smoker"},
+      {"lit_redstone_lamp", "redstone_lamp"},
+      {"lit_redstone_ore", "redstone_ore"},
+      {"lit_deepslate_redstone_ore", "deepslate_redstone_ore"},
+      {"unlit_redstone_torch", "redstone_torch"},
+      {"powered_repeater", "unpowered_repeater"},
+      {"powered_comparator", "unpowered_comparator"},
+  }};
+  const auto n = shortName(name);
+  for (const auto &[from, to] : kSame)
+    if (n == from) return to;
+  return n;
 }
 
 CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates) {
@@ -74,7 +101,7 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
     if (liquidFamily(actualName) == family && sourceDepth(actualStates)) return CellStatus::Correct;
     return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;
   }
-  if (expected.name == actualName) {
+  if (expected.name == actualName || runningName(expected.name) == runningName(actualName)) {
     for (const auto &[key, value] : expected.states) {
       if (isVolatileState(key)) continue;
       auto it = actualStates.find(key);

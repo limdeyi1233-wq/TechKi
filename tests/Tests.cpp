@@ -473,6 +473,38 @@ static void testVerify() {
   CHECK(schematic::compareBlock(stairs, "minecraft:oak_stairs", turned) == CellStatus::WrongState);
   CHECK(schematic::compareBlock(stairs, "minecraft:stone", {}) == CellStatus::WrongBlock);
   CHECK(schematic::compareBlock(stairs, "minecraft:air", {}) == CellStatus::Missing);
+  // A running machine: power, lit, locked hoppers and powered rails are not mistakes; the direction still is.
+  {
+    using schematic::BlockSpec;
+    using schematic::StateMap;
+    const BlockSpec rep{"minecraft:powered_repeater",
+                        {{"minecraft:cardinal_direction", std::string("north")}, {"repeater_delay", 1}}};
+    CHECK(schematic::compareBlock(rep, "minecraft:unpowered_repeater",
+                                  {{"minecraft:cardinal_direction", std::string("north")}, {"repeater_delay", 1}}) ==
+          CellStatus::Correct);
+    CHECK(schematic::compareBlock(rep, "minecraft:unpowered_repeater",
+                                  {{"minecraft:cardinal_direction", std::string("south")}, {"repeater_delay", 1}}) ==
+          CellStatus::WrongState);
+    CHECK(schematic::compareBlock({"minecraft:redstone_torch", {}}, "minecraft:unlit_redstone_torch", {}) ==
+          CellStatus::Correct);
+    CHECK(schematic::compareBlock({"minecraft:lit_furnace", {}}, "minecraft:furnace", {}) == CellStatus::Correct);
+    CHECK(schematic::compareBlock({"minecraft:carved_pumpkin", {}}, "minecraft:lit_pumpkin", {}) ==
+          CellStatus::WrongBlock); // a jack o'lantern is another block
+    CHECK(schematic::compareBlock({"minecraft:daylight_detector", {}}, "minecraft:daylight_detector_inverted", {}) ==
+          CellStatus::WrongBlock);
+    CHECK(schematic::compareBlock({"minecraft:hopper", StateMap{{"facing_direction", 2}, {"toggle_bit", 0}}},
+                                  "minecraft:hopper", StateMap{{"facing_direction", 2}, {"toggle_bit", 1}}) ==
+          CellStatus::Correct);
+    CHECK(schematic::compareBlock({"minecraft:golden_rail", StateMap{{"rail_direction", 0}, {"rail_data_bit", 1}}},
+                                  "minecraft:golden_rail", StateMap{{"rail_direction", 0}, {"rail_data_bit", 0}}) ==
+          CellStatus::Correct);
+    CHECK(schematic::compareBlock({"minecraft:redstone_wire", StateMap{{"redstone_signal", 15}}},
+                                  "minecraft:redstone_wire", StateMap{{"redstone_signal", 0}}) == CellStatus::Correct);
+    CHECK(schematic::compareBlock(
+              {"minecraft:observer", {{"minecraft:facing_direction", std::string("up")}, {"powered_bit", 1}}},
+              "minecraft:observer", {{"minecraft:facing_direction", std::string("up")}, {"powered_bit", 0}}) ==
+          CellStatus::Correct);
+  }
   CHECK(schematic::compareBlock(stairs, "minecraft:water", {}) == CellStatus::Missing);
   schematic::BlockSpec air;
   air.name = "minecraft:air";

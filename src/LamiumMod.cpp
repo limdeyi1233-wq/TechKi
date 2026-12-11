@@ -64,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.39.9";
+constexpr const char *kVersion = "0.40.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -969,7 +969,7 @@ private:
         {"view", "缺的方块", "ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1",
          "1", ""},
         {"view", "缺的方块", "showExtra", "标出多余的方块", ConfigType::Toggle, b(s.showExtra), "", "",
-         "结构里是空气、世界里有方块的位置"},
+         "结构里是空气、世界里有方块的位置（紫框，报错模式打开时画）"},
         {"view", "3D 绘制", "gl3d", "3D 绘制材质方块", ConfigType::Toggle, b(s.gl3d), "", "",
          "清楚、不限数量；不正常就关掉"},
         {"view", "3D 绘制", "gl3dLag", "3D 画面延迟（帧）", ConfigType::SliderInt, std::to_string(s.gl3dLag), "0", "4",
@@ -983,11 +983,11 @@ private:
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
-         "打开：放错方块时在屏幕中间提醒，并在世界里闪烁框出那一格；关闭：不提醒"},
+         "打开：放错的方块标红框、方向/状态不对的标橙框、多余的标紫框，刚放错时在屏幕中间提醒并闪烁框出，轻松放置拦下时也提示；关闭：都不显示"},
         {"build", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"build", "轻松放置", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
-         "手上的方块和投影不一样、或会放到投影里该空着的地方时不放，提示「由轻松放置模式阻止的操作」"},
+         "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）"},
         {"build", "轻松放置", "easyAir", "对着空气也能放", ConfigType::Toggle, b(s.easyAir), "", "",
          "目标格旁边一个方块都没有时直接放在空中；服务器的反作弊可能会拦"},
         {"build", "轻松放置", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
@@ -1497,7 +1497,7 @@ private:
       mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "errorAlert") {
       mSettings.errorAlert = parseBool(value);
-      mNotice = mSettings.errorAlert ? "报错模式已开启：放错方块会提醒" : "报错模式已关闭";
+      mNotice = mSettings.errorAlert ? "报错模式已开启：放错的方块标出来并提醒" : "报错模式已关闭：不标放错的方块，不提醒";
       mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "showExtra") {
       mSettings.showExtra = parseBool(value);
@@ -1932,7 +1932,7 @@ private:
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
         game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate});
-        if (auto n = game::easy::takeNote()) {
+        if (auto n = game::easy::takeNote(); n && s.errorAlert) { // 报错模式关着：拦下也不提示
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";
           std::string t = "由轻松放置模式阻止的操作：" + where;
@@ -2689,7 +2689,7 @@ private:
       box({c.x - 0.03, c.y - 0.03, c.z - 0.03}, {c.x + 1.03, c.y + 1.03, c.z + 1.03}, kWhite, lw + 2);
     }
     if (s.easyPlace)
-      if (const auto m = game::easy::lastMark()) {
+      if (const auto m = game::easy::lastMark(); m && (m->placed || s.errorAlert)) { // 拦下的红框：报错模式
         const auto &c = m->cell;
         box({c.x - 0.06, c.y - 0.06, c.z - 0.06}, {c.x + 1.06, c.y + 1.06, c.z + 1.06}, m->placed ? kGreen : kRed,
             lw + 3);
@@ -2742,6 +2742,10 @@ private:
         const auto &want = mExpected[std::size_t(c.palette)];
         std::uint32_t color = kGhost;
         int priority = 1;
+        // 放错 / 方向不对 / 多余的框只在报错模式里画
+        if (!s.errorAlert &&
+            (c.status == CellStatus::WrongBlock || c.status == CellStatus::WrongState || c.status == CellStatus::Extra))
+          continue;
         switch (c.status) {
         case CellStatus::Correct: continue;
         case CellStatus::WrongBlock:

@@ -362,6 +362,7 @@ struct Server {
   double printBudget = 0;
   // auto select
   std::string lastWanted;
+  std::array<std::uint64_t, kHotbarSlots> slotUsed{}; // tick each hotbar slot was last in the hand
   // restock: what the hand held last tick
   int handSlot = -1;
   std::string handItem;
@@ -965,6 +966,39 @@ void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityP
   }
 }
 
+/** Trades the bytes of two stacks: same type, no pointers into themselves. */
+bool swapStacks(const InvSlot &x, const InvSlot &y) {
+  std::array<std::uint8_t, 512> tmp{};
+  if (S.stride > tmp.size()) return false;
+  auto *a = reinterpret_cast<std::uint8_t *>(x.stack);
+  auto *b = reinterpret_cast<std::uint8_t *>(y.stack);
+  std::memcpy(tmp.data(), a, S.stride);
+  std::memcpy(a, b, S.stride);
+  std::memcpy(b, tmp.data(), S.stride);
+  return true;
+}
+
+/**
+ * The hotbar slot a fetched item goes to: an empty one, else the one out of the hand longest (not the hand's), so
+ * the hotbar keeps the last nine kinds used and the client switches between them at once.
+ */
+int fetchSlot(const std::vector<InvSlot> &inv, int selected) {
+  for (int i = 0; i < kHotbarSlots; i++)
+    if (inv[std::size_t(i)].item.empty()) return i;
+  int best = -1;
+  for (int i = 0; i < kHotbarSlots; i++)
+    if (i != selected && (best < 0 || S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(best)])) best = i;
+  return best < 0 ? selected : best;
+}
+
+void selectSlot(int slot, int selected) {
+  const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
+  *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
+  S.slotUsed[std::size_t(slot)] = S.ticks;
+  virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+  if (slot != selected) virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+}
+
 void runSelect(const std::string &wanted, std::string &note) {
   if (wanted == S.lastWanted) return;
   S.lastWanted = wanted;
@@ -981,34 +1015,25 @@ void runSelect(const std::string &wanted, std::string &note) {
       note = "切到第 " + std::to_string(i + 1) + " 格";
       return;
     }
+  const int target = fetchSlot(inv, selected); // what was there goes to the backpack
   for (int i = kHotbarSlots; i < kInventorySlots; i++)
     if (inv[std::size_t(i)].item == wanted && gCode.sendInventory) {
-      // Swap the stack into the hand: same type, no pointers into themselves, so the bytes can trade places.
-      std::array<std::uint8_t, 512> tmp{};
-      if (S.stride > tmp.size()) return;
-      auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(i)].stack);
-      auto *h = reinterpret_cast<std::uint8_t *>(inv[std::size_t(selected)].stack);
-      std::memcpy(tmp.data(), a, S.stride);
-      std::memcpy(a, h, S.stride);
-      std::memcpy(h, tmp.data(), S.stride);
-      virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
-      note = "从背包换到手上";
+      if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(target)])) return;
+      selectSlot(target, selected);
+      note = "从背包换到第 " + std::to_string(target + 1) + " 格";
       return;
     }
   if (creative() && gCode.reinit && gCode.sendInventory) {
-    // Like picking a block in creative: into the first empty hotbar slot, else the one in hand.
-    int target = selected;
-    for (int i = 0; i < kHotbarSlots; i++)
-      if (inv[std::size_t(i)].item.empty()) {
-        target = i;
-        break;
-      }
+    // Like picking a block in creative, into the slot above; what was there goes to an empty backpack slot.
+    if (!inv[std::size_t(target)].item.empty())
+      for (int i = kHotbarSlots; i < kInventorySlots; i++)
+        if (inv[std::size_t(i)].item.empty()) {
+          swapStacks(inv[std::size_t(i)], inv[std::size_t(target)]);
+          break;
+        }
     auto *stack = reinterpret_cast<void *>(inv[std::size_t(target)].stack);
     virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, wanted.data(), wanted.size(), 1, 0);
-    const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
-    *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = target;
-    virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
-    if (target != selected) virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+    selectSlot(target, selected);
     const auto after = readInventory();
     note = !after.empty() && after[std::size_t(target)].item == wanted
                ? "创造模式：拿到第 " + std::to_string(target + 1) + " 格"
@@ -1575,6 +1600,8 @@ void serverTick(void *self) {
   std::uint64_t printed = 0;
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
   if (printerOn) runEntityPrinter(src, entityOps, entityKey, rails.get(), replaceable.get(), missing, printed);
+  if (S.inventory)
+    if (const int sel = selectedSlot(); sel >= 0 && sel < kHotbarSlots) S.slotUsed[std::size_t(sel)] = S.ticks;
   if (reselect) S.lastWanted = "\n"; // not an item: runSelect looks again
   if ((autoSelect || reselect) && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();

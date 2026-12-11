@@ -181,6 +181,9 @@ bool gAutoSelect = false;
 bool gRestock = false;
 std::string gWanted;
 bool gReselect = false; // requestSelect: once, even with auto select off or the same item
+std::vector<std::string> gStock; // setHotbarStock
+std::shared_ptr<const std::unordered_set<std::string>> gStockBuilding;
+std::atomic<std::uint64_t> gStocked{0};
 std::optional<HotbarLayout> gLayout; // gMutex
 std::atomic<void *> gServerPlayer{nullptr};
 std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
@@ -999,6 +1002,56 @@ void selectSlot(int slot, int selected) {
   if (slot != selected) virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
 }
 
+/** setHotbarStock: the wanted items not in the hotbar yet go into slots the hand is not on (see the header). */
+void runStock(const std::vector<std::string> &stock, const std::unordered_set<std::string> &building) {
+  auto inv = readInventory();
+  const int selected = selectedSlot();
+  if (inv.size() < std::size_t(kInventorySlots) || selected < 0 || selected >= kHotbarSlots) return;
+  const bool free = creative() && gCode.reinit;
+  const std::unordered_set<std::string> wanted(stock.begin(), stock.end());
+  bool changed = false;
+  for (const auto &item : stock) {
+    bool there = false;
+    for (int i = 0; i < kHotbarSlots && !there; i++) there = inv[std::size_t(i)].item == item;
+    if (there) continue;
+    int from = -1; // in the backpack
+    for (int i = kHotbarSlots; i < kInventorySlots && from < 0; i++)
+      if (inv[std::size_t(i)].item == item) from = i;
+    if (from < 0 && !free) continue; // survival and not carried
+    int target = -1;
+    for (int i = 0; i < kHotbarSlots; i++) {
+      if (i == selected) continue;
+      const auto &have = inv[std::size_t(i)].item;
+      const bool empty = have.empty();
+      if (!empty && (wanted.count(have) || !building.count(have))) continue; // wanted too, or not a building item
+      if (target < 0 || (empty && !inv[std::size_t(target)].item.empty()) ||
+          (empty == inv[std::size_t(target)].item.empty() && S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(target)]))
+        target = i;
+    }
+    if (target < 0) break; // no slot to spare
+    auto &slot = inv[std::size_t(target)];
+    if (from >= 0) {
+      if (!swapStacks(inv[std::size_t(from)], slot)) return;
+      std::swap(inv[std::size_t(from)].item, slot.item);
+    } else {
+      if (!slot.item.empty()) // what was there goes to an empty backpack slot when there is one
+        for (int i = kHotbarSlots; i < kInventorySlots; i++)
+          if (inv[std::size_t(i)].item.empty()) {
+            swapStacks(inv[std::size_t(i)], slot);
+            std::swap(inv[std::size_t(i)].item, slot.item);
+            break;
+          }
+      auto *stack = reinterpret_cast<void *>(slot.stack);
+      virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, item.data(), item.size(), 1, 0);
+      slot.item = item;
+    }
+    S.slotUsed[std::size_t(target)] = S.ticks; // not taken away again at once
+    gStocked.fetch_add(1, std::memory_order_relaxed);
+    changed = true;
+  }
+  if (changed) virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+}
+
 void runSelect(const std::string &wanted, std::string &note) {
   if (wanted == S.lastWanted) return;
   S.lastWanted = wanted;
@@ -1538,8 +1591,14 @@ void serverTick(void *self) {
   int rate, guardLeft, elytraLeft;
   std::shared_ptr<const schematic::PaletteIndex> pal;
   std::string wanted;
+  std::vector<std::string> stock;
+  std::shared_ptr<const std::unordered_set<std::string>> stockBuilding;
   {
     std::lock_guard lock(gMutex);
+    if (S.ticks % 4 == 0 && !gStock.empty()) {
+      stock = gStock;
+      stockBuilding = gStockBuilding;
+    }
     pasteOps = gPasteOps;
     pasteGen = gPasteGen;
     stop = std::exchange(gPasteStop, false);
@@ -1602,6 +1661,7 @@ void serverTick(void *self) {
   if (printerOn) runEntityPrinter(src, entityOps, entityKey, rails.get(), replaceable.get(), missing, printed);
   if (S.inventory)
     if (const int sel = selectedSlot(); sel >= 0 && sel < kHotbarSlots) S.slotUsed[std::size_t(sel)] = S.ticks;
+  if (!stock.empty() && stockBuilding && S.inventory && gCode.sendInventory) runStock(stock, *stockBuilding);
   if (reselect) S.lastWanted = "\n"; // not an item: runSelect looks again
   if ((autoSelect || reselect) && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
@@ -1989,6 +2049,14 @@ bool setServerSelected(int slot) {
   *reinterpret_cast<std::int32_t *>(inv + layout->selected) = slot;
   return true;
 }
+
+void setHotbarStock(std::vector<std::string> items, std::shared_ptr<const std::unordered_set<std::string>> building) {
+  std::lock_guard lock(gMutex);
+  gStock = std::move(items);
+  gStockBuilding = std::move(building);
+}
+
+std::uint64_t hotbarStocked() { return gStocked.load(std::memory_order_relaxed); }
 
 void requestSelect(const std::string &item) {
   std::lock_guard lock(gMutex);

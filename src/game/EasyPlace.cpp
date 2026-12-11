@@ -1271,7 +1271,8 @@ std::string status() {
   if (gHooked && gPick.load(std::memory_order_relaxed))
     s += "\n换物品：快捷栏直接切 " + std::to_string(gSwitches.load()) + " 次，叫服务器拿 " +
          std::to_string(gPickAsks.load()) + " 次（拿到后放 " + std::to_string(gPickArrived.load()) + "，没拿到 " +
-         std::to_string(gPickMissed.load()) + "）" + (gPickProblem.empty() ? "" : "  " + gPickProblem);
+         std::to_string(gPickMissed.load()) + "），提前放进快捷栏 " + std::to_string(server::hotbarStocked()) + " 个" +
+         (gPickProblem.empty() ? "" : "  " + gPickProblem);
   return s;
 }
 

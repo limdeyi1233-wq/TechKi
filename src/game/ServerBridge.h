@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "schematic/PaletteIndex.h"
@@ -67,6 +68,15 @@ void setAutoSelect(bool on);
 void setWantedItem(const std::string &item);
 /** Puts item in the hand once (the printer's hand mode), whether auto select is on or not. */
 void requestSelect(const std::string &item);
+
+/**
+ * Single player: keeps these items (most wanted first) in the hotbar so the client can switch to them at once: each
+ * missing one comes from the backpack (creative: is given) into an empty slot, or one holding something of `building`
+ * (the structure's items) that is not wanted now, out of the hand longest. Tools and the hand's slot stay. Empty: off.
+ */
+void setHotbarStock(std::vector<std::string> items, std::shared_ptr<const std::unordered_set<std::string>> building);
+/** How many items setHotbarStock put in the hotbar so far. */
+std::uint64_t hotbarStocked();
 
 /** Where a Player keeps its hotbar: found on the server player, and the client player is the same class. */
 struct HotbarLayout {

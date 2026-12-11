@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.52.0";
+constexpr const char *kVersion = "0.53.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -596,6 +596,10 @@ private:
   std::shared_ptr<const game::ghostgl::Mesh> mEntityScene;
   std::uint64_t mEntityKey = 0;
   std::chrono::steady_clock::time_point mNextPlan{};
+  std::chrono::steady_clock::time_point mNextStock{};
+  bool mStocking = false;
+  std::string mStockKey; // mExpectedKey the building items are for
+  std::shared_ptr<const std::unordered_set<std::string>> mStockBuilding;
   bool mPlanned = false;
   // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
   std::string mEasyKey;
@@ -2254,6 +2258,7 @@ private:
     verify(s, lf, cam);
     planAutoPlace(s, lf, cam);
     planEasy(s, lf);
+    planStock(s, lf, cam);
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
     updateEntityScene(s, lf, cam, W, H);
     if (s.easyPlace) {
@@ -4183,6 +4188,58 @@ private:
   /** 轻松放置：把当前投影交给钩子（投影、摆放、分层或游戏方块表变了才换）。 */
   /** The printer taps like the player (Easy Place's hooks are in). */
   static bool handPrinting(const Settings &s) { return s.printer && s.printerHand && game::easy::handReady(); }
+
+  /**
+   * Easy Place's item pick and the hand printer: the items of the missing blocks nearest the crosshair (up to 8) are
+   * kept in the hotbar ahead of time, so switching to them is instant instead of a trip to the server.
+   */
+  void planStock(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
+    const bool on = ((s.easyPlace && s.easyPick) || handPrinting(s)) && lf.structure && cam.valid && projectionShown();
+    if (!on) {
+      if (mStocking) game::server::setHotbarStock({}, nullptr);
+      mStocking = false;
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < mNextStock) return;
+    mNextStock = now + std::chrono::milliseconds(250);
+    if (mExpected.empty()) return;
+    if (!mStockBuilding || mStockKey != mExpectedKey) {
+      auto building = std::make_shared<std::unordered_set<std::string>>();
+      for (const auto &spec : mExpected)
+        if (auto item = schematic::heldItemFor(spec).first; !item.empty()) building->insert(std::move(item));
+      mStockBuilding = std::move(building);
+      mStockKey = mExpectedKey;
+    }
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    const double fx = cam.forward[0] * flip, fy = cam.forward[1] * flip, fz = cam.forward[2] * flip;
+    const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
+    const double reach2 = double(s.reach + 3) * (s.reach + 3);
+    std::unordered_map<std::string, double> best; // item -> best score (smaller: nearer the crosshair)
+    for (const auto &c : mChecks) {
+      if (c.status != schematic::CellStatus::Missing || c.palette < 0 || std::size_t(c.palette) >= mExpected.size())
+        continue;
+      const auto &want = mExpected[std::size_t(c.palette)];
+      if (want.isAir() || want.isVoid()) continue;
+      const double vx = c.x + 0.5 - ex, vy = c.y + 0.5 - ey, vz = c.z + 0.5 - ez;
+      const double d2 = vx * vx + vy * vy + vz * vz;
+      if (d2 > reach2) continue;
+      auto item = schematic::heldItemFor(want).first;
+      if (item.empty()) continue;
+      const double t = vx * fx + vy * fy + vz * fz;
+      const double score = t <= 0 ? d2 + 100 : d2 - t * t + 0.05 * t * t; // off the line of sight, then distance
+      auto [it, added] = best.try_emplace(std::move(item), score);
+      if (!added) it->second = std::min(it->second, score);
+    }
+    std::vector<std::pair<double, std::string>> order;
+    order.reserve(best.size());
+    for (auto &[item, score] : best) order.emplace_back(score, item);
+    std::sort(order.begin(), order.end());
+    std::vector<std::string> items;
+    for (std::size_t i = 0; i < order.size() && i < 8; i++) items.push_back(std::move(order[i].second));
+    game::server::setHotbarStock(std::move(items), mStockBuilding);
+    mStocking = true;
+  }
 
   void planEasy(const Settings &s, const LoadedFile &lf) {
     const bool hand = handPrinting(s);

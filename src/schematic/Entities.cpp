@@ -111,6 +111,21 @@ std::string entityName(const EntityInfo &e) {
   return name;
 }
 
+std::optional<EntityPlace> entityPlacement(std::string_view id) {
+  const auto kind = shortOf(id);
+  if (kind == "minecart" || kind == "hopper_minecart" || kind == "chest_minecart" || kind == "tnt_minecart" ||
+      kind == "command_block_minecart")
+    return EntityPlace{"minecraft:" + std::string(kind), true};
+  if (kind == "armor_stand") return EntityPlace{"minecraft:armor_stand", false};
+  if (kind == "ender_crystal" || kind == "end_crystal") return EntityPlace{"minecraft:end_crystal", false};
+  return std::nullopt;
+}
+
+bool isEntityItem(std::string_view item) {
+  const auto kind = shortOf(item);
+  return kind.ends_with("minecart") || kind == "armor_stand" || kind == "end_crystal";
+}
+
 std::string bedrockEntityId(std::string_view id) {
   const auto kind = shortOf(id);
   static const std::unordered_map<std::string_view, std::string_view> kJava = {

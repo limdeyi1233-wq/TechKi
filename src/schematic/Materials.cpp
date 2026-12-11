@@ -1,5 +1,6 @@
 #include "schematic/Materials.h"
 
+#include "schematic/Entities.h"
 #include "schematic/Verify.h"
 
 #include <algorithm>
@@ -124,6 +125,12 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
         for (int z = 0; z < s.size.z; z++) {
           if (waterIn(s, x, y, z) >= 0) byName["minecraft:water_bucket"]++;
         }
+  // Entities put down with an item (minecarts, armour stands, end crystals): one each.
+  for (const auto &e : s.entities) {
+    const int y = std::clamp(entityCell(e)[1], 0, s.size.y - 1);
+    if (y < yMin || y > yMax) continue;
+    if (const auto place = entityPlacement(e.id)) byName[place->item]++;
+  }
   // What containers in those layers hold (and the boxes inside them).
   for (const auto &[cell, extra] : s.blockExtras) {
     const int y = s.position(cell)[1];
@@ -141,7 +148,8 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
 
 int stackSize(std::string_view item) {
   auto ends = [&](std::string_view s) { return item.size() >= s.size() && item.substr(item.size() - s.size()) == s; };
-  if (ends("_bucket") || ends(":bed") || ends("_bed") || ends(":cake")) return 1;
+  if (ends("_bucket") || ends(":bed") || ends("_bed") || ends(":cake") || ends("minecart")) return 1;
+  if (ends(":armor_stand")) return 16;
   if (ends("_sign") || ends(":banner") || ends("_banner")) return 16;
   return 64;
 }

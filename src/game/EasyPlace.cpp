@@ -5,8 +5,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -20,6 +23,7 @@
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
 #include "render/Projection.h"
+#include "schematic/Entities.h"
 #include "schematic/Materials.h"
 #include "schematic/Verify.h"
 
@@ -133,6 +137,9 @@ void notePlacedLocked(const schematic::Vec3i &cell) {
   gPlaced.emplace_back(cell, Clock::now());
 }
 std::string gLast;
+// 放下了的实体（结构里的序号）：这个结构、这个摆放；换了就清掉。gMutex。
+std::set<std::size_t> gDone;
+std::string gDoneFor;
 
 thread_local bool tBusy = false;
 
@@ -256,11 +263,11 @@ const void *worldBlock(const Ctx &c, int x, int y, int z) {
  * 点击的射线：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
  * 否则用 HitResult 里的射线（不像样就用相机朝向）。
  */
-std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
-  float start[3], dir[3], hit[3];
+bool rayLine(const Ctx &c, double fallbackReach, float start[3], float dir[3], double &reach) {
+  float hit[3];
   std::int32_t type;
-  std::memcpy(start, c.hr + kHrStart, sizeof(start));
-  std::memcpy(dir, c.hr + kHrDir, sizeof(dir));
+  std::memcpy(start, c.hr + kHrStart, 3 * sizeof(float));
+  std::memcpy(dir, c.hr + kHrDir, 3 * sizeof(float));
   std::memcpy(hit, c.hr + kHrPos, sizeof(hit));
   std::memcpy(&type, c.hr + kHrType, sizeof(type));
   const auto cam = latestCamera();
@@ -272,10 +279,10 @@ std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
     startOk = dx * dx + dy * dy + dz * dz < 8.0 * 8.0;
   }
   if (!startOk) {
-    if (!cam.valid) return {};
+    if (!cam.valid) return false;
     for (int k = 0; k < 3; k++) start[k] = cam.position[k];
   }
-  double reach = fallbackReach;
+  reach = fallbackReach;
   bool dirOk = false;
   if (type == 0 && finite3(hit)) {
     const float d[3] = {hit[0] - start[0], hit[1] - start[1], hit[2] - start[2]};
@@ -295,9 +302,16 @@ std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
     }
   }
   if (!dirOk) {
-    if (!cam.valid) return {};
+    if (!cam.valid) return false;
     for (int k = 0; k < 3; k++) dir[k] = cam.forward[k];
   }
+  return true;
+}
+
+std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
+  float start[3], dir[3];
+  double reach = 0;
+  if (!rayLine(c, fallbackReach, start, dir, reach)) return {};
   const auto cells = render::rayCells({start[0], start[1], start[2]}, {dir[0], dir[1], dir[2]}, reach, 64);
   std::vector<schematic::Vec3i> out;
   for (std::size_t i = 1; i < cells.size(); i++) out.push_back({cells[i].x, cells[i].y, cells[i].z}); // 眼睛那格不算
@@ -383,6 +397,110 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
   return r;
 }
 
+// ---- 实体：矿车放在它那格的铁轨上，盔甲架、末影水晶放在它脚下方块的顶上（和手动放一样点那一面） ----
+
+struct EntityTarget {
+  std::size_t index = 0; // 结构里的第几个实体
+  bool onRail = false;
+  schematic::Vec3i cell; // 实体站的格子（世界坐标）
+  double centre[3]{};    // 实体中间（世界坐标）
+};
+
+/** 这个摆放的结构里能放的实体，按物品分；只在客户端线程用。 */
+std::unordered_map<std::string, std::vector<EntityTarget>> gTargets;
+std::shared_ptr<const Plan> gTargetsFor;
+
+const std::vector<EntityTarget> *entityTargets(const std::shared_ptr<const Plan> &plan, const std::string &item) {
+  if (gTargetsFor != plan) {
+    gTargetsFor = plan;
+    gTargets.clear();
+    const auto &st = *plan->structure;
+    const auto &pl = plan->placement;
+    for (std::size_t i = 0; i < st.entities.size(); i++) {
+      const auto &e = st.entities[i];
+      const auto place = schematic::entityPlacement(e.id);
+      if (!place) continue;
+      auto cell = schematic::entityCell(e);
+      cell[0] = std::clamp(cell[0], 0, st.size.x - 1);
+      cell[1] = std::clamp(cell[1], 0, st.size.y - 1);
+      cell[2] = std::clamp(cell[2], 0, st.size.z - 1);
+      if (!schematic::layerShown(pl, cell[1])) continue;
+      const auto w = schematic::toPlaced(cell[0], cell[1], cell[2], st.size, pl.transform);
+      const auto c = schematic::toPlacedPoint(e.x, e.y + 0.4, e.z, st.size, pl.transform);
+      EntityTarget t;
+      t.index = i;
+      t.onRail = place->onRail;
+      t.cell = {pl.origin.x + w.x, pl.origin.y + w.y, pl.origin.z + w.z};
+      t.centre[0] = pl.origin.x + c[0], t.centre[1] = pl.origin.y + c[1], t.centre[2] = pl.origin.z + c[2];
+      gTargets[place->item].push_back(t);
+    }
+  }
+  const auto it = gTargets.find(item);
+  return it == gTargets.end() ? nullptr : &it->second;
+}
+
+/** 手上拿着实体物品：射线旁边（1 格内）还没放、铁轨或脚下方块已经在的、离射线最近的那个。 */
+std::optional<EntityTarget> findEntityTarget(const Ctx &c, const std::shared_ptr<const Plan> &plan,
+                                             const std::string &item) {
+  const auto *targets = entityTargets(plan, item);
+  if (!targets) return std::nullopt;
+  float start[3], dir[3];
+  double reach = 0;
+  if (!rayLine(c, 6.0, start, dir, reach)) return std::nullopt;
+  std::set<std::size_t> done;
+  {
+    std::lock_guard lock(gMutex);
+    done = gDone;
+  }
+  std::optional<EntityTarget> best;
+  double bestD2 = 1.0;
+  std::lock_guard lock(gReadMutex);
+  ensureMap();
+  for (const auto &t : *targets) {
+    if (done.count(t.index)) continue;
+    const double v[3] = {t.centre[0] - start[0], t.centre[1] - start[1], t.centre[2] - start[2]};
+    const double along = v[0] * dir[0] + v[1] * dir[1] + v[2] * dir[2];
+    if (along < 0 || along > reach + 2) continue;
+    const double d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] - along * along;
+    if (d2 >= bestD2) continue;
+    const auto *in = blockName(worldBlock(c, t.cell.x, t.cell.y, t.cell.z));
+    if (t.onRail) {
+      if (!in || !schematic::isRail(*in)) continue; // 铁轨还没放
+    } else {
+      const auto *under = blockName(worldBlock(c, t.cell.x, t.cell.y - 1, t.cell.z));
+      if (!under || schematic::isReplaceable(*under) || (in && !schematic::isReplaceable(*in))) continue;
+    }
+    best = t;
+    bestD2 = d2;
+  }
+  return best;
+}
+
+/** 点 t 的铁轨（或脚下方块）的顶面：HitResult 暂时改成点中那里，调原来的 buildBlock。 */
+bool placeEntity(void *gm, const Ctx &c, const EntityTarget &t, std::uint8_t hand, bool sim) {
+  std::uint8_t saved[kHrPatched];
+  std::memcpy(saved, c.hr, kHrPatched);
+  const BlockPos pos = t.onRail ? BlockPos{t.cell.x, t.cell.y, t.cell.z} : BlockPos{t.cell.x, t.cell.y - 1, t.cell.z};
+  const std::int32_t tile = 0;
+  const float hit[3] = {float(pos.x) + 0.5f, float(pos.y) + (t.onRail ? 0.125f : 1.0f), float(pos.z) + 0.5f};
+  std::memcpy(c.hr + kHrType, &tile, sizeof(tile));
+  c.hr[kHrFace] = 1;
+  std::memcpy(c.hr + kHrBlock, &pos, sizeof(pos));
+  std::memcpy(c.hr + kHrPos, hit, sizeof(hit));
+  const bool r = reinterpret_cast<BuildFn>(gBuildOrig)(gm, &pos, 1, hand, sim);
+  std::memcpy(c.hr, saved, kHrPatched);
+  std::lock_guard lock(gMutex);
+  gRedirects++;
+  gLast = "实体 " + std::to_string(t.cell.x) + "," + std::to_string(t.cell.y) + "," + std::to_string(t.cell.z) +
+          (r ? "" : "（游戏没放）");
+  if (r) {
+    gDone.insert(t.index);
+    gMark = {t.cell, true};
+    gMarkAt = Clock::now();
+  }
+  return r;
+}
+
 struct Busy {
   Busy() { tBusy = true; }
   ~Busy() { tBusy = false; }
@@ -427,6 +545,15 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   q.hit = {pos->x, pos->y, pos->z};
   q.hitFace = face;
   q.held = heldName(c.player, hand);
+  // 矿车、盔甲架这类：点到投影里那个实体的铁轨 / 脚下；附近没有就照原样，不拦
+  if (schematic::isEntityItem(q.held)) {
+    const auto t = findEntityTarget(c, plan, q.held);
+    if (!t) return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    if (!due(true, hold, now)) return false;
+    const bool r = placeEntity(gm, c, *t, hand, sim);
+    if (r) gHoldLast = now;
+    return r;
+  }
   const auto d = decideFor(c, *plan, q);
   // 放了就记下时间：下一个（按住的、点的、对着空中的）隔一拍再放
   auto stamp = [&](bool placed) {
@@ -486,6 +613,15 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     std::lock_guard lock(gReadMutex);
     ensureMap();
     q.held = itemName(stack);
+  }
+  if (schematic::isEntityItem(q.held)) {
+    const auto t = findEntityTarget(c, plan, q.held);
+    if (!t) return orig(gm, stack, a2, a3);
+    const std::int64_t now = nowNs();
+    if (!due(true, false, now)) return false;
+    const bool r = placeEntity(gm, c, *t, 0, false);
+    if (r) gHoldLast = now;
+    return r;
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
   const auto d = decideFor(c, *plan, q);
@@ -597,7 +733,19 @@ void set(const Options &o) {
 
 void setPlan(std::shared_ptr<const Plan> plan) {
   std::lock_guard lock(gMutex);
+  if (plan && plan->structure) { // 换了结构或摆放：放下的实体重新算
+    const auto &p = plan->placement;
+    char key[128];
+    std::snprintf(key, sizeof(key), "%p|%d,%d,%d|%d%d%d", static_cast<const void *>(plan->structure.get()), p.origin.x,
+                  p.origin.y, p.origin.z, p.transform.rot, int(p.transform.mirrorX), int(p.transform.mirrorZ));
+    if (gDoneFor != key) gDone.clear(), gDoneFor = key;
+  }
   gPlan = std::move(plan);
+}
+
+std::vector<std::size_t> placedEntities() {
+  std::lock_guard lock(gMutex);
+  return {gDone.begin(), gDone.end()};
 }
 
 std::optional<Note> takeNote() {

@@ -205,6 +205,19 @@ static void testParse() {
     CHECK(named("minecraft:armor_stand") == "盔甲架");
     CHECK(named("minecraft:chicken") == "鸡");
     CHECK(named("minecraft:something_new") == "something_new");
+    // Easy Place: minecarts on their rail, armour stands on the block under them; mobs not at all.
+    const auto cartPlace = schematic::entityPlacement("minecraft:hopper_minecart");
+    CHECK((cartPlace && cartPlace->item == "minecraft:hopper_minecart" && cartPlace->onRail));
+    const auto standPlace = schematic::entityPlacement("minecraft:armor_stand");
+    CHECK((standPlace && !standPlace->onRail));
+    CHECK(!schematic::entityPlacement("minecraft:allay"));
+    CHECK((schematic::isEntityItem("minecraft:chest_minecart") && !schematic::isEntityItem("minecraft:rail")));
+    CHECK((schematic::entityCell(cart)[0] == 1 && schematic::entityCell(cart)[1] == 0 && schematic::entityCell(cart)[2] == 2));
+    bool listed = false;
+    for (const auto &m : schematic::countMaterials(s, 0, s.size.y - 1))
+      if (m.name == "minecraft:hopper_minecart") listed = m.count == 1;
+    CHECK(listed);
+    CHECK(schematic::stackSize("minecraft:hopper_minecart") == 1);
   }
 
   // Truncated data must fail cleanly.

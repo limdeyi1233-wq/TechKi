@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.44.0";
+constexpr const char *kVersion = "0.45.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2762,7 +2762,9 @@ private:
       const schematic::EntityInfo *e;
     };
     std::vector<Seen> seen;
+    const auto placed = placedEntitySet(s);
     for (const auto &e : st.entities) {
+      if (placed.count(std::size_t(&e - st.entities.data()))) continue; // 轻松放置刚放下的
       if (!schematic::layerShown(p, std::clamp(int(std::floor(e.y)), 0, st.size.y - 1))) continue;
       const auto w = schematic::toPlacedPoint(e.x, e.y, e.z, st.size, p.transform);
       const auto [width, height] = schematic::entitySize(e.id);
@@ -2805,6 +2807,13 @@ private:
       text(out, x + size / 2, y + size * 1.1f, name, kEntity, size);
       named++;
     }
+  }
+
+  /** Entities Easy Place put down for this structure and placement: no longer drawn. */
+  static std::set<std::size_t> placedEntitySet(const Settings &s) {
+    if (!s.easyPlace) return {};
+    const auto v = game::easy::placedEntities();
+    return {v.begin(), v.end()};
   }
 
   /** Reads the models of the structure's entities on a thread of their own (the first time takes a second or so). */
@@ -2851,8 +2860,10 @@ private:
       std::shared_ptr<const game::EntityModel> model;
     };
     std::vector<Pick> picks;
+    const auto placed = placedEntitySet(s);
     for (std::size_t i = 0; i < st.entities.size(); i++) {
       const auto &e = st.entities[i];
+      if (placed.count(i)) continue; // 轻松放置刚放下的
       if (!schematic::layerShown(p, std::clamp(int(std::floor(e.y)), 0, st.size.y - 1))) continue;
       const auto w = schematic::toPlacedPoint(e.x, e.y, e.z, st.size, t);
       const double dx = p.origin.x + w[0] - cam.position[0], dy = p.origin.y + w[1] - cam.position[1],

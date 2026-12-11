@@ -1,0 +1,216 @@
+#include "schematic/EasyPlace.h"
+
+#include <array>
+#include <variant>
+
+#include "schematic/Materials.h"
+#include "schematic/Verify.h"
+
+namespace lamium::schematic::easy {
+
+namespace {
+
+constexpr std::string_view kNs = "minecraft:";
+
+std::string_view shortOf(std::string_view n) { return n.starts_with(kNs) ? n.substr(kNs.size()) : n; }
+
+const std::string *strState(const BlockSpec &b, std::string_view key) {
+  auto it = b.states.find(key);
+  return it == b.states.end() ? nullptr : std::get_if<std::string>(&it->second);
+}
+
+std::optional<int> numState(const BlockSpec &b, std::string_view key) {
+  auto it = b.states.find(key);
+  if (it == b.states.end()) return std::nullopt;
+  if (const auto *v = std::get_if<std::int32_t>(&it->second)) return *v;
+  return std::nullopt;
+}
+
+int faceByName(std::string_view s) {
+  constexpr std::array<std::string_view, 6> kNames{"down", "up", "north", "south", "west", "east"};
+  for (int i = 0; i < 6; i++)
+    if (s == kNames[std::size_t(i)]) return i;
+  return -1;
+}
+
+constexpr std::uint8_t bit(int f) { return std::uint8_t(1u << f); }
+constexpr std::uint8_t kSides = 0x3c;
+
+} // namespace
+
+Rule ruleFor(const BlockSpec &want) {
+  Rule r;
+  const auto n = shortOf(want.name);
+  if (const auto *a = strState(want, "pillar_axis"))
+    r.faces = *a == "y" ? bit(0) | bit(1) : *a == "x" ? bit(4) | bit(5) : *a == "z" ? bit(2) | bit(3) : r.faces;
+  if (const auto *h = strState(want, "minecraft:vertical_half"); h && n.find("double_slab") == std::string_view::npos)
+    r.half = *h == "top" ? Half::Top : Half::Bottom;
+  if (const auto u = numState(want, "upside_down_bit")) r.half = *u ? Half::Top : Half::Bottom;
+  // 火把：值是它贴着的那一面（west = 贴在西边的方块上），所以点那个方块朝向火把的面。
+  if (const auto *t = strState(want, "torch_facing_direction")) {
+    if (*t == "top") r.faces = bit(1);
+    else if (const int f = faceByName(*t); f >= 0) r.faces = bit(oppositeFace(f));
+  }
+  if (const auto fd = numState(want, "facing_direction"); fd && *fd >= 0 && *fd <= 5) {
+    // 朝外的方向就是点的面：梯子、按钮、墙上的告示牌和旗帜、避雷针、头颅。
+    const bool attached = n == "ladder" || n.ends_with("_button") || n.ends_with("wall_sign") ||
+                          n == "wall_banner" || n == "lightning_rod" || n.find("skull") != std::string_view::npos ||
+                          n.ends_with("_head");
+    // 指向点的方块：末地烛（基岩版存的是反的）、漏斗（朝点的方块出货）。
+    const bool into = n == "end_rod" || n == "hopper";
+    if (attached) r.faces = bit(*fd);
+    else if (into) r.faces = bit(oppositeFace(*fd));
+  }
+  if (n.find("amethyst") != std::string_view::npos)
+    if (const auto *bf = strState(want, "minecraft:block_face"))
+      if (const int f = faceByName(*bf); f >= 0) r.faces = bit(f);
+  if (const auto *l = strState(want, "lever_direction")) {
+    if (l->starts_with("up")) r.faces = bit(1);
+    else if (l->starts_with("down")) r.faces = bit(0);
+    else if (const int f = faceByName(*l); f >= 0) r.faces = bit(f);
+  }
+  if (n.ends_with("standing_sign") || n == "standing_banner") r.faces = bit(1);
+  if (n.ends_with("hanging_sign")) r.faces = numState(want, "hanging").value_or(0) ? bit(0) : kSides;
+  if (n == "pointed_dripstone") r.faces = numState(want, "hanging").value_or(0) ? bit(0) : bit(1);
+  if (n == "bell")
+    if (const auto *a = strState(want, "attachment"))
+      r.faces = *a == "standing" ? bit(1) : *a == "hanging" ? bit(0) : kSides;
+  return r;
+}
+
+bool isInteractive(std::string_view name) {
+  static constexpr std::array<std::string_view, 39> kParts = {
+      "chest",          "barrel",          "shulker_box",     "furnace",       "smoker",
+      "crafting_table", "door",            "fence_gate",      "button",        "lever",
+      "hopper",         "dispenser",       "dropper",         "anvil",         "enchanting_table",
+      "brewing_stand",  "beacon",          "repeater",        "comparator",    "noteblock",
+      "jukebox",        "bed",             "bell",            "loom",          "cartography_table",
+      "stonecutter",    "grindstone",      "smithing_table",  "lectern",       "cake",
+      "daylight_detector", "crafter",      "respawn_anchor",  "bookshelf",     "decorated_pot",
+      "command_block",  "structure_block", "dragon_egg",      "sign"};
+  const auto n = shortOf(name);
+  if (n == "bedrock") return false;
+  for (auto p : kParts)
+    if (n.find(p) != std::string_view::npos) return true;
+  return n == "frame" || n == "glow_frame" || n == "flower_pot" || n == "cauldron" || n == "composter" ||
+         n.ends_with("campfire") || n == "vault" || n == "trial_spawner";
+}
+
+std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
+                                 const std::function<bool(int, int, int)> &canClick, int preferFace) {
+  const Rule r = ruleFor(want);
+  auto allowed = [&](int f) {
+    if (!(r.faces >> f & 1)) return false;
+    if (r.half == Half::Top && f == 1) return false;    // 点下面方块的顶 = 下半
+    if (r.half == Half::Bottom && f == 0) return false; // 点上面方块的底 = 上半
+    return true;
+  };
+  int order[7], n = 0;
+  if (preferFace >= 0 && preferFace < 6) order[n++] = preferFace;
+  for (int f : {1, 2, 3, 4, 5, 0})
+    if (f != preferFace) order[n++] = f;
+  for (int i = 0; i < n; i++) {
+    const int f = order[i];
+    if (!allowed(f)) continue;
+    const Vec3i s{target.x - kFaceDir[f][0], target.y - kFaceDir[f][1], target.z - kFaceDir[f][2]};
+    if (!canClick(s.x, s.y, s.z)) continue;
+    Click c;
+    c.support = s;
+    c.face = f;
+    const int base[3] = {s.x, s.y, s.z};
+    for (int k = 0; k < 3; k++) c.hit[k] = float(base[k]) + 0.5f + 0.5f * float(kFaceDir[f][k]);
+    if (f >= 2) c.hit[1] = float(s.y) + (r.half == Half::Top ? 0.75f : r.half == Half::Bottom ? 0.25f : 0.5f);
+    return c;
+  }
+  return std::nullopt;
+}
+
+Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
+                const WorldFn &world) {
+  Decision d;
+  auto at = [&](const Vec3i &c) -> int {
+    const int i = expected(c.x, c.y, c.z);
+    return i >= 0 && std::size_t(i) < palette.size() && !palette[std::size_t(i)].isVoid() ? i : -1;
+  };
+  auto canClick = [&](int x, int y, int z) {
+    const auto *n = world(x, y, z);
+    return n && !isReplaceable(*n) && !isInteractive(*n);
+  };
+
+  // 射线先穿过的、投影要放方块而世界里还空着的格子。
+  int ti = -1;
+  for (const auto &c : q.ray) {
+    const auto *name = world(c.x, c.y, c.z);
+    if (!name || !isReplaceable(*name)) break; // 没读到，或者射线停在真方块上
+    const int i = at(c);
+    if (i < 0) continue;
+    const auto &w = palette[std::size_t(i)];
+    if (w.isAir() || isLiquidSource(w) || heldItemFor(w).first.empty()) continue; // 空气、水、门的上半……
+    d.target = c;
+    ti = i;
+    break;
+  }
+
+  if (ti >= 0) {
+    const auto &w = palette[std::size_t(ti)];
+    d.palette = ti;
+    d.item = heldItemFor(w).first;
+    if (q.held != d.item) {
+      if (q.redirectOnly || !q.protect || q.held.empty()) return d;
+      d.action = Action::Block;
+      d.why = Why::WrongItem;
+      return d;
+    }
+    int prefer = -1;
+    if (q.hitBlock)
+      for (int f = 0; f < 6; f++)
+        if (Vec3i{q.hit.x + kFaceDir[f][0], q.hit.y + kFaceDir[f][1], q.hit.z + kFaceDir[f][2]} == d.target) prefer = f;
+    if (auto c = chooseClick(w, d.target, canClick, prefer)) {
+      d.action = Action::Redirect;
+      d.click = *c;
+    } else if (!q.redirectOnly) {
+      d.action = Action::Block;
+      d.why = Why::NoSupport;
+    }
+    return d;
+  }
+
+  // 没有目标格：原版会放在点中方块的那一面外面。在投影里就看放得对不对。
+  if (!q.hitBlock || q.redirectOnly || !q.protect || q.held.empty()) return d;
+  if (const auto *hitName = world(q.hit.x, q.hit.y, q.hit.z)) {
+    if (isInteractive(*hitName)) return d; // 开箱子、按按钮
+    // 叠进点中的方块（第二块半砖、更多蜡烛……）：那一格要的就是手上的东西。
+    if (const int hi = at(q.hit); hi >= 0 && heldItemFor(palette[std::size_t(hi)]).first == q.held &&
+                                  *hitName != palette[std::size_t(hi)].name)
+      return d;
+  }
+  if (q.hitFace < 0 || q.hitFace > 5) return d;
+  const Vec3i p{q.hit.x + kFaceDir[q.hitFace][0], q.hit.y + kFaceDir[q.hitFace][1], q.hit.z + kFaceDir[q.hitFace][2]};
+  const int pi = at(p);
+  if (pi < 0) return d; // 投影外面
+  if (const auto *pName = world(p.x, p.y, p.z); pName && !isReplaceable(*pName)) return d; // 已经有方块
+  const auto &pw = palette[std::size_t(pi)];
+  d.target = p;
+  d.palette = pi;
+  if (pw.isAir()) {
+    d.action = Action::Block;
+    d.why = Why::WantsAir;
+    return d;
+  }
+  d.item = heldItemFor(pw).first;
+  if (d.item.empty()) return d; // 门的上半之类：跟着下半来
+  if (q.held != d.item) {
+    d.action = Action::Block;
+    d.why = Why::WrongItem;
+    return d;
+  }
+  if (isLiquidSource(pw)) return d; // 桶：照原样
+  // 东西对：按投影的方向放（必要时换一个邻居点）。
+  if (auto c = chooseClick(pw, p, canClick, q.hitFace)) {
+    d.action = Action::Redirect;
+    d.click = *c;
+  }
+  return d;
+}
+
+} // namespace lamium::schematic::easy

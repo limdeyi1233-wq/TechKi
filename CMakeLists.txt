@@ -18,6 +18,7 @@ add_library(lamium_core STATIC
     src/schematic/Names.cpp
     src/schematic/PaletteIndex.cpp
     src/schematic/Verify.cpp
+    src/schematic/EasyPlace.cpp
     src/render/Projection.cpp
     src/render/Shapes.cpp
     src/render/Figures.cpp
@@ -77,6 +78,7 @@ add_library(techki SHARED
     src/game/GhostGL.cpp
     src/game/NightVision.cpp
     src/game/SoulFreecam.cpp
+    src/game/EasyPlace.cpp
     src/game/Textures.cpp)
 target_include_directories(techki PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
 target_link_libraries(techki PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)

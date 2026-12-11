@@ -83,6 +83,10 @@ struct Settings {
   int printerSpeed = 8;     // blocks per second
   float reach = 4.5f;       // printer reach from the eye, blocks
   bool pasteAir = false;    // A: also clear cells the structure keeps empty
+  // Easy place (single player and servers): a tap on a missing projection cell puts its block there.
+  bool easyPlace = false;
+  bool easyProtect = true;  // stop placements that do not match the projection
+  bool easyFix = true;      // single player: turn placed blocks the projection's way
 };
 
 Settings loadSettings(const std::filesystem::path &file);

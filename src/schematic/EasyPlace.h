@@ -1,0 +1,88 @@
+// 轻松放置（Easy Place）：点投影里还没放的格子，就在那一格放上它。这里只有和游戏无关的判断：
+// 沿着点击的射线找目标格、看手上的物品对不对、选点哪个邻居方块的哪一面（原木的轴向、半砖和楼梯的上下、
+// 火把和梯子贴哪面墙都由点的面和位置决定，和手动放一样）。游戏里的钩子在 game/EasyPlace.cpp。
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "schematic/McStructure.h"
+#include "schematic/Placement.h"
+
+namespace lamium::schematic::easy {
+
+/** 基岩版的面：0 下，1 上，2 北（-z），3 南（+z），4 西（-x），5 东（+x）。 */
+inline constexpr int kFaceDir[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+inline int oppositeFace(int f) { return f ^ 1; }
+
+enum class Half : std::uint8_t { Any, Bottom, Top };
+
+/** 要得到这个方块的状态，可以点哪些面（每面一位），从侧面点时点上半还是下半。 */
+struct Rule {
+  std::uint8_t faces = 0x3f;
+  Half half = Half::Any;
+};
+Rule ruleFor(const BlockSpec &want);
+
+/** 点了会打开、切换的方块（箱子、门、按钮……）：不拿来贴着放，也不拦对它们的点击。 */
+bool isInteractive(std::string_view name);
+
+/** 点哪个方块（support）的哪一面：目标格 = support + kFaceDir[face]。hit 是点中的位置（世界坐标）。 */
+struct Click {
+  Vec3i support;
+  int face = 1;
+  float hit[3]{};
+};
+
+/**
+ * 选一个能点的邻居。canClick(x,y,z)：世界里那格的方块能点着放（实心、不是会打开的方块）。
+ * preferFace：先试这一面（-1 没有），一般是玩家实际点的方块贴着目标格的那一面。
+ */
+std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
+                                 const std::function<bool(int, int, int)> &canClick, int preferFace = -1);
+
+enum class Action : std::uint8_t {
+  Vanilla,  // 照原样放
+  Redirect, // 改成点 click
+  Block,    // 拦下
+};
+
+enum class Why : std::uint8_t {
+  None,
+  WrongItem, // 手上不是这格要的物品（item）
+  NoSupport, // 目标格旁边没有能贴着放的方块
+  WantsAir,  // 投影里这格是空的
+};
+
+struct Decision {
+  Action action = Action::Vanilla;
+  Why why = Why::None;
+  Vec3i target;       // Redirect：放进去的格子
+  int palette = -1;   // 目标格在结构调色板里的序号
+  Click click;        // Redirect
+  std::string item;   // 这格要的物品
+};
+
+struct Query {
+  std::vector<Vec3i> ray;  // 射线经过的格子，从眼睛那格的下一格开始
+  bool hitBlock = false;   // 游戏点中了方块（hit、hitFace 有效）
+  Vec3i hit;
+  int hitFace = 1;
+  std::string held;        // 手上的物品（"" 空手）
+  bool protect = true;     // 拦下放错的
+  bool redirectOnly = false; // 只在能改成放对时动手，其他一律照原样（点空中时用：吃东西、扔东西不受影响）
+};
+
+/** 投影里这格要什么：调色板序号，-1 不在投影里（外面、隐藏的层、结构空位）。 */
+using ExpectedFn = std::function<int(int, int, int)>;
+/** 世界里这格的方块名；null 不知道。 */
+using WorldFn = std::function<const std::string *(int, int, int)>;
+
+Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
+                const WorldFn &world);
+
+} // namespace lamium::schematic::easy

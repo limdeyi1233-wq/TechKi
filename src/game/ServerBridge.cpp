@@ -167,6 +167,7 @@ std::shared_ptr<const std::vector<PrintOp>> gPrintPlan;
 bool gAutoSelect = false;
 bool gRestock = false;
 std::string gWanted;
+std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
 std::atomic_bool gActive{false};
 bool gPaletteFailed = false;
 bool gCreative = false;
@@ -353,6 +354,8 @@ struct Server {
   // player info
   std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
   std::uint64_t nextInfo = 0;
+  // easy place: placed blocks to turn the structure's way, until a tick
+  std::vector<std::pair<PlaceOp, std::uint64_t>> fixes;
 } S;
 PlayerInfo gPlayerInfo; // under gMutex
 
@@ -1332,6 +1335,23 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
   }
 }
 
+/**
+ * Easy place: the player placed these by hand (the game turned them by where the player looked); once the block
+ * is in, the same block in the structure's state goes in its place. Something else there: left alone.
+ */
+void runFixes(void *src, const schematic::PaletteIndex &pal) {
+  std::erase_if(S.fixes, [&](const std::pair<PlaceOp, std::uint64_t> &f) {
+    if (S.ticks > f.second) return true;
+    const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.first));
+    if (!have) return false;
+    if (have == f.first.block) return true;
+    const auto name = pal.nameOf(have);
+    if (name.empty() || name != pal.nameOf(f.first.block)) return false; // not there yet
+    setBlock(src, f.first, kFlagsPrint);
+    return true;
+  });
+}
+
 void serverTick(void *self) {
   const auto now = Clock::now();
   if (self != S.player) {
@@ -1394,7 +1414,10 @@ void serverTick(void *self) {
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
     pal = gPalette;
+    for (const auto &op : gFixQueue) S.fixes.emplace_back(op, S.ticks + 40);
+    gFixQueue.clear();
   }
+  if (!S.fixes.empty() && pal) runFixes(src, *pal);
   if ((gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0) && S.gameModeOff) {
     const auto g = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.gameModeOff);
     if (heapPtr(g) && (rd(g) == gCode.survivalVt || typeNameOf(S.map, g) == "8GameMode")) {
@@ -1744,6 +1767,11 @@ void setPrinterPlan(std::vector<PrintOp> ops) {
 }
 
 void setActive(bool active) { gActive = active; }
+
+void fixPlaced(const PlaceOp &op) {
+  std::lock_guard lock(gMutex);
+  if (gFixQueue.size() < 64) gFixQueue.push_back(op);
+}
 
 void setAutoSelect(bool on) {
   std::lock_guard lock(gMutex);

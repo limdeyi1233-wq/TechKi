@@ -100,6 +100,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.gl3dLag = std::clamp(j.value("gl3dLag", s.gl3dLag), 0, 4);
   s.showTarget = j.value("showTarget", s.showTarget);
   s.autoSelect = j.value("autoSelect", s.autoSelect);
+  s.easyPlace = j.value("easyPlace", s.easyPlace);
+  s.easyProtect = j.value("easyProtect", s.easyProtect);
+  s.easyFix = j.value("easyFix", s.easyFix);
   s.printer = j.value("printer", s.printer);
   s.printerSpeed = std::clamp(j.value("printerSpeed", s.printerSpeed), 1, 40);
   s.reach = std::clamp(j.value("reach", s.reach), 2.0f, 8.0f);
@@ -192,6 +195,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"gl3dLag", s.gl3dLag},
       {"showTarget", s.showTarget},
       {"autoSelect", s.autoSelect},
+      {"easyPlace", s.easyPlace},
+      {"easyProtect", s.easyProtect},
+      {"easyFix", s.easyFix},
       {"printer", s.printer},
       {"printerSpeed", s.printerSpeed},
       {"reach", s.reach},

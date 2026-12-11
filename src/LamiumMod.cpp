@@ -36,6 +36,7 @@
 #include "FigureStore.h"
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
+#include "game/EasyPlace.h"
 #include "game/ServerBridge.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
@@ -63,7 +64,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.38.0";
+constexpr const char *kVersion = "0.39.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -579,6 +580,9 @@ private:
   std::size_t mInexact = 0, mUnknown = 0;
   std::chrono::steady_clock::time_point mNextPlan{};
   bool mPlanned = false;
+  // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
+  std::string mEasyKey;
+  bool mEasyPlanned = false;
   std::atomic_bool mDump{false};
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
   std::atomic_bool mSwitchOn{false};       // the on-screen switch is lit (starts off, as the launcher shows it)
@@ -959,6 +963,12 @@ private:
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
          "打开：放错方块时在屏幕中间提醒，并在世界里闪烁框出那一格；关闭：不提醒"},
+        {"build", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
+         "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
+        {"build", "轻松放置", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
+         "手上的方块和投影不一样、或会放到投影里该空着的地方时不放，提示「由轻松放置模式阻止的操作」"},
+        {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
+         "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
@@ -1353,6 +1363,12 @@ private:
       mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "autoSelect") {
       mSettings.autoSelect = parseBool(value);
+    } else if (key == "easyPlace") {
+      mSettings.easyPlace = parseBool(value);
+    } else if (key == "easyProtect") {
+      mSettings.easyProtect = parseBool(value);
+    } else if (key == "easyFix") {
+      mSettings.easyFix = parseBool(value);
     } else if (key == "printer") {
       mSettings.printer = parseBool(value);
     } else if (key == "printerSpeed") {
@@ -1707,7 +1723,7 @@ private:
     auto nextGlInstall = steady_clock::now();
     auto nextNightInstall = steady_clock::now();
     auto nextInputInstall = steady_clock::now();
-    bool inputDone = false, shulkerDone = false, soulDone = false;
+    bool inputDone = false, shulkerDone = false, soulDone = false, easyDone = false;
     steady_clock::time_point soulOtherCheck{};
     auto nextShulkerInstall = steady_clock::now() + seconds(5);
     std::string inputNoted;
@@ -1778,6 +1794,19 @@ private:
           mSelf.getLogger().info("Input: {}", status);
         }
         nextInputInstall = steady_clock::now() + seconds(2);
+      }
+      if (hooked && !easyDone) {
+        bool want;
+        {
+          std::lock_guard lock(mMutex);
+          want = mSettings.easyPlace;
+        }
+        if (want) { // hooked only when used
+          std::string status;
+          easyDone = game::easy::install(status);
+          mSelf.getLogger().info("Easy place: {}", status);
+          if (status.find("用不了") != std::string::npos) notice(status);
+        }
       }
       if (hooked && !shulkerDone && steady_clock::now() >= nextShulkerInstall) {
         bool want;
@@ -1872,6 +1901,21 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
+        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix});
+        if (auto n = game::easy::takeNote()) {
+          std::string t = "由轻松放置模式阻止的操作";
+          switch (n->why) {
+          case schematic::easy::Why::WrongItem:
+            t += "：这一格要" + schematic::displayName(n->item, s.chineseNames);
+            break;
+          case schematic::easy::Why::NoSupport: t += "：这一格旁边没有能贴着放的方块"; break;
+          case schematic::easy::Why::WantsAir: t += "：投影里这一格是空的"; break;
+          default: break;
+          }
+          std::lock_guard lock(mMutex);
+          mNotice = std::move(t);
+          mNoticeUntil = steady_clock::now() + milliseconds(2500);
+        }
         game::nightvision::set(s.nightVision, float(s.nightStrength) / 100.0f);
         game::input::setSprint(s.autoSprint);
         game::input::setEdgeGuard(s.edgeGuard, float(s.edgeMargin) / 100.0f);
@@ -1898,7 +1942,8 @@ private:
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        game::server::setActive(s.printer || s.autoSelect || s.materials || s.restock || s.toolSwitch || s.toolGuard ||
+        game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && s.easyFix) || s.materials || s.restock ||
+                                s.toolSwitch || s.toolGuard ||
                                 s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown ||
                                 nowMs < mPasteArmedUntil.load());
@@ -2034,7 +2079,12 @@ private:
     text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
     verify(s, lf, cam);
     planAutoPlace(s, lf, cam);
+    planEasy(s, lf);
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
+    if (s.easyPlace) {
+      y += 22;
+      text(out, x, y, game::easy::status(), kGreen, 18);
+    }
     if (const auto soulLine = game::soulcam::statusLine(); !soulLine.empty()) {
       y += 26;
       text(out, x, y, soulLine, kCyan, 22);
@@ -3430,6 +3480,34 @@ private:
     } else {
       game::server::setPrinterPlan({});
     }
+  }
+
+  /** 轻松放置：把当前投影交给钩子（投影、摆放、分层或游戏方块表变了才换）。 */
+  void planEasy(const Settings &s, const LoadedFile &lf) {
+    if (!s.easyPlace || !lf.structure || !projectionShown()) {
+      if (mEasyPlanned) {
+        game::easy::setPlan(nullptr);
+        mEasyPlanned = false;
+      }
+      return;
+    }
+    ensureExpected(s, lf);
+    if (s.easyFix) ensureHandles();
+    const auto &p = s.placement;
+    const bool handles = s.easyFix && mHandles.size() == mExpected.size();
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d:%d|%p|%d", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode),
+                  p.layer, handles ? static_cast<const void *>(mHandlesFrom.get()) : nullptr, int(handles));
+    const std::string key = mExpectedKey + buf;
+    if (mEasyPlanned && key == mEasyKey) return;
+    auto plan = std::make_shared<game::easy::Plan>();
+    plan->structure = lf.structure;
+    plan->placement = p;
+    plan->expected = mExpected;
+    if (handles) plan->handles = mHandles;
+    game::easy::setPlan(std::move(plan));
+    mEasyKey = key;
+    mEasyPlanned = true;
   }
 
   /** Overlay image for a block's texture; loads a few new ones per frame so the first frames stay smooth. */

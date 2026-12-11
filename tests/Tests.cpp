@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <tuple>
 #include <string>
 #include <vector>
 
@@ -26,6 +28,7 @@
 #include "schematic/Materials.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/BlockEntities.h"
+#include "schematic/EasyPlace.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Names.h"
@@ -1487,6 +1490,97 @@ static void testBot() {
   CHECK(validName("Bot_1") && !validName("") && !validName("a b"));
 }
 
+
+static void testEasyPlace() {
+  using namespace schematic;
+  using namespace schematic::easy;
+  auto spec = [](const char *n, StateMap st = {}) { return BlockSpec{n, std::move(st)}; };
+  CHECK((ruleFor(spec("minecraft:oak_log", {{"pillar_axis", std::string("x")}})).faces == 0x30));
+  CHECK((ruleFor(spec("minecraft:oak_log", {{"pillar_axis", std::string("y")}})).faces == 0x03));
+  CHECK((ruleFor(spec("minecraft:oak_slab", {{"minecraft:vertical_half", std::string("top")}})).half == Half::Top));
+  CHECK((ruleFor(spec("minecraft:oak_double_slab", {{"minecraft:vertical_half", std::string("top")}})).half == Half::Any));
+  CHECK((ruleFor(spec("minecraft:oak_stairs", {{"upside_down_bit", 0}})).half == Half::Bottom));
+  CHECK((ruleFor(spec("minecraft:torch", {{"torch_facing_direction", std::string("west")}})).faces == 1 << 5));
+  CHECK((ruleFor(spec("minecraft:torch", {{"torch_facing_direction", std::string("top")}})).faces == 1 << 1));
+  CHECK((ruleFor(spec("minecraft:ladder", {{"facing_direction", 5}})).faces == 1 << 5));
+  CHECK((ruleFor(spec("minecraft:stone_button", {{"facing_direction", 0}})).faces == 1 << 0));
+  CHECK((ruleFor(spec("minecraft:end_rod", {{"facing_direction", 4}})).faces == 1 << 5));
+  CHECK((ruleFor(spec("minecraft:hopper", {{"facing_direction", 0}})).faces == 1 << 1));
+  CHECK((ruleFor(spec("minecraft:furnace", {{"facing_direction", 3}})).faces == 0x3f));
+  CHECK((ruleFor(spec("minecraft:lever", {{"lever_direction", std::string("up_east_west")}})).faces == 1 << 1));
+  CHECK((isInteractive("minecraft:chest") && isInteractive("minecraft:spruce_trapdoor") && !isInteractive("minecraft:stone") &&
+        !isInteractive("minecraft:bedrock")));
+
+  // A small world: stone floor at y = -1, the rest air; the structure wants stone at (0,0,0), air at (1,0,0),
+  // an x log at (0,1,0) and a top slab at (2,0,0).
+  std::vector<BlockSpec> pal = {spec("minecraft:air"), spec("minecraft:stone"),
+                                spec("minecraft:oak_log", {{"pillar_axis", std::string("x")}}),
+                                spec("minecraft:oak_slab", {{"minecraft:vertical_half", std::string("top")}})};
+  std::map<std::tuple<int, int, int>, std::string> placed;
+  const std::string stone = "minecraft:stone", air = "minecraft:air";
+  WorldFn world = [&](int x, int y, int z) -> const std::string * {
+    if (auto it = placed.find({x, y, z}); it != placed.end()) return &it->second;
+    return y < 0 ? &stone : &air;
+  };
+  ExpectedFn expected = [](int x, int y, int z) {
+    if (z != 0) return -1;
+    if (x == 0 && y == 0) return 1;
+    if (x == 1 && y == 0) return 0;
+    if (x == 0 && y == 1) return 2;
+    if (x == 2 && y == 0) return 3;
+    return -1;
+  };
+  Query q;
+  q.ray = {{-2, 0, 0}, {-1, 0, 0}, {0, 0, 0}, {1, 0, 0}};
+  q.held = "minecraft:stone";
+  auto d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Redirect && d.target == Vec3i{0, 0, 0} && d.click.face == 1 &&
+        d.click.support == Vec3i{0, -1, 0} && std::fabs(d.click.hit[1]) < 1e-6f));
+  q.held = "minecraft:dirt";
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Block && d.why == Why::WrongItem && d.item == "minecraft:stone"));
+  q.redirectOnly = true;
+  CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
+  q.redirectOnly = false;
+  q.held.clear();
+  CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
+  // The log above: only the x faces will do, and there is nothing to the side yet.
+  q.ray = {{0, 1, 0}};
+  q.held = "minecraft:oak_log";
+  placed[{0, 0, 0}] = stone;
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Block && d.why == Why::NoSupport));
+  placed[{-1, 1, 0}] = stone;
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Redirect && d.click.face == 5 && d.click.support == Vec3i{-1, 1, 0}));
+  // Placed stone: a click on its east face would put a block where the structure wants air.
+  q.ray = {{-1, 0, 0}, {0, 0, 0}};
+  q.hitBlock = true;
+  q.hit = {0, 0, 0};
+  q.hitFace = 5;
+  q.held = "minecraft:stone";
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Block && d.why == Why::WantsAir && d.target == Vec3i{1, 0, 0}));
+  q.protect = false;
+  CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
+  q.protect = true;
+  // Outside the projection: as usual.
+  q.hitFace = 3;
+  CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
+  // The top slab at (2,0,0): its west neighbour is air, the floor gives a bottom slab, so only (3,0,0) will do.
+  q.ray = {{2, 0, 0}};
+  q.hitBlock = false;
+  q.held = "minecraft:oak_slab";
+  CHECK((decide(q, pal, expected, world).why == Why::NoSupport));
+  placed[{3, 0, 0}] = stone;
+  d = decide(q, pal, expected, world);
+  CHECK((d.action == Action::Redirect && d.click.face == 4 && std::fabs(d.click.hit[1] - 0.75f) < 1e-6f &&
+        std::fabs(d.click.hit[0] - 3.0f) < 1e-6f));
+  // A chest next to the target is not clicked.
+  placed[{3, 0, 0}] = "minecraft:chest";
+  CHECK((decide(q, pal, expected, world).why == Why::NoSupport));
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -1515,6 +1609,7 @@ int main(int argc, char **argv) {
   testFigures();
   testSoul();
   testBot();
+  testEasyPlace();
   if (gFailures) {
     std::printf("%d check(s) failed\n", gFailures);
     return 1;

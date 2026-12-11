@@ -1,0 +1,49 @@
+// 轻松放置：钩住客户端的 GameMode::buildBlock（点方块放东西）和 GameMode::useItem（对着空中用东西），
+// 点到投影里缺的格子时，改成“点它旁边某个方块的某一面”——和手动放一模一样的操作发给服务器，所以单人和
+// 服务器都能用。手上的东西不对、或者会放到投影里该空着的地方时拦下（提示「由轻松放置模式阻止的操作」）。
+// 单人（本机开的世界）放下后，方向和投影不一样的再在服务器那边改对（楼梯、熔炉这类按玩家朝向放的）。
+// 地址只对 1.26.66（build-id e96ddd68…66c51232）成立，版本不对就不装钩子。
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "schematic/EasyPlace.h"
+#include "schematic/McStructure.h"
+#include "schematic/Placement.h"
+
+namespace lamium::game::easy {
+
+/** 当前投影：放在哪、要什么。worker 线程在投影变了时换一个新的。 */
+struct Plan {
+  std::shared_ptr<const schematic::McStructure> structure;
+  schematic::Placement placement;
+  std::vector<schematic::BlockSpec> expected; // 调色板，带摆放的旋转
+  std::vector<std::uintptr_t> handles;        // 单人：服务器那边对应的 Block（0 没有），用来改方向
+};
+
+/** worker 线程；装好或确定装不了返回 true。 */
+bool install(std::string &status);
+
+struct Options {
+  bool on = false;
+  bool protect = true; // 拦下放错的
+  bool fix = true;     // 单人：放下后把方向改成投影的
+};
+void set(const Options &o);
+void setPlan(std::shared_ptr<const Plan> plan);
+
+/** 被拦下的一次（最多每 0.4 秒一条）；取一次就清掉。 */
+struct Note {
+  schematic::easy::Why why = schematic::easy::Why::None;
+  std::string item; // 这格要的物品
+};
+std::optional<Note> takeNote();
+
+/** 一行状态：装上没有、改了几次、拦了几次。 */
+std::string status();
+
+} // namespace lamium::game::easy

@@ -1,0 +1,426 @@
+#include "game/EasyPlace.h"
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <mutex>
+#include <string_view>
+#include <unordered_map>
+
+#include <pl/memory/Hook.hpp>
+#include <pl/memory/Patch.hpp>
+#include <pl/memory/Vtable.hpp>
+
+#include "game/BlockTag.h"
+#include "game/CameraProbe.h"
+#include "game/Memory.h"
+#include "game/ServerBridge.h"
+#include "render/Projection.h"
+
+namespace lamium::game::easy {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+namespace se = schematic::easy;
+
+constexpr std::string_view kLib = "libminecraftpe.so";
+
+// ---- 1.26.66 ----
+// 基址用三个互不相关的 RTTI 接口反推（同灵魂出窍），再核对 build-id 那段 NOTE。
+constexpr std::uintptr_t kBuildNoteVa = 0x14320098;
+constexpr std::uint8_t kBuildNote[36] = {
+    0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'G',  'N',  'U',  0x00, 0xe9, 0x6d,
+    0xdd, 0x68, 0x54, 0x18, 0x14, 0x92, 0x3c, 0x35, 0x46, 0x0f, 0x8b, 0x99, 0xf2, 0x7a, 0x66, 0xc5, 0x12, 0x32};
+struct Anchor {
+  std::string_view rtti;
+  std::size_t slot;
+  std::uintptr_t va;
+};
+constexpr Anchor kAnchors[] = {
+    {"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4},
+    {"20LoopbackPacketSender", 3, 0xcc89f38},
+    {"14ClientInstance", 24, 0x9b7b418},
+};
+// GameMode::buildBlock(BlockPos const&, FacingID, hand, bool)：SurvivalMode 的 vtable 第 7 格跳到这里，
+// 创造模式直接用它。点击位置 = Level 的 HitResult 的命中点 - pos，填进 ItemUseInventoryTransaction。
+constexpr std::uintptr_t kBuildBlock = 0x1009eed4;
+// GameMode::useItem(ItemStack&, …)：第 12 格（对着空中用东西）。
+constexpr std::uintptr_t kUseItem = 0x100a0c94;
+// Actor：Level 在 +0x1f0；isClientSide 包装（Level 的 vtable +0x9f0）；
+// getDimensionBlockSourceConst；拿手上的 ItemStack（hand 1 = 副手）。
+constexpr std::size_t kLevelOff = 0x1f0;
+constexpr std::uintptr_t kIsClientSide = 0xfd8e5d8;
+constexpr std::uintptr_t kRegion = 0xfd833d4;
+constexpr std::uintptr_t kCarried = 0xfd9d254;
+// ItemStackBase::getItem。
+constexpr std::uintptr_t kStackItem = 0x1076eb10;
+// Level 的 vtable：getHitResult。
+constexpr std::size_t kHitResultSlot = 0xa80 / 8;
+// HitResult：起点、射线、类型（0 方块）、面、方块坐标、命中点。
+constexpr std::size_t kHrStart = 0x00, kHrDir = 0x0c, kHrType = 0x18, kHrFace = 0x1c, kHrBlock = 0x20, kHrPos = 0x2c;
+constexpr std::size_t kHrPatched = 0x38;
+// BlockSource 的 vtable：getBlock(BlockPos const&)。
+constexpr std::size_t kGetBlockSlot = 2;
+
+struct BlockPos {
+  int x, y, z;
+};
+using BuildFn = bool (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim);
+using UseItemFn = bool (*)(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3);
+using PtrFn = void *(*)(void *);
+using BoolFn = bool (*)(void *);
+using CarriedFn = void *(*)(void *, std::uint32_t);
+using GetBlockFn = const void *(*)(const void *, const BlockPos *);
+
+std::uintptr_t gBase = 0;
+void *gBuildOrig = nullptr, *gUseOrig = nullptr;
+std::atomic_bool gHooked{false};
+std::string gInstallNote = "轻松放置：还没装";
+
+std::atomic_bool gOn{false}, gProtect{true}, gFix{true};
+std::mutex gMutex; // gPlan, gNote, gNoteAt, gCounts
+std::shared_ptr<const Plan> gPlan;
+std::optional<Note> gNote;
+Clock::time_point gNoteAt{};
+std::uint64_t gRedirects = 0, gBlocked = 0, gCalls = 0;
+std::string gLast;
+
+thread_local bool tBusy = false;
+
+// 只在游戏的客户端线程用（钩子里）。
+std::mutex gReadMutex;
+ReadableMap gMap;
+Clock::time_point gMapAt{};
+BlockTagReader gTags;
+std::unordered_map<std::uintptr_t, std::string> gBlockNames; // Block* -> 名字
+std::unordered_map<std::uintptr_t, std::string> gItemNames;  // Item* -> 名字
+
+std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
+
+bool checkVersion(std::string &why) {
+  std::uintptr_t base = 0;
+  for (const auto &a : kAnchors) {
+    const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
+    if (!fn) {
+      why = "找不到游戏接口";
+      return false;
+    }
+    if (base && fn - a.va != base) {
+      why = "游戏版本不是 1.26.66";
+      return false;
+    }
+    base = fn - a.va;
+  }
+  const auto note = pl::memory::readBytes(base + kBuildNoteVa, sizeof(kBuildNote));
+  if (note.size() != sizeof(kBuildNote) || std::memcmp(note.data(), kBuildNote, sizeof(kBuildNote)) != 0) {
+    why = "游戏版本不是 1.26.66";
+    return false;
+  }
+  gBase = base;
+  return true;
+}
+
+void reloadMap(bool force) {
+  const auto now = Clock::now();
+  if (!force && now - gMapAt < std::chrono::seconds(1)) return;
+  gMap.load();
+  gMapAt = now;
+}
+
+const std::string *blockName(const void *block) {
+  const auto b = reinterpret_cast<std::uintptr_t>(block);
+  if (!b) return nullptr;
+  if (auto it = gBlockNames.find(b); it != gBlockNames.end()) return &it->second;
+  BlockInfo info;
+  if (!gTags.read(gMap, b, info)) {
+    reloadMap(false);
+    if (!gTags.read(gMap, b, info)) return nullptr;
+  }
+  return &gBlockNames.emplace(b, std::move(info.name)).first->second;
+}
+
+std::string itemName(const void *stack) {
+  if (!stack) return {};
+  const auto item = reinterpret_cast<std::uintptr_t>(reinterpret_cast<PtrFn>(at(kStackItem))(const_cast<void *>(stack)));
+  if (!item) return {};
+  if (auto it = gItemNames.find(item); it != gItemNames.end()) return it->second;
+  // Item 里第一个 "minecraft:…" 字符串就是它的名字（同 ServerBridge）。
+  std::string name, other;
+  for (int pass = 0; pass < 2 && name.empty() && other.empty(); pass++) {
+    if (pass) reloadMap(false);
+    for (std::size_t o = 8; o < 0x400 && name.empty(); o += 8) {
+      auto s = readCxxString(gMap, item + o);
+      if (!s || s->size() < 3) continue;
+      const auto colon = s->find(':');
+      if (colon == std::string::npos || colon == 0 || colon + 1 == s->size()) continue;
+      bool ok = true;
+      for (char c : *s)
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.')) ok = false;
+      if (!ok) continue;
+      if (s->rfind("minecraft:", 0) == 0) name = *s;
+      else if (other.empty()) other = *s;
+    }
+  }
+  if (name.empty()) name = other;
+  if (!name.empty()) gItemNames.emplace(item, name);
+  return name;
+}
+
+int expectedAt(const Plan &p, int x, int y, int z) {
+  const auto &st = *p.structure;
+  const auto &pl = p.placement;
+  const auto fp = schematic::footprint(st.size, pl.transform.rot);
+  const auto &o = pl.origin;
+  if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;
+  if (!schematic::layerShown(pl, y - o.y)) return -1;
+  auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, pl.transform);
+  if (!local) return -1;
+  const auto idx = st.at(local->x, local->y, local->z);
+  return idx >= 0 && std::size_t(idx) < p.expected.size() ? int(idx) : -1;
+}
+
+/** 钩子里要用的：玩家、客户端的 Level 和它的 HitResult、读方块用的 BlockSource。 */
+struct Ctx {
+  void *player = nullptr;
+  std::uint8_t *hr = nullptr;
+  const void *region = nullptr;
+};
+
+bool context(void *gm, Ctx &c) {
+  if (!gm) return false;
+  c.player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
+  if (!c.player) return false;
+  if (!reinterpret_cast<BoolFn>(at(kIsClientSide))(c.player)) return false; // 服务器那边的 GameMode：不管
+  void *level = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(c.player) + kLevelOff);
+  if (!level) return false;
+  const auto vt = *reinterpret_cast<const std::uintptr_t *>(level);
+  c.hr = reinterpret_cast<std::uint8_t *>(reinterpret_cast<PtrFn>(*reinterpret_cast<const std::uintptr_t *>(
+      vt + kHitResultSlot * 8))(level));
+  c.region = reinterpret_cast<PtrFn>(at(kRegion))(c.player);
+  return c.hr && c.region;
+}
+
+const void *worldBlock(const Ctx &c, int x, int y, int z) {
+  const BlockPos pos{x, y, z};
+  const auto vt = *reinterpret_cast<const std::uintptr_t *>(c.region);
+  return (*reinterpret_cast<const GetBlockFn *>(vt + kGetBlockSlot * 8))(c.region, &pos);
+}
+
+/**
+ * 点击的射线：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
+ * 否则用 HitResult 里的射线（不像样就用相机朝向）。
+ */
+std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
+  float start[3], dir[3], hit[3];
+  std::int32_t type;
+  std::memcpy(start, c.hr + kHrStart, sizeof(start));
+  std::memcpy(dir, c.hr + kHrDir, sizeof(dir));
+  std::memcpy(hit, c.hr + kHrPos, sizeof(hit));
+  std::memcpy(&type, c.hr + kHrType, sizeof(type));
+  const auto cam = latestCamera();
+  auto finite3 = [](const float *v) { return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]); };
+  auto len3 = [](const float *v) { return std::sqrt(double(v[0]) * v[0] + double(v[1]) * v[1] + double(v[2]) * v[2]); };
+  bool startOk = finite3(start);
+  if (startOk && cam.valid) {
+    const double dx = start[0] - cam.position[0], dy = start[1] - cam.position[1], dz = start[2] - cam.position[2];
+    startOk = dx * dx + dy * dy + dz * dz < 8.0 * 8.0;
+  }
+  if (!startOk) {
+    if (!cam.valid) return {};
+    for (int k = 0; k < 3; k++) start[k] = cam.position[k];
+  }
+  double reach = fallbackReach;
+  bool dirOk = false;
+  if (type == 0 && finite3(hit)) {
+    const float d[3] = {hit[0] - start[0], hit[1] - start[1], hit[2] - start[2]};
+    const double l = len3(d);
+    if (l > 0.05 && l < 32) {
+      for (int k = 0; k < 3; k++) dir[k] = float(d[k] / l);
+      reach = l + 0.5;
+      dirOk = true;
+    }
+  }
+  if (!dirOk && finite3(dir)) {
+    const double l = len3(dir);
+    if (l > 0.5 && l < 20) {
+      for (int k = 0; k < 3; k++) dir[k] = float(dir[k] / l);
+      if (l > 1.5) reach = l;
+      dirOk = true;
+    }
+  }
+  if (!dirOk) {
+    if (!cam.valid) return {};
+    for (int k = 0; k < 3; k++) dir[k] = cam.forward[k];
+  }
+  const auto cells = render::rayCells({start[0], start[1], start[2]}, {dir[0], dir[1], dir[2]}, reach, 64);
+  std::vector<schematic::Vec3i> out;
+  for (std::size_t i = 1; i < cells.size(); i++) out.push_back({cells[i].x, cells[i].y, cells[i].z}); // 眼睛那格不算
+  return out;
+}
+
+void note(const se::Decision &d) {
+  std::lock_guard lock(gMutex);
+  gBlocked++;
+  const auto now = Clock::now();
+  if (now - gNoteAt < std::chrono::milliseconds(400)) return;
+  gNoteAt = now;
+  gNote = Note{d.why, d.item};
+}
+
+/** 改成点 d.click：HitResult 暂时改成点中那个方块的那一面，调原来的 buildBlock，再改回去。 */
+bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, std::uint8_t hand, bool sim) {
+  std::uint8_t saved[kHrPatched];
+  std::memcpy(saved, c.hr, kHrPatched);
+  const std::int32_t tile = 0;
+  const BlockPos pos{d.click.support.x, d.click.support.y, d.click.support.z};
+  std::memcpy(c.hr + kHrType, &tile, sizeof(tile));
+  c.hr[kHrFace] = std::uint8_t(d.click.face);
+  std::memcpy(c.hr + kHrBlock, &pos, sizeof(pos));
+  std::memcpy(c.hr + kHrPos, d.click.hit, sizeof(d.click.hit));
+  const bool r = reinterpret_cast<BuildFn>(gBuildOrig)(gm, &pos, std::uint8_t(d.click.face), hand, sim);
+  std::memcpy(c.hr, saved, kHrPatched);
+  {
+    std::lock_guard lock(gMutex);
+    gRedirects++;
+    gLast = std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," + std::to_string(d.target.z) +
+            (r ? "" : "（游戏没放）");
+  }
+  if (r && gFix.load(std::memory_order_relaxed) && d.palette >= 0 && std::size_t(d.palette) < plan.handles.size() &&
+      plan.handles[std::size_t(d.palette)]) {
+    const auto &want = plan.expected[std::size_t(d.palette)];
+    // 门、床、高的植物有两半：只改一半会坏，不动。
+    if (!want.states.count("upper_block_bit") && !want.states.count("head_piece_bit"))
+      server::fixPlaced({d.target.x, d.target.y, d.target.z, plan.handles[std::size_t(d.palette)]});
+  }
+  return r;
+}
+
+struct Busy {
+  Busy() { tBusy = true; }
+  ~Busy() { tBusy = false; }
+};
+
+std::shared_ptr<const Plan> currentPlan() {
+  std::lock_guard lock(gMutex);
+  gCalls++;
+  return gPlan;
+}
+
+se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q) {
+  std::lock_guard lock(gReadMutex);
+  if (gMap.empty()) reloadMap(true);
+  q.protect = gProtect.load(std::memory_order_relaxed);
+  return se::decide(
+      q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
+      [&](int x, int y, int z) { return blockName(worldBlock(c, x, y, z)); });
+}
+
+std::string heldName(void *player, std::uint8_t hand) {
+  std::lock_guard lock(gReadMutex);
+  if (gMap.empty()) reloadMap(true);
+  return itemName(reinterpret_cast<CarriedFn>(at(kCarried))(player, hand));
+}
+
+bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
+  const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
+  if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5) return orig(gm, pos, face, hand, sim);
+  Busy busy;
+  Ctx c;
+  const auto plan = currentPlan();
+  if (!plan || !plan->structure || !context(gm, c)) return orig(gm, pos, face, hand, sim);
+  se::Query q;
+  q.ray = rayOf(c, 6.0);
+  q.hitBlock = true;
+  q.hit = {pos->x, pos->y, pos->z};
+  q.hitFace = face;
+  q.held = heldName(c.player, hand);
+  const auto d = decideFor(c, *plan, q);
+  switch (d.action) {
+  case se::Action::Redirect: return redirect(gm, c, *plan, d, hand, sim);
+  case se::Action::Block: note(d); return false;
+  default: return orig(gm, pos, face, hand, sim);
+  }
+}
+
+bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
+  const auto orig = reinterpret_cast<UseItemFn>(gUseOrig);
+  if (tBusy || !gOn.load(std::memory_order_relaxed)) return orig(gm, stack, a2, a3);
+  Busy busy;
+  Ctx c;
+  const auto plan = currentPlan();
+  if (!plan || !plan->structure || !context(gm, c)) return orig(gm, stack, a2, a3);
+  std::int32_t type;
+  std::memcpy(&type, c.hr + kHrType, sizeof(type));
+  if (type == 0) return orig(gm, stack, a2, a3); // 点中方块走 buildBlock
+  se::Query q;
+  q.ray = rayOf(c, 6.0);
+  q.hitBlock = false;
+  {
+    std::lock_guard lock(gReadMutex);
+    if (gMap.empty()) reloadMap(true);
+    q.held = itemName(stack);
+  }
+  q.redirectOnly = true; // 吃东西、扔东西照旧
+  const auto d = decideFor(c, *plan, q);
+  if (d.action == se::Action::Redirect) return redirect(gm, c, *plan, d, 0, false);
+  return orig(gm, stack, a2, a3);
+}
+
+} // namespace
+
+bool install(std::string &status) {
+  if (gHooked) {
+    status = gInstallNote;
+    return true;
+  }
+  std::string why;
+  if (!checkVersion(why)) {
+    gInstallNote = "轻松放置用不了：" + why;
+    status = gInstallNote;
+    return true;
+  }
+  if (pl::memory::hook(reinterpret_cast<void *>(at(kBuildBlock)), reinterpret_cast<void *>(&buildDetour),
+                       &gBuildOrig) != 0 ||
+      !gBuildOrig) {
+    gInstallNote = "轻松放置用不了：放方块的函数挂不上";
+    status = gInstallNote;
+    return true;
+  }
+  if (pl::memory::hook(reinterpret_cast<void *>(at(kUseItem)), reinterpret_cast<void *>(&useItemDetour),
+                       &gUseOrig) != 0 ||
+      !gUseOrig)
+    gUseOrig = nullptr;
+  gHooked = true;
+  gInstallNote = gUseOrig ? "轻松放置：已接上" : "轻松放置：已接上（点空中的那条没挂上）";
+  status = gInstallNote;
+  return true;
+}
+
+void set(const Options &o) {
+  gOn = o.on && gHooked;
+  gProtect = o.protect;
+  gFix = o.fix;
+}
+
+void setPlan(std::shared_ptr<const Plan> plan) {
+  std::lock_guard lock(gMutex);
+  gPlan = std::move(plan);
+}
+
+std::optional<Note> takeNote() {
+  std::lock_guard lock(gMutex);
+  return std::exchange(gNote, std::nullopt);
+}
+
+std::string status() {
+  std::lock_guard lock(gMutex);
+  std::string s = gInstallNote;
+  if (gHooked)
+    s += "  放了 " + std::to_string(gRedirects) + " 次，拦了 " + std::to_string(gBlocked) + " 次" +
+         (gLast.empty() ? "" : "，最后一格 " + gLast);
+  return s;
+}
+
+} // namespace lamium::game::easy

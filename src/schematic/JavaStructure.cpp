@@ -830,6 +830,7 @@ McStructure loadAny(const std::filesystem::path &path) {
 
 McStructure loadStructure(const std::filesystem::path &path) {
   auto s = loadAny(path);
+  for (auto &b : s.palette) upgradeBedrockBlock(b); // a file from an older game: today's names
   applyBlockColors(s);
   return s;
 }

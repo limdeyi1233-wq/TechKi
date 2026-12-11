@@ -32,6 +32,15 @@ struct Converted {
  */
 std::optional<Converted> javaToBedrock(const JavaBlock &java);
 
+/**
+ * A block of an older Bedrock file under the names this game version uses, as the table's Bedrock side has them:
+ * "wool" + color as "white_wool" (planks, logs, slabs, stone… the same way), "direction" as
+ * "minecraft:cardinal_direction", "facing_direction" as "minecraft:facing_direction" / "minecraft:cardinal_direction"
+ * / "minecraft:block_face", "top_slot_bit" as "minecraft:vertical_half". Only into names the table has; anything
+ * else stays. True when something changed.
+ */
+bool upgradeBedrockBlock(BlockSpec &b);
+
 namespace detail {
 extern const unsigned char kJavaBlocksDeflated[];
 extern const unsigned long kJavaBlocksDeflatedSize;

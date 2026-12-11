@@ -39,7 +39,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.fovHorizontal = j.value("fovHorizontal", s.fovHorizontal);
   s.flipForward = j.value("flipForward", s.flipForward);
   s.alignTest = j.value("alignTest", s.alignTest);
-  s.debugText = j.value("debugText", s.debugText);
+  s.debugText = j.value("debugInfo", s.debugText); // (was "debugText", on by default: now off for everyone)
   s.showPanel = j.value("showPanel", s.showPanel);
   s.materials = j.value("materials", s.materials);
   s.signText = j.value("signText", s.signText);
@@ -136,7 +136,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"fovHorizontal", s.fovHorizontal},
       {"flipForward", s.flipForward},
       {"alignTest", s.alignTest},
-      {"debugText", s.debugText},
+      {"debugInfo", s.debugText},
       {"showPanel", s.showPanel},
       {"materials", s.materials},
       {"signText", s.signText},

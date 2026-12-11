@@ -20,7 +20,7 @@ struct Settings {
   bool fovHorizontal = false;
   bool flipForward = false;
   bool alignTest = true; // box around the block under the player's feet
-  bool debugText = true;
+  bool debugText = false; // the panel's diagnostic lines (camera offsets, hooks, reads…)
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
   bool signText = true;     // the structure's sign text over the projection's signs

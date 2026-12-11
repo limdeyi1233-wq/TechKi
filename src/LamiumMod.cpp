@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -64,7 +65,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.41.1";
+constexpr const char *kVersion = "0.42.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -579,6 +580,7 @@ private:
   std::vector<std::uintptr_t> mHandles;
   std::uintptr_t mWaterHandle = 0; // the game's still water: the second layer of bubble columns
   std::size_t mInexact = 0, mUnknown = 0;
+  std::string mInexactNote, mUnknownNote; // an example of each: "unpowered_repeater 的 direction"
   std::chrono::steady_clock::time_point mNextPlan{};
   bool mPlanned = false;
   // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
@@ -1198,7 +1200,8 @@ private:
         {"soul", "飞行时", "soulHideHand", "隐藏手", ConfigType::Toggle, b(s.soulHideHand), "", "", ""},
         {"soul", "飞行时", "soulHideHud", "隐藏整个界面", ConfigType::Toggle, b(s.soulHideHud), "", "",
          "手机上可能连聊天按钮也藏起来，要回来时得先关掉这个"},
-        {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
+        {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "",
+         "左上角面板多显示相机、钩子、方块读取等排查问题用的信息；平时关着"},
         {"align", "调试", "dump", "导出调试数据", ConfigType::Button, "", "", "", "发给开发者"},
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
     };
@@ -2201,7 +2204,8 @@ private:
     }
     y += 28;
     const auto cam = game::latestCamera();
-    text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
+    if (s.debugText || !cam.valid) text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
+    else y -= 28; // nothing on this line
     verify(s, lf, cam);
     planAutoPlace(s, lf, cam);
     planEasy(s, lf);
@@ -2235,7 +2239,7 @@ private:
         y += 22;
         text(out, x, y, game::soulcam::debugLine(), kGreen, 18);
       }
-      if (s.shulkerTip) {
+      if (s.shulkerTip && s.debugText) {
         y += 22;
         text(out, x, y, "潜影盒内容：已改写 " + std::to_string(game::shulkertip::written()) + " 次", kGreen, 18);
       }
@@ -2263,10 +2267,17 @@ private:
                  std::to_string(layer ? layer->size() : 0) + " 格）",
              dry ? kYellow : kGreen, 18);
       }
-      if (mInexact && (s.printer || mPasteShown)) {
-        y += 22;
-        text(out, x, y, std::to_string(mInexact) + " 种方块的状态名和游戏对不上，按最接近的放", kYellow, 18);
-      }
+    }
+    if (mInexact && (s.printer || mPasteShown || s.easyPlace)) {
+      y += 22;
+      text(out, x, y,
+           std::to_string(mInexact) + " 种方块的状态名和游戏对不上（如 " + mInexactNote + "），按最接近的放", kYellow,
+           18);
+    }
+    if (mUnknown && (s.printer || mPasteShown || s.easyPlace)) {
+      y += 22;
+      text(out, x, y, std::to_string(mUnknown) + " 种方块这个版本的游戏里没有（如 " + mUnknownNote + "），不会放",
+           kYellow, 18);
     }
     if (cam.valid && lf.structure) {
       y += 24;
@@ -2316,7 +2327,7 @@ private:
       text(out, x, y, game::ghostgl::status() + "  面 " + std::to_string(verts),
            game::ghostgl::active() ? kGrey : kYellow, 18);
     }
-    if (cam.valid) {
+    if (cam.valid && s.debugText) {
       if (auto line = game::cameraProjectionCandidates(); !line.empty()) {
         y += 22;
         text(out, x, y, line + (s.fovSource == 1 ? "  （现在用手动 FOV " + std::to_string(int(s.fovY)) + "°）" : ""),
@@ -3488,18 +3499,31 @@ private:
     mHandlesKey = mExpectedKey;
     mHandles.assign(mExpected.size(), 0);
     mInexact = mUnknown = 0;
+    mInexactNote.clear();
+    mUnknownNote.clear();
     const auto water = pal->find(schematic::BlockSpec{"minecraft:water", {{"liquid_depth", 0}}});
     mWaterHandle = water ? water->handle : 0;
+    std::set<std::string> inexact, unknown; // by name: one palette entry per state otherwise
     for (std::size_t i = 0; i < mExpected.size(); i++) {
-      if (mExpected[i].isVoid()) continue;
-      auto m = pal->find(mExpected[i]);
+      const auto &want = mExpected[i];
+      if (want.isVoid()) continue;
+      auto m = pal->find(want);
       if (!m) {
-        mUnknown++;
+        if (unknown.insert(want.name).second && mUnknownNote.empty()) mUnknownNote = shortName(want.name);
         continue;
       }
       mHandles[i] = m->handle;
-      if (!m->exact) mInexact++;
+      if (m->exact || !inexact.insert(want.name).second || !mInexactNote.empty()) continue;
+      std::string keys;
+      if (const auto got = pal->specOf(m->handle))
+        for (const auto &[key, value] : want.states)
+          if (auto it = got->states.find(key); (it == got->states.end() || it->second != value) &&
+                                               !schematic::isVolatileState(key))
+            keys += (keys.empty() ? "" : "、") + key;
+      mInexactNote = shortName(want.name) + (keys.empty() ? "" : " 的 " + keys);
     }
+    mInexact = inexact.size();
+    mUnknown = unknown.size();
   }
 
   /** Structure palette index expected at a world position, or -1 (outside, hidden layer, empty cell). */
@@ -4000,15 +4024,21 @@ private:
       title += "，已收集 " + std::to_string(done) + " 种（绿：已收集 红：未收集）";
     }
     text(out, 24, top + 26, title, kCyan, 20);
+    // Survival: what is still to collect first, so a long list hides what is done.
+    std::vector<std::size_t> order(mMaterials.size());
+    for (std::size_t i = 0; i < order.size(); i++) order[i] = i;
+    if (carried)
+      std::stable_partition(order.begin(), order.end(),
+                            [&](std::size_t i) { return haveOf(mMaterials[i]) < mMaterials[i].count; });
     for (std::size_t i = 0; i < shown; i++) {
-      const auto &m = mMaterials[i];
+      const auto &m = mMaterials[order[i]];
       const int col = int(i) / rows, row = int(i) % rows;
       const int stack = schematic::stackSize(m.name);
       std::string line = shortName(m.name) + "  " + schematic::stacksText(m.count, stack);
       const auto have = haveOf(m);
       const bool collected = carried && have >= m.count;
       if (collected) line += "  已收集";
-      else if (have > 0) line += "  已有 " + schematic::stacksText(have, stack);
+      else if (have > 0) line += "  还差 " + schematic::stacksText(m.count - have, stack);
       if (auto it = mMissingNear.find(m.name); it != mMissingNear.end()) line += "  附近缺 " + std::to_string(it->second);
       const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;
       if (auto id = iconFor(m.name); !id.empty()) image(out, lx, ly - 15, 18, id);
@@ -4018,7 +4048,9 @@ private:
     }
     if (mMaterials.size() > shown)
       text(out, 24, top + 36 + lineH * float(usedRows + 1) - 4,
-           "……还有 " + std::to_string(mMaterials.size() - shown) + " 种（用分层只看一层）", kGrey, 16);
+           "……还有 " + std::to_string(mMaterials.size() - shown) + " 种" + (carried ? "（已收集的排在后面）" : "") +
+               "（用分层只看一层）",
+           kGrey, 16);
   }
 
   void drawPreview(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, double t, float W,

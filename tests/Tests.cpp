@@ -750,6 +750,50 @@ static void testSampleFile(const char *dir) {
   CHECK(total == s.blockCount());
 }
 
+static void testUpgradeBedrock() {
+  using schematic::BlockSpec;
+  auto up = [](BlockSpec b) {
+    const bool changed = schematic::upgradeBedrockBlock(b);
+    return std::pair{b, changed};
+  };
+  auto str = [](const BlockSpec &b, const char *k) { return std::get<std::string>(b.states.at(k)); };
+  // 旧的状态名：中继器、箱子、侦测器、台阶
+  auto [rep, c1] = up({"minecraft:unpowered_repeater", {{"direction", 2}, {"repeater_delay", 3}}});
+  CHECK((c1 && str(rep, "minecraft:cardinal_direction") == "north" && !rep.states.count("direction") &&
+         std::get<std::int32_t>(rep.states.at("repeater_delay")) == 3));
+  auto [chest, c2] = up({"minecraft:chest", {{"facing_direction", 4}}});
+  CHECK((c2 && str(chest, "minecraft:cardinal_direction") == "west" && chest.states.size() == 1));
+  auto [obs, c3] = up({"minecraft:observer", {{"facing_direction", 1}, {"powered_bit", 0}}});
+  CHECK((c3 && str(obs, "minecraft:facing_direction") == "up"));
+  auto [ame, c4] = up({"minecraft:amethyst_cluster", {{"facing_direction", 0}}});
+  CHECK((c4 && str(ame, "minecraft:block_face") == "down"));
+  // 旧的方块名：颜色、木头、石台阶
+  auto [wool, c5] = up({"minecraft:wool", {{"color", std::string("silver")}}});
+  CHECK((c5 && wool.name == "minecraft:light_gray_wool" && wool.states.empty()));
+  auto [log, c6] = up({"minecraft:log", {{"old_log_type", std::string("spruce")}, {"pillar_axis", std::string("x")}}});
+  CHECK((c6 && log.name == "minecraft:spruce_log" && str(log, "pillar_axis") == "x" && log.states.size() == 1));
+  auto [slab, c7] = up({"minecraft:stone_slab", {{"stone_slab_type", std::string("stone_brick")}, {"top_slot_bit", 1}}});
+  CHECK((c7 && slab.name == "minecraft:stone_brick_slab" && str(slab, "minecraft:vertical_half") == "top"));
+  auto [dbl, c8] = up({"minecraft:double_stone_slab", {{"stone_slab_type", std::string("wood")}, {"top_slot_bit", 0}}});
+  CHECK((c8 && dbl.name == "minecraft:petrified_oak_double_slab"));
+  auto [wood, c9] = up({"minecraft:wood", {{"wood_type", std::string("birch")}, {"stripped_bit", 1},
+                                           {"pillar_axis", std::string("y")}}});
+  CHECK((c9 && wood.name == "minecraft:stripped_birch_wood" && wood.states.size() == 1));
+  auto [wall, c10] = up({"minecraft:cobblestone_wall", {{"wall_block_type", std::string("mossy_cobblestone")},
+                                                        {"wall_post_bit", 1}}});
+  CHECK((c10 && wall.name == "minecraft:mossy_cobblestone_wall" && wall.states.size() == 1));
+  // 已经是现在的名字：不动
+  for (const BlockSpec &now : {BlockSpec{"minecraft:hopper", {{"facing_direction", 3}, {"toggle_bit", 0}}},
+                               BlockSpec{"minecraft:beehive", {{"direction", 1}, {"honey_level", 0}}},
+                               BlockSpec{"minecraft:bed", {{"direction", 2}, {"head_piece_bit", 1}}},
+                               BlockSpec{"minecraft:cobblestone_wall", {{"wall_post_bit", 1}}},
+                               BlockSpec{"minecraft:chest", {{"minecraft:cardinal_direction", std::string("east")}}},
+                               BlockSpec{"minecraft:modded_thing", {{"direction", 1}}}}) {
+    auto [same, changed] = up(now);
+    CHECK((!changed && same.name == now.name && same.states == now.states));
+  }
+}
+
 static void testJavaBlocks() {
   using schematic::javaToBedrock;
   using schematic::parseJavaState;
@@ -1802,6 +1846,7 @@ int main(int argc, char **argv) {
   }
   testCameraScan();
   testJavaBlocks();
+  testUpgradeBedrock();
   testMaterials();
   testPaletteIndex();
   testHeldItem();

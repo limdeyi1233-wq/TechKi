@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.48.0";
+constexpr const char *kVersion = "0.49.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1935,7 +1935,8 @@ private:
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = mSettings.autoSprint || mSettings.edgeGuard;
+          want = mSettings.autoSprint || mSettings.edgeGuard || (mSettings.printer && mSettings.printerHand) ||
+                 (mSettings.easyPlace && mSettings.easyPick); // the printer and Easy Place tap use through it
         }
         want = want || mAutoAttack || mHoldAttack || mAutoUse;
         if (want) { // hooked only when used

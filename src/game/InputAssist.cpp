@@ -78,6 +78,8 @@ std::uintptr_t gCodeLo = 0, gCodeHi = 0;
 std::atomic_bool gWantSprint{false}, gWantSneak{false}, gWantAttack{false}, gHoldAttack{false}, gWantUse{false};
 std::atomic_int gUseTicks{4};
 std::atomic_int gAttackTicks{10};
+std::atomic<TapPoll> gTapPoll{nullptr};
+std::atomic_bool gTapsUsable{false};
 
 // Game thread only.
 struct State {
@@ -87,6 +89,7 @@ struct State {
   bool usable = false;
   int counts[4]{};               // handlers found: sprint, sneak, attack, use
   bool sprintDown = false, sneakDown = false, attackDown = false, holdAttackDown = false, useDown = false;
+  bool tapDown = false; // a use tap asked for by setTapPoll's function
   Clock::time_point nextUse{};
   Clock::time_point sprintAt{}, nextAttack{};
   std::uint64_t lastCamFrame = 0;
@@ -185,6 +188,7 @@ void afterTick(void *self, void *client) {
                   st.counts[0], st.counts[1], st.counts[2], st.counts[3], gMoveHooked ? "  防掉边：改移动" : "  防掉边：用潜行");
     gStatus = buf;
   }
+  gTapsUsable = st.usable && st.counts[3] > 0;
   if (!st.usable) return;
 
   // Only while the world is drawn: menus and loading screens pause everything.
@@ -224,6 +228,18 @@ void afterTick(void *self, void *client) {
     press(self, client, kUse, true, 2);
     st.useDown = true;
     st.nextUse = now + std::chrono::milliseconds(50 * std::clamp(gUseTicks.load(), 1, 1200));
+  }
+
+  // Taps asked for (Easy Place: the printer, an item just put in the hand): a press, then a release next frame.
+  if (st.tapDown) {
+    press(self, client, kUse, false, 2);
+    st.tapDown = false;
+  } else if (!st.useDown && st.counts[3] > 0) {
+    const auto poll = gTapPoll.load(std::memory_order_relaxed);
+    if (poll && poll(live)) {
+      press(self, client, kUse, true, 2);
+      st.tapDown = true;
+    }
   }
 
   if (st.attackDown) { // a click is a press and, the next frame, a release
@@ -428,6 +444,13 @@ void setAttack(bool on, int intervalTicks) {
 std::string status() {
   std::lock_guard lock(gMutex);
   return gStatus;
+}
+
+void setTapPoll(TapPoll poll) { gTapPoll = poll; }
+
+bool tapsReady() {
+  std::lock_guard lock(gMutex);
+  return gTapsUsable.load();
 }
 
 } // namespace lamium::game::input

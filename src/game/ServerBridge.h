@@ -68,6 +68,18 @@ void setWantedItem(const std::string &item);
 /** Puts item in the hand once (the printer's hand mode), whether auto select is on or not. */
 void requestSelect(const std::string &item);
 
+/** Where a Player keeps its hotbar: found on the server player, and the client player is the same class. */
+struct HotbarLayout {
+  std::size_t supplies = 0, selected = 0, container = 0, invField = 0, vec = 0, stride = 0;
+  std::uintptr_t invVt = 0, stackVt = 0;
+};
+std::optional<HotbarLayout> hotbarLayout();
+/**
+ * Single player, from the client thread: the server player's selected hotbar slot, set at once so the click the
+ * client sends next uses the same slot (the client player's was set by the caller).
+ */
+bool setServerSelected(int slot);
+
 /** Refills the hand from the inventory when its stack runs out (survival; single player / hosted worlds). */
 void setRestock(bool on);
 

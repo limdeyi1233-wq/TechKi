@@ -181,6 +181,8 @@ bool gAutoSelect = false;
 bool gRestock = false;
 std::string gWanted;
 bool gReselect = false; // requestSelect: once, even with auto select off or the same item
+std::optional<HotbarLayout> gLayout; // gMutex
+std::atomic<void *> gServerPlayer{nullptr};
 std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
 std::atomic<std::uint64_t> gFixesDone{0};
 std::atomic_bool gActive{false};
@@ -608,6 +610,11 @@ void discover(void *player) {
   const bool palette = findPalette(p, rep);
   const bool source = gCode.place && findSource(p, rep);
   S.inventory = gCode.stacks && gCode.suppliesOff && findInventory(p, rep);
+  if (S.inventory) {
+    std::lock_guard lock(gMutex);
+    gLayout = HotbarLayout{gCode.suppliesOff, gCode.selectedOff, gCode.containerOff, S.invFieldOff,
+                           S.vecOff,          S.stride,          gCode.invVt,        gCode.stackVt};
+  }
   S.gameModeOff = 0;
   for (std::size_t o = 0; o < kPlayerScan && gCode.survivalVt; o += 8) {
     auto g = S.map.read<std::uintptr_t>(p + o);
@@ -1465,6 +1472,7 @@ void serverTick(void *self) {
   if (self != S.player) {
     if (S.player && now - S.lastTick < std::chrono::seconds(2)) return; // another player on this host: keep the first
     S.player = self;
+    gServerPlayer = self;
     S.found = false;
     S.nextDiscover = S.ticks;
     S.lastWanted.clear();
@@ -1937,6 +1945,22 @@ std::optional<Restocked> takeRestocked() {
 void setWantedItem(const std::string &item) {
   std::lock_guard lock(gMutex);
   if (gWanted != item) gWanted = item;
+}
+
+std::optional<HotbarLayout> hotbarLayout() {
+  std::lock_guard lock(gMutex);
+  return gLayout;
+}
+
+bool setServerSelected(int slot) {
+  const auto layout = hotbarLayout();
+  void *player = gServerPlayer.load();
+  if (!layout || !player || slot < 0 || slot >= kHotbarSlots || !inLocalWorld()) return false;
+  const auto inv = rd(reinterpret_cast<std::uintptr_t>(player) + layout->supplies);
+  if (!heapPtr(inv) || rd(inv) != layout->invVt) return false;
+  if (*reinterpret_cast<const std::uint8_t *>(inv + layout->container) != 0) return false; // not the inventory
+  *reinterpret_cast<std::int32_t *>(inv + layout->selected) = slot;
+  return true;
 }
 
 void requestSelect(const std::string &item) {

@@ -28,6 +28,15 @@ void setHoldAttack(bool on);
 /** Auto use: a right click (use / place / interact) every interval (20 ticks = 1 second). */
 void setUse(bool on, int intervalTicks);
 
+/**
+ * Called on the game's client thread every input tick (live: the world is being drawn): returning true presses use
+ * once (a tap: press now, release next tick), as a finger would. Easy Place places through these.
+ */
+using TapPoll = bool (*)(bool live);
+void setTapPoll(TapPoll poll);
+/** Hooked and the use button's handlers found: taps work. */
+bool tapsReady();
+
 /** One line for the overlay. */
 std::string status();
 

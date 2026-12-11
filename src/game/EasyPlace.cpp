@@ -21,6 +21,7 @@
 
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
+#include "game/InputAssist.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
 #include "render/Projection.h"
@@ -61,9 +62,6 @@ constexpr std::uintptr_t kUseItem = 0x100a0c94;
 // GameMode::continueBuildBlock(BlockPos const&, FacingID, HandSlot, float buildDelayScale)：按住放置键时一直调，
 // 离上次放（mLastBuildTime，+0x88，steady_clock 纳秒）过了 200 毫秒（潜行 300、走动最多 180）才调 buildBlock。
 constexpr std::uintptr_t kContinueBuild = 0x1009f440;
-// GameMode::tick()（vtable 第 10 格）：客户端和服务器的 GameMode 每刻都调（挖方块裂纹的进度在这里往前挪）。
-// 创造模式用 GameMode 的；生存模式是 SurvivalMode 自己的一份（多了试玩版的检查），不调 GameMode 的。
-constexpr std::uintptr_t kTick = 0x100a170c, kSurvivalTick = 0x100a20ec;
 constexpr std::size_t kLastBuildTimeOff = 0x88;
 // Actor：Level 在 +0x1f0；isClientSide 包装（Level 的 vtable +0x9f0）；
 // getDimensionBlockSourceConst；拿手上的 ItemStack（hand 1 = 副手）。
@@ -87,7 +85,6 @@ struct BlockPos {
 using BuildFn = bool (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim);
 using UseItemFn = bool (*)(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3);
 using ContinueFn = void (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale);
-using TickFn = void (*)(void *gm);
 using PtrFn = void *(*)(void *);
 using BoolFn = bool (*)(void *);
 using CarriedFn = void *(*)(void *, std::uint32_t);
@@ -95,7 +92,6 @@ using GetBlockFn = const void *(*)(const void *, const BlockPos *);
 
 std::uintptr_t gBase = 0;
 void *gBuildOrig = nullptr, *gUseOrig = nullptr, *gContinueOrig = nullptr;
-void *gTickOrig = nullptr, *gSurvivalTickOrig = nullptr;
 std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
@@ -539,7 +535,9 @@ std::string heldName(void *player, std::uint8_t hand) {
   return itemName(reinterpret_cast<CarriedFn>(at(kCarried))(player, hand));
 }
 
-// ---- 自动换物品：准星对着的格子要的不在手上，叫服务器那边拿到手上，到手的那一刻（下一刻的 tick）放进去 ----
+// ---- 自动换物品：准星对着的格子要的不在手上时换上它 ----
+// 快捷栏里有：客户端和（单人的）服务器那边同时切过去，这一下就放；只在背包里：叫服务器那边换到手上，到手后
+// 按一下使用键（InputAssist）放进记下的那格。
 
 struct Pending {
   schematic::Vec3i target;
@@ -548,11 +546,18 @@ struct Pending {
   std::int64_t at = 0;
 };
 Pending gPending;                         // 只在客户端线程
-std::atomic_bool gPendingSet{false};      // tick 钩子（两边线程都会进）先看这个
-std::string gPickAsked;                   // 客户端线程：上次叫拿的
+bool gPendingSet = false;                 // 客户端线程
+std::string gPickAsked;                   // 客户端线程：上次叫服务器拿的
 std::int64_t gPickAskedAt = 0;
 std::unordered_set<std::string> gPlanItems; // 客户端线程：投影里用得到的物品（gPlanItemsFor 的）
 const Plan *gPlanItemsFor = nullptr;
+std::atomic<std::uint64_t> gSwitches{0};    // 快捷栏直接切换的次数
+
+// 我们按的使用键（客户端线程）：按下时记下，游戏接着调的 buildBlock / useItem 按它来放
+enum class Tap : std::uint8_t { None, Pick, Hand };
+std::atomic<Tap> gTap{Tap::None}; // 客户端线程写；钩子在服务器线程也会看一眼
+std::atomic<std::int64_t> gTapAt{0};
+std::atomic<std::int64_t> gUserHoldAt{0}; // 玩家自己按住放置键（不是我们按的）最近一次
 
 /** 手上的是不是投影里用得到的（空手也算）：是的话才替玩家换，剑、吃的、工具不动。 */
 bool buildingItem(const Plan &plan, const std::string &held) {
@@ -566,37 +571,76 @@ bool buildingItem(const Plan &plan, const std::string &held) {
   return gPlanItems.count(held) > 0;
 }
 
-/** d 要的物品不在手上、能替玩家换：叫服务器那边拿到手上，记下等它到手。 */
-bool pickFor(const Plan &plan, const se::Decision &d, const std::string &held, std::int64_t now) {
-  if (!gPick.load(std::memory_order_relaxed) || d.palette < 0 || d.item.empty() || d.item == held) return false;
-  const bool wrongItem = d.action == se::Action::Block && d.why == se::Why::WrongItem;
-  if (!wrongItem && !(d.action == se::Action::Vanilla && d.onRay)) return false;
-  if (schematic::isEntityItem(d.item) || d.item.find("bucket") != std::string::npos) return false;
-  if (!buildingItem(plan, held) || !server::inLocalWorld()) return false;
-  if (d.item != gPickAsked || now - gPickAskedAt > 400000000) {
-    server::requestSelect(d.item);
-    gPickAsked = d.item;
-    gPickAskedAt = now;
+/** 客户端玩家的快捷栏里放着 item 的格子（0-8），先看手上那格；没有 -1。拿着 gReadMutex。 */
+int clientHotbarSlot(void *player, const std::string &item) {
+  const auto layout = server::hotbarLayout();
+  if (!layout || !player) return -1;
+  const auto rd = [](std::uintptr_t a) { return *reinterpret_cast<const std::uintptr_t *>(a); };
+  const auto inv = rd(reinterpret_cast<std::uintptr_t>(player) + layout->supplies);
+  if (!gMap.readable(untag(inv), layout->selected + 4) || rd(inv) != layout->invVt) return -1;
+  if (*reinterpret_cast<const std::uint8_t *>(inv + layout->container) != 0) return -1;
+  const auto q = rd(inv + layout->invField);
+  if (!gMap.readable(untag(q), layout->vec + 16)) return -1;
+  const auto b = rd(q + layout->vec), e = rd(q + layout->vec + 8);
+  if (!gMap.readable(untag(b), 9 * layout->stride) || e < b + 9 * layout->stride) return -1;
+  for (int i = 0; i < 9; i++) {
+    const auto stack = b + std::size_t(i) * layout->stride;
+    if (rd(stack) != layout->stackVt) return -1;
+    if (itemName(reinterpret_cast<const void *>(stack)) == item) return i;
   }
-  gPending = {d.target, d.palette, d.item, now};
-  gPendingSet = true;
+  return -1;
+}
+
+/** 单人：快捷栏第 slot 格，客户端和服务器那边一起切（客户端接着发的点击就用它）。 */
+bool switchHotbar(void *player, int slot) {
+  const auto layout = server::hotbarLayout();
+  if (!layout || !server::setServerSelected(slot)) return false;
+  const auto inv = *reinterpret_cast<const std::uintptr_t *>(reinterpret_cast<std::uintptr_t>(player) + layout->supplies);
+  *reinterpret_cast<std::int32_t *>(inv + layout->selected) = slot;
+  gSwitches++;
   return true;
 }
 
-/** 等的物品到手了：那一格还空着就放进去（同改道放的点法）。 */
-void pendingTick(void *gm) {
-  if (!gPendingSet.load(std::memory_order_relaxed) || tBusy || !gOn.load(std::memory_order_relaxed)) return;
-  Ctx c;
-  if (!context(gm, c)) return; // 服务器那边的 GameMode
-  const std::int64_t now = nowNs();
-  if (now - gPending.at > 800000000) {
-    gPendingSet = false;
-    return;
+/** 把 item 换到手上：快捷栏里有就马上切（true）；没有就叫服务器那边拿（false，过一会儿再看）。 */
+bool bringToHand(const Ctx &c, const std::string &item, std::int64_t now) {
+  int slot;
+  {
+    std::lock_guard lock(gReadMutex);
+    ensureMap();
+    slot = clientHotbarSlot(c.player, item);
   }
-  const auto plan = currentPlan();
-  if (!plan || !plan->structure) return;
-  Busy busy;
-  if (heldName(c.player, 0) != gPending.item) return; // 还没到手
+  if (slot >= 0 && switchHotbar(c.player, slot)) return true;
+  if (item != gPickAsked || now - gPickAskedAt > 400000000) {
+    server::requestSelect(item);
+    gPickAsked = item;
+    gPickAskedAt = now;
+  }
+  return false;
+}
+
+enum class Pick : std::uint8_t { None, Switched, Waiting };
+
+/** d 要的物品不在手上、能替玩家换时换上：Switched 已经在手上了，Waiting 等服务器那边拿过来。 */
+Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::string &held, std::int64_t now) {
+  if (!gPick.load(std::memory_order_relaxed) || d.palette < 0 || d.item.empty() || d.item == held) return Pick::None;
+  const bool wrongItem = d.action == se::Action::Block && d.why == se::Why::WrongItem;
+  if (!wrongItem && !(d.action == se::Action::Vanilla && d.onRay)) return Pick::None;
+  if (schematic::isEntityItem(d.item) || d.item.find("bucket") != std::string::npos) return Pick::None;
+  if (!buildingItem(plan, held) || !server::inLocalWorld()) return Pick::None;
+  if (bringToHand(c, d.item, now)) return Pick::Switched;
+  gPending = {d.target, d.palette, d.item, now};
+  gPendingSet = true;
+  return Pick::Waiting;
+}
+
+/** 我们按的使用键、记着的格子：物品到手了就放进去。 */
+bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now) {
+  if (!gPendingSet) return false;
+  if (now - gPending.at > 1500000000) {
+    gPendingSet = false;
+    return false;
+  }
+  if (heldName(c.player, hand) != gPending.item) return false; // 还没到手
   gPendingSet = false;
   std::optional<se::Click> click;
   {
@@ -604,27 +648,51 @@ void pendingTick(void *gm) {
     ensureMap();
     const auto &t = gPending.target;
     const auto *in = blockName(worldBlock(c, t.x, t.y, t.z));
-    if (!in || !schematic::isReplaceable(*in) || expectedAt(*plan, t.x, t.y, t.z) != gPending.palette) return;
+    if (!in || !schematic::isReplaceable(*in) || expectedAt(plan, t.x, t.y, t.z) != gPending.palette) return false;
     click = se::chooseClick(
-        plan->expected[std::size_t(gPending.palette)], t,
+        plan.expected[std::size_t(gPending.palette)], t,
         [&](int x, int y, int z) {
           const auto *n = blockName(worldBlock(c, x, y, z));
           return n && !schematic::isReplaceable(*n) && !se::isInteractive(*n);
         },
         -1, gAir.load(std::memory_order_relaxed));
   }
-  if (!click) return;
+  if (!click) return false;
   se::Decision d;
   d.action = se::Action::Redirect;
   d.target = gPending.target;
   d.palette = gPending.palette;
   d.click = *click;
   d.item = gPending.item;
-  if (redirect(gm, c, *plan, d, 0, false)) gHoldLast = now;
+  const bool r = redirect(gm, c, plan, d, hand, sim);
+  if (r) gHoldLast = now;
+  return r;
+}
+
+bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now);
+
+/** 这次 buildBlock / useItem 是我们按的使用键引起的：照它来放（不照准星），true 时 r 是结果。 */
+bool ourTap(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, bool &r) {
+  const std::int64_t now = nowNs();
+  const Tap tap = gTap.exchange(Tap::None);
+  if (now - gTapAt.load() > 250000000) return false; // 太久了：不是它引起的
+  r = tap == Tap::Hand ? handPlace(gm, c, plan, hand, sim, now) : placePending(gm, c, plan, hand, sim, now);
+  return true;
+}
+
+/** 我们按的使用键引起的这一下（轻松放置开没开都算）：照它放，不照准星，也不做原来的事。 */
+bool tapDetour(void *gm, std::uint8_t hand, bool sim, bool &r) {
+  if (tBusy || gTap.load(std::memory_order_relaxed) == Tap::None) return false;
+  Ctx c;
+  const auto plan = currentPlan();
+  if (!plan || !plan->structure || !context(gm, c)) return false; // 服务器那边的
+  Busy busy;
+  return ourTap(gm, c, *plan, hand, sim, r);
 }
 
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
+  if (bool r; tapDetour(gm, hand, sim, r)) return r;
   const bool hold = std::exchange(tHold, false);
   const std::int64_t now = hold ? tHoldNow : nowNs();
   if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5)
@@ -649,8 +717,15 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     if (r) gHoldLast = now;
     return r;
   }
-  const auto d = decideFor(c, *plan, q);
-  if (hand == 0 && pickFor(*plan, d, q.held, now)) return false; // 换上要的，到手再放
+  auto d = decideFor(c, *plan, q);
+  if (hand == 0) switch (pickFor(c, *plan, d, q.held, now)) {
+    case Pick::Waiting: return false; // 到手后按一下使用键放
+    case Pick::Switched: // 快捷栏里的已经切到手上：照新拿的再看一遍，这一下就放
+      q.held = d.item;
+      d = decideFor(c, *plan, q);
+      break;
+    default: break;
+    }
   // 放了就记下时间：下一个（按住的、点的、对着空中的）隔一拍再放
   auto stamp = [&](bool placed) {
     if (placed) gHoldLast = now;
@@ -694,6 +769,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
 
 bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
   const auto orig = reinterpret_cast<UseItemFn>(gUseOrig);
+  if (bool r; tapDetour(gm, 0, false, r)) return r;
   if (tBusy || !gOn.load(std::memory_order_relaxed)) return orig(gm, stack, a2, a3);
   Busy busy;
   Ctx c;
@@ -720,8 +796,15 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     return r;
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
-  const auto d = decideFor(c, *plan, q);
-  if (pickFor(*plan, d, q.held, nowNs())) return false; // 换上要的，到手再放
+  auto d = decideFor(c, *plan, q);
+  switch (pickFor(c, *plan, d, q.held, nowNs())) {
+  case Pick::Waiting: return false;
+  case Pick::Switched:
+    q.held = d.item;
+    d = decideFor(c, *plan, q);
+    break;
+  default: break;
+  }
   if (d.action == se::Action::Redirect) {
     const std::int64_t now = nowNs();
     if (gAirLast && now - gAirLast < 1000000000) {
@@ -744,6 +827,9 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
  */
 void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
   const auto orig = reinterpret_cast<ContinueFn>(gContinueOrig);
+  // 我们按的那一下还没松开：照游戏自己的（200 毫秒内不会再放）；不然就是玩家自己按住的
+  if (const auto t = nowNs(); t - gTapAt.load(std::memory_order_relaxed) < 200000000) return orig(gm, pos, face, hand, scale);
+  else gUserHoldAt = t;
   const int ms = gHoldMs.load(std::memory_order_relaxed);
   if (tBusy || !gOn.load(std::memory_order_relaxed) || ms <= 0 || !gm || !pos) return orig(gm, pos, face, hand, scale);
   bool planned;
@@ -767,9 +853,9 @@ void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8
   else *last = saved;
 }
 
-// ---- 打印机「像手放一样」：每刻在客户端点一下 ----
+// ---- 打印机「像手放一样」：按设的速度按使用键（InputAssist），每按一下放 ops 里一个 ----
 
-std::atomic_bool gHandOn{false}, gHandHooked{false};
+std::atomic_bool gHandOn{false};
 std::atomic<std::int64_t> gHandGapNs{125000000};
 std::shared_ptr<const std::vector<HandOp>> gHandOps; // gMutex
 std::uint64_t gHandPlaced = 0, gHandFailed = 0;      // gMutex
@@ -812,29 +898,26 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
   return true;
 }
 
-void handTick(void *gm) {
-  if (tBusy || !gHandOn.load(std::memory_order_relaxed) || !gm) return;
-  const std::int64_t now = nowNs();
-  if (now - gHandLast < gHandGapNs.load(std::memory_order_relaxed) - 8000000) return;
+/**
+ * 我们按的一下：ops 里第一个放得下、要的物品在手上的放进去；都不在手上就把第一个放得下的那种换上
+ * （快捷栏里的马上切，这一下就放；背包里的叫服务器那边拿，下一下再放）。
+ */
+bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now) {
   std::shared_ptr<const std::vector<HandOp>> ops;
-  std::shared_ptr<const Plan> plan;
   std::set<std::size_t> done;
   std::unordered_set<std::uint64_t> gaveUp;
   {
     std::lock_guard lock(gMutex);
     ops = gHandOps;
-    plan = gPlan;
     done = gDone;
     gaveUp = gHandGaveUp;
   }
-  if (!ops || ops->empty() || !plan || !plan->structure) return;
-  Ctx c;
-  if (!context(gm, c)) return; // 服务器那边的 GameMode
-  Busy busy;
-  const std::string held = heldName(c.player, 0);
+  if (!ops || ops->empty()) return false;
+  std::string held = heldName(c.player, hand);
   std::erase_if(gHandTried, [&](const auto &p) { return now - p.second > 1500000000; });
   std::erase_if(gHandSkip, [&](const auto &p) { return p.second < now; });
-  const HandOp *next = nullptr; // 第一个放得下、但手上不是它要的
+  const HandOp *pick = nullptr, *next = nullptr; // 手上的能放的；第一个放得下但手上不是它的
+  se::Click pickClick, nextClick;
   for (const auto &op : *ops) {
     if (gHandSkip.count(op.item) || gHandTried.count(handKey(op)) || gaveUp.count(handKey(op))) continue;
     if (op.palette < 0 && done.count(op.entity)) continue;
@@ -842,74 +925,95 @@ void handTick(void *gm) {
     {
       std::lock_guard lock(gReadMutex);
       ensureMap();
-      if (!handPossible(c, *plan, op, click)) continue;
+      if (!handPossible(c, plan, op, click)) continue;
     }
-    if (op.item != held) {
-      if (!next) next = &op;
-      continue;
+    if (op.item == held) {
+      pick = &op;
+      pickClick = click;
+      break;
     }
-    bool r;
-    if (op.palette < 0) {
-      EntityTarget t;
-      t.index = op.entity;
-      t.onRail = op.onRail;
-      t.cell = op.cell;
-      t.centre[0] = op.cell.x + 0.5, t.centre[1] = op.cell.y + 0.5, t.centre[2] = op.cell.z + 0.5;
-      r = placeEntity(gm, c, t, 0, false);
-    } else {
-      se::Decision d;
-      d.action = se::Action::Redirect;
-      d.target = op.cell;
-      d.palette = op.palette;
-      d.click = click;
-      d.item = op.item;
-      r = redirect(gm, c, *plan, d, 0, false, true);
+    if (!next) {
+      next = &op;
+      nextClick = click;
     }
-    gHandTried[handKey(op)] = now;
-    gHandLast = now;
-    gHandWant.clear();
-    std::lock_guard lock(gMutex);
-    (r ? gHandPlaced : gHandFailed)++;
-    if (!r && ++gHandFails[handKey(op)] >= 2 && gHandGaveUp.size() < 4096) {
-      gHandGaveUp.insert(handKey(op));
-      if (op.palette >= 0) gHandGaveUpCells.insert({op.cell.x, op.cell.y, op.cell.z});
-    }
-    gHandNote.clear();
-    return;
   }
   std::string note;
-  if (next) {
-    // 手上不是要的：叫服务器那边拿到手上（快捷栏、背包，创造模式直接给）；拿不到就先放别的
-    if (gHandWant != next->item) {
-      gHandWant = next->item;
-      gHandWantAt = now;
-      server::requestSelect(next->item);
-    } else if (now - gHandWantAt > 1500000000) {
-      gHandSkip[next->item] = now + 5000000000;
+  if (!pick && next) {
+    if (hand == 0 && bringToHand(c, next->item, now)) { // 快捷栏里有：已经切到手上
+      pick = next;
+      pickClick = nextClick;
       gHandWant.clear();
+    } else {
+      if (gHandWant != next->item) {
+        gHandWant = next->item;
+        gHandWantAt = now;
+      } else if (now - gHandWantAt > 1500000000) { // 背包里也没有：先放别的
+        gHandSkip[next->item] = now + 5000000000;
+        gHandWant.clear();
+      }
+      note = "等 " + next->item + " 拿到手上";
     }
-    note = "等 " + next->item + " 拿到手上";
   }
+  if (!pick) {
+    std::lock_guard lock(gMutex);
+    gHandNote = std::move(note);
+    return false;
+  }
+  bool r;
+  if (pick->palette < 0) {
+    EntityTarget t;
+    t.index = pick->entity;
+    t.onRail = pick->onRail;
+    t.cell = pick->cell;
+    t.centre[0] = pick->cell.x + 0.5, t.centre[1] = pick->cell.y + 0.5, t.centre[2] = pick->cell.z + 0.5;
+    r = placeEntity(gm, c, t, hand, sim);
+  } else {
+    se::Decision d;
+    d.action = se::Action::Redirect;
+    d.target = pick->cell;
+    d.palette = pick->palette;
+    d.click = pickClick;
+    d.item = pick->item;
+    r = redirect(gm, c, plan, d, hand, sim, true);
+  }
+  gHandTried[handKey(*pick)] = now;
+  gHandLast = now;
   std::lock_guard lock(gMutex);
-  gHandNote = std::move(note);
+  (r ? gHandPlaced : gHandFailed)++;
+  if (!r && ++gHandFails[handKey(*pick)] >= 2 && gHandGaveUp.size() < 4096) {
+    gHandGaveUp.insert(handKey(*pick));
+    if (pick->palette >= 0) gHandGaveUpCells.insert({pick->cell.x, pick->cell.y, pick->cell.z});
+  }
+  gHandNote.clear();
+  return r;
 }
 
-void tickDetour(void *gm) {
-  reinterpret_cast<TickFn>(gTickOrig)(gm);
-  pendingTick(gm);
-  handTick(gm);
-}
-
-void survivalTickDetour(void *gm) {
-  reinterpret_cast<TickFn>(gSurvivalTickOrig)(gm);
-  pendingTick(gm);
-  handTick(gm);
+/** InputAssist 每个输入刻问一次（客户端线程）：现在要不要替玩家按一下使用键。 */
+bool tapPoll(bool live) {
+  if (!live || !gHooked) return false;
+  const std::int64_t now = nowNs();
+  if (now - gTapAt.load(std::memory_order_relaxed) < 100000000) return false; // 上一下还没完
+  if (now - gUserHoldAt.load(std::memory_order_relaxed) < 200000000) return false; // 玩家自己按着
+  Tap tap = Tap::None;
+  if (gPendingSet && gOn.load(std::memory_order_relaxed)) {
+    if (now - gPending.at > 1500000000) gPendingSet = false;
+    else tap = Tap::Pick; // 物品到没到手由 placePending 看：没到就这一下不放，过 0.1 秒再按
+  }
+  if (tap == Tap::None && gHandOn.load(std::memory_order_relaxed) &&
+      now - gHandLast >= gHandGapNs.load(std::memory_order_relaxed) - 8000000) {
+    std::lock_guard lock(gMutex);
+    if (gHandOps && !gHandOps->empty() && gPlan && gPlan->structure) tap = Tap::Hand;
+  }
+  if (tap == Tap::None) return false;
+  gTap = tap;
+  gTapAt = now;
+  return true;
 }
 
 } // namespace
 
 void setHandPrinter(bool on, int perSecond) {
-  gHandOn = on && gHandHooked;
+  gHandOn = on && handReady();
   gHandGapNs = 1000000000 / std::clamp(perSecond, 1, 20);
 }
 
@@ -919,7 +1023,7 @@ void setHandOps(std::vector<HandOp> ops) {
   gHandOps = std::move(p);
 }
 
-bool handReady() { return gHandHooked; }
+bool handReady() { return gHooked && input::tapsReady(); }
 
 std::set<std::array<int, 3>> handGaveUp() {
   std::lock_guard lock(gMutex);
@@ -978,14 +1082,7 @@ bool install(std::string &status) {
                        &gContinueOrig) != 0 ||
       !gContinueOrig)
     gContinueOrig = nullptr;
-  // 打印机手放：两份 tick 都挂上才用（创造、生存各走一份）
-  if (pl::memory::hook(reinterpret_cast<void *>(at(kTick)), reinterpret_cast<void *>(&tickDetour), &gTickOrig) ==
-          0 &&
-      gTickOrig &&
-      pl::memory::hook(reinterpret_cast<void *>(at(kSurvivalTick)), reinterpret_cast<void *>(&survivalTickDetour),
-                       &gSurvivalTickOrig) == 0 &&
-      gSurvivalTickOrig)
-    gHandHooked = true;
+  input::setTapPoll(&tapPoll); // 打印机手放、换上物品后放：按使用键
   gHooked = true;
   gInstallNote = std::string("轻松放置：已接上") + (gUseOrig ? "" : "（点空中的那条没挂上）") +
                  (gContinueOrig ? "" : "（按住连放的那条没挂上）");

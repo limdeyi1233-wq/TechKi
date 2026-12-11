@@ -1923,6 +1923,27 @@ static void testEasyPlace() {
   q.held = "minecraft:dirt";
   d = decide(q, pal, expected, world);
   CHECK((d.action == Action::Block && d.why == Why::WrongItem && d.item == "minecraft:stone"));
+
+  { // 点歪了：射线从 (3,0,0) 上面 0.8 格过去，没穿过它
+    std::vector<BlockSpec> pal2 = {spec("minecraft:air"), spec("minecraft:stone")};
+    int wantZ = 0;
+    ExpectedFn exp2 = [&](int x, int y, int z) { return x == 3 && y == 0 && z == wantZ ? 1 : -1; };
+    Query n;
+    n.ray = {{1, 1, 0}, {2, 1, 0}, {3, 1, 0}, {4, 1, 0}, {5, 1, 0}};
+    n.held = "minecraft:stone";
+    n.from[0] = 0.5f, n.from[1] = 1.3f, n.from[2] = 0.5f;
+    n.dir[0] = 1.0f;
+    CHECK((decide(n, pal2, exp2, world).action == Action::Vanilla)); // 没开
+    n.tolerance = 1.0f;
+    auto nd = decide(n, pal2, exp2, world);
+    CHECK((nd.action == Action::Redirect && nd.near && nd.target == Vec3i{3, 0, 0} && nd.click.support == Vec3i{3, -1, 0}));
+    n.held = "minecraft:dirt"; // 要的是石头：换物品或拦下
+    nd = decide(n, pal2, exp2, world);
+    CHECK((nd.action == Action::Block && nd.why == Why::WrongItem && nd.item == "minecraft:stone" && nd.onRay));
+    n.held = "minecraft:stone";
+    wantZ = 3; // 离射线太远
+    CHECK((decide(n, pal2, exp2, world).action == Action::Vanilla));
+  }
   q.redirectOnly = true;
   CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
   q.redirectOnly = false;

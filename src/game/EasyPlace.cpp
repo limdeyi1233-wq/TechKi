@@ -106,7 +106,8 @@ void *gUseItemOnOrig = nullptr, *gSneakInputOrig = nullptr;
 std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
-std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true}, gPick{true};
+std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true}, gPick{true}, gNearby{true};
+constexpr float kNearTolerance = 1.0f; // 点歪了：格子中心离射线这么远以内都算
 std::atomic_bool gNoInteract{false};    // 站立时不和熔炉这类方块互动
 std::atomic<std::uint64_t> gSneakAs{0}; // 当作潜行处理的次数（客户端那边的）
 std::atomic_int gHoldMs{100}; // 按住连放的间隔，0 = 游戏自己的
@@ -324,10 +325,12 @@ bool rayLine(const Ctx &c, double fallbackReach, float start[3], float dir[3], d
   return true;
 }
 
-std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach) {
+std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach, float *from = nullptr, float *towards = nullptr) {
   float start[3], dir[3];
   double reach = 0;
   if (!rayLine(c, fallbackReach, start, dir, reach)) return {};
+  if (from) std::copy(start, start + 3, from);
+  if (towards) std::copy(dir, dir + 3, towards);
   const auto cells = render::rayCells({start[0], start[1], start[2]}, {dir[0], dir[1], dir[2]}, reach, 64);
   std::vector<schematic::Vec3i> out;
   for (std::size_t i = 1; i < cells.size(); i++) out.push_back({cells[i].x, cells[i].y, cells[i].z}); // 眼睛那格不算
@@ -537,6 +540,7 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q) {
   ensureMap();
   q.protect = gProtect.load(std::memory_order_relaxed);
   q.airPlace = gAir.load(std::memory_order_relaxed);
+  q.tolerance = gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
   return se::decide(
       q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
       [&](int x, int y, int z) { return blockName(worldBlock(c, x, y, z)); });
@@ -775,7 +779,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   if (!plan || !plan->structure || !context(gm, c))
     return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
   se::Query q;
-  q.ray = rayOf(c, 6.0);
+  q.ray = rayOf(c, 6.0, q.from, q.dir);
   q.hitBlock = true;
   q.hit = {pos->x, pos->y, pos->z};
   q.hitFace = face;
@@ -851,7 +855,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   std::memcpy(&type, c.hr + kHrType, sizeof(type));
   if (type == 0) return orig(gm, stack, a2, a3); // 点中方块走 buildBlock
   se::Query q;
-  q.ray = rayOf(c, 6.0);
+  q.ray = rayOf(c, 6.0, q.from, q.dir);
   q.hitBlock = false;
   {
     std::lock_guard lock(gReadMutex);
@@ -1287,6 +1291,7 @@ void set(const Options &o) {
   gFix = o.fix;
   gAir = o.air;
   gPick = o.pick;
+  gNearby = o.nearby;
   gHoldMs = o.perSecond > 5 ? 1000 / std::min(o.perSecond, 40) : 0;
 }
 

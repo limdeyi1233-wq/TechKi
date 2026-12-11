@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.56.0";
+constexpr const char *kVersion = "0.57.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1105,6 +1105,9 @@ private:
         {"build", "轻松放置", "easyPick", "自动换物品", ConfigType::Toggle, b(s.easyPick), "", "",
          "像 Java 版投影：准星对着投影里缺的格子时，手上不是它要的（或空手）就自动把要的拿到手上并放进去，"
          "按住放置键扫过去一路放；手上拿着剑、吃的、工具这类投影里用不到的不换（只在单人或本机开的世界）"},
+        {"build", "轻松放置", "easyNear", "点歪了也能放", ConfigType::Toggle, b(s.easyNear), "", "",
+         "手机点不准：准星没正对着投影里缺的格子时，离准星一格以内最近的缺的格子也放（点的是投影里的、或点向空中时）；"
+         "按住扫过去时，扫过的旁边的格子也一路放"},
         {"build", "轻松放置", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
          "5", "40", "按住放置键时，准星扫过的投影格子每秒最多放几个（最多到帧率）；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
         {"build", "轻松放置", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
@@ -1518,6 +1521,8 @@ private:
       mSettings.easyFix = parseBool(value);
     } else if (key == "easyPick") {
       mSettings.easyPick = parseBool(value);
+    } else if (key == "easyNear") {
+      mSettings.easyNear = parseBool(value);
     } else if (key == "noInteract") {
       mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
@@ -2063,7 +2068,7 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
-        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick});
+        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         game::easy::setNoInteract(s.noInteract);
         if (auto n = game::easy::takeNote(); n && s.errorAlert) { // 报错模式关着：拦下也不提示

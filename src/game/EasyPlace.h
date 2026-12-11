@@ -41,6 +41,8 @@ struct Options {
   // 单人：手上不是准星对着的格子要的（或空手）时，自动把要的拿到手上，到手的那一刻放进去（像 Java 版投影的
   // 轻松放置）。手上拿着投影外的东西（剑、吃的、工具……）时不换
   bool pick = true;
+  // 点歪了也能放（手机）：准星没正对着要放的格子时，射线旁边一格以内最近的缺的格子也算
+  bool nearby = true;
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

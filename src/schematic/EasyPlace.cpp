@@ -1,6 +1,8 @@
 #include "schematic/EasyPlace.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <optional>
 #include <string_view>
 #include <variant>
@@ -159,6 +161,55 @@ int findTarget(const std::vector<Vec3i> &ray, const std::vector<BlockSpec> &pale
   return -1;
 }
 
+namespace {
+
+/** 能放进去的投影格（不是空气、水、门的上半……）；世界里这格还空着。 */
+bool wantsPlacing(int i, const std::vector<BlockSpec> &palette) {
+  if (i < 0 || std::size_t(i) >= palette.size()) return false;
+  const auto &w = palette[std::size_t(i)];
+  return !w.isAir() && !w.isVoid() && liquidFamily(w.name).empty() && !heldItemFor(w).first.empty();
+}
+
+/** 点歪了：射线（到停在的真方块为止）旁边、中心离射线 tolerance 以内的空格子，近的在前。 */
+std::vector<std::pair<Vec3i, int>> nearTargets(const Query &q, const std::vector<BlockSpec> &palette,
+                                               const ExpectedFn &expected, const WorldFn &world) {
+  struct Cand {
+    double score;
+    Vec3i cell;
+    int palette;
+  };
+  std::vector<Cand> found;
+  std::vector<Vec3i> seen;
+  for (const auto &c : q.ray) {
+    const auto *name = world(c.x, c.y, c.z);
+    if (!name || !isReplaceable(*name)) break; // 射线停在这里
+    for (int dx = -1; dx <= 1; dx++)
+      for (int dy = -1; dy <= 1; dy++)
+        for (int dz = -1; dz <= 1; dz++) {
+          const Vec3i n{c.x + dx, c.y + dy, c.z + dz};
+          if (std::find(seen.begin(), seen.end(), n) != seen.end()) continue;
+          seen.push_back(n);
+          const double vx = n.x + 0.5 - q.from[0], vy = n.y + 0.5 - q.from[1], vz = n.z + 0.5 - q.from[2];
+          const double t = vx * q.dir[0] + vy * q.dir[1] + vz * q.dir[2];
+          if (t < 1.0) continue; // 脚下、身边的：不算
+          const double px = vx - t * q.dir[0], py = vy - t * q.dir[1], pz = vz - t * q.dir[2];
+          const double off = std::sqrt(px * px + py * py + pz * pz);
+          if (off > q.tolerance) continue;
+          const int i = expected(n.x, n.y, n.z);
+          if (!wantsPlacing(i, palette)) continue;
+          const auto *there = world(n.x, n.y, n.z);
+          if (!there || !isReplaceable(*there)) continue;
+          found.push_back({off + t * 0.02, n, i}); // 离射线近的先；差不多时近的先
+        }
+  }
+  std::sort(found.begin(), found.end(), [](const Cand &a, const Cand &b) { return a.score < b.score; });
+  std::vector<std::pair<Vec3i, int>> out;
+  for (const auto &f : found) out.emplace_back(f.cell, f.palette);
+  return out;
+}
+
+} // namespace
+
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world) {
   Decision d;
@@ -196,6 +247,40 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       d.why = Why::NoSupport;
     }
     return d;
+  }
+
+  // 点歪了：射线旁边最近的、放得下的那格（点的是投影里的、或点向空中时）
+  if (q.tolerance > 0 && !q.ray.empty()) {
+    bool inside = !q.hitBlock;
+    if (q.hitBlock && q.hitFace >= 0 && q.hitFace <= 5)
+      inside = at(q.hit) >= 0 || at({q.hit.x + kFaceDir[q.hitFace][0], q.hit.y + kFaceDir[q.hitFace][1],
+                                     q.hit.z + kFaceDir[q.hitFace][2]}) >= 0;
+    if (inside)
+      for (const auto &[cell, i] : nearTargets(q, palette, expected, world)) {
+        const auto &w = palette[std::size_t(i)];
+        const auto item = heldItemFor(w).first;
+        if (q.held != item) { // 最近的那格要别的：和射线上的一样，换物品（自动换物品）或拦下
+          Decision n;
+          n.target = cell;
+          n.palette = i;
+          n.item = item;
+          n.onRay = n.near = true;
+          if (q.redirectOnly || !q.protect || q.held.empty()) return n;
+          n.action = Action::Block;
+          n.why = Why::WrongItem;
+          return n;
+        }
+        if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace)) {
+          Decision n;
+          n.action = Action::Redirect;
+          n.target = cell;
+          n.palette = i;
+          n.item = item;
+          n.click = *c;
+          n.onRay = n.near = true;
+          return n;
+        }
+      }
   }
 
   // 没有目标格：原版会放在点中方块的那一面外面。在投影里就看放得对不对。

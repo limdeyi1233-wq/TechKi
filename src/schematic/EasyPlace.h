@@ -72,7 +72,8 @@ struct Decision {
   int palette = -1;   // 目标格在结构调色板里的序号
   Click click;        // Redirect
   std::string item;   // 这格要的物品
-  bool onRay = false; // 目标格是准星射线直接穿过的（不是点中那面外面的格子）
+  bool onRay = false; // 目标格是准星射线直接穿过的（不是点中那面外面的格子），或「点歪了」找的旁边那格
+  bool near = false;  // 射线没穿过要放的格子，放的是射线旁边最近的那格（tolerance）
 };
 
 struct Query {
@@ -84,6 +85,10 @@ struct Query {
   bool protect = true;     // 拦下放错的
   bool redirectOnly = false; // 只在能改成放对时动手，其他一律照原样（点空中时用：吃东西、扔东西不受影响）
   bool airPlace = false;   // 目标格旁边没有方块时直接放在空中
+  // 点歪了也能放（手机点不准）：射线没穿过要放的格子时，离射线 tolerance 格以内最近的那格也算。0 不找。
+  // from、dir：射线的起点和方向（单位向量），ray 是它穿过的格子
+  float tolerance = 0;
+  float from[3]{}, dir[3]{};
 };
 
 /** 投影里这格要什么：调色板序号，-1 不在投影里（外面、隐藏的层、结构空位）。 */

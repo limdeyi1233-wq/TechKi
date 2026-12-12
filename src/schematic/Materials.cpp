@@ -106,7 +106,8 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
   return {name, n};
 }
 
-std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax) {
+std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax, const std::vector<BlockSpec> *palette) {
+  if (!palette || palette->size() != s.palette.size()) palette = &s.palette;
   yMin = std::max(yMin, 0);
   yMax = std::min(yMax, s.size.y - 1);
   std::vector<std::int64_t> perPalette(s.palette.size(), 0);
@@ -119,7 +120,7 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
   std::unordered_map<std::string, std::int64_t> byName;
   for (std::size_t i = 0; i < perPalette.size(); i++) {
     if (!perPalette[i]) continue;
-    auto [name, n] = itemFor(s.palette[i]);
+    auto [name, n] = itemFor((*palette)[i]);
     if (n) byName[name] += perPalette[i] * n;
   }
   for (auto &[name, count] : byName)

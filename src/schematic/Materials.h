@@ -21,7 +21,8 @@ struct MaterialLine {
  * two slabs. Air, structure_void and empty cells are skipped. What containers hold is added (boxes in them
  * too). Sorted by count, most first.
  */
-std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax);
+std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax,
+                                        const std::vector<BlockSpec> *palette = nullptr);
 
 /** Item a block is placed with and how many it takes ({"", 0} for air, upper halves, bed heads). */
 std::pair<std::string, int> itemFor(const BlockSpec &block);

@@ -569,6 +569,19 @@ static void testMaterials() {
   CHECK(find("minecraft:stone_block_slab") == 2);
   auto bottom = schematic::countMaterials(s, 0, 0);
   CHECK(bottom.size() == 2 && bottom[0].name == "minecraft:oak_slab");
+  { // the palette with blocks replaced (替换方块): counted as the new ones
+    auto replaced = s.palette;
+    replaced[4] = spec("minecraft:stone_bricks");
+    auto r = schematic::countMaterials(s, 0, 1, &replaced);
+    std::int64_t bricks = 0, stoneSlabs = 0;
+    for (auto &l : r) {
+      if (l.name == "minecraft:stone_bricks") bricks = l.count;
+      if (l.name == "minecraft:stone_block_slab") stoneSlabs = l.count;
+    }
+    CHECK(bricks == 1 && stoneSlabs == 0);
+    std::vector<schematic::BlockSpec> wrongSize(2);
+    CHECK(schematic::countMaterials(s, 0, 1, &wrongSize).size() == 3); // not this structure's: its own palette
+  }
   CHECK(schematic::stacksText(5) == "5");
   CHECK(schematic::stacksText(64) == "1 组");
   CHECK(schematic::stacksText(1234) == "19 组 + 18");

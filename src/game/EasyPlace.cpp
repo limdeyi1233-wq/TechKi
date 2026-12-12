@@ -116,6 +116,56 @@ constexpr std::int64_t kGameHoldMs = 200; // 游戏自己按住时的间隔（�
 // 按住放置键时 continueDetour 设、buildDetour 取走：这次放不放按节奏定
 thread_local bool tHold = false;
 thread_local std::int64_t tHoldNow = 0;
+thread_local bool tCont = false; // 在 continueDetour 里面（按住放置键连着放的，不管投影开没开）
+
+// ---- 放置限制 ----
+
+std::atomic_int gRestrict{0};
+struct PlaceAnchor {
+  bool set = false;
+  schematic::Vec3i cell{};
+  std::uint8_t face = 0;
+  int lineAxis = -1; // 直线：第二个放下时定
+};
+PlaceAnchor gAnchor; // 只在放的那个线程（客户端）用
+
+int coord(const schematic::Vec3i &v, int axis) { return axis == 0 ? v.x : axis == 1 ? v.y : v.z; }
+int faceAxis(std::uint8_t face) { return face < 2 ? 1 : face < 4 ? 2 : 0; } // 下上 y，北南 z，西东 x
+
+/**
+ * 放置限制：这一下要放到 cell（点的 face 那一面）能不能放。按下去那一下（不是连着放的）总能放，并记下来当基准；
+ * 连着放的只放在：同一平面 1（和第一下点的面平行、过第一个格子）、同一直线 2（第一、二个定方向）、
+ * 同一列 3（沿第一下点的面朝外那条线）、同一面 4（点的面和第一下一样）。
+ */
+bool restricted(const schematic::Vec3i &cell, std::uint8_t face, bool hold) {
+  const int mode = gRestrict.load(std::memory_order_relaxed);
+  if (mode == 0) return false;
+  hold = hold || tCont;
+  PlaceAnchor &a = gAnchor;
+  if (!hold || !a.set) {
+    a = {true, cell, face, -1};
+    return false;
+  }
+  const int ax = faceAxis(a.face);
+  switch (mode) {
+  case 1: return coord(cell, ax) != coord(a.cell, ax);
+  case 2: {
+    int diff = -1, n = 0;
+    for (int i = 0; i < 3; ++i)
+      if (coord(cell, i) != coord(a.cell, i)) diff = i, ++n;
+    if (n == 0) return false;
+    if (n > 1 || (a.lineAxis >= 0 && diff != a.lineAxis)) return true;
+    a.lineAxis = diff;
+    return false;
+  }
+  case 3:
+    for (int i = 0; i < 3; ++i)
+      if (i != ax && coord(cell, i) != coord(a.cell, i)) return true;
+    return false;
+  case 4: return face != a.face;
+  default: return false;
+  }
+}
 
 std::int64_t nowNs() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -929,18 +979,39 @@ bool tapDetour(void *gm, std::uint8_t hand, bool sim, bool &r) {
   return ourTap(gm, c, *plan, hand, sim, r);
 }
 
+/** 放置限制下，点 pos 的 face 一面放下的那一格（点的方块能被替换时就是它那格）。 */
+schematic::Vec3i placedCell(const Ctx &c, const BlockPos *pos, std::uint8_t face) {
+  std::lock_guard lock(gReadMutex);
+  const auto *at = blockName(worldBlock(c, pos->x, pos->y, pos->z));
+  return at && schematic::isReplaceable(*at) ? schematic::Vec3i{pos->x, pos->y, pos->z}
+                                             : schematic::Vec3i{pos->x + se::kFaceDir[face][0], pos->y + se::kFaceDir[face][1],
+                                                                pos->z + se::kFaceDir[face][2]};
+}
+
+/** 照原样放（轻松放置关着、没有投影）：放置限制不让放就不放（check：不是我们自己调的）。 */
+bool vanillaPlace(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim, bool hold,
+                  std::int64_t now, bool check) {
+  const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
+  if (!due(false, hold, now)) return false;
+  if (check && gRestrict.load(std::memory_order_relaxed) && pos && face <= 5) {
+    Ctx c;
+    if (context(gm, c) && !heldName(c.player, hand).empty() && restricted(placedCell(c, pos, face), face, hold))
+      return false;
+  }
+  return orig(gm, pos, face, hand, sim);
+}
+
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
   if (bool r; tapDetour(gm, hand, sim, r)) return r;
   const bool hold = std::exchange(tHold, false);
   const std::int64_t now = hold ? tHoldNow : nowNs();
   if (tBusy || !gOn.load(std::memory_order_relaxed) || !pos || face > 5)
-    return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    return vanillaPlace(gm, pos, face, hand, sim, hold, now, !tBusy);
   Busy busy;
   Ctx c;
   const auto plan = currentPlan();
-  if (!plan || !plan->structure || !context(gm, c))
-    return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+  if (!plan || !plan->structure || !context(gm, c)) return vanillaPlace(gm, pos, face, hand, sim, hold, now, true);
   se::Query q;
   q.ray = rayOf(c, 6.0, q.from, q.dir);
   q.hitBlock = true;
@@ -973,6 +1044,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   switch (d.action) {
   case se::Action::Redirect:
     if (!due(true, hold, now)) return false;
+    if (restricted(d.target, face, hold)) return false;
     return stamp(redirect(gm, c, *plan, d, hand, sim));
   case se::Action::Block:
     if (!hold) note(d, d.why); // 按住时每帧都会来一次：只算按下去那一下
@@ -997,6 +1069,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     if (cellIdx >= 0 && schematic::heldItemFor(plan->expected[std::size_t(cellIdx)]).first != q.held) cellIdx = -1;
   }
   if (!due(cellIdx >= 0, hold, now)) return false;
+  if (!q.held.empty() && restricted(cell, face, hold)) return false;
   const bool r = orig(gm, pos, face, hand, sim);
   if (r && inPlan) {
     std::lock_guard lock(gMutex);
@@ -1067,6 +1140,10 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
  */
 void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
   const auto orig = reinterpret_cast<ContinueFn>(gContinueOrig);
+  struct Cont {
+    Cont() { tCont = true; }
+    ~Cont() { tCont = false; }
+  } cont;
   // 我们按的那一下还没松开：照游戏自己的（200 毫秒内不会再放）；不然就是玩家自己按住的
   if (const auto t = nowNs(); t - gTapAt.load(std::memory_order_relaxed) < 200000000) return orig(gm, pos, face, hand, scale);
   else gUserHoldAt = t;
@@ -1510,6 +1587,7 @@ bool install(std::string &status) {
 }
 
 void set(const Options &o) {
+  gRestrict = o.restrict;
   gOn = o.on && gHooked;
   gProtect = o.protect;
   gFix = o.fix;

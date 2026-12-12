@@ -14,6 +14,7 @@
 #include "schematic/McStructure.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
+#include "schematic/Verify.h"
 
 namespace lamium::game::server {
 
@@ -68,6 +69,28 @@ void workerUpdate();
  */
 void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data = {});
 void stopPaste();
+
+/**
+ * Puts back what the last paste changed (the blocks there before, newest first; a paste still going stops first).
+ * Pressed again: the paste before it. Contents of containers that were there are not brought back.
+ */
+void undoPaste();
+
+/** Pastes that can be undone (this world, this dimension), and whether the last one was too big to keep whole. */
+struct UndoInfo {
+  std::size_t pastes = 0, blocks = 0;
+  bool partial = false;
+};
+UndoInfo undoInfo();
+
+/** The local server's ticks per second and the server thread's busy time per tick (single player). */
+struct TickStats {
+  bool valid = false;  // a tick in the last two seconds
+  double tps = 0;      // over about the last second
+  double mspt = 0;     // server thread CPU time per tick, ms
+  double msptMax = 0;  // the slowest tick of those
+};
+TickStats tickStats();
 
 /** B: places planned cells near the player with items from the inventory. */
 void setPrinter(bool on, int blocksPerSecond);
@@ -201,11 +224,53 @@ struct ContainerView {
 void setContainerPreview(bool on);
 ContainerView containerView();
 
+/** Comparators' output signal (single player): the cells to read (from the redstone display), what was read. */
+struct ComparatorReading {
+  int x = 0, y = 0, z = 0;
+  int signal = 0;
+};
+void watchComparators(std::vector<ComparatorReading> cells);
+/** A new list only when a signal changed; null when none is read (off, another world, this version not known). */
+std::shared_ptr<const std::vector<ComparatorReading>> comparatorReadings();
+
 struct HandInfo {
   bool valid = false;
   std::string item;
   int left = -1, max = 0; // durability left (-1: none)
 };
+
+/**
+ * Error list (single player): the whole structure checked against the world on the server, a slice every tick,
+ * over and over. Cells in chunks that are not loaded are counted, not checked.
+ */
+struct ErrorScan {
+  std::shared_ptr<const schematic::McStructure> structure;
+  schematic::Placement placement;
+  std::shared_ptr<const std::vector<schematic::BlockSpec>> expected; // the palette as placed (turned, replaced)
+  std::shared_ptr<const std::vector<std::uintptr_t>> handles;        // the game's Block for each (0: not known)
+  bool listExtra = false; // list blocks where the structure has air (always counted)
+};
+void setErrorScan(std::shared_ptr<const ErrorScan> scan); // null: off
+
+struct ErrorCell {
+  int x = 0, y = 0, z = 0;
+  schematic::CellStatus status = schematic::CellStatus::Missing;
+  std::int32_t palette = -1;  // what the structure wants there
+  std::uintptr_t have = 0;    // the game's Block there now
+};
+struct ErrorReport {
+  const ErrorScan *scan = nullptr; // what it is for
+  bool done = false;               // a whole pass (else the first one, still going)
+  std::size_t checked = 0, total = 0; // cells of the structure checked in this pass, all of them
+  std::size_t missing = 0, wrongBlock = 0, wrongState = 0, extra = 0, unloaded = 0;
+  std::vector<ErrorCell> cells; // at most 100000
+};
+std::shared_ptr<const ErrorReport> errorReport();
+/** The name of the game's Block ("" not known). */
+std::string blockName(std::uintptr_t block);
+
+/** The item in the player's hand ("minecraft:stone"; "" empty or not known), read twice a second (single player). */
+std::string heldItem();
 
 /** Text for the debug dump. */
 std::string report();

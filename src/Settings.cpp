@@ -37,6 +37,13 @@ Settings loadSettings(const std::filesystem::path &file) {
         if (v.is_number_integer() && v.get<int>() >= 0 && s.placedEntities.size() < 4096)
           s.placedEntities.push_back(v.get<int>());
   }
+  if (auto it = j.find("replace"); it != j.end() && it->is_object()) {
+    s.replaceFor = it->value("for", std::string());
+    if (auto d = it->find("pairs"); d != it->end() && d->is_array())
+      for (const auto &v : *d)
+        if (v.is_array() && v.size() == 2 && v[0].is_string() && v[1].is_string() && s.replaceBlocks.size() < 512)
+          s.replaceBlocks.emplace_back(v[0].get<std::string>(), v[1].get<std::string>());
+  }
   s.preview = j.value("preview", s.preview);
   s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 2000);
   s.radius = std::clamp(j.value("radius", s.radius), 2, 64);
@@ -53,6 +60,8 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.entities = j.value("entities", s.entities);
   s.showExtra = j.value("showExtra", s.showExtra);
   s.errorAlert = j.value("errorAlert", s.errorAlert);
+  s.errorList = j.value("errorList", s.errorList);
+  s.errorListExtra = j.value("errorListExtra", s.errorListExtra);
   s.hotReload = j.value("hotReload", s.hotReload);
   s.waypoints = j.value("waypoints", s.waypoints);
   s.deathPoints = j.value("deathPoints", s.deathPoints);
@@ -89,6 +98,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.hudTarget = j.value("hudTarget", s.hudTarget);
   s.hudLight = j.value("hudLight", s.hudLight);
   s.hudFps = j.value("hudFps", s.hudFps);
+  s.hudTps = j.value("hudTps", s.hudTps);
   s.hudClock = j.value("hudClock", s.hudClock);
   s.redstonePower = j.value("redstonePower", s.redstonePower);
   s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
@@ -115,6 +125,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.easyAir = j.value("easyAir", s.easyAir);
   s.easyPick = j.value("easyPick", s.easyPick);
   s.easyNear = j.value("easyNear", s.easyNear);
+  s.placeRestrict = std::clamp(j.value("placeRestrict", s.placeRestrict), 0, 4);
   s.noInteract = j.value("noInteract", s.noInteract);
   s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 40);
   s.printer = j.value("printer", s.printer);
@@ -141,6 +152,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
         {"layerMode", static_cast<int>(p.layerMode)},
         {"layer", p.layer}}},
       {"placedEntities", {{"for", s.placedEntitiesFor}, {"done", s.placedEntities}}},
+      {"replace", {{"for", s.replaceFor}, {"pairs", s.replaceBlocks}}},
       {"preview", s.preview},
       {"maxBoxes", s.maxBoxes},
       {"radius", s.radius},
@@ -157,6 +169,8 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"entities", s.entities},
       {"showExtra", s.showExtra},
       {"errorAlert", s.errorAlert},
+      {"errorList", s.errorList},
+      {"errorListExtra", s.errorListExtra},
       {"hotReload", s.hotReload},
       {"waypoints", s.waypoints},
       {"deathPoints", s.deathPoints},
@@ -193,6 +207,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"hudTarget", s.hudTarget},
       {"hudLight", s.hudLight},
       {"hudFps", s.hudFps},
+      {"hudTps", s.hudTps},
       {"hudClock", s.hudClock},
       {"redstonePower", s.redstonePower},
       {"chunkBorders", s.chunkBorders},
@@ -219,6 +234,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"easyAir", s.easyAir},
       {"easyPick", s.easyPick},
       {"easyNear", s.easyNear},
+      {"placeRestrict", s.placeRestrict},
       {"noInteract", s.noInteract},
       {"easyRate", s.easyRate},
       {"printer", s.printer},

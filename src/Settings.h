@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "schematic/Placement.h"
@@ -15,6 +16,9 @@ struct Settings {
   // placement): not put down again, not drawn.
   std::string placedEntitiesFor;
   std::vector<int> placedEntities;
+  // Blocks of the structure shown and built as another (by name), for the file replaceFor: in the order made.
+  std::string replaceFor;
+  std::vector<std::pair<std::string, std::string>> replaceBlocks;
   bool preview = true;            // rotating preview panel
   int maxBoxes = 1000;            // block outlines near the camera; the overlay also caps lines at 4096
   int radius = 16;
@@ -40,6 +44,8 @@ struct Settings {
   bool locked = false;      // position, turn, mirrors and file are fixed until unlocked
   bool chineseNames = true; // block names in Chinese (else game ids)
   bool errorAlert = false;  // 报错模式: say so on screen when a block goes in wrong
+  bool errorList = false;   // 错误列表: the whole structure checked on the server, the nearest problems listed
+  bool errorListExtra = false; // list blocks where the structure has air too
   bool hotReload = true;    // pick up new structure files, and reload the shown one when it changes on disk
   // Waypoints.
   bool waypoints = true;      // draw them in the world
@@ -50,7 +56,7 @@ struct Settings {
   int hudCorner = 0;        // 0 top left (under the status panel), 1 top right, 2 left middle
   int hudSize = 20;         // text size
   bool hudCoords = true, hudScaled = true, hudChunk = true, hudFacing = true, hudSpeed = false, hudTarget = true,
-       hudLight = true, hudFps = true, hudClock = false;
+       hudLight = true, hudFps = true, hudClock = false, hudTps = false;
   // Player helpers.
   bool nightVision = false;   // the world lit as with the night vision effect (the UI unchanged)
   int nightStrength = 100;    // 0..100
@@ -98,6 +104,7 @@ struct Settings {
   bool easyAir = true;      // place in mid-air when nothing is next to the cell
   bool noInteract = true;   // standing: a block in hand goes against furnaces, chests… instead of opening them
   bool easyPick = true;
+  int placeRestrict = 0;     // 放置限制：0 关、1 同一平面、2 直线、3 同一列、4 同一面
   bool easyNear = true;     // Easy Place: a missing cell next to the crosshair ray counts too (touch aims loosely)     // put the item the cell under the crosshair needs in the hand, then place it
   int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)
 };

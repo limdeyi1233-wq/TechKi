@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 namespace lamium::game::helpers {
 
@@ -224,8 +225,26 @@ std::shared_ptr<HelperMesh> build(const PowerSnapshot *power, const SurfaceMap *
   if (!o.redstone) power = nullptr;
   if (!o.chunks) surface = nullptr;
   bool any = surface && surface->size > 0;
+  // Comparators: their signal when it was read (cell -> signal)
+  std::unordered_map<std::uint64_t, int> signals;
+  const auto key = [](int x, int y, int z) {
+    return (std::uint64_t(std::uint32_t(x) & 0x3FFFFFF) << 38) | (std::uint64_t(std::uint32_t(z) & 0x3FFFFFF) << 12) |
+           std::uint64_t(std::uint32_t(y) & 0xFFF);
+  };
+  if (o.signals)
+    for (const auto &r : *o.signals) signals[key(r.x, r.y, r.z)] = r.signal;
+  // What a cell shows: dust its power, a repeater its delay (the number only), a comparator its signal (and a
+  // minus when subtracting); -1 nothing.
+  const auto shown = [&](const PowerCell &c) {
+    if (c.kind == PowerKind::Repeater) return int(c.power);
+    if (c.kind == PowerKind::Comparator) {
+      const auto it = signals.find(key(c.x, c.y, c.z));
+      return it == signals.end() ? (c.power ? 0 : -1) : it->second;
+    }
+    return o.hideZero && c.power == 0 ? -1 : int(c.power);
+  };
   if (power)
-    for (const auto &c : power->cells) any |= !(o.hideZero && c.power == 0);
+    for (const auto &c : power->cells) any |= shown(c) >= 0;
   if (!any) return nullptr;
   auto mesh = std::make_shared<HelperMesh>();
   mesh->origin[0] = std::floor(o.eye[0]);
@@ -238,15 +257,20 @@ std::shared_ptr<HelperMesh> build(const PowerSnapshot *power, const SurfaceMap *
   mesh->occluderIndexCount = std::uint32_t(mesh->indices.size());
   if (power)
     for (const auto &c : power->cells) {
-      if (o.hideZero && c.power == 0) continue;
+      const int v = shown(c);
+      if (v < 0) continue;
       const double dx = c.x + 0.5 - o.eye[0], dy = c.y - o.eye[1], dz = c.z + 0.5 - o.eye[2];
       const double y = c.y + double(c.top) + 0.02 + std::sqrt(dx * dx + dy * dy + dz * dz) * 0.0006;
-      const auto &g = kGlyphs[std::min<int>(c.power, 15)];
-      for (int i = 0; i < g.count; i++) {
+      const bool known = c.kind != PowerKind::Comparator || signals.count(key(c.x, c.y, c.z));
+      const auto &g = kGlyphs[std::clamp(v, 0, 15)];
+      for (int i = 0; i < g.count && known; i++) {
         const auto &r = g.rects[i];
+        if (c.kind == PowerKind::Repeater && r.z0 >= 134) continue; // the delay: no binary under it
         b.flat(c.x + r.x0 / 240.0, c.z + r.z0 / 240.0, c.x + r.x1 / 240.0, c.z + r.z1 / 240.0, y, kWhite);
-        mesh->kinds |= ghostgl::kHelperWhite;
       }
+      if (c.kind == PowerKind::Comparator && c.power) // subtracting: a minus left of the number
+        b.flat(c.x + 78 / 240.0, c.z + 108 / 240.0, c.x + 92 / 240.0, c.z + 116 / 240.0, y, kWhite);
+      mesh->kinds |= ghostgl::kHelperWhite;
     }
   if (surface) chunkBorders(b, *mesh, *surface, o);
   if (mesh->indices.size() == mesh->occluderIndexCount) return nullptr;

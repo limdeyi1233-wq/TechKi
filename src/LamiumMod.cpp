@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.66.0";
+constexpr const char *kVersion = "0.67.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -582,7 +582,15 @@ private:
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
   std::atomic_bool mMatSwitchOn{false};
   std::atomic_bool mMoveHere{false};
-  std::atomic_bool mPasteRequest{false}, mPasteStop{false};
+  std::atomic_bool mPasteRequest{false}, mPasteStop{false}, mPasteUndo{false};
+  std::atomic_int mErrorSel{0}; // the error list's marked entry, among the nearest
+  std::shared_ptr<const game::server::ErrorScan> mErrorScan;
+  std::string mErrorScanKey;
+  const game::server::ErrorReport *mErrorNearFrom = nullptr;
+  int mErrorNearAt[3] = {0, 0, 0};
+  std::vector<game::server::ErrorCell> mErrorNear; // the nearest few of the report
+  std::atomic_int mReplaceAsk{0}; // 1 replace the aimed block with the held one, 2 undo the last, 3 undo all
+  std::atomic<std::int64_t> mUndoArmedUntil{0};
   std::atomic<std::int64_t> mPasteArmedUntil{0}; // steady clock ms: a second press before this pastes
   std::atomic_bool mPasteShown{false};           // show the paste progress in the panel
   // Block objects for mExpected (worker thread): 0 = the game has no such block.
@@ -637,6 +645,10 @@ private:
   };
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
+  // The structure's palette with the blocks replaced (Settings::replaceBlocks), not turned; for mPaletteFor
+  std::vector<schematic::BlockSpec> mPalette;
+  const schematic::McStructure *mPaletteFor = nullptr;
+  bool mReplaced = false; // some palette entry is replaced
   std::vector<Check> mChecks;                  // cells near the camera
   std::vector<Check> mCells;                   // the same, not classified yet (rebuilt when the camera moves a block)
   std::string mCellsKey, mCompareKey;
@@ -663,7 +675,7 @@ private:
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
   std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // chunk borders and redstone numbers, drawn by GL
   struct HelperKey {
-    const void *power = nullptr, *surface = nullptr;
+    const void *power = nullptr, *surface = nullptr, *signals = nullptr;
     bool hideZero = false;
     bool operator==(const HelperKey &) const = default;
   } mHelperKey;
@@ -1073,6 +1085,11 @@ private:
         {"place", "方向", "mirrorZ", "前后镜像 (Z)", ConfigType::Toggle, b(p.transform.mirrorZ), "", "", ""},
         {"place", "锁定", "locked", "锁定投影位置", ConfigType::Toggle, b(s.locked), "", "",
          "确认好位置后打开，防止误改位置/旋转/镜像/文件"},
+        {"place", "替换方块", "replaceAimed", "把准星对着的这种换成手上的", ConfigType::Button, "", "", "",
+         "准星对着投影里的一个方块、手上拿着要换成的方块，按一下：投影里所有这种方块（同名的，台阶楼梯的方向等照旧）都换成手上的，"
+         "显示、材料清单、轻松放置、打印机、一键粘贴都照新的来。每个结构文件分开记、会保存。读手上的东西要单人或本机开的世界"},
+        {"place", "替换方块", "replaceUndo", "撤销上一次替换", ConfigType::Button, "", "", "", ""},
+        {"place", "替换方块", "replaceClear", "撤销所有替换", ConfigType::Button, "", "", "", replaceSummary(s)},
         // Layers.
         {"layer", "分层", "layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
          "全部,只显示一层,这一层及以下", "", ""},
@@ -1109,6 +1126,12 @@ private:
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
          "打开：放错的方块标红框、方向/状态不对的标橙框、多余的标紫框，刚放错时在屏幕中间提醒并闪烁框出，轻松放置拦下时也提示；关闭：都不显示"},
+        {"build", "错误列表", "errorList", "错误列表", ConfigType::Toggle, b(s.errorList), "", "",
+         "把整个投影（不只是身边的）和世界一格一格对一遍，一直重复：屏幕右边列出缺的、放错的、方向不对的总数和离你最近的几个"
+         "（名字、坐标、多远、在哪个方向），第一个用标记指出来（像路标，转身也有箭头）。只查已加载的区块，单人或本机开的世界"},
+        {"build", "错误列表", "errorNext", "指向下一个", ConfigType::Button, "", "", "", "标记换到列表里的下一个（按距离排）"},
+        {"build", "错误列表", "errorListExtra", "也列出多余的方块", ConfigType::Toggle, b(s.errorListExtra), "", "",
+         "结构里是空气、世界里有方块的格子也列出来（总数总会算）"},
         {"easy", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
@@ -1142,6 +1165,9 @@ private:
         {"printer", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
          "直接改世界，按两次确认，先备份存档。箱子、漏斗、熔炉等连里面的东西（改过名的、附魔的也一样）一起粘贴"},
         {"printer", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
+        {"printer", "一键粘贴", "pasteUndo", "撤销上次粘贴", ConfigType::Button, "", "", "",
+         "把上次粘贴改掉的方块放回原样（按两次确认）；再按一次撤销再前一次的，最多记 20 次、共 200 万个方块。"
+         "只记得这次进世界后、同一维度里的；被盖掉的箱子等里面原来的东西回不来"},
         {"printer", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
          "结构里是空气的位置"},
         // Settings, lining up with the game, and debugging.
@@ -1182,6 +1208,9 @@ private:
         {"hud", "显示哪些", "hudTarget", "准星对着的方块", ConfigType::Toggle, b(s.hudTarget), "", "", "名字、坐标、距离"},
         {"hud", "显示哪些", "hudLight", "脚下亮度", ConfigType::Toggle, b(s.hudLight), "", "", "方块光和天空光"},
         {"hud", "显示哪些", "hudFps", "帧率", ConfigType::Toggle, b(s.hudFps), "", "", ""},
+        {"hud", "显示哪些", "hudTps", "TPS / MSPT", ConfigType::Toggle, b(s.hudTps), "", "",
+         "服务器每秒跑几刻（满的是 20）和每刻花多少毫秒（超过 50 就会卡、TPS 往下掉），括号里是这一秒里最慢的一刻。"
+         "只在单人或本机开的世界；暂停时不显示"},
         {"hud", "显示哪些", "hudClock", "现实时间", ConfigType::Toggle, b(s.hudClock), "", "", ""},
         // Player helpers.
         {"assist", "夜视", "nightVision", "夜视", ConfigType::Toggle, b(s.nightVision), "", "",
@@ -1191,7 +1220,9 @@ private:
         {"assist", "区块", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "红石", "redstonePower", "显示红石能量", ConfigType::Toggle, b(s.redstonePower), "", "",
-         "和「红区亮显」材质包一样：附近每根红石线上画一个白色小数字，就是它的能量等级（0–15），下面两条线中间是二进制（四格，左边是最高位）。数字朝北方向正着读。联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
+         "和「红区亮显」材质包一样：附近每根红石线上画一个白色小数字，就是它的能量等级（0–15），下面两条线中间是二进制（四格，左边是最高位）。数字朝北方向正着读。"
+         "中继器上画它的档位（1–4）；比较器上画它输出的信号（只在单人或本机开的世界读得到），相减模式时数字左边多一个减号。"
+         "准星对着中继器、比较器时信息栏也写出档位、模式和输出。联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "红石", "redstoneHideZero", "不显示 0", ConfigType::Toggle, b(s.redstoneHideZero), "", "",
          "只标出有能量的红石线"},
         {"assist", "红石", "redstoneRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.redstoneRadius), "4",
@@ -1230,6 +1261,11 @@ private:
         {"player", "放置", "noInteract", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
          "手上拿着方块、没潜行时点熔炉、箱子、漏斗、工作台、中继器这类方块，不打开界面，像潜行那样把方块放在点的"
          "那一面外面，人不用蹲（只在单人或本机开的世界）；门、拉杆、按钮、花盆这类照旧互动，空手或拿着别的东西也照旧"},
+        {"player", "放置", "placeRestrict", "放置限制", ConfigType::Radio, std::to_string(s.placeRestrict),
+         "关,同一平面,直线,同一列,同一面", "",
+         "按住放置键连着放时只放在：同一平面（和第一下点的那一面平行的那一层，比如铺地板、砌墙）、直线（第一、二个方块定方向）、"
+         "同一列（沿第一下点的那一面往外一条线）、同一面（只点和第一下同一个朝向的面）。松开再按就重新算。"
+         "联机也能用；开着轻松放置时改道放的也照这个限制"},
         {"assist", "查看容器", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
          "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
         {"assist", "查看容器", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
@@ -1495,6 +1531,33 @@ private:
       notice("已停止粘贴");
       return;
     }
+    if (key == "errorNext") {
+      mErrorSel++;
+      return;
+    }
+    if (key == "replaceAimed" || key == "replaceUndo" || key == "replaceClear") {
+      mReplaceAsk = key == "replaceAimed" ? 1 : key == "replaceUndo" ? 2 : 3;
+      return;
+    }
+    if (key == "pasteUndo") {
+      const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+      const auto info = game::server::undoInfo();
+      if (!info.pastes) {
+        notice("没有可以撤销的粘贴（只记得这次进世界后、同一维度里的）");
+      } else if (nowMs < mUndoArmedUntil.exchange(0)) {
+        mPasteUndo = true;
+        mPasteShown = true;
+        notice("正在撤销上次粘贴：放回 " + std::to_string(info.blocks) + " 个方块" +
+               (info.partial ? "（那次太大，只记下了前面这些）" : ""));
+      } else {
+        mUndoArmedUntil = nowMs + 6000;
+        notice("再按一次「撤销上次粘贴」确认：放回 " + std::to_string(info.blocks) + " 个方块（还能撤销 " +
+               std::to_string(info.pastes) + " 次）");
+      }
+      return;
+    }
     if (key == "dump" || key == "dumpToggle") {
       mDump = true;
       notice("正在导出调试数据…");
@@ -1541,6 +1604,8 @@ private:
       mSettings.easyFix = parseBool(value);
     } else if (key == "easyPick") {
       mSettings.easyPick = parseBool(value);
+    } else if (key == "placeRestrict") {
+      if (auto v = parseInt(value)) mSettings.placeRestrict = std::clamp(*v, 0, 4);
     } else if (key == "easyNear") {
       mSettings.easyNear = parseBool(value);
     } else if (key == "noInteract" || key == "noInteractEasy") {
@@ -1596,6 +1661,8 @@ private:
       mSettings.hudLight = parseBool(value);
     } else if (key == "hudFps") {
       mSettings.hudFps = parseBool(value);
+    } else if (key == "hudTps") {
+      mSettings.hudTps = parseBool(value);
     } else if (key == "hudClock") {
       mSettings.hudClock = parseBool(value);
     } else if (key == "chunkBorders") {
@@ -1648,6 +1715,10 @@ private:
       mSettings.hotReload = parseBool(value);
       mNotice = mSettings.hotReload ? "热加载已开启：结构文件有变动会自动刷新" : "热加载已关闭：改了文件请点「重新扫描文件夹」";
       mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    } else if (key == "errorList") {
+      mSettings.errorList = parseBool(value);
+    } else if (key == "errorListExtra") {
+      mSettings.errorListExtra = parseBool(value);
     } else if (key == "errorAlert") {
       mSettings.errorAlert = parseBool(value);
       mNotice = mSettings.errorAlert ? "报错模式已开启：放错的方块标出来并提醒" : "报错模式已关闭：不标放错的方块，不提醒";
@@ -2013,7 +2084,8 @@ private:
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = mSettings.easyPlace || (mSettings.printer && mSettings.printerHand) || mSettings.noInteract;
+          want = mSettings.easyPlace || (mSettings.printer && mSettings.printerHand) || mSettings.noInteract ||
+                 mSettings.placeRestrict != 0;
         }
         if (want) { // hooked only when used
           std::string status;
@@ -2074,6 +2146,7 @@ private:
         }
       }
       if (mPasteStop.exchange(false)) game::server::stopPaste();
+      if (mPasteUndo.exchange(false)) game::server::undoPaste();
       if (mMoveHere.exchange(false)) moveToPlayer();
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
@@ -2117,7 +2190,8 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
-        game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear});
+        game::easy::set(
+            {s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear, s.placeRestrict});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         game::easy::setNoInteract(s.noInteract);
         if (const bool sweep = mSweepModuleOn && mSweepOn; sweep != mSweepWas) {
@@ -2198,8 +2272,10 @@ private:
         game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && (s.easyFix || s.easyPick)) || s.materials || s.restock ||
                                 s.toolSwitch || s.toolGuard ||
                                 s.noBreakCooldown || s.autoElytra ||
-                                s.containerPreview || mPasteShown ||
+                                s.containerPreview || mPasteShown || s.redstonePower || s.errorList ||
                                 nowMs < mPasteArmedUntil.load());
+        if (const int ask = mReplaceAsk.exchange(0)) replaceBlocks(s, *lf, ask);
+        updateErrorScan(s, *lf);
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
         syncPlacedEntities(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
@@ -2543,6 +2619,7 @@ private:
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
     if (s.errorAlert) drawAlerts(out, W, H);
     if (s.containerPreview) drawContainer(out, s, W, H);
+    if (s.errorList && lf.structure) drawErrorList(out, s, cam, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
@@ -2567,6 +2644,26 @@ private:
   int mFps = -1;
 
   using HudLine = std::pair<std::string, std::uint32_t>;
+
+  /** A repeater's delay, a comparator's mode and (single player) output signal, for the info HUD. */
+  static std::string redstoneNote(const game::BlockInfo &b, int x, int y, int z) {
+    const auto state = [&](const char *name) {
+      const auto it = b.states.find(name);
+      const auto *v = it == b.states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+      return v ? *v : 0;
+    };
+    if (b.name == "minecraft:powered_repeater" || b.name == "minecraft:unpowered_repeater")
+      return "（" + std::to_string(std::clamp(state("repeater_delay"), 0, 3) + 1) + " 档，延迟 0." +
+             std::to_string(std::clamp(state("repeater_delay"), 0, 3) + 1) + " 秒）";
+    if (b.name == "minecraft:powered_comparator" || b.name == "minecraft:unpowered_comparator") {
+      std::string out = state("output_subtract_bit") ? "（相减模式" : "（比较模式";
+      if (const auto list = game::server::comparatorReadings())
+        for (const auto &r : *list)
+          if (r.x == x && r.y == y && r.z == z) out += "，输出 " + std::to_string(r.signal);
+      return out + "）";
+    }
+    return "";
+  }
 
   std::vector<HudLine> infoHudLines(const Settings &s, const game::CameraState &cam) {
     std::vector<HudLine> lines;
@@ -2643,8 +2740,9 @@ private:
       if (reads.target) {
         const double d = std::hypot(reads.tx + 0.5 - cam.position[0], reads.ty + 0.5 - cam.position[1],
                                     reads.tz + 0.5 - cam.position[2]);
-        std::snprintf(buf, sizeof(buf), "准星 %s  %d, %d, %d（%.1f 格）",
-                      schematic::displayName(reads.target->name, s.chineseNames).c_str(), reads.tx, reads.ty, reads.tz, d);
+        std::snprintf(buf, sizeof(buf), "准星 %s%s  %d, %d, %d（%.1f 格）",
+                      schematic::displayName(reads.target->name, s.chineseNames).c_str(),
+                      redstoneNote(*reads.target, reads.tx, reads.ty, reads.tz).c_str(), reads.tx, reads.ty, reads.tz, d);
         lines.emplace_back(buf, kCyan);
       } else {
         lines.emplace_back("准星 —（12 格内没有方块）", kGrey);
@@ -2660,6 +2758,11 @@ private:
       }
     }
     if (s.hudFps && mFps >= 0) lines.emplace_back("帧率 " + std::to_string(mFps), kWhite);
+    if (s.hudTps)
+      if (const auto t = game::server::tickStats(); t.valid) {
+        std::snprintf(buf, sizeof(buf), "TPS %.1f   MSPT %.1f（最慢 %.0f）", std::min(t.tps, 20.0), t.mspt, t.msptMax);
+        lines.emplace_back(buf, t.mspt > 50 || t.tps < 15 ? kRed : t.mspt > 40 || t.tps < 19 ? kYellow : kWhite);
+      }
     if (s.hudClock) {
       const std::time_t tt = std::time(nullptr);
       std::tm tm{};
@@ -2753,6 +2856,7 @@ private:
   void updateHelperScene(const Settings &s, const game::CameraState &cam, float W, float H) {
     const bool want = mModuleOn && cam.valid && s.gl3d && (s.redstonePower || s.chunkBorders);
     if (!want) {
+      if (mHelperKey.power) game::server::watchComparators({});
       if (mHelpers) {
         game::ghostgl::setHelpers(nullptr, {});
         mHelpers.reset();
@@ -2762,13 +2866,23 @@ private:
     }
     const auto power = s.redstonePower ? game::powerSnapshot() : nullptr;
     const auto surface = s.chunkBorders ? game::surfaceSnapshot() : nullptr;
+    const auto signals = s.redstonePower ? game::server::comparatorReadings() : nullptr;
     HelperKey key;
     key.power = power.get();
     key.surface = surface.get();
+    key.signals = signals.get();
     key.hideZero = s.redstoneHideZero;
+    if (key.power != mHelperKey.power) { // the comparators near the player, for the server to read their signal
+      std::vector<game::server::ComparatorReading> cells;
+      if (power)
+        for (const auto &c : power->cells)
+          if (c.kind == game::PowerKind::Comparator) cells.push_back({c.x, c.y, c.z, 0});
+      game::server::watchComparators(std::move(cells));
+    }
     if (!(key == mHelperKey)) {
       mHelperKey = key;
       game::helpers::Options o;
+      o.signals = signals.get();
       o.redstone = s.redstonePower;
       o.chunks = s.chunkBorders;
       o.hideZero = s.redstoneHideZero;
@@ -3349,7 +3463,7 @@ private:
     auto &slot = mShapes[std::size_t(palette)];
     if (!slot) {
       const auto &t = s.placement.transform;
-      auto shape = render::blockShape(st.palette[std::size_t(palette)]);
+      auto shape = render::blockShape(paletteOf(st)[std::size_t(palette)]);
       render::transformShape(shape, t.mirrorX, t.mirrorZ, t.rot);
       slot = std::move(shape);
     }
@@ -3359,7 +3473,7 @@ private:
   /** Fences and panes: the shape with arms toward the structure's blocks around (x, y, z). False for others. */
   bool joinedShape(const Settings &s, const schematic::McStructure &st, int x, int y, int z, int palette,
                    render::Shape &out) {
-    const auto &spec = st.palette[std::size_t(palette)];
+    const auto &spec = paletteOf(st)[std::size_t(palette)];
     const auto fam = render::connectFamily(spec.name);
     if (fam == render::Family::None) return false;
     const auto &t = s.placement.transform;
@@ -3367,7 +3481,7 @@ private:
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
       for (int i = 0; i < (t.rot & 3); i++) wx = -std::exchange(wz, wx);
       const int j = expectedAt(s, st, x + wx, y, z + wz);
-      return j >= 0 && render::joins(fam, st.palette[std::size_t(j)]);
+      return j >= 0 && render::joins(fam, paletteOf(st)[std::size_t(j)]);
     });
     render::transformShape(out, t.mirrorX, t.mirrorZ, t.rot);
     return true;
@@ -3390,7 +3504,7 @@ private:
       for (const auto &q : placedShape(s, st, int(p)).quads) used[int(q.tex)] = true;
       for (int f = 0; f < render::kTexFaces; f++) {
         if (!used[f]) continue;
-        const auto img = game::blockFaceImage(st.palette[p].name, game::BlockFace(f));
+        const auto img = game::blockFaceImage(paletteOf(st)[p].name, game::BlockFace(f));
         std::string tile(kBytes, '\0');
         for (int y = 0; y < kTile; y++)
           for (int x = 0; x < kTile; x++) {
@@ -3403,7 +3517,7 @@ private:
             } else { // no texture: the ghost colour
               d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
             }
-            if (const int dye = st.palette[p].color; dye >= 0) {
+            if (const int dye = paletteOf(st)[p].color; dye >= 0) {
               const auto c = dyeShade(dye, img ? d[0] : -1, d[1], d[2]);
               d[0] = (c >> 16) & 255, d[1] = (c >> 8) & 255, d[2] = c & 255;
               if (!img) d[3] = 255;
@@ -3683,13 +3797,341 @@ private:
       for (auto &t : *it) out.push_back(std::move(t));
   }
 
+  /** The error list's scan for the server: the structure as placed, made again when any of it changes. */
+  void updateErrorScan(const Settings &s, const LoadedFile &lf) {
+    if (!s.errorList || !lf.structure || !game::server::inLocalWorld()) {
+      if (mErrorScan) {
+        mErrorScan.reset();
+        mErrorScanKey.clear();
+        game::server::setErrorScan(nullptr);
+      }
+      return;
+    }
+    ensureExpected(s, lf);
+    ensureHandles();
+    if (mHandles.size() != mExpected.size()) return; // the game's block list is not read yet
+    const auto &p = s.placement;
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d,%d|%d|%p", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode), p.layer,
+                  int(s.errorListExtra), static_cast<const void *>(mHandlesFrom.get()));
+    int dim;
+    {
+      std::lock_guard lock(mMutex);
+      dim = mDimension;
+    }
+    const std::string key = mExpectedKey + buf + "|" + std::to_string(dim); // another dimension: checked again
+    if (key == mErrorScanKey) return;
+    mErrorScanKey = key;
+    auto scan = std::make_shared<game::server::ErrorScan>();
+    scan->structure = lf.structure;
+    scan->placement = p;
+    scan->expected = std::make_shared<const std::vector<schematic::BlockSpec>>(mExpected);
+    scan->handles = std::make_shared<const std::vector<std::uintptr_t>>(mHandles);
+    scan->listExtra = s.errorListExtra;
+    mErrorScan = scan;
+    mErrorSel = 0;
+    game::server::setErrorScan(std::move(scan));
+  }
+
+  /** The error list: totals, the nearest problems, and a marker on the chosen one. */
+  void drawErrorList(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H) {
+    const float size = 19;
+    std::vector<HudLine> lines;
+    const auto report = game::server::errorReport();
+    if (!game::server::inLocalWorld()) {
+      lines.emplace_back("错误列表：只在单人或本机开的世界", kGrey);
+    } else if (!mErrorScan || !report || report->scan != mErrorScan.get()) {
+      lines.emplace_back("错误列表：正在检查…", kGrey);
+    } else {
+      const auto &r = *report;
+      char buf[200];
+      const std::size_t bad = r.missing + r.wrongBlock + r.wrongState;
+      if (!r.done)
+        std::snprintf(buf, sizeof(buf), "错误列表（检查中 %zu%%）", r.total ? (r.checked + r.unloaded) * 100 / r.total : 0);
+      else
+        std::snprintf(buf, sizeof(buf), "错误列表：%s", bad || r.extra ? "" : "全部正确 ✓");
+      lines.emplace_back(buf, bad ? kYellow : kGreen);
+      if (bad || r.extra) {
+        std::snprintf(buf, sizeof(buf), "缺 %zu   放错 %zu   方向不对 %zu   多余 %zu", r.missing, r.wrongBlock, r.wrongState,
+                      r.extra);
+        lines.emplace_back(buf, kWhite);
+      }
+      if (r.unloaded) lines.emplace_back("区块没加载、没查：" + std::to_string(r.unloaded) + " 格（走近点）", kGrey);
+      // The nearest, again when the report or the player's block changes.
+      const int at[3] = {int(std::floor(cam.position[0])), int(std::floor(cam.position[1])), int(std::floor(cam.position[2]))};
+      if (mErrorNearFrom != report.get() || !std::equal(at, at + 3, mErrorNearAt)) {
+        mErrorNearFrom = report.get();
+        std::copy(at, at + 3, mErrorNearAt);
+        auto d2 = [&](const game::server::ErrorCell &c) {
+          const double dx = c.x + 0.5 - cam.position[0], dy = c.y + 0.5 - cam.position[1], dz = c.z + 0.5 - cam.position[2];
+          return dx * dx + dy * dy + dz * dz;
+        };
+        mErrorNear.clear();
+        for (const auto &c : r.cells) {
+          if (mErrorNear.size() < 8) {
+            mErrorNear.push_back(c);
+          } else if (d2(c) < d2(mErrorNear.back())) {
+            mErrorNear.back() = c;
+          } else {
+            continue;
+          }
+          std::sort(mErrorNear.begin(), mErrorNear.end(), [&](const auto &a, const auto &b) { return d2(a) < d2(b); });
+        }
+      }
+      const int sel = mErrorNear.empty() ? 0 : int(unsigned(mErrorSel.load()) % mErrorNear.size());
+      for (std::size_t i = 0; i < mErrorNear.size(); i++) {
+        const auto &c = mErrorNear[i];
+        const char *what = c.status == schematic::CellStatus::Missing      ? "缺"
+                           : c.status == schematic::CellStatus::WrongBlock ? "放错"
+                           : c.status == schematic::CellStatus::WrongState ? "方向不对"
+                                                                           : "多余";
+        std::string name;
+        if (c.status == schematic::CellStatus::Extra || c.status == schematic::CellStatus::WrongBlock)
+          name = schematic::displayName(game::server::blockName(c.have), s.chineseNames);
+        if (c.status != schematic::CellStatus::Extra && c.palette >= 0 && std::size_t(c.palette) < mExpected.size())
+          name = (name.empty() ? "" : name + " → ") + schematic::displayName(mExpected[std::size_t(c.palette)].name, s.chineseNames);
+        const double dx = c.x + 0.5 - cam.position[0], dz = c.z + 0.5 - cam.position[2];
+        const double dist = std::sqrt(dx * dx + dz * dz + std::pow(c.y + 0.5 - cam.position[1], 2));
+        std::snprintf(buf, sizeof(buf), "%s%s %s  %d, %d, %d  %.0f 格 %s", int(i) == sel ? "▶ " : "   ", what, name.c_str(),
+                      c.x, c.y, c.z, dist, directionWord(dx, dz).c_str());
+        lines.emplace_back(buf, c.status == schematic::CellStatus::Missing      ? kWhite
+                                : c.status == schematic::CellStatus::WrongState ? kYellow
+                                                                                : kRed);
+      }
+      if (!mErrorNear.empty() && cam.valid) {
+        const auto &c = mErrorNear[std::size_t(sel)];
+        drawCellMarker(out, s, cam, W, H, c.x, c.y, c.z, kRed);
+      }
+    }
+    drawLinesBox(out, lines, W - 12, H * 0.36f, size, true, W);
+  }
+
+  /** "东北" for the horizontal way dx, dz points (east +x, south +z). */
+  static std::string directionWord(double dx, double dz) {
+    if (std::abs(dx) < 0.5 && std::abs(dz) < 0.5) return "这里";
+    static const char *kWords[8] = {"东", "东南", "南", "西南", "西", "西北", "北", "东北"};
+    const double a = std::atan2(dz, dx); // 0 east, + toward south
+    const int i = int(std::lround(a / (3.14159265358979 / 4))) & 7;
+    return kWords[i];
+  }
+
+  /** A box around the cell with a beam up, or an arrow at the screen edge toward it when it is not in view. */
+  void drawCellMarker(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H,
+                      int x, int y, int z, std::uint32_t color) {
+    render::Camera c;
+    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
+    c.useForward = true;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
+    if (cam.fov > 0 && s.fovSource != 1) {
+      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
+      c.fovHorizontal = false;
+    } else {
+      c.fovYDeg = s.fovY;
+      c.fovHorizontal = s.fovHorizontal;
+    }
+    c.width = W;
+    c.height = H;
+    render::Projector proj(c);
+    const double fl = std::sqrt(c.forward.x * c.forward.x + c.forward.y * c.forward.y + c.forward.z * c.forward.z);
+    const render::Vec3 fwd{c.forward.x / fl, c.forward.y / fl, c.forward.z / fl};
+    const render::Vec3 at{x + 0.5, y + 0.5, z + 0.5};
+    const render::Vec3 d{at.x - c.eye.x, at.y - c.eye.y, at.z - c.eye.z};
+    const double depth = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+    render::Vec3 q = at;
+    if (depth < 0.1) {
+      const double k = 0.1 - 2 * depth;
+      q = {at.x + fwd.x * k, at.y + fwd.y * k, at.z + fwd.z * k};
+    }
+    const auto pt = proj.point(q);
+    if (!pt) return;
+    const float sx = (*pt)[0], sy = (*pt)[1];
+    if (depth < 0.1 || sx < 0 || sx > W || sy < 0 || sy > H) {
+      const float cx = W / 2, cy = H / 2, m = 48;
+      float dx = sx - cx, dy = sy - cy;
+      if (std::abs(dx) < 1e-3f && std::abs(dy) < 1e-3f) dy = 1;
+      const float t = std::min((cx - m) / std::max(std::abs(dx), 1e-3f), (cy - m) / std::max(std::abs(dy), 1e-3f));
+      const float ex = cx + dx * t, ey = cy + dy * t;
+      const float len = std::hypot(dx, dy), ux = dx / len, uy = dy / len;
+      const float tipX = ex + ux * 16, tipY = ey + uy * 16;
+      line(out, {ex - uy * 10, ey + ux * 10, tipX, tipY}, color, 4);
+      line(out, {ex + uy * 10, ey - ux * 10, tipX, tipY}, color, 4);
+      return;
+    }
+    const double e = 0.02;
+    const double x0 = x - e, y0 = y - e, z0 = z - e, x1 = x + 1 + e, y1 = y + 1 + e, z1 = z + 1 + e;
+    const render::Vec3 corners[8] = {{x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1},
+                                     {x0, y1, z0}, {x1, y1, z0}, {x1, y1, z1}, {x0, y1, z1}};
+    static constexpr int kEdges[12][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6},
+                                          {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+    for (const auto &ed : kEdges)
+      if (auto l = proj.segment(corners[ed[0]], corners[ed[1]])) line(out, *l, color, 3);
+    if (auto l = proj.segment({at.x, y + 1.0, at.z}, {at.x, y + 4.0, at.z})) line(out, *l, color, 2);
+  }
+
+  /** The palette index of the projection's block the crosshair points at (in 48 blocks), -1 none. */
+  int aimedPalette(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
+    if (!lf.structure || !cam.valid) return -1;
+    const auto &st = *lf.structure;
+    const auto &p = s.placement;
+    const auto fp = schematic::footprint(st.size, p.transform.rot);
+    const auto &o = p.origin;
+    const auto snap = game::blockSnapshot(), nearSnap = game::nearSnapshot();
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},
+                                        {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip}, 48.0);
+    for (std::size_t i = 1; i < cells.size(); i++) {
+      const auto &c = cells[i];
+      const game::BlockInfo *info = nullptr;
+      for (const auto *sn : {nearSnap.get(), snap.get()})
+        if (sn && !info)
+          if (auto it = sn->find(game::packPos(c.x, c.y, c.z)); it != sn->end()) info = it->second;
+      const bool inside = c.x >= o.x && c.y >= o.y && c.z >= o.z && c.x < o.x + fp.x && c.y < o.y + fp.y &&
+                          c.z < o.z + fp.z && schematic::layerShown(p, c.y - o.y);
+      if (inside)
+        if (auto local = schematic::toLocal(c.x - o.x, c.y - o.y, c.z - o.z, st.size, p.transform)) {
+          const auto idx = st.at(local->x, local->y, local->z);
+          if (idx >= 0 && std::size_t(idx) < st.palette.size() && !st.palette[std::size_t(idx)].isAir() &&
+              !st.palette[std::size_t(idx)].isVoid())
+            return int(idx);
+        }
+      if (info && !schematic::isReplaceable(info->name)) return -1; // a block of the world in the way
+    }
+    return -1;
+  }
+
+  /** The block the held item puts down ("" not a block), by the game's block list. */
+  static std::string blockForItem(const std::string &item, const schematic::PaletteIndex &pal) {
+    if (item.empty()) return {};
+    if (pal.find(schematic::BlockSpec{item, {}})) return item;
+    std::unordered_set<std::string> names;
+    for (const auto h : pal.handlesWhere([](std::string_view) { return true; })) names.insert(pal.nameOf(h));
+    std::string best;
+    for (const auto &n : names)
+      if (schematic::heldItemFor(schematic::BlockSpec{n, {}}).first == item && (best.empty() || n < best)) best = n;
+    return best;
+  }
+
+  /** The replace buttons: 1 the aimed block's kind with the held block, 2 undo the last one, 3 undo all. */
+  void replaceBlocks(const Settings &s, const LoadedFile &lf, int ask) {
+    std::string from, to;
+    if (ask == 1) {
+      const int idx = aimedPalette(s, lf, game::latestCamera());
+      if (idx < 0) return notice("替换：准星要对着投影里的一个方块");
+      const auto pal = game::server::palette();
+      if (!pal || !game::server::inLocalWorld())
+        return notice("替换：要在单人或本机开的世界里（读手上拿的方块），方块表读好后再试");
+      const auto held = game::server::heldItem();
+      to = blockForItem(held, *pal);
+      if (to.empty())
+        return notice(held.empty() ? "替换：手上要拿着要换成的方块"
+                                   : "替换：手上的 " + schematic::displayName(held, s.chineseNames) + " 不是方块");
+      from = lf.structure->palette[std::size_t(idx)].name;
+    }
+    std::string text;
+    {
+      std::lock_guard lock(mMutex);
+      auto &m = mSettings;
+      if (m.replaceFor != m.placement.file) {
+        m.replaceFor = m.placement.file;
+        m.replaceBlocks.clear();
+      }
+      if (ask != 1 && m.replaceBlocks.empty()) {
+        text = "没有替换";
+      } else if (ask == 2) {
+        const auto [a, b] = m.replaceBlocks.back();
+        m.replaceBlocks.pop_back();
+        text = "撤销替换：" + schematic::displayName(b, s.chineseNames) + " 换回 " + schematic::displayName(a, s.chineseNames);
+      } else if (ask == 3) {
+        m.replaceBlocks.clear();
+        text = "已撤销所有替换";
+      } else {
+        std::erase_if(m.replaceBlocks, [&](const auto &r) { return r.first == from; });
+        if (to != from) m.replaceBlocks.emplace_back(from, to);
+      }
+      saveSettings(settingsFile(), mSettings);
+      mMenuDirty = true;
+    }
+    if (ask == 1) {
+      std::size_t cells = 0;
+      const auto &st = *lf.structure;
+      std::vector<bool> same(st.palette.size());
+      for (std::size_t i = 0; i < st.palette.size(); i++) same[i] = st.palette[i].name == from;
+      for (int x = 0; x < st.size.x; x++)
+        for (int y = 0; y < st.size.y; y++)
+          for (int z = 0; z < st.size.z; z++)
+            if (const auto i = st.at(x, y, z); i >= 0 && std::size_t(i) < same.size() && same[std::size_t(i)]) cells++;
+      text = to == from ? "已换回 " + schematic::displayName(from, s.chineseNames)
+                        : "已把投影里 " + std::to_string(cells) + " 个 " + schematic::displayName(from, s.chineseNames) +
+                              " 换成 " + schematic::displayName(to, s.chineseNames) + "（「撤销上一次替换」可以换回）";
+    }
+    notice(text);
+  }
+
+  /** The structure's palette as shown and built: with the replaced blocks (once ensureExpected ran for it). */
+  const std::vector<schematic::BlockSpec> &paletteOf(const schematic::McStructure &st) const {
+    return mPaletteFor == &st && mPalette.size() == st.palette.size() ? mPalette : st.palette;
+  }
+
+  /** The replacements that apply to this placement's file ("" none), for the keys. */
+  static std::string replaceKey(const Settings &s) {
+    if (s.replaceFor != s.placement.file || s.replaceBlocks.empty()) return {};
+    std::string k;
+    for (const auto &[from, to] : s.replaceBlocks) k += from + ">" + to + ";";
+    return k;
+  }
+
+  static std::string replaceSummary(const Settings &s) {
+    if (s.replaceFor != s.placement.file || s.replaceBlocks.empty()) return "现在没有替换";
+    std::string out = "现在：";
+    for (const auto &[from, to] : s.replaceBlocks) {
+      if (out.size() > 400) {
+        out += "……";
+        break;
+      }
+      out += schematic::displayName(from, s.chineseNames) + " → " + schematic::displayName(to, s.chineseNames) + "；";
+    }
+    return out;
+  }
+
+  /**
+   * The palette with the replacements: the new block with the old one's states where it has them (the game's
+   * closest state once its block list is read, so a plank turned into a log gets an axis).
+   */
+  void buildPalette(const Settings &s, const schematic::McStructure &st, const schematic::PaletteIndex *pal) {
+    mPalette = st.palette;
+    mPaletteFor = &st;
+    mReplaced = false;
+    if (s.replaceFor != s.placement.file) return;
+    for (auto &b : mPalette) {
+      const auto it = std::find_if(s.replaceBlocks.begin(), s.replaceBlocks.end(),
+                                   [&](const auto &r) { return r.first == b.name; });
+      if (it == s.replaceBlocks.end() || it->second == b.name) continue;
+      mReplaced = true;
+      schematic::BlockSpec next = b;
+      next.name = it->second;
+      next.color = -1;
+      if (pal)
+        if (const auto m = pal->find(next))
+          if (auto spec = pal->specOf(m->handle)) {
+            spec->color = -1;
+            next = std::move(*spec);
+          }
+      b = std::move(next);
+    }
+  }
+
   /** Expected palette with the placement's turned / mirrored states. */
   void ensureExpected(const Settings &s, const LoadedFile &lf) {
     const auto &t = s.placement.transform;
-    const std::string key = lf.id() + "|" + std::to_string(t.rot) + std::to_string(t.mirrorX) + std::to_string(t.mirrorZ);
-    if (key == mExpectedKey) return;
+    const auto pal = game::server::palette();
+    const std::string replace = replaceKey(s);
+    const std::string key = lf.id() + "|" + std::to_string(t.rot) + std::to_string(t.mirrorX) + std::to_string(t.mirrorZ) +
+                            (replace.empty() ? "" : "|" + replace + (pal ? "+" : "-"));
+    if (key == mExpectedKey && mPaletteFor == lf.structure.get()) return;
     mExpectedKey = key;
-    mExpected = lf.structure->palette;
+    buildPalette(s, *lf.structure, replace.empty() ? nullptr : pal.get());
+    mExpected = mPalette;
     for (auto &b : mExpected) {
       b.states = schematic::transformStates(b.states, t);
       if (!t.isIdentity())
@@ -4682,10 +5124,11 @@ private:
                      float H) {
     const auto &st = *lf.structure;
     const auto [y0, y1] = shownLayers(s, st);
-    const std::string key = lf.id() + "|" + std::to_string(y0) + "|" + std::to_string(y1);
+    ensureExpected(s, lf);
+    const std::string key = lf.id() + "|" + std::to_string(y0) + "|" + std::to_string(y1) + "|" + mExpectedKey;
     if (key != mMatKey) {
       mMatKey = key;
-      mMaterials = schematic::countMaterials(st, y0, y1);
+      mMaterials = schematic::countMaterials(st, y0, y1, mReplaced ? &mPalette : nullptr);
       mMatTotal = 0;
       for (const auto &m : mMaterials) mMatTotal += m.count;
     }

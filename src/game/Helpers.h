@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "game/BlockReader.h"
+#include "game/ServerBridge.h"
 #include "game/GhostGL.h"
 #include "render/Figures.h"
 
@@ -18,6 +19,8 @@ namespace lamium::game::helpers {
 struct Options {
   bool redstone = false;
   bool hideZero = false; // leave out the dust without power
+  // comparators' output signals by cell (single player), drawn like a dust's power; null: not known
+  const std::vector<server::ComparatorReading> *signals = nullptr;
   bool chunks = false;
   double eye[3]{};       // camera position
 };

@@ -11,6 +11,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <time.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -178,6 +179,7 @@ struct Code {
   std::uintptr_t tagVt = 0, inputVt = 0, helperVt = 0;
   std::uintptr_t codeLo = 0, codeHi = 0;
   bool blockData = false;
+  bool chunks = false; // getChunk(x, z) checked out
 };
 
 std::mutex gMutex; // everything in this block
@@ -191,6 +193,9 @@ std::shared_ptr<const std::vector<PlaceOp>> gPasteOps;
 std::shared_ptr<const std::vector<BlockData>> gPasteData;
 std::uint64_t gPasteGen = 0;
 bool gPasteStop = false;
+bool gPasteUndo = false; // the current gPasteGen is an undo: the server builds its list
+UndoInfo gUndoInfo;      // server -> worker
+TickStats gTickStats;    // server -> worker
 bool gPrinterOn = false;
 int gPrinterRate = 8;
 std::shared_ptr<const std::vector<PrintOp>> gPrintPlan;
@@ -239,6 +244,7 @@ std::string gProblem;  // why something is unavailable in this world
 std::string gFoundReport, gInstallReport;
 struct PasteStatus {
   bool active = false, finished = false;
+  bool undo = false; // putting back what a paste changed
   std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0;
   std::size_t filled = 0; // block entities loaded (chests' contents…)
 } gPasteStatus;
@@ -307,7 +313,22 @@ std::uint64_t gElytraChecks = 0; // checks done
 // Container preview
 bool gPreview = false;
 ContainerView gView;
+std::shared_ptr<const ErrorScan> gErrorScan;          // worker -> server
+std::shared_ptr<const ErrorReport> gErrorReport;      // server -> worker
+// BlockSource::getChunk(int x, int z) -> LevelChunk* (null: not loaded); checked in its code at install
+constexpr std::size_t kSlotGetChunkXZ = 40;
+constexpr std::uint32_t kStpW1W2Sp = 0x29000BE1, kLdrX8X8_148 = 0xF940A508; // stp w1, w2, [sp]; ldr x8, [x8, #0x148]
+using GetChunkFn = void *(*)(const void *source, int x, int z);
+std::vector<ComparatorReading> gComparatorsWanted; // worker -> server
+std::shared_ptr<const std::vector<ComparatorReading>> gComparators; // server -> worker
+// ComparatorBlockActor: its vtable once checked, its output signal (load() stores it there; checked in its code)
+std::atomic<std::uintptr_t> gComparatorVt{0};
+std::uintptr_t gNotComparatorVt = 0;
+constexpr std::size_t kComparatorSignalOff = 0xe0, kComparatorLoadStoreAt = 0x2c;
+constexpr std::uint32_t kStrW0X20_E0 = 0xB900E280; // str w0, [x20, #0xe0]
 HandInfo gHand;
+std::string gHeldItem; // read every 10 ticks
+Clock::time_point gHeldAt{};
 // Water put into blocks (second layer) by the printer: set and read back, or refused / not taken.
 std::atomic<std::uint64_t> gWaterSet{0}, gWaterRefused{0};
 
@@ -387,6 +408,23 @@ struct Server {
   std::uint64_t pasteNextRetry = 0;
   std::vector<PlaceOp> pasteRails; // set again at the end: rails placed later turn their neighbours
   int pasteFixPasses = 0;
+  // undo: per paste, the blocks it changed as they were before, in the order it changed them
+  struct Old {
+    std::uintptr_t block;
+    std::int32_t x, y, z;
+    bool extra;
+  };
+  struct UndoRecord {
+    void *source = nullptr; // the dimension's BlockSource it was pasted in
+    std::vector<Old> old;
+    bool partial = false; // more than kUndoMax: only the first ones kept
+  };
+  std::vector<UndoRecord> undo; // oldest first
+  bool undoing = false;         // the paste going on is an undo: nothing recorded
+  // tick stats
+  std::int64_t statWall = 0, statCpu = 0, lastCpu = 0;
+  int statTicks = 0;
+  double statMax = 0;
   // printer: rails set again, by position, to stop if the game keeps turning one
   std::unordered_map<std::uint64_t, int> railTries;
   // Cell (and layer) -> tick it was last set: a block the game takes away again waits before the next try,
@@ -425,6 +463,16 @@ struct Server {
     bool turn = true; // false: only the contents
   };
   std::vector<Fix> fixes;
+  // error list: the scan going on, where it is (columns x-z of the placed footprint, then y), what it found
+  std::shared_ptr<const ErrorScan> errorScan;
+  std::size_t errorCursor = 0;
+  bool errorColumnLoaded = false;
+  std::shared_ptr<ErrorReport> errorPass;
+  bool errorFirstDone = false;
+  std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
+  // comparators read last (signal -1: not one), and whether gComparators has them
+  std::vector<ComparatorReading> comparators;
+  bool comparatorsShown = false;
 } S;
 PlayerInfo gPlayerInfo; // under gMutex
 
@@ -852,13 +900,47 @@ bool fixRail(void *src, const PlaceOp &op, const std::unordered_set<std::uintptr
   return setBlock(src, op, flags);
 }
 
-void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
-              const std::shared_ptr<const std::vector<BlockData>> &data, std::uint64_t gen, bool stop,
+constexpr std::size_t kUndoMax = 2000000; // blocks kept for undo, all pastes together (24 bytes each)
+
+std::size_t undoBlocks() {
+  std::size_t n = 0;
+  for (const auto &r : S.undo) n += r.old.size();
+  return n;
+}
+
+/** The newest undo record as ops putting the old blocks back, newest change first; dropped from the records. */
+std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src) {
+  if (S.undo.empty() || S.undo.back().source != src) return nullptr;
+  auto rec = std::move(S.undo.back());
+  S.undo.pop_back();
+  std::vector<PlaceOp> ops;
+  ops.reserve(rec.old.size());
+  for (auto it = rec.old.rbegin(); it != rec.old.rend(); ++it) {
+    PlaceOp op;
+    op.x = it->x;
+    op.y = it->y;
+    op.z = it->z;
+    op.block = it->block;
+    op.extra = it->extra;
+    ops.push_back(op);
+  }
+  return std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
+}
+
+void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
+              const std::shared_ptr<const std::vector<BlockData>> &data, std::uint64_t gen, bool stop, bool undo,
               const std::unordered_set<std::uintptr_t> *rails) {
   if (gen != S.pasteGen) {
+    if (undo && !src) return; // the list is built from the records of this dimension: wait for it
     S.pasteGen = gen;
+    S.undoing = undo;
+    if (undo) ops = takeUndo(src);
+    else if (ops && !ops->empty()) {
+      S.undo.push_back({src, {}, false});
+      if (S.undo.size() > 20) S.undo.erase(S.undo.begin());
+    }
     S.pasteOps = ops;
-    S.pasteData = data;
+    S.pasteData = undo ? nullptr : data;
     S.pasteFillLater.clear();
     S.pasteRails.clear();
     S.pasteFixPasses = 0;
@@ -867,6 +949,7 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
     S.paste = {};
     S.paste.active = ops && !ops->empty();
     S.paste.total = ops ? ops->size() : 0;
+    S.paste.undo = undo;
   }
   if (stop) S.paste.active = false;
   if (!S.paste.active || !S.pasteOps || !src) return;
@@ -890,13 +973,20 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
       S.paste.outside++;
       continue;
     }
-    if (getBlock(src, op) == reinterpret_cast<const void *>(op.block)) {
+    const void *before = getBlock(src, op);
+    if (before == reinterpret_cast<const void *>(op.block)) {
       S.paste.same++;
       fill(op, true);
       continue;
     }
     if (setBlock(src, op, op.update ? kFlagsPrint : kFlagsPaste)) {
       S.paste.placed++;
+      if (!S.undoing && before && !S.undo.empty()) {
+        while (S.undo.size() > 1 && undoBlocks() >= kUndoMax) S.undo.erase(S.undo.begin()); // older pastes go first
+        auto &rec = S.undo.back();
+        if (rec.old.size() < kUndoMax) rec.old.push_back({reinterpret_cast<std::uintptr_t>(before), op.x, op.y, op.z, op.extra});
+        else rec.partial = true;
+      }
       fill(op, true);
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
     } else if (op.extra) {
@@ -1632,6 +1722,141 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
   }
 }
 
+void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const schematic::PaletteIndex *pal) {
+  if (scan != S.errorScan) {
+    S.errorScan = scan;
+    S.errorCursor = 0;
+    S.errorPass.reset();
+    S.errorFirstDone = false;
+    S.errorVerdicts.clear();
+    std::lock_guard lock(gMutex);
+    gErrorReport.reset();
+  }
+  if (!scan || !scan->structure || !scan->expected || !scan->handles || !pal || !gCode.chunks) return;
+  const auto &st = *scan->structure;
+  const auto &p = scan->placement;
+  const auto &expected = *scan->expected;
+  const auto &handles = *scan->handles;
+  const auto fp = schematic::footprint(st.size, p.transform.rot);
+  const std::size_t total = std::size_t(std::max(fp.x, 0)) * std::size_t(std::max(fp.y, 0)) * std::size_t(std::max(fp.z, 0));
+  if (!total || expected.size() != st.palette.size() || handles.size() != expected.size()) return;
+  if (!S.errorPass) {
+    S.errorPass = std::make_shared<ErrorReport>();
+    S.errorPass->scan = scan.get();
+  }
+  auto &r = *S.errorPass;
+  const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
+  const auto deadline = Clock::now() + std::chrono::microseconds(2500);
+  const auto floorDiv = [](int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); };
+  for (int n = 0; S.errorCursor < total; n++) {
+    if ((n & 255) == 255 && Clock::now() > deadline) break;
+    const std::size_t i = S.errorCursor++;
+    const int y = int(i % std::size_t(fp.y));
+    const std::size_t column = i / std::size_t(fp.y);
+    const int x = int(column % std::size_t(fp.x)), z = int(column / std::size_t(fp.x));
+    const int wx = p.origin.x + x, wy = p.origin.y + y, wz = p.origin.z + z;
+    if (y == 0) S.errorColumnLoaded = getChunk(src, floorDiv(wx), floorDiv(wz)) != nullptr;
+    if (!schematic::layerShown(p, y)) continue;
+    const auto local = schematic::toLocal(x, y, z, st.size, p.transform);
+    if (!local) continue;
+    const auto idx = st.at(local->x, local->y, local->z);
+    if (idx < 0 || std::size_t(idx) >= expected.size() || expected[std::size_t(idx)].isVoid()) continue;
+    if (!S.errorColumnLoaded) {
+      r.unloaded++;
+      continue;
+    }
+    r.checked++;
+    const BlockPos pos{wx, wy, wz};
+    const auto have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
+    if (have && have == handles[std::size_t(idx)]) continue;
+    const std::uint64_t key = (std::uint64_t(std::uint32_t(idx)) << 44) ^ std::uint64_t(have);
+    auto it = S.errorVerdicts.find(key);
+    if (it == S.errorVerdicts.end()) {
+      auto status = schematic::CellStatus::Unknown;
+      if (const auto spec = pal->specOf(have))
+        status = schematic::compareBlock(expected[std::size_t(idx)], spec->name, spec->states);
+      it = S.errorVerdicts.emplace(key, std::uint8_t(status)).first;
+    }
+    const auto status = schematic::CellStatus(it->second);
+    switch (status) {
+    case schematic::CellStatus::Missing: r.missing++; break;
+    case schematic::CellStatus::WrongBlock: r.wrongBlock++; break;
+    case schematic::CellStatus::WrongState: r.wrongState++; break;
+    case schematic::CellStatus::Extra: r.extra++; break;
+    default: continue;
+    }
+    if ((status != schematic::CellStatus::Extra || scan->listExtra) && r.cells.size() < 100000)
+      r.cells.push_back({wx, wy, wz, status, idx, have});
+  }
+  r.total = total;
+  if (S.errorCursor >= total) { // the pass is done: shown, and the next one starts
+    r.done = true;
+    S.errorFirstDone = true;
+    std::shared_ptr<const ErrorReport> done = std::move(S.errorPass);
+    S.errorCursor = 0;
+    if (S.errorVerdicts.size() > 100000) S.errorVerdicts.clear();
+    std::lock_guard lock(gMutex);
+    gErrorReport = std::move(done);
+  } else if (!S.errorFirstDone && S.ticks % 10 == 0) { // the first pass: shown as it goes
+    auto copy = std::make_shared<ErrorReport>(r);
+    std::lock_guard lock(gMutex);
+    gErrorReport = std::move(copy);
+  }
+}
+
+/** Whether actor is a ComparatorBlockActor whose signal is where this game version keeps it. */
+bool isComparator(std::uintptr_t actor) {
+  const auto vt = rd(actor);
+  if (!vt) return false;
+  if (vt == gComparatorVt.load(std::memory_order_relaxed)) return true;
+  if (vt == gNotComparatorVt) return false;
+  if (typeNameOf(S.map, actor) != "20ComparatorBlockActor") return false; // another block actor: asked again
+  const auto load = S.map.read<std::uintptr_t>(vt + 2 * 8); // slot 2: load(), which sets the signal last
+  const auto word = load ? S.map.read<std::uint32_t>(*load + kComparatorLoadStoreAt) : std::nullopt;
+  if (!word || *word != kStrW0X20_E0) {
+    gNotComparatorVt = vt; // another game version: not read
+    return false;
+  }
+  gComparatorVt = vt;
+  return true;
+}
+
+void runComparators(void *src) {
+  std::vector<ComparatorReading> want;
+  {
+    std::lock_guard lock(gMutex);
+    want = gComparatorsWanted;
+  }
+  if (want.empty() || gNotComparatorVt) {
+    if (S.comparatorsShown) {
+      S.comparatorsShown = false;
+      std::lock_guard lock(gMutex);
+      gComparators.reset();
+    }
+    return;
+  }
+  bool changed = !S.comparatorsShown || want.size() != S.comparators.size();
+  if (want.size() > 512) want.resize(512);
+  for (std::size_t i = 0; i < want.size(); i++) {
+    auto &c = want[i];
+    const BlockPos pos{c.x, c.y, c.z};
+    const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
+    c.signal = -1;
+    if (heapPtr(actor) && isComparator(actor)) c.signal = std::clamp(*reinterpret_cast<const std::int32_t *>(actor + kComparatorSignalOff), 0, 15);
+    if (!changed) {
+      const auto &o = S.comparators[i];
+      changed = o.x != c.x || o.y != c.y || o.z != c.z || o.signal != c.signal;
+    }
+  }
+  if (!changed) return;
+  S.comparators = want;
+  S.comparatorsShown = true;
+  std::erase_if(want, [](const ComparatorReading &c) { return c.signal < 0; });
+  auto list = std::make_shared<const std::vector<ComparatorReading>>(std::move(want));
+  std::lock_guard lock(gMutex);
+  gComparators = std::move(list);
+}
+
 /**
  * Easy place: the player placed these by hand (the game turned them by where the player looked); once the block
  * is in, the same block in the structure's state goes in its place. Something else there: left alone.
@@ -1673,16 +1898,52 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
   });
 }
 
+/** Ticks per second and CPU time per tick, over about a second (this is called once per level tick). */
+void countTick(Clock::time_point now) {
+  timespec ts{};
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+  const std::int64_t cpu = std::int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
+  const std::int64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+  if (S.lastCpu && wall - S.statWall < 3000000000LL) {
+    S.statMax = std::max(S.statMax, double(cpu - S.lastCpu) / 1e6);
+    S.statTicks++;
+  } else { // the first tick, or after a pause: start again
+    S.statWall = wall;
+    S.statCpu = cpu;
+    S.statTicks = 0;
+    S.statMax = 0;
+  }
+  S.lastCpu = cpu;
+  if (S.statTicks >= 20 || (S.statTicks > 0 && wall - S.statWall >= 1000000000)) {
+    TickStats t;
+    t.valid = true;
+    t.tps = S.statTicks * 1e9 / double(std::max<std::int64_t>(wall - S.statWall, 1));
+    t.mspt = double(cpu - S.statCpu) / 1e6 / S.statTicks;
+    t.msptMax = S.statMax;
+    {
+      std::lock_guard lock(gMutex);
+      gTickStats = t;
+    }
+    S.statWall = wall;
+    S.statCpu = cpu;
+    S.statTicks = 0;
+    S.statMax = 0;
+  }
+}
+
 void serverTick(void *self) {
   const auto now = Clock::now();
+  if (self == S.player || !S.player || now - S.lastTick >= std::chrono::seconds(2)) countTick(now);
   if (self != S.player) {
     if (S.player && now - S.lastTick < std::chrono::seconds(2)) return; // another player on this host: keep the first
+    S.undo.clear(); // another world
     S.player = self;
     gServerPlayer = self;
     S.found = false;
     S.nextDiscover = S.ticks;
     S.lastWanted.clear();
   } else if (now - S.lastTick > std::chrono::seconds(20)) {
+    S.undo.clear();
     S.found = false; // probably another world: look again (a short pause keeps what was found)
     S.nextDiscover = S.ticks;
   }
@@ -1716,6 +1977,7 @@ void serverTick(void *self) {
   std::string entityKey;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
+  bool pasteUndo;
   bool stop, printerOn, autoSelect, reselect, restock, toolGuard, preview, autoElytra;
   int rate, guardLeft, elytraLeft;
   std::shared_ptr<const schematic::PaletteIndex> pal;
@@ -1731,6 +1993,7 @@ void serverTick(void *self) {
     pasteOps = gPasteOps;
     pasteData = gPasteData;
     pasteGen = gPasteGen;
+    pasteUndo = gPasteUndo;
     stop = std::exchange(gPasteStop, false);
     plan = gPrintPlan;
     entityOps = gEntityOps;
@@ -1784,7 +2047,20 @@ void serverTick(void *self) {
     view.emplace();
     runPreview(src, replaceable.get(), pal.get(), *view);
   }
-  runPaste(src, pasteOps, pasteData, pasteGen, stop, rails.get());
+  if (S.ticks % 4 == 2) runComparators(src);
+  {
+    std::shared_ptr<const ErrorScan> scan;
+    {
+      std::lock_guard lock(gMutex);
+      scan = gErrorScan;
+    }
+    runErrorScan(src, scan, pal.get());
+  }
+  std::optional<std::string> held;
+  if (S.ticks % 10 == 3 && S.inventory)
+    if (const int sel = selectedSlot(); sel >= 0 && sel < kHotbarSlots)
+      if (const auto inv = readInventory(); !inv.empty()) held = inv[std::size_t(sel)].item;
+  runPaste(src, pasteOps, pasteData, pasteGen, stop, pasteUndo, rails.get());
   std::string missing, note;
   std::uint64_t printed = 0;
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
@@ -1817,8 +2093,16 @@ void serverTick(void *self) {
     }
   }
 
+  UndoInfo undoInfo;
+  for (const auto &r : S.undo)
+    if (r.source == src) {
+      undoInfo.pastes++;
+      undoInfo.blocks += r.old.size();
+    }
+  if (!S.undo.empty() && S.undo.back().source == src) undoInfo.partial = S.undo.back().partial;
   std::lock_guard lock(gMutex);
   gPasteStatus = S.paste;
+  gUndoInfo = undoInfo;
   gPrinted += printed;
   gCreative = creative();
   if (carried) gInventory = std::move(carried);
@@ -1828,6 +2112,10 @@ void serverTick(void *self) {
   if (view) gView = std::move(*view);
   if (!preview) gView = {};
   gHand = hand;
+  if (held) {
+    gHeldItem = std::move(*held);
+    gHeldAt = Clock::now();
+  }
 }
 
 void tickDetour(void *self) {
@@ -1900,6 +2188,8 @@ bool install(std::string &status) {
             hasWord(*mod, removeFn, 32, kMovW3_3) && hasWord(*mod, removeFn, 32, kLdrX6SetBlock);
   c.extra = c.place && mod->isCode(slotOf(c.sourceVt, kSlotSetExtraBlock)) &&
             mod->isCode(slotOf(c.sourceVt, kSlotGetExtraBlock));
+  if (const auto fn = slotOf(c.sourceVt, kSlotGetChunkXZ); mod->isCode(fn) && mod->isCode(fn + 0x2c))
+    c.chunks = word(fn + 0x20) == kStpW1W2Sp && word(fn + 0x28) == kLdrX8X8_148;
   for (auto [slotIndex, out] : {std::pair{kSlotMinHeight, &c.minHeightOff}, std::pair{kSlotMaxHeight, &c.maxHeightOff}}) {
     const auto fn = slotOf(c.sourceVt, slotIndex);
     if (!mod->isCode(fn) || word(fn + 4) != kRet) continue;
@@ -2077,9 +2367,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: blockData=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.blockData, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -2126,6 +2416,7 @@ void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data) {
   std::lock_guard lock(gMutex);
   gPasteOps = std::move(list);
   gPasteData = std::move(entities);
+  gPasteUndo = false;
   gPasteGen++;
   gPasteStop = false;
 }
@@ -2133,6 +2424,27 @@ void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data) {
 void stopPaste() {
   std::lock_guard lock(gMutex);
   gPasteStop = true;
+}
+
+void undoPaste() {
+  std::lock_guard lock(gMutex);
+  gPasteOps = nullptr;
+  gPasteData = nullptr;
+  gPasteUndo = true;
+  gPasteGen++;
+  gPasteStop = false;
+}
+
+UndoInfo undoInfo() {
+  std::lock_guard lock(gMutex);
+  return gUndoInfo;
+}
+
+TickStats tickStats() {
+  std::lock_guard lock(gMutex);
+  auto t = gTickStats;
+  t.valid = t.valid && Clock::now() - gLastTick < std::chrono::seconds(2);
+  return t;
 }
 
 void setPrinter(bool on, int blocksPerSecond) {
@@ -2299,7 +2611,8 @@ std::vector<std::string> statusLines() {
   const auto &p = gPasteStatus;
   if (p.active || p.finished) {
     char buf[200];
-    std::snprintf(buf, sizeof(buf), "粘贴：%s 已放 %zu，本来就对 %zu%s", p.active ? "进行中" : "完成", p.placed, p.same,
+    std::snprintf(buf, sizeof(buf), "%s：%s 已放%s %zu，本来就对 %zu%s", p.undo ? "撤销粘贴" : "粘贴",
+                  p.active ? "进行中" : "完成", p.undo ? "回" : "", p.placed, p.same,
                   p.waiting ? ("，等区块加载 " + std::to_string(p.waiting) + "（走近一点）").c_str() : "");
     out.emplace_back(buf);
     if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));
@@ -2364,6 +2677,40 @@ std::string cooldownStatus() {
 void setContainerPreview(bool on) {
   std::lock_guard lock(gMutex);
   gPreview = on;
+}
+
+void setErrorScan(std::shared_ptr<const ErrorScan> scan) {
+  std::lock_guard lock(gMutex);
+  gErrorScan = std::move(scan);
+}
+
+std::shared_ptr<const ErrorReport> errorReport() {
+  std::lock_guard lock(gMutex);
+  return Clock::now() - gLastTick < std::chrono::seconds(2) ? gErrorReport : nullptr;
+}
+
+std::string blockName(std::uintptr_t block) {
+  std::shared_ptr<const schematic::PaletteIndex> pal;
+  {
+    std::lock_guard lock(gMutex);
+    pal = gPalette;
+  }
+  return pal ? pal->nameOf(block) : std::string();
+}
+
+std::string heldItem() {
+  std::lock_guard lock(gMutex);
+  return Clock::now() - gHeldAt < std::chrono::seconds(2) ? gHeldItem : std::string();
+}
+
+void watchComparators(std::vector<ComparatorReading> cells) {
+  std::lock_guard lock(gMutex);
+  gComparatorsWanted = std::move(cells);
+}
+
+std::shared_ptr<const std::vector<ComparatorReading>> comparatorReadings() {
+  std::lock_guard lock(gMutex);
+  return Clock::now() - gLastTick < std::chrono::seconds(2) ? gComparators : nullptr;
 }
 
 ContainerView containerView() {

@@ -48,12 +48,15 @@ std::string blockReaderStatus();
 /** Text for the debug dump. */
 std::string blockReaderReport();
 
-/** A redstone dust and its power (0..15). */
+enum class PowerKind : std::uint8_t { Wire, Repeater, Comparator };
+
+/** A redstone dust and its power (0..15); a repeater and its delay (1..4); a comparator (power: 1 subtracting). */
 struct PowerCell {
   int x = 0, y = 0, z = 0;
   std::uint8_t power = 0;
   float top = 0;     // its top above the cell's bottom, where the number goes
   bool wire = false; // redstone dust
+  PowerKind kind = PowerKind::Wire;
 };
 
 struct PowerSnapshot {

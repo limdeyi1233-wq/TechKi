@@ -200,7 +200,12 @@ std::shared_ptr<const PowerSnapshot> gPowerSnap; // under gMutex
 
 struct PowerState {
   std::unordered_map<const BlockInfo *, std::uint8_t> kinds;
-  std::unordered_map<const BlockInfo *, std::pair<int, float>> powers; // power (-1 none), height of its top
+  struct Power {
+    int power = -1; // -1: nothing to show
+    float top = 0;  // height of its top
+    PowerKind kind = PowerKind::Wire;
+  };
+  std::unordered_map<const BlockInfo *, Power> powers;
   int minX = 0, minY = 0, minZ = 0, sx = 0, sy = 0, sz = 0;
   std::vector<std::uint8_t> grid;
   std::size_t cursor = 0;
@@ -378,16 +383,27 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
   gGrid = g;
 }
 
-/** The power of a redstone dust (its redstone_signal state); -1 for anything else. */
-std::pair<int, float> powerOf(const BlockInfo *b) {
-  if (!b) return {-1, 0};
+int intState(const BlockInfo &b, const char *name) {
+  if (auto it = b.states.find(name); it != b.states.end())
+    if (const auto *v = std::get_if<std::int32_t>(&it->second)) return *v;
+  return 0;
+}
+
+/**
+ * The power of a redstone dust (its redstone_signal state), a repeater's delay (1..4), a comparator's mode
+ * (1 subtracting); power -1 for anything else.
+ */
+PowerState::Power powerOf(const BlockInfo *b) {
+  if (!b) return {};
   auto &cache = gPower.powers;
   if (auto it = cache.find(b); it != cache.end()) return it->second;
-  std::pair<int, float> r{-1, 0};
+  PowerState::Power r;
   if (b->name == "minecraft:redstone_wire") {
-    r.first = 0;
-    if (auto it = b->states.find("redstone_signal"); it != b->states.end())
-      if (const auto *v = std::get_if<std::int32_t>(&it->second)) r.first = std::clamp(*v, 0, 15);
+    r.power = std::clamp(intState(*b, "redstone_signal"), 0, 15);
+  } else if (b->name == "minecraft:powered_repeater" || b->name == "minecraft:unpowered_repeater") {
+    r = {std::clamp(intState(*b, "repeater_delay"), 0, 3) + 1, 2 / 16.0f, PowerKind::Repeater};
+  } else if (b->name == "minecraft:powered_comparator" || b->name == "minecraft:unpowered_comparator") {
+    r = {intState(*b, "output_subtract_bit") ? 1 : 0, 2 / 16.0f, PowerKind::Comparator};
   }
   cache.emplace(b, r);
   return r;
@@ -429,9 +445,9 @@ void powerFrame(const ReadableMap &map, const float *cameraPos) {
     const auto *info =
         infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(st.minX + x, st.minY + y, st.minZ + z)));
     st.grid[i] = blockKind(info);
-    if (const auto [power, top] = powerOf(info); power >= 0)
-      st.cells.push_back({st.minX + x, st.minY + y, st.minZ + z, std::uint8_t(power), top,
-                          info->name == "minecraft:redstone_wire"});
+    if (const auto p = powerOf(info); p.power >= 0)
+      st.cells.push_back({st.minX + x, st.minY + y, st.minZ + z, std::uint8_t(p.power), p.top,
+                          p.kind == PowerKind::Wire, p.kind});
   }
   if (st.cursor < total) return;
   auto snap = std::make_shared<PowerSnapshot>();

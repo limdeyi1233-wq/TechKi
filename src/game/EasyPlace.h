@@ -43,6 +43,9 @@ struct Options {
   bool pick = true;
   // 点歪了也能放（手机）：准星没正对着要放的格子时，射线旁边一格以内最近的缺的格子也算
   bool nearby = true;
+  // 放置限制（像 Tweakeroo）：按住放置键连着放时，只放在和按下去那一下同一平面 1 / 同一直线 2 / 同一列 3 的格子，
+  // 或只点同一面 4；0 关。按下去的那一下不限
+  int restrict = 0;
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

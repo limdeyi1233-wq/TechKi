@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.63.0";
+constexpr const char *kVersion = "0.64.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1125,6 +1125,9 @@ private:
          "5", "40", "按住放置键时，准星扫过的投影格子每秒最多放几个（最多到帧率）；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
         {"easy", "放对", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
          "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
+        {"easy", "放对", "noInteractEasy", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
+         "和「玩家」页「放置」里的是同一个开关。开着时（单人）：拿着方块点熔炉、箱子、漏斗这类方块不打开界面，"
+         "直接放在点的那一面外面，轻松放置也会点着它们放（漏斗口朝着漏斗一次放对）；关掉就照常打开"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"printer", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
@@ -1540,7 +1543,7 @@ private:
       mSettings.easyPick = parseBool(value);
     } else if (key == "easyNear") {
       mSettings.easyNear = parseBool(value);
-    } else if (key == "noInteract") {
+    } else if (key == "noInteract" || key == "noInteractEasy") {
       mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
       mSettings.easyAir = parseBool(value);

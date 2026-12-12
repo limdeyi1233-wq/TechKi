@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -68,7 +69,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.68.0";
+constexpr const char *kVersion = "0.69.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -93,6 +94,7 @@ constexpr std::uint32_t kWrong = 0xFFFF4040u;   // wrong block
 constexpr std::uint32_t kState = 0xFFFFA020u;   // right block, wrong direction / state
 constexpr std::uint32_t kExtra = 0xFFFF50FFu;   // block where the structure wants air
 constexpr std::uint32_t kGreen = 0xFF60FF80u;
+constexpr std::uint32_t kOtherBox = 0xFF9AA8FFu; // the other projections' outlines and names
 constexpr std::size_t kMaxCommands = 4000; // the overlay accepts 4096 per module
 
 /** A file's modification time and size: a change means it was written again. */
@@ -699,6 +701,7 @@ private:
   std::string mWorldName;
   WorldWaypoints mWp;
   int mWpSel = 0;
+  int mExtraSel = 0; // 多个投影: the one picked in the menu (under mMutex)
   int mDimension = -1;
   std::atomic_bool mAddWaypoint{false};
   std::atomic_bool mWpMoveHere{false};
@@ -994,6 +997,8 @@ private:
                (added.size() > 1 ? " 等 " + std::to_string(added.size()) + " 个" : "") + "（已加进菜单的列表）");
     }
 
+    for (auto it = mExtraFiles.begin(); it != mExtraFiles.end();) // the other projections' files: read again
+      it = stampOf(pathOf(it->first)) != it->second->stamp ? mExtraFiles.erase(it) : std::next(it);
     std::shared_ptr<LoadedFile> lf;
     {
       std::lock_guard lock(mMutex);
@@ -1022,10 +1027,12 @@ private:
   bool registerMenu() {
     Settings s;
     std::vector<std::string> files;
+    int extraSel = 0;
     {
       std::lock_guard lock(mMutex);
       s = mSettings;
       files = mFiles;
+      extraSel = mExtraSel;
     }
     const auto &p = s.placement;
     int fileIndex = 0;
@@ -1379,6 +1386,29 @@ private:
       items.push_back({"shape", "样子", "shDelete", "删除这个形状", ConfigType::Button, "", "", "", ""});
     }
 
+    { // 多个投影
+      items.push_back({"multi", "其他投影", "extrasShown", "显示其他投影", ConfigType::Toggle, b(s.extrasShown), "", "",
+                       "列表里的投影和当前投影一起显示。它们只画缺的方块（3D 绘制时带材质，不然画线框），放对了的不画，"
+                       "外框淡紫色、上面写着文件名；轻松放置、打印机、粘贴、错误列表、材料清单只对当前投影"});
+      items.push_back({"multi", "其他投影", "extraAdd", "把当前投影留一份在这里", ConfigType::Button, "", "", "",
+                       "当前投影（文件、位置、方向）加进列表，一直显示在原地；然后在「投影：结构与位置」里换文件或挪位置，"
+                       "就是另一个投影。最多 8 个，按世界不分开"});
+      if (!s.extras.empty()) {
+        std::vector<std::string> names;
+        for (const auto &e : s.extras)
+          names.push_back(e.file + " @ " + std::to_string(e.origin.x) + "," + std::to_string(e.origin.y) + "," +
+                          std::to_string(e.origin.z) + (e.visible ? "" : "（隐藏）"));
+        const int sel = std::clamp(extraSel, 0, int(s.extras.size()) - 1);
+        const auto &e = s.extras[std::size_t(sel)];
+        items.push_back({"multi", "列表", "extraSel", "选一个", ConfigType::Radio, std::to_string(sel), joinOptions(names),
+                         "", ""});
+        items.push_back({"multi", "列表", "extraVisible", "显示这一个", ConfigType::Toggle, b(e.visible), "", "", ""});
+        items.push_back({"multi", "列表", "extraSwap", "和当前投影互换", ConfigType::Button, "", "", "",
+                         "选中的变成当前投影（就能对它轻松放置、打印、粘贴），原来的当前投影放进列表里它的位置"});
+        items.push_back({"multi", "列表", "extraDelete", "从列表里删掉", ConfigType::Button, "", "", "", ""});
+      }
+    }
+
     pl::modmenu::ModuleBuilder menu(kModuleId, "TechKi");
     menu.modId(mSelf.getId())
         .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）和 StructGenPack 的 .sgpk。结构文件放在：" + schematicsDir().string() +
@@ -1391,6 +1421,7 @@ private:
     using pl::modmenu::ConfigControlTypeV2;
     pl::modmenu::ConfigSchemaBuilder schema;
     schema.category("place", "投影：结构与位置", "选文件，摆好位置和方向")
+        .category("multi", "投影：多个投影", "同时显示好几个投影")
         .category("layer", "投影：分层", "一层一层地搭")
         .category("view", "投影：显示", "缺的方块怎么画，屏幕上显示什么")
         .category("easy", "投影：轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品")
@@ -1408,9 +1439,9 @@ private:
         .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
         .defaultCategory("place");
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
-      static constexpr std::string_view kTabs[] = {"place", "layer",  "view",   "easy",    "printer", "build",
-                                                   "save",  "shape",  "wp",     "hud",     "counter", "assist",
-                                                   "player", "soul",  "align"};
+      static constexpr std::string_view kTabs[] = {"place", "multi",  "layer", "view",    "easy",   "printer",
+                                                   "build", "save",   "shape", "wp",      "hud",    "counter",
+                                                   "assist", "player", "soul", "align"};
       const auto tab = [](std::string_view c) {
         for (std::size_t i = 0; i < std::size(kTabs); i++)
           if (c == kTabs[i]) return i;
@@ -1540,7 +1571,7 @@ private:
       return;
     }
     if (key == "moveHere" || key == "file" || key == "x" || key == "y" || key == "z" || key == "rot" ||
-        key == "mirrorX" || key == "mirrorZ") {
+        key == "mirrorX" || key == "mirrorZ" || key == "extraSwap") {
       std::lock_guard lock(mMutex);
       if (mSettings.locked && changesPlacement(key, value)) {
         mNotice = "投影已锁定：先关掉菜单里的「锁定投影位置」再改";
@@ -1788,6 +1819,54 @@ private:
              : key == "selX2" ? &mSettings.selX2 : key == "selY2" ? &mSettings.selY2 : &mSettings.selZ2;
       *f = std::clamp(*v, -30000000, 30000000);
       mMenuDirty = true; // the size in the descriptions
+    } else if (key == "extrasShown") {
+      mSettings.extrasShown = parseBool(value);
+    } else if (key == "extraAdd" || key == "extraSel" || key == "extraVisible" || key == "extraSwap" ||
+               key == "extraDelete") {
+      auto &list = mSettings.extras;
+      auto say = [&](std::string t) {
+        mNotice = std::move(t);
+        mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      };
+      mMenuDirty = true;
+      if (key == "extraAdd") {
+        if (p.file.empty()) return say("还没有当前投影");
+        if (list.size() >= Settings::kMaxExtras) return say("其他投影最多 8 个：先删掉一个");
+        schematic::Placement e = p;
+        e.visible = true;
+        e.layerMode = schematic::LayerMode::All;
+        e.layer = 0;
+        list.push_back(std::move(e));
+        mExtraSel = int(list.size()) - 1;
+        mSettings.extrasShown = true;
+        say("已留一份在原地（其他投影 " + std::to_string(list.size()) + " 个）：现在换文件或挪位置就是另一个投影");
+      } else if (list.empty()) {
+        return;
+      } else {
+        const int sel = std::clamp(mExtraSel, 0, int(list.size()) - 1);
+        auto &e = list[std::size_t(sel)];
+        if (key == "extraSel") {
+          if (auto v = parseInt(value)) mExtraSel = std::clamp(*v, 0, int(list.size()) - 1);
+        } else if (key == "extraVisible") {
+          e.visible = parseBool(value);
+        } else if (key == "extraSwap") {
+          schematic::Placement now = p;
+          p.file = e.file;
+          p.origin = e.origin;
+          p.transform = e.transform;
+          p.layerMode = schematic::LayerMode::All;
+          p.layer = 0;
+          e.file = now.file;
+          e.origin = now.origin;
+          e.transform = now.transform;
+          e.visible = true;
+          say("当前投影换成了 " + p.file + "，原来的 " + now.file + " 放进了列表");
+        } else {
+          say("已删掉 " + e.file);
+          list.erase(list.begin() + sel);
+          mExtraSel = std::clamp(sel, 0, std::max(0, int(list.size()) - 1));
+        }
+      }
     } else if (key == "selShow") {
       mSettings.selShow = parseBool(value);
     } else if (key == "saveName") {
@@ -1871,6 +1950,26 @@ private:
       std::lock_guard lock(mMutex);
       if (mLoaded && mLoaded->name == file) return mLoaded;
     }
+    auto lf = loadFile(file);
+    std::lock_guard lock(mMutex);
+    mLoaded = lf;
+    return lf;
+  }
+
+  /** Another projection's file: the shown one's when it is the same, else loaded once (worker thread). */
+  std::shared_ptr<LoadedFile> extraFile(const std::string &file) {
+    {
+      std::lock_guard lock(mMutex);
+      if (mLoaded && mLoaded->name == file) return mLoaded;
+    }
+    if (auto it = mExtraFiles.find(file); it != mExtraFiles.end()) return it->second;
+    if (mExtraFiles.size() >= 16) mExtraFiles.clear();
+    auto lf = loadFile(file);
+    mExtraFiles[file] = lf;
+    return lf;
+  }
+
+  std::shared_ptr<LoadedFile> loadFile(const std::string &file) {
     auto lf = std::make_shared<LoadedFile>();
     lf->name = file;
     lf->generation = ++mLoadGeneration;
@@ -1890,8 +1989,6 @@ private:
         mSelf.getLogger().warn("Cannot load {}: {}", file, e.what());
       }
     }
-    std::lock_guard lock(mMutex);
-    mLoaded = lf;
     return lf;
   }
 
@@ -2241,6 +2338,7 @@ private:
       }
       if (mRescan.exchange(false)) {
         scanFiles();
+        mExtraFiles.clear();
         game::reloadTextures();
         mTextureGen++;
         std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
@@ -2366,6 +2464,11 @@ private:
           mScene.reset();
           mSceneKey = 0;
         }
+        if (mExtraScenesSet || !mExtraViews.empty()) {
+          game::ghostgl::setExtraScenes({}, {});
+          mExtraScenesSet = false;
+          mExtraViews.clear();
+        }
         if (mEntityScene) {
           game::ghostgl::setEntities(nullptr, {});
           mEntityScene.reset();
@@ -2405,6 +2508,7 @@ private:
     game::ghostgl::setHelpers(nullptr, {});
     game::ghostgl::setShapes(nullptr, {});
     game::ghostgl::setEntities(nullptr, {});
+    game::ghostgl::setExtraScenes({}, {});
   }
 
   static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
@@ -2496,6 +2600,10 @@ private:
       y += 26;
       text(out, x, y, "投影已隐藏：点屏幕上的「投影」开关显示", kYellow, 20);
     }
+    if (!mExtraViews.empty()) {
+      y += 26;
+      text(out, x, y, "另外显示 " + std::to_string(mExtraViews.size()) + " 个投影（菜单「投影：多个投影」）", kOtherBox, 20);
+    }
     y += 28;
     const auto cam = game::latestCamera();
     if (s.debugText || !cam.valid) text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
@@ -2506,6 +2614,7 @@ private:
     planStock(s, lf, cam);
     planSweep(s, lf, cam);
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
+    updateExtras(s, cam, W, H);
     updateEntityScene(s, lf, cam, W, H);
     if (s.easyPlace) {
       const auto st = game::easy::status();
@@ -3419,7 +3528,10 @@ private:
       }
 
     const auto &p = s.placement;
-    if (!lf.structure || !projectionShown()) return;
+    if (!lf.structure || !projectionShown()) {
+      drawExtras(out, s, proj, cam, lw);
+      return;
+    }
     const auto &st = *lf.structure;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
@@ -3540,6 +3652,7 @@ private:
         if (auto l = proj.segment(a, b)) line(out, *l, cell.color, cell.priority == 0 ? lw : std::max(1.0f, lw - 1));
       }
     }
+    drawExtras(out, s, proj, cam, lw);
   }
 
   /** A palette block's shape in the world: from the structure's own states, turned with the placement. */
@@ -3561,15 +3674,22 @@ private:
   /** Fences and panes: the shape with arms toward the structure's blocks around (x, y, z). False for others. */
   bool joinedShape(const Settings &s, const schematic::McStructure &st, int x, int y, int z, int palette,
                    render::Shape &out) {
-    const auto &spec = paletteOf(st)[std::size_t(palette)];
+    return joinedShapeFor(s.placement, st, paletteOf(st), x, y, z, palette, out);
+  }
+
+  /** joinedShape for any placement, with its palette (names as in the structure, not turned). */
+  static bool joinedShapeFor(const schematic::Placement &p, const schematic::McStructure &st,
+                             const std::vector<schematic::BlockSpec> &palette, int x, int y, int z, int index,
+                             render::Shape &out) {
+    const auto &spec = palette[std::size_t(index)];
     const auto fam = render::connectFamily(spec.name);
     if (fam == render::Family::None) return false;
-    const auto &t = s.placement.transform;
+    const auto &t = p.transform;
     out = render::blockShape(spec, [&](int dx, int dz) {
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
       for (int i = 0; i < (t.rot & 3); i++) wx = -std::exchange(wz, wx);
-      const int j = expectedAt(s, st, x + wx, y, z + wz);
-      return j >= 0 && render::joins(fam, paletteOf(st)[std::size_t(j)]);
+      const int j = expectedAtP(p, st, x + wx, y, z + wz);
+      return j >= 0 && std::size_t(j) < palette.size() && render::joins(fam, palette[std::size_t(j)]);
     });
     render::transformShape(out, t.mirrorX, t.mirrorZ, t.rot);
     return true;
@@ -3579,20 +3699,21 @@ private:
    * Texture atlas of the faces the palette's blocks show (up, down, side, front…): tileOf[palette * kTexFaces +
    * face]. Faces with the same picture share a tile.
    */
-  std::shared_ptr<const game::ghostgl::Atlas> buildAtlas(const Settings &s, const schematic::McStructure &st) {
+  static std::shared_ptr<const game::ghostgl::Atlas> buildAtlas(const std::vector<schematic::BlockSpec> &palette,
+                                                                const std::function<const render::Shape &(int)> &shapeOf) {
     static_assert(int(game::BlockFace::Beside) + 1 == render::kTexFaces && int(render::TexFace::Beside) + 1 == render::kTexFaces);
     auto atlas = std::make_shared<game::ghostgl::Atlas>();
     constexpr int kTile = 16;
     constexpr std::size_t kBytes = std::size_t(kTile) * kTile * 4;
     std::vector<std::string> tiles; // kBytes each
     std::unordered_map<std::string, int> byPixels;
-    atlas->tileOf.assign(st.palette.size() * render::kTexFaces, -1);
-    for (std::size_t p = 0; p < st.palette.size(); p++) {
+    atlas->tileOf.assign(palette.size() * render::kTexFaces, -1);
+    for (std::size_t p = 0; p < palette.size(); p++) {
       bool used[render::kTexFaces] = {true, true, true}; // up, down, side: fences, panes and the 2D fallback
-      for (const auto &q : placedShape(s, st, int(p)).quads) used[int(q.tex)] = true;
+      for (const auto &q : shapeOf(int(p)).quads) used[int(q.tex)] = true;
       for (int f = 0; f < render::kTexFaces; f++) {
         if (!used[f]) continue;
-        const auto img = game::blockFaceImage(paletteOf(st)[p].name, game::BlockFace(f));
+        const auto img = game::blockFaceImage(palette[p].name, game::BlockFace(f));
         std::string tile(kBytes, '\0');
         for (int y = 0; y < kTile; y++)
           for (int x = 0; x < kTile; x++) {
@@ -3605,7 +3726,7 @@ private:
             } else { // no texture: the ghost colour
               d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
             }
-            if (const int dye = paletteOf(st)[p].color; dye >= 0) {
+            if (const int dye = palette[p].color; dye >= 0) {
               const auto c = dyeShade(dye, img ? d[0] : -1, d[1], d[2]);
               d[0] = (c >> 16) & 255, d[1] = (c >> 8) & 255, d[2] = c & 255;
               if (!img) d[3] = 255;
@@ -3630,6 +3751,326 @@ private:
                     &tiles[i][std::size_t(y) * kTile * 4], std::size_t(kTile) * 4);
     }
     return atlas;
+  }
+
+  struct MeshCell {
+    int x, y, z, palette;
+  };
+
+  /** The textured ghost blocks of cells as one mesh (faces between two of them left out). */
+  static std::shared_ptr<const game::ghostgl::Mesh>
+  ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
+            const std::shared_ptr<const game::ghostgl::Atlas> &atlasPtr,
+            const std::function<const render::Shape &(int)> &shapeOf,
+            const std::function<bool(const MeshCell &, render::Shape &)> &joined) {
+    auto mesh = std::make_shared<game::ghostgl::Mesh>();
+    mesh->origin[0] = o.x, mesh->origin[1] = o.y, mesh->origin[2] = o.z;
+    mesh->atlas = atlasPtr;
+    std::unordered_map<std::uint64_t, int> ghosts;
+    for (const auto &c : cells) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
+    const auto &atlas = *atlasPtr;
+    const int cols = atlas.width / atlas.tile;
+    render::Shape joinedOut;
+    for (const auto &cell : cells) {
+      const auto *c = &cell;
+      const render::Shape *shape = &shapeOf(c->palette);
+      if (joined(cell, joinedOut)) shape = &joinedOut;
+      for (const auto &q : shape->quads) {
+        if (q.onSide) {
+          const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
+          if (auto it = ghosts.find(game::packPos(c->x + nx, c->y + ny, c->z + nz));
+              it != ghosts.end() && render::hiddenBy(q, shapeOf(it->second)))
+            continue;
+        }
+        const std::size_t at = std::size_t(c->palette) * render::kTexFaces;
+        int tile = at + std::size_t(q.tex) < atlas.tileOf.size() ? atlas.tileOf[at + std::size_t(q.tex)] : -1;
+        if (tile < 0 && at + 2 < atlas.tileOf.size()) tile = atlas.tileOf[at + 2]; // the side
+        tile = std::max(tile, 0);
+        const float tu = float((tile % cols) * atlas.tile) / float(atlas.width);
+        const float tv = float((tile / cols) * atlas.tile) / float(atlas.height);
+        const float bx = float(c->x - o.x + q.o.x), by = float(c->y - o.y + q.o.y),
+                    bz = float(c->z - o.z + q.o.z);
+        const float lu = float(std::sqrt(q.u.x * q.u.x + q.u.y * q.u.y + q.u.z * q.u.z));
+        const float lv = float(std::sqrt(q.v.x * q.v.x + q.v.y * q.v.y + q.v.z * q.v.z));
+        const bool outline = !q.twoSided; // plants and rails: the quad's edge is not the block's
+        const auto base = std::uint32_t(mesh->vertices.size());
+        auto vert = [&](float a, float b) {
+          game::ghostgl::Vertex v{};
+          v.pos[0] = bx + float(q.u.x) * a + float(q.v.x) * b;
+          v.pos[1] = by + float(q.u.y) * a + float(q.v.y) * b;
+          v.pos[2] = bz + float(q.u.z) * a + float(q.v.z) * b;
+          v.local[0] = q.t0u + (q.t1u - q.t0u) * a;
+          v.local[1] = q.t0v + (q.t1v - q.t0v) * b;
+          render::turnTexture(v.local[0], v.local[1], q.texRot);
+          v.tile[0] = tu, v.tile[1] = tv;
+          v.shade = q.shade;
+          v.edge[0] = outline ? lu * a : 0.5f, v.edge[1] = outline ? lv * b : 0.5f;
+          v.size[0] = outline ? lu : 1.0f, v.size[1] = outline ? lv : 1.0f;
+          mesh->vertices.push_back(v);
+        };
+        vert(0, 0), vert(1, 0), vert(1, 1), vert(0, 1);
+        for (std::uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + k);
+      }
+    }
+    return mesh;
+  }
+
+  // ---- 多个投影: the other projections (worker thread) ----
+
+  struct ExtraView {
+    std::string key; // file, place and turn
+    schematic::Placement placement;
+    std::shared_ptr<LoadedFile> lf;
+    std::vector<schematic::BlockSpec> expected; // the palette turned with the placement
+    std::vector<std::optional<render::Shape>> shapes;
+    std::shared_ptr<const game::ghostgl::Atlas> atlas;
+    int atlasTextures = -1;
+    std::string cellsKey, queryKey;
+    std::vector<schematic::Vec3i> queries;
+    std::vector<Check> cells; // within the radius
+    bool classified = false;
+    std::shared_ptr<const game::BlockSnapshot> usedSnap, usedNear;
+    std::unordered_map<std::uint64_t, std::uint8_t> compared; // (palette, block read) -> status
+    std::vector<MeshCell> missing;                           // drawn
+    std::uint64_t missingKey = 0;
+    std::shared_ptr<const game::ghostgl::Mesh> mesh;
+    std::uint64_t meshKey = 0;
+  };
+  std::vector<ExtraView> mExtraViews;
+  std::map<std::string, std::shared_ptr<LoadedFile>> mExtraFiles;
+  std::vector<schematic::Vec3i> mMainQueries, mMainWater, mExtraQueries; // what the block reader reads
+  std::string mExtraQueryKey;
+  bool mExtraScenesSet = false;
+
+  /** The block reader's list: the shown projection's cells, then the others'. */
+  void pushQueries() {
+    std::vector<schematic::Vec3i> all = mMainQueries;
+    all.insert(all.end(), mExtraQueries.begin(), mExtraQueries.end());
+    game::setBlockQueries(std::move(all), mMainWater);
+  }
+
+  const render::Shape &extraShape(ExtraView &v, int i) {
+    const auto &st = *v.lf->structure;
+    if (v.shapes.size() != st.palette.size()) v.shapes.assign(st.palette.size(), std::nullopt);
+    auto &slot = v.shapes[std::size_t(i)];
+    if (!slot) {
+      const auto &t = v.placement.transform;
+      auto shape = render::blockShape(st.palette[std::size_t(i)]);
+      render::transformShape(shape, t.mirrorX, t.mirrorZ, t.rot);
+      slot = std::move(shape);
+    }
+    return *slot;
+  }
+
+  static std::string extraKey(const schematic::Placement &e) {
+    return e.file + "|" + std::to_string(e.origin.x) + "," + std::to_string(e.origin.y) + "," + std::to_string(e.origin.z) +
+           "|" + std::to_string(e.transform.rot) + std::to_string(e.transform.mirrorX) + std::to_string(e.transform.mirrorZ);
+  }
+
+  /**
+   * The other projections: the cells near the camera read along with the shown one's, the missing ones drawn (3D
+   * meshes here; the overlay's outlines in drawExtras).
+   */
+  void updateExtras(const Settings &s, const game::CameraState &cam, float W, float H) {
+    std::vector<ExtraView> next;
+    if (s.extrasShown && projectionShown() && cam.valid)
+      for (const auto &e : s.extras) {
+        if (!e.visible || e.file.empty() || next.size() >= Settings::kMaxExtras) continue;
+        const auto key = extraKey(e);
+        auto it = std::find_if(mExtraViews.begin(), mExtraViews.end(), [&](const ExtraView &v) { return v.key == key; });
+        ExtraView v;
+        if (it != mExtraViews.end()) v = std::move(*it);
+        const auto lf = extraFile(e.file);
+        if (v.key != key || v.lf != lf) { // new, or its file was read again
+          v = ExtraView{};
+          v.key = key;
+          v.placement = e;
+          v.lf = lf;
+        }
+        if (!lf->structure) continue;
+        if (v.expected.empty()) {
+          const auto &t = e.transform;
+          v.expected = lf->structure->palette;
+          for (auto &b : v.expected) {
+            b.states = schematic::transformStates(b.states, t);
+            if (!t.isIdentity())
+              for (auto it2 = b.states.begin(); it2 != b.states.end();)
+                it2 = schematic::isUnturnableState(it2->first) ? b.states.erase(it2) : std::next(it2);
+          }
+        }
+        next.push_back(std::move(v));
+      }
+    mExtraViews = std::move(next);
+
+    // The cells to read and check, again when the camera moves a few blocks.
+    const int R = s.radius, q = std::max(2, R / 4), RQ = R + q;
+    auto div = [q](int v) { return v >= 0 ? v / q : (v - q + 1) / q; };
+    const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
+              cz = int(std::floor(cam.position[2]));
+    const std::string qkey = std::to_string(R) + "|" + std::to_string(div(cx)) + "," + std::to_string(div(cy)) + "," +
+                             std::to_string(div(cz));
+    const std::string ckey = qkey + "|" + std::to_string(cx) + "," + std::to_string(cy) + "," + std::to_string(cz);
+    std::string allKey;
+    for (auto &v : mExtraViews) {
+      allKey += v.key + "@" + qkey + ";";
+      if (v.cellsKey == ckey) continue;
+      v.cellsKey = ckey;
+      v.classified = false;
+      v.cells.clear();
+      const auto &st = *v.lf->structure;
+      const auto &p = v.placement;
+      const auto fp = schematic::footprint(st.size, p.transform.rot);
+      const auto &o = p.origin;
+      const bool requery = v.queryKey != qkey;
+      std::vector<schematic::Vec3i> queries;
+      for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++)
+        for (int z = std::max(o.z, cz - RQ); z <= std::min(o.z + fp.z - 1, cz + RQ); z++)
+          for (int x = std::max(o.x, cx - RQ); x <= std::min(o.x + fp.x - 1, cx + RQ); x++) {
+            const auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
+            if (!local) continue;
+            const auto idx = st.at(local->x, local->y, local->z);
+            if (idx < 0 || std::size_t(idx) >= v.expected.size()) continue;
+            const auto &want = v.expected[std::size_t(idx)];
+            if (want.isAir() || want.isVoid() || schematic::comesByItself(want.name)) continue; // only missing ones drawn
+            const int dx = x - cx, dy = y - cy, dz = z - cz, d2 = dx * dx + dy * dy + dz * dz;
+            if (requery && d2 <= RQ * RQ) queries.push_back({x, y, z});
+            if (d2 > R * R) continue;
+            const bool exposed = v.lf->exposed.empty() || v.lf->exposed[st.index(local->x, local->y, local->z)];
+            v.cells.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, -1, false});
+          }
+      if (requery) {
+        v.queryKey = qkey;
+        v.queries = std::move(queries);
+      }
+    }
+    if (allKey != mExtraQueryKey) {
+      mExtraQueryKey = allKey;
+      mExtraQueries.clear();
+      for (const auto &v : mExtraViews)
+        for (const auto &c : v.queries) {
+          if (mExtraQueries.size() >= 30000) break;
+          mExtraQueries.push_back(c);
+        }
+      pushQueries();
+    }
+
+    // What is missing, with the latest reads.
+    const auto snap = game::blockSnapshot(), nearSnap = game::nearSnapshot();
+    using schematic::CellStatus;
+    for (auto &v : mExtraViews) {
+      if (v.classified && v.usedSnap == snap && v.usedNear == nearSnap) continue;
+      v.classified = true;
+      v.usedSnap = snap, v.usedNear = nearSnap;
+      std::unordered_set<std::uint64_t> pending;
+      for (auto &c : v.cells) {
+        const game::BlockInfo *info = nullptr;
+        for (const auto *sn : {nearSnap.get(), snap.get()})
+          if (sn && !info)
+            if (auto it = sn->find(game::packPos(c.x, c.y, c.z)); it != sn->end()) info = it->second;
+        if (!info) {
+          c.status = CellStatus::Unknown;
+        } else {
+          const std::uint64_t k = (std::uint64_t(std::uint32_t(c.palette)) << 44) ^ reinterpret_cast<std::uintptr_t>(info);
+          auto it = v.compared.find(k);
+          if (it == v.compared.end()) {
+            if (v.compared.size() > 50000) v.compared.clear();
+            it = v.compared
+                     .emplace(k, std::uint8_t(schematic::compareBlock(v.expected[std::size_t(c.palette)], info->name,
+                                                                      info->states)))
+                     .first;
+          }
+          c.status = CellStatus(it->second);
+        }
+        if (c.status == CellStatus::Missing || c.status == CellStatus::Unknown) pending.insert(game::packPos(c.x, c.y, c.z));
+      }
+      v.missing.clear();
+      std::uint64_t key = 0xcbf29ce484222325ull;
+      for (const auto &c : v.cells) {
+        if (c.status == CellStatus::Missing) {
+          if (!c.exposed && pending.count(game::packPos(c.x, c.y - 1, c.z))) continue; // inside: the layer above what is built
+        } else if (c.status != CellStatus::Unknown || !c.exposed) {
+          continue;
+        }
+        v.missing.push_back({c.x, c.y, c.z, c.palette});
+        key = (key ^ (game::packPos(c.x, c.y, c.z) * 31 + std::uint64_t(c.palette))) * 0x100000001B3ull;
+      }
+      v.missingKey = key;
+    }
+
+    // 3D: one mesh each.
+    std::vector<std::shared_ptr<const game::ghostgl::Mesh>> meshes;
+    if (s.gl3d && s.ghostStyle == 1) {
+      const int textures = mTextureGen.load();
+      for (auto &v : mExtraViews) {
+        if (v.missing.empty() || meshes.size() >= game::ghostgl::kMaxExtraMeshes) continue;
+        const auto &st = *v.lf->structure;
+        auto shapeOf = [&](int i) -> const render::Shape & { return extraShape(v, i); };
+        if (!v.atlas || v.atlasTextures != textures) {
+          v.atlas = buildAtlas(st.palette, shapeOf);
+          v.atlasTextures = textures;
+          v.mesh.reset();
+        }
+        if (!v.mesh || v.meshKey != v.missingKey) {
+          v.meshKey = v.missingKey;
+          v.mesh = ghostMesh(v.placement.origin, v.missing, v.atlas, shapeOf, [&](const MeshCell &c, render::Shape &out) {
+            return joinedShapeFor(v.placement, st, st.palette, c.x, c.y, c.z, c.palette, out);
+          });
+        }
+        meshes.push_back(v.mesh);
+      }
+    }
+    if (!meshes.empty() || mExtraScenesSet) {
+      mExtraScenesSet = !meshes.empty();
+      auto view = glView(s, s.ghostAlpha, W, H);
+      view.tint = s.ghostBlue ? 0.4f : 0.0f;
+      view.outlines = !s.ghostBlue;
+      game::ghostgl::setExtraScenes(std::move(meshes), view);
+    }
+  }
+
+  /** The other projections on the overlay: their outlines and names; their missing blocks when 3D does not draw them. */
+  void drawExtras(std::vector<DrawCommand> &out, const Settings &s, const render::Projector &proj,
+                  const game::CameraState &cam, float lw) {
+    if (mExtraViews.empty()) return;
+    auto box = [&](const render::Vec3 &a, const render::Vec3 &b, std::uint32_t color, float width) {
+      for (const auto &e : render::boxEdges(a, b))
+        if (auto l = proj.segment(e[0], e[1])) line(out, *l, color, width);
+    };
+    const bool glDraws = s.gl3d && s.ghostStyle == 1 && game::ghostgl::active();
+    struct Near {
+      int x, y, z, d2;
+    };
+    std::vector<Near> cells;
+    const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
+              cz = int(std::floor(cam.position[2]));
+    for (const auto &v : mExtraViews) {
+      const auto &st = *v.lf->structure;
+      const auto fp = schematic::footprint(st.size, v.placement.transform.rot);
+      const auto &o = v.placement.origin;
+      box({double(o.x), double(o.y), double(o.z)}, {double(o.x + fp.x), double(o.y + fp.y), double(o.z + fp.z)},
+          kOtherBox, lw);
+      if (auto pt = proj.point({o.x + fp.x / 2.0, o.y + fp.y + 0.6, o.z + fp.z / 2.0})) {
+        auto name = v.placement.file;
+        if (const auto slash = name.find_last_of('/'); slash != std::string::npos) name = name.substr(slash + 1);
+        text(out, (*pt)[0] - textWidth(name, 18) / 2, (*pt)[1], name, kOtherBox, 18);
+      }
+      if (!glDraws)
+        for (const auto &c : v.missing) {
+          const int dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
+          if (proj.depth({c.x + 0.5, c.y + 0.5, c.z + 0.5}) >= -1.0) cells.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz});
+        }
+    }
+    if (cells.empty()) return;
+    const std::size_t room = std::min<std::size_t>(std::size_t(std::max(s.maxBoxes / 2, 50)), 250);
+    if (cells.size() > room) {
+      std::nth_element(cells.begin(), cells.begin() + std::ptrdiff_t(room), cells.end(),
+                       [](const Near &a, const Near &b) { return a.d2 < b.d2; });
+      cells.resize(room);
+    }
+    for (const auto &c : cells) {
+      if (out.size() + 12 >= kMaxCommands) break;
+      box({double(c.x), double(c.y), double(c.z)}, {c.x + 1.0, c.y + 1.0, c.z + 1.0}, kGhost, std::max(1.0f, lw - 1));
+    }
   }
 
   /**
@@ -3692,56 +4133,14 @@ private:
     mSceneKey = key;
     if (mAtlasKey != mExpectedKey + "#" + std::to_string(mTextureGen) || !mAtlas) {
       mAtlasKey = mExpectedKey + "#" + std::to_string(mTextureGen);
-      mAtlas = buildAtlas(s, st);
+      mAtlas = buildAtlas(paletteOf(st), [&](int i) -> const render::Shape & { return placedShape(s, st, i); });
     }
-    auto mesh = std::make_shared<game::ghostgl::Mesh>();
-    mesh->origin[0] = p.origin.x, mesh->origin[1] = p.origin.y, mesh->origin[2] = p.origin.z;
-    mesh->atlas = mAtlas;
-    std::unordered_map<std::uint64_t, int> ghosts;
-    for (const auto *c : cells) ghosts[game::packPos(c->x, c->y, c->z)] = c->palette;
-    const auto &atlas = *mAtlas;
-    const int cols = atlas.width / atlas.tile;
-    render::Shape joined;
-    for (const auto *c : cells) {
-      const render::Shape *shape = &placedShape(s, st, c->palette);
-      if (joinedShape(s, st, c->x, c->y, c->z, c->palette, joined)) shape = &joined;
-      for (const auto &q : shape->quads) {
-        if (q.onSide) {
-          const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
-          if (auto it = ghosts.find(game::packPos(c->x + nx, c->y + ny, c->z + nz));
-              it != ghosts.end() && render::hiddenBy(q, placedShape(s, st, it->second)))
-            continue;
-        }
-        const std::size_t at = std::size_t(c->palette) * render::kTexFaces;
-        int tile = at + std::size_t(q.tex) < atlas.tileOf.size() ? atlas.tileOf[at + std::size_t(q.tex)] : -1;
-        if (tile < 0 && at + 2 < atlas.tileOf.size()) tile = atlas.tileOf[at + 2]; // the side
-        tile = std::max(tile, 0);
-        const float tu = float((tile % cols) * atlas.tile) / float(atlas.width);
-        const float tv = float((tile / cols) * atlas.tile) / float(atlas.height);
-        const float bx = float(c->x - p.origin.x + q.o.x), by = float(c->y - p.origin.y + q.o.y),
-                    bz = float(c->z - p.origin.z + q.o.z);
-        const float lu = float(std::sqrt(q.u.x * q.u.x + q.u.y * q.u.y + q.u.z * q.u.z));
-        const float lv = float(std::sqrt(q.v.x * q.v.x + q.v.y * q.v.y + q.v.z * q.v.z));
-        const bool outline = !q.twoSided; // plants and rails: the quad's edge is not the block's
-        const auto base = std::uint32_t(mesh->vertices.size());
-        auto vert = [&](float a, float b) {
-          game::ghostgl::Vertex v{};
-          v.pos[0] = bx + float(q.u.x) * a + float(q.v.x) * b;
-          v.pos[1] = by + float(q.u.y) * a + float(q.v.y) * b;
-          v.pos[2] = bz + float(q.u.z) * a + float(q.v.z) * b;
-          v.local[0] = q.t0u + (q.t1u - q.t0u) * a;
-          v.local[1] = q.t0v + (q.t1v - q.t0v) * b;
-          render::turnTexture(v.local[0], v.local[1], q.texRot);
-          v.tile[0] = tu, v.tile[1] = tv;
-          v.shade = q.shade;
-          v.edge[0] = outline ? lu * a : 0.5f, v.edge[1] = outline ? lv * b : 0.5f;
-          v.size[0] = outline ? lu : 1.0f, v.size[1] = outline ? lv : 1.0f;
-          mesh->vertices.push_back(v);
-        };
-        vert(0, 0), vert(1, 0), vert(1, 1), vert(0, 1);
-        for (std::uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + k);
-      }
-    }
+    std::vector<MeshCell> meshCells;
+    meshCells.reserve(cells.size());
+    for (const auto *c : cells) meshCells.push_back({c->x, c->y, c->z, c->palette});
+    auto mesh = ghostMesh(
+        p.origin, meshCells, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
+        [&](const MeshCell &c, render::Shape &out) { return joinedShape(s, st, c.x, c.y, c.z, c.palette, out); });
     mScene = mesh;
     game::ghostgl::setScene(mesh, view);
   }
@@ -4400,6 +4799,12 @@ private:
    */
   void verify(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
     if (!lf.structure || !cam.valid) {
+      if (!mMainQueries.empty()) { // the other projections keep theirs
+        mMainQueries.clear();
+        mMainWater.clear();
+        mQueryKey.clear();
+        pushQueries();
+      }
       if (!mCellsKey.empty() || !mChecks.empty()) {
         mCellsKey.clear();
         mCells.clear();
@@ -4458,7 +4863,9 @@ private:
         mQueryKey = key;
         if (queries.size() > 60000) queries.resize(60000);
         if (waterQueries.size() > 20000) waterQueries.resize(20000);
-        game::setBlockQueries(std::move(queries), std::move(waterQueries));
+        mMainQueries = std::move(queries);
+        mMainWater = std::move(waterQueries);
+        pushQueries();
       }
     }
     const auto snap = game::blockSnapshot();
@@ -4674,7 +5081,10 @@ private:
 
   /** Structure palette index expected at a world position, or -1 (outside, hidden layer, empty cell). */
   static int expectedAt(const Settings &s, const schematic::McStructure &st, int x, int y, int z) {
-    const auto &p = s.placement;
+    return expectedAtP(s.placement, st, x, y, z);
+  }
+
+  static int expectedAtP(const schematic::Placement &p, const schematic::McStructure &st, int x, int y, int z) {
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
     if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;

@@ -11,7 +11,11 @@
 namespace lamium {
 
 struct Settings {
-  schematic::Placement placement; // single placement for now
+  schematic::Placement placement; // the projection everything works on
+  // 多个投影: more projections shown with it (file, place, turn, shown); at most kMaxExtras
+  static constexpr std::size_t kMaxExtras = 8;
+  std::vector<schematic::Placement> extras;
+  bool extrasShown = true;
   // Entities of the structure (by index) put down by Easy Place or the printer, for placedEntitiesFor (the file and
   // placement): not put down again, not drawn.
   std::string placedEntitiesFor;

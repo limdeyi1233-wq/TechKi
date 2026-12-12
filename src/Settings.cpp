@@ -30,6 +30,21 @@ Settings loadSettings(const std::filesystem::path &file) {
     p.layerMode = static_cast<schematic::LayerMode>(std::clamp(q.value("layerMode", 0), 0, 2));
     p.layer = std::max(0, q.value("layer", 0));
   }
+  if (auto it = j.find("extras"); it != j.end() && it->is_array())
+    for (const auto &q : *it) {
+      if (!q.is_object() || s.extras.size() >= Settings::kMaxExtras) continue;
+      schematic::Placement e;
+      e.file = q.value("file", std::string());
+      e.origin.x = q.value("x", 0);
+      e.origin.y = q.value("y", 64);
+      e.origin.z = q.value("z", 0);
+      e.transform.rot = q.value("rot", 0) & 3;
+      e.transform.mirrorX = q.value("mirrorX", false);
+      e.transform.mirrorZ = q.value("mirrorZ", false);
+      e.visible = q.value("visible", true);
+      if (!e.file.empty()) s.extras.push_back(std::move(e));
+    }
+  s.extrasShown = j.value("extrasShown", s.extrasShown);
   if (auto it = j.find("placedEntities"); it != j.end() && it->is_object()) {
     s.placedEntitiesFor = it->value("for", std::string());
     if (auto d = it->find("done"); d != it->end() && d->is_array())
@@ -147,6 +162,16 @@ Settings loadSettings(const std::filesystem::path &file) {
 
 bool saveSettings(const std::filesystem::path &file, const Settings &s) {
   const auto &p = s.placement;
+  json extrasJson = json::array();
+  for (const auto &e : s.extras)
+    extrasJson.push_back({{"file", e.file},
+                          {"x", e.origin.x},
+                          {"y", e.origin.y},
+                          {"z", e.origin.z},
+                          {"rot", e.transform.rot},
+                          {"mirrorX", e.transform.mirrorX},
+                          {"mirrorZ", e.transform.mirrorZ},
+                          {"visible", e.visible}});
   json j = {
       {"placement",
        {{"file", p.file},
@@ -161,6 +186,8 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
         {"layerMode", static_cast<int>(p.layerMode)},
         {"layer", p.layer}}},
       {"placedEntities", {{"for", s.placedEntitiesFor}, {"done", s.placedEntities}}},
+      {"extras", extrasJson},
+      {"extrasShown", s.extrasShown},
       {"replace", {{"for", s.replaceFor}, {"pairs", s.replaceBlocks}}},
       {"preview", s.preview},
       {"maxBoxes", s.maxBoxes},

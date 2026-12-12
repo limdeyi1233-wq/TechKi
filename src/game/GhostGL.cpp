@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -42,6 +43,8 @@ std::shared_ptr<const ShapeMesh> gShapes;
 View gShapeView;
 std::shared_ptr<const Mesh> gEntities;
 View gEntityView;
+std::vector<std::shared_ptr<const Mesh>> gExtras;
+View gExtraView;
 std::string gStatus = "3D：未启动";
 std::atomic<std::int64_t> gLastDrawMs{0};
 std::atomic<std::uint64_t> gFrames{0};
@@ -211,6 +214,7 @@ struct GL {
   GLuint fbo = 0, colorTex = 0, depthRb = 0;
   int fbW = 0, fbH = 0;
   MeshSlot ghosts, entities;
+  std::array<MeshSlot, kMaxExtraMeshes> extras;
   // The helpers.
   GLuint help = 0, helpVao = 0, helpVbo = 0, helpIbo = 0, fontTex = 0;
   GLint uHelpMvp = -1, uFont = -1;
@@ -783,9 +787,12 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   std::shared_ptr<const HelperMesh> helpers;
   std::shared_ptr<const ShapeMesh> shapes;
   std::shared_ptr<const Mesh> entities;
-  View view, helperView, shapeView, entityView;
+  std::vector<std::shared_ptr<const Mesh>> extras;
+  View view, helperView, shapeView, entityView, extraView;
   {
     std::lock_guard lock(gMutex);
+    extras = gExtras;
+    extraView = gExtraView;
     mesh = gMesh;
     view = gView;
     entities = gEntities;
@@ -801,8 +808,12 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     helpers.reset();
   if (shapes && shapes->indices.empty()) shapes.reset();
   if (entities && (entities->indices.empty() || !entities->atlas || entities->atlas->rgba.empty())) entities.reset();
-  if (!mesh && !helpers && !shapes && !entities) return;
-  if (!mesh) view = helpers ? helperView : shapes ? shapeView : entityView;
+  std::erase_if(extras, [](const std::shared_ptr<const Mesh> &m) {
+    return !m || m->indices.empty() || !m->atlas || m->atlas->rgba.empty();
+  });
+  if (extras.size() > kMaxExtraMeshes) extras.resize(kMaxExtraMeshes);
+  if (!mesh && !helpers && !shapes && !entities && extras.empty()) return;
+  if (!mesh) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entityView;
   const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return;
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
@@ -832,6 +843,12 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (mesh) {
     ok = render(gGL.ghosts, mesh, view, cam, w, h);
     if (!ok && !gGL.prog) gGL.failed = true;
+  }
+  for (std::size_t i = 0; i < extras.size() && !gGL.failed; i++) {
+    const auto xcam = extraView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(extraView.lagFrames);
+    const bool xok = xcam.valid && render(gGL.extras[i], extras[i], extraView, xcam, w, h);
+    if (!xok && !gGL.prog) gGL.failed = true;
+    ok = mesh ? ok : xok;
   }
   if (entities && !gGL.failed) {
     const auto ecam = entityView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(entityView.lagFrames);
@@ -978,6 +995,12 @@ void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view) {
   std::lock_guard lock(gMutex);
   gShapes = std::move(mesh);
   gShapeView = view;
+}
+
+void setExtraScenes(std::vector<std::shared_ptr<const Mesh>> meshes, const View &view) {
+  std::lock_guard lock(gMutex);
+  gExtras = std::move(meshes);
+  gExtraView = view;
 }
 
 void setEntities(std::shared_ptr<const Mesh> mesh, const View &view) {

@@ -99,6 +99,10 @@ void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view);
  */
 void setEntities(std::shared_ptr<const Mesh> mesh, const View &view);
 
+/** The other projections' ghost blocks (one mesh each, at most kMaxExtraMeshes), drawn like the scene. */
+constexpr std::size_t kMaxExtraMeshes = 8;
+void setExtraScenes(std::vector<std::shared_ptr<const Mesh>> meshes, const View &view);
+
 /** Whether the frame swap is hooked. */
 bool installed();
 

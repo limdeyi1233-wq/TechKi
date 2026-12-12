@@ -4,14 +4,15 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.68.0）
+## 功能（0.69.0）
 
-模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
+模组菜单按下面 16 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
 
 ### 投影（照着结构搭建）
 
 - **投影：结构与位置**：选结构文件（基岩版 .mcstructure，Java 版 .litematic / .schem / .nbt，StructGenPack 的 .sgpk）、重新扫描文件夹；热加载（新放进去的文件自动出现在列表里，正在用的文件改了自动重新读取）；一键移到脚下或手填坐标；旋转、镜像（铁轨的方向也跟着转）；锁定投影位置
+- **投影：多个投影**：同时显示好几个投影。「把当前投影留一份在这里」把当前投影（文件、位置、方向）加进列表一直显示，然后换文件或挪位置就是另一个投影，最多 8 个。列表里的投影只画缺的方块（3D 绘制时带材质，不然画线框），放对了的就不画，外框淡紫色、上面写文件名；可以单独隐藏、删掉，或「和当前投影互换」——轻松放置、打印机、粘贴、错误列表、材料清单只对当前投影
 - **投影：替换方块**：准星对着投影里的一个方块、手上拿着另一种方块，按「把准星对着的这种换成手上的」，投影里所有这种方块都换成手上的（楼梯、台阶的方向等照旧；木板换成原木这类没有的状态用游戏的默认值）；显示、材料清单、轻松放置、打印机、一键粘贴、检查都照新的来。可以撤销上一次或全部撤销，每个结构文件分开记、会保存。读手上的东西要单人或本机开的世界
 - **投影：分层**：全部 / 只显示一层 / 这一层及以下，上一层、下一层按钮
 - **投影：显示**
@@ -157,7 +158,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[techki-0.68.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.68.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.69.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.69.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。

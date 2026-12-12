@@ -272,6 +272,58 @@ std::string blockName(std::uintptr_t block);
 /** The item in the player's hand ("minecraft:stone"; "" empty or not known), read twice a second (single player). */
 std::string heldItem();
 
+/**
+ * What the crosshair points at (single player): the first block that is not air, grass, water or the like, within
+ * reach. Asked with an id; the answer comes a tick or two later, once.
+ */
+struct LookResult {
+  int id = 0;
+  bool hit = false;
+  int x = 0, y = 0, z = 0;
+  std::string block; // "minecraft:hopper"
+};
+void requestLook(int id, double reach);
+std::optional<LookResult> takeLook();
+
+/**
+ * Save a box of the world as a structure (single player): blocks, the water in them and block entities (container
+ * contents, sign text…), the game's own data, a slice every tick. Entities are not saved. Every chunk of the box
+ * must be loaded.
+ */
+struct SaveBox {
+  int x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0; // corners, both inside
+};
+/** Returns the job's SaveStatus::gen. */
+std::uint64_t startSave(const SaveBox &box);
+struct SaveStatus {
+  std::uint64_t gen = 0; // one per startSave
+  bool active = false, done = false;
+  std::string error;     // why it stopped ("" none)
+  std::size_t cells = 0, total = 0, blockEntities = 0, palette = 0;
+};
+SaveStatus saveStatus();
+/** The structure of the save that finished, once. */
+std::shared_ptr<const schematic::StructureOut> takeSaved();
+/** Whether this game version's functions for saving checked out. */
+bool canSave();
+
+/**
+ * Hopper counters (single player): what goes into these hoppers is counted and taken out, every tick.
+ * Toggled by position; at most 4; forgotten with the world.
+ */
+struct HopperCount {
+  int x = 0, y = 0, z = 0;
+  bool found = false;      // a hopper there last tick
+  std::uint64_t ticks = 0; // ticks counted
+  std::uint64_t total = 0;
+  std::vector<std::pair<std::string, std::uint64_t>> items; // most first
+};
+/** False when this game version's functions did not check out, or there are 4 already. */
+bool toggleHopper(int x, int y, int z, bool &nowOn);
+void resetHoppers();
+std::vector<HopperCount> hopperCounts();
+bool canCountHoppers();
+
 /** Text for the debug dump. */
 std::string report();
 

@@ -105,6 +105,11 @@ struct Settings {
   bool noInteract = true;   // standing: a block in hand goes against furnaces, chests… instead of opening them
   bool easyPick = true;
   int placeRestrict = 0;     // 放置限制：0 关、1 同一平面、2 直线、3 同一列、4 同一面
+  // 保存选区: two corners (both inside the box), drawn as a box; the file name it is saved as
+  int selX1 = 0, selY1 = 0, selZ1 = 0, selX2 = 0, selY2 = 0, selZ2 = 0;
+  bool selShow = false; // turned on when a corner is set
+  std::string saveName = "选区";
+  bool hopperCounter = false; // 漏斗计数器: the panel
   bool easyNear = true;     // Easy Place: a missing cell next to the crosshair ray counts too (touch aims loosely)     // put the item the cell under the crosshair needs in the hand, then place it
   int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)
 };

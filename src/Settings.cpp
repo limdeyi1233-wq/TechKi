@@ -126,6 +126,15 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.easyPick = j.value("easyPick", s.easyPick);
   s.easyNear = j.value("easyNear", s.easyNear);
   s.placeRestrict = std::clamp(j.value("placeRestrict", s.placeRestrict), 0, 4);
+  s.selX1 = j.value("selX1", s.selX1);
+  s.selY1 = j.value("selY1", s.selY1);
+  s.selZ1 = j.value("selZ1", s.selZ1);
+  s.selX2 = j.value("selX2", s.selX2);
+  s.selY2 = j.value("selY2", s.selY2);
+  s.selZ2 = j.value("selZ2", s.selZ2);
+  s.selShow = j.value("selShow", s.selShow);
+  s.saveName = j.value("saveName", s.saveName);
+  s.hopperCounter = j.value("hopperCounter", s.hopperCounter);
   s.noInteract = j.value("noInteract", s.noInteract);
   s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 40);
   s.printer = j.value("printer", s.printer);
@@ -235,6 +244,15 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"easyPick", s.easyPick},
       {"easyNear", s.easyNear},
       {"placeRestrict", s.placeRestrict},
+      {"selX1", s.selX1},
+      {"selY1", s.selY1},
+      {"selZ1", s.selZ1},
+      {"selX2", s.selX2},
+      {"selY2", s.selY2},
+      {"selZ2", s.selZ2},
+      {"selShow", s.selShow},
+      {"saveName", s.saveName},
+      {"hopperCounter", s.hopperCounter},
       {"noInteract", s.noInteract},
       {"easyRate", s.easyRate},
       {"printer", s.printer},

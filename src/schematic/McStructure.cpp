@@ -61,6 +61,58 @@ StateMap readStates(const Compound *states) {
 
 } // namespace
 
+std::string writeMcStructure(const StructureOut &s) {
+  using nbt::TagType;
+  nbt::Writer w;
+  w.intTag("format_version", 1);
+  w.beginList("size", TagType::Int);
+  w.intTag("", s.size.x);
+  w.intTag("", s.size.y);
+  w.intTag("", s.size.z);
+  w.endList();
+  w.beginCompound("structure");
+  w.beginList("block_indices", TagType::List);
+  w.beginList("", TagType::Int);
+  for (const auto i : s.blocks) w.intTag("", i);
+  w.endList();
+  w.beginList("", TagType::Int);
+  if (s.water.size() == s.blocks.size())
+    for (const auto i : s.water) w.intTag("", i);
+  else
+    for (std::size_t i = 0; i < s.blocks.size(); i++) w.intTag("", McStructure::kVoid);
+  w.endList();
+  w.endList();
+  w.beginList("entities", TagType::Compound);
+  w.endList();
+  w.beginCompound("palette");
+  w.beginCompound("default");
+  w.beginList("block_palette", TagType::Compound);
+  for (const auto &entries : s.palette) {
+    w.beginCompound("");
+    w.raw(entries);
+    w.endCompound();
+  }
+  w.endList();
+  w.beginCompound("block_position_data");
+  for (const auto &[cell, entries] : s.blockEntities) {
+    w.beginCompound(std::to_string(cell));
+    w.beginCompound("block_entity_data");
+    w.raw(entries);
+    w.endCompound();
+    w.endCompound();
+  }
+  w.endCompound();
+  w.endCompound(); // default
+  w.endCompound(); // palette
+  w.endCompound(); // structure
+  w.beginList("structure_world_origin", TagType::Int);
+  for (const auto v : s.origin) w.intTag("", v);
+  w.endList();
+  std::string out("\x0a\x00\x00", 3); // the root: a compound with an empty name
+  out += w.finish();
+  return out;
+}
+
 McStructure parseMcStructure(std::span<const std::uint8_t> data) {
   nbt::NamedRoot root;
   try {

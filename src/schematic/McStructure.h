@@ -111,4 +111,18 @@ public:
 McStructure parseMcStructure(std::span<const std::uint8_t> data);
 McStructure loadMcStructure(const std::filesystem::path &path);
 
+/** A part of the world to save as a .mcstructure, as the game's own structure block writes it. */
+struct StructureOut {
+  Size size;
+  std::int32_t origin[3] = {0, 0, 0}; // its lowest corner in the world
+  // The palette's compounds (name, states, version) as entries without the closing End, the game's own bytes.
+  std::vector<std::string> palette;
+  std::vector<std::int32_t> blocks; // per cell, index (x * sy + y) * sz + z
+  std::vector<std::int32_t> water;  // the second layer, kVoid where none; empty: none at all
+  std::vector<std::pair<std::int64_t, std::string>> blockEntities; // cell, its compound's entries (no End)
+};
+
+/** The .mcstructure file's bytes (little-endian NBT, root compound named ""). */
+std::string writeMcStructure(const StructureOut &s);
+
 } // namespace lamium::schematic

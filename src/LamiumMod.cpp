@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <ctime>
 #include <cstdlib>
@@ -67,7 +68,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.67.0";
+constexpr const char *kVersion = "0.68.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -590,6 +591,14 @@ private:
   int mErrorNearAt[3] = {0, 0, 0};
   std::vector<game::server::ErrorCell> mErrorNear; // the nearest few of the report
   std::atomic_int mReplaceAsk{0}; // 1 replace the aimed block with the held one, 2 undo the last, 3 undo all
+  // 保存选区 / 漏斗计数器: what the server is asked to look at; a save asked for, the one going on
+  static constexpr int kLookCorner1 = 1, kLookCorner2 = 2, kLookHopper = 3;
+  std::atomic<long long> mServerWantedUntil{0}; // ms: the server side stays on until then (a look asked for)
+  std::atomic_bool mSaveRequest{false};
+  bool mSaving = false; // worker
+  std::uint64_t mSaveGen = 0;
+  std::string mSaveFileName;
+  std::chrono::steady_clock::time_point mSaveNoteAt{};
   std::atomic<std::int64_t> mUndoArmedUntil{0};
   std::atomic<std::int64_t> mPasteArmedUntil{0}; // steady clock ms: a second press before this pastes
   std::atomic_bool mPasteShown{false};           // show the paste progress in the panel
@@ -1068,6 +1077,11 @@ private:
         fig = mFigures[std::size_t(figSel)];
       }
     }
+    const long long selCells = (std::abs(s.selX1 - s.selX2) + 1LL) * (std::abs(s.selY1 - s.selY2) + 1LL) *
+                               (std::abs(s.selZ1 - s.selZ2) + 1LL);
+    const std::string selSize = std::to_string(std::abs(s.selX1 - s.selX2) + 1) + "×" +
+                                std::to_string(std::abs(s.selY1 - s.selY2) + 1) + "×" +
+                                std::to_string(std::abs(s.selZ1 - s.selZ2) + 1) + "，共 " + std::to_string(selCells) + " 格";
     std::vector<Item> items = {
         // Structure and where it goes.
         {"place", "结构文件", "file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions, "", ""},
@@ -1132,6 +1146,29 @@ private:
         {"build", "错误列表", "errorNext", "指向下一个", ConfigType::Button, "", "", "", "标记换到列表里的下一个（按距离排）"},
         {"build", "错误列表", "errorListExtra", "也列出多余的方块", ConfigType::Toggle, b(s.errorListExtra), "", "",
          "结构里是空气、世界里有方块的格子也列出来（总数总会算）"},
+        // Saving a box of the world.
+        {"save", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内；单人或本机开的世界"},
+        {"save", "选区", "selCorner2", "角 2 设为准星对着的方块", ConfigType::Button, "", "", "", ""},
+        {"save", "选区", "selX1", "角 1 X", ConfigType::Text, std::to_string(s.selX1), "", "", ""},
+        {"save", "选区", "selY1", "角 1 Y", ConfigType::Text, std::to_string(s.selY1), "", "", ""},
+        {"save", "选区", "selZ1", "角 1 Z", ConfigType::Text, std::to_string(s.selZ1), "", "", ""},
+        {"save", "选区", "selX2", "角 2 X", ConfigType::Text, std::to_string(s.selX2), "", "", ""},
+        {"save", "选区", "selY2", "角 2 Y", ConfigType::Text, std::to_string(s.selY2), "", "", ""},
+        {"save", "选区", "selZ2", "角 2 Z", ConfigType::Text, std::to_string(s.selZ2), "", "", ""},
+        {"save", "选区", "selShow", "显示选区", ConfigType::Toggle, b(s.selShow), "", "",
+         "黄框画出选区，角 1 绿、角 2 红。现在：" + selSize},
+        {"save", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
+        {"save", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
+         "存成 .mcstructure 放进结构文件夹，可以直接选来投影、粘贴，也能用结构方块加载。存方块、方块里的水、"
+         "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界；选区里的区块都要已加载，"
+         "最多 400 万格。现在：" + selSize},
+        // Hopper counters.
+        {"counter", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
+         "屏幕右边列出每个计数器：数了多少、每小时多少（按游戏刻算）、多久了、都有什么"},
+        {"counter", "漏斗计数器", "hopperAim", "准星对着的漏斗设为计数器（再按取消）", ConfigType::Button, "", "", "",
+         "进入这个漏斗的物品每刻都被数完删掉（像 Java 版 Carpet 的计数器），漏斗别朝着别的容器。最多 4 个；"
+         "单人或本机开的世界，退出世界就清掉"},
+        {"counter", "漏斗计数器", "hopperReset", "全部清零", ConfigType::Button, "", "", "", ""},
         {"easy", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
@@ -1358,7 +1395,9 @@ private:
         .category("view", "投影：显示", "缺的方块怎么画，屏幕上显示什么")
         .category("easy", "投影：轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品")
         .category("printer", "投影：打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）")
-        .category("build", "投影：建造", "报错模式、自动拿方块")
+        .category("build", "投影：建造", "报错模式、错误列表")
+        .category("save", "保存选区", "把世界里框出的一块存成结构文件（单人或本机开的世界）")
+        .category("counter", "漏斗计数器", "数进入漏斗的物品，算每小时产量（单人或本机开的世界）")
         .category("shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle +
                                        "，按世界分开保存")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
@@ -1369,8 +1408,9 @@ private:
         .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
         .defaultCategory("place");
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
-      static constexpr std::string_view kTabs[] = {"place", "layer", "view",   "easy",   "printer", "build", "shape",
-                                                   "wp",    "hud",   "assist", "player", "soul",    "align"};
+      static constexpr std::string_view kTabs[] = {"place", "layer",  "view",   "easy",    "printer", "build",
+                                                   "save",  "shape",  "wp",     "hud",     "counter", "assist",
+                                                   "player", "soul",  "align"};
       const auto tab = [](std::string_view c) {
         for (std::size_t i = 0; i < std::size(kTabs); i++)
           if (c == kTabs[i]) return i;
@@ -1558,6 +1598,28 @@ private:
       }
       return;
     }
+    if (key == "selCorner1" || key == "selCorner2" || key == "hopperAim") {
+      if (!game::server::inLocalWorld()) {
+        notice("只在单人或本机开的世界能用");
+        return;
+      }
+      const int id = key == "selCorner1" ? kLookCorner1 : key == "selCorner2" ? kLookCorner2 : kLookHopper;
+      mServerWantedUntil = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count() +
+                           5000;
+      game::server::requestLook(id, id == kLookHopper ? 6.0 : 64.0);
+      return;
+    }
+    if (key == "saveSel") {
+      mSaveRequest = true;
+      return;
+    }
+    if (key == "hopperReset") {
+      game::server::resetHoppers();
+      notice("漏斗计数器已清零");
+      return;
+    }
     if (key == "dump" || key == "dumpToggle") {
       mDump = true;
       notice("正在导出调试数据…");
@@ -1719,6 +1781,19 @@ private:
       mSettings.errorList = parseBool(value);
     } else if (key == "errorListExtra") {
       mSettings.errorListExtra = parseBool(value);
+    } else if (key == "selX1" || key == "selY1" || key == "selZ1" || key == "selX2" || key == "selY2" || key == "selZ2") {
+      const auto v = parseInt(value);
+      if (!v) return;
+      int *f = key == "selX1" ? &mSettings.selX1 : key == "selY1" ? &mSettings.selY1 : key == "selZ1" ? &mSettings.selZ1
+             : key == "selX2" ? &mSettings.selX2 : key == "selY2" ? &mSettings.selY2 : &mSettings.selZ2;
+      *f = std::clamp(*v, -30000000, 30000000);
+      mMenuDirty = true; // the size in the descriptions
+    } else if (key == "selShow") {
+      mSettings.selShow = parseBool(value);
+    } else if (key == "saveName") {
+      mSettings.saveName = std::string(value).substr(0, 120);
+    } else if (key == "hopperCounter") {
+      mSettings.hopperCounter = parseBool(value);
     } else if (key == "errorAlert") {
       mSettings.errorAlert = parseBool(value);
       mNotice = mSettings.errorAlert ? "报错模式已开启：放错的方块标出来并提醒" : "报错模式已关闭：不标放错的方块，不提醒";
@@ -2273,7 +2348,11 @@ private:
                                 s.toolSwitch || s.toolGuard ||
                                 s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown || s.redstonePower || s.errorList ||
+                                s.hopperCounter || mSaving || nowMs < mServerWantedUntil.load() ||
                                 nowMs < mPasteArmedUntil.load());
+        if (auto look = game::server::takeLook()) onLook(s, *look);
+        if (mSaveRequest.exchange(false)) startSaveSelection(s);
+        if (mSaving) pollSave();
         if (const int ask = mReplaceAsk.exchange(0)) replaceBlocks(s, *lf, ask);
         updateErrorScan(s, *lf);
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
@@ -2619,7 +2698,9 @@ private:
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
     if (s.errorAlert) drawAlerts(out, W, H);
     if (s.containerPreview) drawContainer(out, s, W, H);
-    if (s.errorList && lf.structure) drawErrorList(out, s, cam, W, H);
+    float rightBottom = H * 0.36f - 10;
+    if (s.errorList && lf.structure) rightBottom = drawErrorList(out, s, cam, W, H);
+    if (s.hopperCounter) drawHoppers(out, s, rightBottom + 10, W);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
@@ -3318,6 +3399,13 @@ private:
       auto f = feetBlock(cam);
       box({double(f.x), double(f.y), double(f.z)}, {f.x + 1.0, f.y + 1.0, f.z + 1.0}, kYellow, lw + 1);
     }
+    if (s.selShow) { // 保存选区: the box, corner 1 green, corner 2 red
+      box({std::min(s.selX1, s.selX2) - 0.02, std::min(s.selY1, s.selY2) - 0.02, std::min(s.selZ1, s.selZ2) - 0.02},
+          {std::max(s.selX1, s.selX2) + 1.02, std::max(s.selY1, s.selY2) + 1.02, std::max(s.selZ1, s.selZ2) + 1.02},
+          kYellow, lw + 1);
+      box({s.selX1 + 0.1, s.selY1 + 0.1, s.selZ1 + 0.1}, {s.selX1 + 0.9, s.selY1 + 0.9, s.selZ1 + 0.9}, kGreen, lw + 1);
+      box({s.selX2 + 0.15, s.selY2 + 0.15, s.selZ2 + 0.15}, {s.selX2 + 0.85, s.selY2 + 0.85, s.selZ2 + 0.85}, kRed, lw + 1);
+    }
     // 轻松放置：准星对着时会放的格子（白框），刚放下 / 拦下的格子（绿 / 红框）。
     if (mEasyPreview) {
       const auto &c = mEasyPreview->first;
@@ -3834,7 +3922,7 @@ private:
   }
 
   /** The error list: totals, the nearest problems, and a marker on the chosen one. */
-  void drawErrorList(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H) {
+  float drawErrorList(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H) {
     const float size = 19;
     std::vector<HudLine> lines;
     const auto report = game::server::errorReport();
@@ -3903,7 +3991,7 @@ private:
         drawCellMarker(out, s, cam, W, H, c.x, c.y, c.z, kRed);
       }
     }
-    drawLinesBox(out, lines, W - 12, H * 0.36f, size, true, W);
+    return drawLinesBox(out, lines, W - 12, H * 0.36f, size, true, W);
   }
 
   /** "东北" for the horizontal way dx, dz points (east +x, south +z). */
@@ -3967,6 +4055,171 @@ private:
     for (const auto &ed : kEdges)
       if (auto l = proj.segment(corners[ed[0]], corners[ed[1]])) line(out, *l, color, 3);
     if (auto l = proj.segment({at.x, y + 1.0, at.z}, {at.x, y + 4.0, at.z})) line(out, *l, color, 2);
+  }
+
+  // ---- 保存选区, 漏斗计数器 (worker thread) ----
+
+  /** What the server saw where the crosshair points: a corner of the box, or a hopper to count. */
+  void onLook(const Settings &s, const game::server::LookResult &r) {
+    const std::string where = std::to_string(r.x) + ", " + std::to_string(r.y) + ", " + std::to_string(r.z);
+    const std::string name = r.block.empty() ? std::string("方块") : schematic::displayName(r.block, s.chineseNames);
+    if (r.id == kLookCorner1 || r.id == kLookCorner2) {
+      if (!r.hit) {
+        notice("准星没对着方块（64 格以内）");
+        return;
+      }
+      {
+        std::lock_guard lock(mMutex);
+        auto &m = mSettings;
+        if (r.id == kLookCorner1) m.selX1 = r.x, m.selY1 = r.y, m.selZ1 = r.z;
+        else m.selX2 = r.x, m.selY2 = r.y, m.selZ2 = r.z;
+        m.selShow = true;
+        saveSettings(settingsFile(), mSettings);
+      }
+      mMenuDirty = true;
+      notice(std::string("选区角 ") + (r.id == kLookCorner1 ? "1" : "2") + "：" + where + "（" + name + "）");
+    } else if (r.id == kLookHopper) {
+      if (!r.hit || r.block != "minecraft:hopper") {
+        notice(r.hit ? "准星对着的是" + name + "，不是漏斗" : "准星没对着方块（6 格以内）");
+        return;
+      }
+      bool on = false;
+      if (!game::server::toggleHopper(r.x, r.y, r.z, on)) {
+        notice(game::server::canCountHoppers() ? "最多 4 个计数器：先取消一个" : "这个游戏版本用不了漏斗计数器");
+        return;
+      }
+      if (on) {
+        std::lock_guard lock(mMutex);
+        if (!mSettings.hopperCounter) {
+          mSettings.hopperCounter = true;
+          saveSettings(settingsFile(), mSettings);
+          mMenuDirty = true;
+        }
+      }
+      notice(on ? "漏斗 " + where + " 开始计数：进去的物品会被数完删掉" : "漏斗 " + where + " 不再计数");
+    }
+  }
+
+  /** A file name from what the player typed: no folders, no characters file systems refuse. */
+  static std::string safeFileName(std::string name) {
+    if (name.size() > 12 && name.compare(name.size() - 12, 12, ".mcstructure") == 0) name.resize(name.size() - 12);
+    std::string out;
+    for (const char ch : name) {
+      const auto c = static_cast<unsigned char>(ch);
+      if (c < 0x20 || std::strchr("/\\:*?\"<>|", ch)) out += '_';
+      else out += ch;
+    }
+    while (!out.empty() && (out.front() == ' ' || out.front() == '.')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
+    return out.empty() ? std::string("选区") : out;
+  }
+
+  void startSaveSelection(const Settings &s) {
+    if (mSaving) {
+      notice("上一个选区还在保存，等它存完");
+      return;
+    }
+    if (!game::server::inLocalWorld()) {
+      notice("保存选区：只在单人或本机开的世界能用");
+      return;
+    }
+    if (!game::server::canSave()) {
+      notice("保存选区：这个游戏版本的存档函数没对上，用不了");
+      return;
+    }
+    mSaveFileName = safeFileName(s.saveName);
+    mSaveGen = game::server::startSave({s.selX1, s.selY1, s.selZ1, s.selX2, s.selY2, s.selZ2});
+    mSaving = true;
+    mSaveNoteAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    notice("开始保存选区…");
+  }
+
+  void pollSave() {
+    const auto st = game::server::saveStatus();
+    const auto now = std::chrono::steady_clock::now();
+    if (st.gen == mSaveGen && st.active) {
+      if (!game::server::inLocalWorld()) {
+        mSaving = false;
+        notice("保存选区：离开了世界，没保存");
+      } else if (now >= mSaveNoteAt) {
+        mSaveNoteAt = now + std::chrono::seconds(1);
+        notice("正在保存选区 " + std::to_string(st.total ? st.cells * 100 / st.total : 0) + "%（" +
+               std::to_string(st.cells) + " / " + std::to_string(st.total) + " 格）…");
+      }
+      return;
+    }
+    mSaving = false;
+    if (st.gen != mSaveGen) return;
+    if (!st.error.empty()) {
+      notice("保存选区失败：" + st.error);
+      return;
+    }
+    const auto made = game::server::takeSaved();
+    if (!made) {
+      notice("保存选区失败：没拿到结构");
+      return;
+    }
+    const std::string bytes = schematic::writeMcStructure(*made);
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(schematicsDir(), ec);
+    fs::path path;
+    for (int i = 1; i <= 999; i++) {
+      path = schematicsDir() / ((i == 1 ? mSaveFileName : mSaveFileName + "-" + std::to_string(i)) + ".mcstructure");
+      if (!fs::exists(path, ec)) break;
+    }
+    fs::path tmp = path;
+    tmp += ".tmp";
+    bool ok;
+    {
+      std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+      f.write(bytes.data(), std::streamsize(bytes.size()));
+      ok = bool(f);
+    }
+    if (ok) fs::rename(tmp, path, ec);
+    if (!ok || ec) {
+      fs::remove(tmp, ec);
+      notice("保存选区失败：写不了文件 " + path.string());
+      return;
+    }
+    scanFiles();
+    mMenuDirty = true;
+    const auto &sz = made->size;
+    notice("已保存 " + path.filename().string() + "：" + std::to_string(sz.x) + "×" + std::to_string(sz.y) + "×" +
+           std::to_string(sz.z) + "，" + std::to_string(made->palette.size()) + " 种方块，" +
+           std::to_string(made->blockEntities.size()) + " 个方块实体。在「投影：结构与位置」里选它");
+  }
+
+  /** The hopper counters, at the right side from top. */
+  void drawHoppers(std::vector<DrawCommand> &out, const Settings &s, float top, float W) {
+    std::vector<HudLine> lines;
+    const auto list = game::server::hopperCounts();
+    if (!game::server::inLocalWorld()) lines.emplace_back("漏斗计数器：只在单人或本机开的世界", kGrey);
+    else if (!game::server::canCountHoppers()) lines.emplace_back("漏斗计数器：这个游戏版本用不了", kGrey);
+    else if (list.empty()) lines.emplace_back("漏斗计数器：准星对着漏斗，按菜单里的「设为计数器」", kGrey);
+    char buf[240];
+    auto rate = [](std::uint64_t n, std::uint64_t ticks) {
+      char b[32];
+      if (ticks < 20) return std::string("—");
+      std::snprintf(b, sizeof(b), "%.0f", double(n) * 72000.0 / double(ticks));
+      return std::string(b);
+    };
+    for (std::size_t i = 0; i < list.size(); i++) {
+      const auto &h = list[i];
+      const std::uint64_t sec = h.ticks / 20;
+      std::snprintf(buf, sizeof(buf), "漏斗 %zu  %d, %d, %d   %" PRIu64 ":%02d:%02d   共 %" PRIu64 "   每小时 %s", i + 1,
+                    h.x, h.y, h.z, sec / 3600, int(sec / 60 % 60), int(sec % 60), h.total, rate(h.total, h.ticks).c_str());
+      lines.emplace_back(buf, h.found ? kYellow : kGrey);
+      if (!h.found) lines.emplace_back("   这里没有漏斗，或者区块没加载（不在这个维度？）", kGrey);
+      for (std::size_t k = 0; k < h.items.size() && k < 4; k++) {
+        const auto &[item, n] = h.items[k];
+        std::snprintf(buf, sizeof(buf), "   %s ×%" PRIu64 "（每小时 %s）",
+                      schematic::displayName(item, s.chineseNames).c_str(), n, rate(n, h.ticks).c_str());
+        lines.emplace_back(buf, kWhite);
+      }
+      if (h.items.size() > 4) lines.emplace_back("   还有 " + std::to_string(h.items.size() - 4) + " 种", kGrey);
+    }
+    drawLinesBox(out, lines, W - 12, top, 19, true, W);
   }
 
   /** The palette index of the projection's block the crosshair points at (in 48 blocks), -1 none. */

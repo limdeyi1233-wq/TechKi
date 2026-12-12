@@ -1162,6 +1162,57 @@ static nbt::NamedRoot parseEntries(std::string_view payload) {
   return nbt::parse(b, nbt::Endian::Little);
 }
 
+/** writeMcStructure: what it writes reads back as the same structure (blocks, water, palette, block entities). */
+static void testWriteStructure() {
+  std::printf("  write .mcstructure\n");
+  auto entries = [](const std::string &name, std::initializer_list<std::pair<const char *, int>> bytes,
+                    std::initializer_list<std::pair<const char *, int>> ints = {}) {
+    nbt::Writer w;
+    w.stringTag("name", name);
+    w.beginCompound("states");
+    for (auto &[k, v] : bytes) w.byteTag(k, std::int8_t(v));
+    for (auto &[k, v] : ints) w.intTag(k, v);
+    w.endCompound();
+    w.intTag("version", 18168865);
+    return w.bytes();
+  };
+  schematic::StructureOut out;
+  out.size = {2, 1, 3};
+  out.origin[0] = 10, out.origin[1] = 64, out.origin[2] = -5;
+  out.palette = {entries("minecraft:air", {}), entries("minecraft:oak_stairs", {{"upside_down_bit", 1}}, {{"weirdo_direction", 2}}),
+                 entries("minecraft:water", {}, {{"liquid_depth", 0}}), entries("minecraft:chest", {}, {{"facing_direction", 3}})};
+  out.blocks = {0, 1, 3, 1, 0, 0};
+  out.water = {-1, 2, -1, -1, -1, -1};
+  nbt::Writer chest;
+  chest.stringTag("id", "Chest");
+  chest.beginList("Items", nbt::TagType::Compound);
+  chest.beginCompound("");
+  chest.stringTag("Name", "minecraft:diamond");
+  chest.byteTag("Count", 5);
+  chest.byteTag("Slot", 0);
+  chest.endCompound();
+  chest.endList();
+  out.blockEntities.push_back({2, chest.bytes()});
+  const std::string bytes = schematic::writeMcStructure(out);
+  const auto st = schematic::parseMcStructure(
+      std::span(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
+  CHECK(st.size.x == 2 && st.size.y == 1 && st.size.z == 3);
+  CHECK(st.blocks == out.blocks);
+  CHECK(st.waterLayer == out.water);
+  CHECK(st.palette.size() == 4 && st.palette[1].name == "minecraft:oak_stairs" && st.palette[1].version == 18168865);
+  CHECK(st.palette[1].states.count("upside_down_bit") && st.palette[1].states.count("weirdo_direction"));
+  CHECK(st.blockExtras.size() == 1 && st.blockExtras.count(2));
+  if (st.blockExtras.count(2)) {
+    const auto &e = st.blockExtras.at(2);
+    CHECK(e.slots.size() == 1 && e.slots[0].id == "minecraft:diamond" && e.slots[0].count == 5);
+  }
+  // No second layer given: all void.
+  out.water.clear();
+  const std::string dry = schematic::writeMcStructure(out);
+  const auto st2 = schematic::parseMcStructure(std::span(reinterpret_cast<const std::uint8_t *>(dry.data()), dry.size()));
+  CHECK(st2.waterLayer.size() == 6 && st2.waterLayer[1] == schematic::McStructure::kVoid);
+}
+
 static void testBlockEntityData(const char *dir) {
   std::printf("  block entity data\n");
   using nbt::TagType;
@@ -2461,6 +2512,7 @@ int main(int argc, char **argv) {
     testBlockEntities(argv[1]);
     testBlockEntityData(argv[1]);
   }
+  testWriteStructure();
   testCameraScan();
   testJavaBlocks();
   testUpgradeBedrock();

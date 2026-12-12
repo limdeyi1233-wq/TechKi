@@ -105,6 +105,19 @@ constexpr std::size_t kResultOk = 0x40; // Bedrock::Result<void>: set when there
 constexpr std::uint32_t kMovW2Zero = 0x2A1F03E2, kMovW0_10 = 0x52800140;
 constexpr std::uint32_t kInputLeft[4] = {0xF9400C08, 0xF9400409, 0xCB090100, kRet}; // ldr x8,[x0,#0x18]; ldr x9,[x0,#8]; sub
 constexpr std::uint32_t kMovX20X2 = 0xAA0203F4, kMovX19X1 = 0xAA0103F3;
+// Saving: CompoundTag::write(IDataOutput&) const (slot 3: depth 0, then on to the entries and End);
+// StringByteOutput, whose writes all end in writeBytes (slot 10: ldr x0, [x0, #8], the std::string it appends to),
+// writeString writing the length with writeShort (slot 7, ldr x8, [x8, #0x38]) and writeShort its two bytes with
+// writeBytes (mov w2, #2; ldr x8, [x8, #0x50]); BlockActor::save(CompoundTag&, SaveContext const&) const (slot 3,
+// keeps the context: mov x19, x2), with the context structure blocks save with (mode 2: id, position, contents).
+constexpr std::size_t kSlotTagWrite = 3, kSlotOutString = 2, kSlotOutShort = 7, kSlotOutBytes = 10, kOutSlots = 11;
+constexpr std::size_t kSlotActorSave = 3;
+constexpr std::uint8_t kSaveContextStructure = 2;
+constexpr std::uint32_t kLdrX0X0_8 = 0xF9400400, kLdrX8X8_38 = 0xF9401D08, kMovW2_2 = 0x52800042,
+                        kLdrX8X8_50 = 0xF9402908, kMovX19X2 = 0xAA0203F3;
+// Container::removeItem(int slot, int count) (slot 15): getItem (ldr x8, [x8, #0x40]), then setItem (#0x68).
+constexpr std::size_t kSlotRemoveItem = 15;
+constexpr std::uint32_t kLdrX8X8_40 = 0xF9402108, kLdrX8X8_68 = 0xF9403508;
 
 struct BlockPos {
   int x, y, z;
@@ -153,6 +166,9 @@ struct TagResult { // Bedrock::Result<void>, returned in memory (x8): room to sp
 using TagLoadFn = TagResult (*)(void *tag, void *input);
 using TagDtorFn = void (*)(void *tag);
 using ActorLoadFn = void (*)(void *actor, void *level, const void *tag, void *helper);
+using TagWriteFn = void (*)(const void *tag, void *output);
+using ActorSaveFn = bool (*)(const void *actor, void *tag, const void *context);
+using RemoveItemFn = void (*)(void *container, int slot, int count);
 
 /** What the game code told us at install; fixed afterwards. */
 struct Code {
@@ -180,6 +196,8 @@ struct Code {
   std::uintptr_t codeLo = 0, codeHi = 0;
   bool blockData = false;
   bool chunks = false; // getChunk(x, z) checked out
+  bool save = false;    // CompoundTag::write, StringByteOutput and BlockActor::save checked out
+  std::uintptr_t removeItem = 0; // Container::removeItem, checked
 };
 
 std::mutex gMutex; // everything in this block
@@ -327,6 +345,25 @@ std::uintptr_t gNotComparatorVt = 0;
 constexpr std::size_t kComparatorSignalOff = 0xe0, kComparatorLoadStoreAt = 0x2c;
 constexpr std::uint32_t kStrW0X20_E0 = 0xB900E280; // str w0, [x20, #0xe0]
 HandInfo gHand;
+// look: asked by the worker, answered by the server (gMutex)
+struct LookRequest {
+  int id = 0;
+  double reach = 0;
+};
+std::optional<LookRequest> gLookRequest;
+std::optional<LookResult> gLookResult;
+// saving a box (gMutex): the job, how it goes, what it made
+std::uint64_t gSaveGen = 0;
+SaveBox gSaveBox;
+SaveStatus gSaveStatus;
+std::shared_ptr<const schematic::StructureOut> gSaved;
+std::atomic<std::size_t> gBlockTagOff{SIZE_MAX}; // where a Block keeps its tag (found by the worker's reader)
+// The game's StringByteOutput vtable, its writeBytes put to ours: the game's code writes, we keep the bytes.
+std::array<std::uintptr_t, 2 + kOutSlots> gOutVtable{};
+// hopper counters (gMutex): the cells, a reset count; what the server counted
+std::vector<std::array<int, 3>> gHoppers;
+std::uint64_t gHopperReset = 0;
+std::vector<HopperCount> gHopperCounts;
 std::string gHeldItem; // read every 10 ticks
 Clock::time_point gHeldAt{};
 // Water put into blocks (second layer) by the printer: set and read back, or refused / not taken.
@@ -473,6 +510,25 @@ struct Server {
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
+  // saving a box: the job (gSaveGen), its dimension and lowest corner, the next cell, the structure being made
+  std::uint64_t saveGen = 0;
+  void *saveSource = nullptr;
+  int saveX = 0, saveY = 0, saveZ = 0;
+  std::size_t saveCursor = 0;
+  std::shared_ptr<schematic::StructureOut> saving;
+  std::unordered_map<std::uintptr_t, std::int32_t> saveIndex; // Block -> palette entry
+  std::vector<bool> saveAir;                                  // per entry: air
+  std::uint64_t saveNextCheck = 0;
+  SaveStatus save;
+  // hopper counters
+  struct Hopper {
+    HopperCount count;
+    std::unordered_map<std::string, std::uint64_t> items;
+    std::uintptr_t actor = 0, container = 0;
+    void *source = nullptr;
+  };
+  std::vector<Hopper> hoppers;
+  std::uint64_t hopperReset = 0;
 } S;
 PlayerInfo gPlayerInfo; // under gMutex
 
@@ -1669,29 +1725,34 @@ std::uintptr_t containerOf(std::uintptr_t actor) {
   return 0;
 }
 
-/** Server thread: what the crosshair points at, if it is a block with a container (within reach, not through walls). */
-void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const schematic::PaletteIndex *pal,
-                ContainerView &view) {
+/** The first block along the crosshair within reach that is not in see (air, grass, water…): not through walls. */
+std::optional<std::pair<BlockPos, const void *>> lookedAt(void *src, const std::unordered_set<std::uintptr_t> *see,
+                                                          double reach) {
   const auto cam = latestCamera();
-  if (!cam.valid) return;
+  if (!cam.valid) return std::nullopt;
   double p[3] = {cam.position[0], cam.position[1], cam.position[2]};
   double d[3] = {cam.forward[0], cam.forward[1], cam.forward[2]};
   const double len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-  if (len < 1e-6) return;
+  if (len < 1e-6) return std::nullopt;
   BlockPos last{INT32_MIN, 0, 0};
-  const void *hitBlock = nullptr;
-  BlockPos hit{};
-  for (double t = 0; t <= 6.0 && !hitBlock; t += 0.05) {
+  for (double t = 0; t <= reach; t += 0.05) {
     const BlockPos c{int(std::floor(p[0] + d[0] / len * t)), int(std::floor(p[1] + d[1] / len * t)),
                      int(std::floor(p[2] + d[2] / len * t))};
     if (c.x == last.x && c.y == last.y && c.z == last.z) continue;
     last = c;
     const void *b = virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &c);
     if (!b || (see && see->count(reinterpret_cast<std::uintptr_t>(b)))) continue;
-    hitBlock = b;
-    hit = c;
+    return std::pair{c, b};
   }
-  if (!hitBlock) return;
+  return std::nullopt;
+}
+
+/** Server thread: what the crosshair points at, if it is a block with a container (within reach, not through walls). */
+void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const schematic::PaletteIndex *pal,
+                ContainerView &view) {
+  const auto looked = lookedAt(src, see, 6.0);
+  if (!looked) return;
+  const auto [hit, hitBlock] = *looked;
   const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &hit));
   if (!actor) return;
   if (actor != S.viewActor) {
@@ -1857,6 +1918,273 @@ void runComparators(void *src) {
   gComparators = std::move(list);
 }
 
+// ---- look, save a box, hopper counters ---------------------------------------------------------------------
+
+void runLook(void *src, const std::unordered_set<std::uintptr_t> *see, const schematic::PaletteIndex *pal) {
+  std::optional<LookRequest> req;
+  {
+    std::lock_guard lock(gMutex);
+    req = std::exchange(gLookRequest, std::nullopt);
+  }
+  if (!req) return;
+  LookResult r;
+  r.id = req->id;
+  if (see)
+    if (const auto hit = lookedAt(src, see, req->reach)) {
+      r.hit = true;
+      r.x = hit->first.x, r.y = hit->first.y, r.z = hit->first.z;
+      if (pal) r.block = pal->nameOf(reinterpret_cast<std::uintptr_t>(hit->second));
+    }
+  std::lock_guard lock(gMutex);
+  gLookResult = std::move(r);
+}
+
+/** The game's IDataOutput, writing (through the game's own code) into out. */
+struct TagOutput {
+  std::uintptr_t vt;
+  std::string *out;
+};
+void outputWriteBytes(void *self, const void *data, std::size_t n) {
+  static_cast<TagOutput *>(self)->out->append(static_cast<const char *>(data), n);
+}
+
+/** A CompoundTag's entries as the game writes them (little-endian NBT), without the closing End. */
+bool tagEntries(const void *tag, std::string &out) {
+  out.clear();
+  TagOutput o{reinterpret_cast<std::uintptr_t>(&gOutVtable[2]), &out};
+  reinterpret_cast<TagWriteFn>(slotOf(gCode.tagVt, kSlotTagWrite))(tag, &o);
+  if (out.empty() || out.back() != 0) return false;
+  out.pop_back();
+  return true;
+}
+
+/** The block entity at pos as the game saves it into a structure (id, x, y, z, contents…); false: none. */
+bool blockEntityEntries(void *src, const BlockPos &pos, std::string &out) {
+  const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
+  if (!actor || !heapPtr(actor)) return false;
+  const auto save = slotOf(rd(actor), kSlotActorSave);
+  if (save < gCode.codeLo || save >= gCode.codeHi) return false;
+  alignas(16) std::uintptr_t tag[4] = {gCode.tagVt, 0, 0, 0};
+  tag[1] = reinterpret_cast<std::uintptr_t>(&tag[2]);
+  alignas(16) std::uint8_t context[16] = {kSaveContextStructure};
+  const bool saved = reinterpret_cast<ActorSaveFn>(save)(reinterpret_cast<const void *>(actor), tag, context);
+  const bool ok = saved && tagEntries(tag, out) && !out.empty();
+  reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag);
+  return ok;
+}
+
+int floorDiv16(int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); }
+
+/** Chunk columns of the box being saved that are not loaded. */
+std::size_t unloadedChunks(void *src) {
+  const auto &sz = S.saving->size;
+  const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
+  std::size_t n = 0;
+  for (int cx = floorDiv16(S.saveX); cx <= floorDiv16(S.saveX + sz.x - 1); cx++)
+    for (int cz = floorDiv16(S.saveZ); cz <= floorDiv16(S.saveZ + sz.z - 1); cz++)
+      if (!getChunk(src, cx, cz)) n++;
+  return n;
+}
+
+void endSave(std::string error) {
+  S.save.active = false;
+  S.save.error = std::move(error);
+  S.save.done = S.save.error.empty();
+  std::shared_ptr<const schematic::StructureOut> made;
+  if (S.save.done) made = std::move(S.saving);
+  S.saving.reset();
+  S.saveIndex.clear();
+  S.saveAir.clear();
+  std::lock_guard lock(gMutex);
+  gSaveStatus = S.save;
+  if (made) gSaved = std::move(made);
+}
+
+/** The palette entry for a Block (its own tag, as the game writes it); -1 when it does not read. */
+std::int32_t saveEntry(std::uintptr_t block, const schematic::PaletteIndex &pal) {
+  if (auto it = S.saveIndex.find(block); it != S.saveIndex.end()) return it->second;
+  const std::size_t off = gBlockTagOff.load(std::memory_order_relaxed);
+  if (!block || !heapPtr(block) || off == SIZE_MAX || rd(block + off) != gCode.tagVt) return -1;
+  std::string entries;
+  if (!tagEntries(reinterpret_cast<const void *>(block + off), entries)) return -1;
+  const auto idx = std::int32_t(S.saving->palette.size());
+  S.saving->palette.push_back(std::move(entries));
+  S.saveAir.push_back(pal.nameOf(block) == "minecraft:air");
+  S.saveIndex.emplace(block, idx);
+  return idx;
+}
+
+constexpr std::int64_t kSaveMaxCells = 4'000'000;
+
+void runSave(void *src, const schematic::PaletteIndex *pal) {
+  std::uint64_t gen;
+  SaveBox box;
+  {
+    std::lock_guard lock(gMutex);
+    gen = gSaveGen;
+    box = gSaveBox;
+  }
+  if (gen != S.saveGen) { // a new job
+    S.saveGen = gen;
+    S.save = {};
+    S.save.gen = gen;
+    S.save.active = true;
+    S.saveIndex.clear();
+    S.saveAir.clear();
+    S.saveCursor = 0;
+    S.saveSource = src;
+    S.saveX = std::min(box.x1, box.x2), S.saveY = std::min(box.y1, box.y2), S.saveZ = std::min(box.z1, box.z2);
+    const schematic::Size size{std::abs(box.x1 - box.x2) + 1, std::abs(box.y1 - box.y2) + 1, std::abs(box.z1 - box.z2) + 1};
+    S.save.total = std::size_t(size.volume());
+    if (!gCode.save || !gCode.chunks) return endSave("这个游戏版本的存档函数没对上，保存不了");
+    if (!pal || gBlockTagOff.load() == SIZE_MAX) return endSave("方块表还没读好，稍等再试");
+    if (size.volume() > kSaveMaxCells)
+      return endSave("选区太大：" + std::to_string(size.volume()) + " 格（最多 400 万格）");
+    if (gCode.minHeightOff && gCode.maxHeightOff) {
+      const int minY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.minHeightOff);
+      const int maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
+      if (S.saveY < minY || S.saveY + size.y > maxY)
+        return endSave("超出世界高度（这个维度 " + std::to_string(minY) + " 到 " + std::to_string(maxY - 1) + "）");
+    }
+    S.saving = std::make_shared<schematic::StructureOut>();
+    S.saving->size = size;
+    S.saving->origin[0] = S.saveX, S.saving->origin[1] = S.saveY, S.saving->origin[2] = S.saveZ;
+    S.saving->blocks.assign(S.save.total, schematic::McStructure::kVoid);
+    if (const auto n = unloadedChunks(src))
+      return endSave("选区里有 " + std::to_string(n) + " 个区块没加载（走近一点，或者把选区分成几块）");
+    S.saveNextCheck = S.ticks + 20;
+  }
+  if (!S.save.active || !S.saving) return;
+  if (src != S.saveSource) return endSave("换了维度，没保存");
+  if (!pal) return endSave("方块表没了，没保存");
+  if (S.ticks >= S.saveNextCheck) {
+    S.saveNextCheck = S.ticks + 20;
+    if (unloadedChunks(src)) return endSave("保存的时候有区块被卸载了（走远了？），没保存");
+  }
+  auto &out = *S.saving;
+  const std::size_t sy = std::size_t(out.size.y), sz = std::size_t(out.size.z);
+  const auto deadline = Clock::now() + std::chrono::milliseconds(4);
+  std::string entries;
+  for (int n = 0; S.saveCursor < S.save.total; n++) {
+    if ((n & 255) == 255 && Clock::now() > deadline) break;
+    const std::size_t i = S.saveCursor;
+    const BlockPos pos{S.saveX + int(i / (sy * sz)), S.saveY + int(i / sz % sy), S.saveZ + int(i % sz)};
+    const auto block = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
+    const auto idx = saveEntry(block, *pal);
+    if (idx < 0) return endSave("有方块读不出存档数据（" + pal->nameOf(block) + "），没保存");
+    out.blocks[i] = idx;
+    if (!S.saveAir[std::size_t(idx)]) {
+      if (blockEntityEntries(src, pos, entries)) out.blockEntities.emplace_back(std::int64_t(i), std::move(entries));
+      if (gCode.extra) {
+        const auto extra = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetExtraBlock)(src, &pos));
+        if (extra && extra != block) {
+          const auto w = saveEntry(extra, *pal);
+          if (w >= 0 && !S.saveAir[std::size_t(w)]) {
+            if (out.water.empty()) out.water.assign(S.save.total, schematic::McStructure::kVoid);
+            out.water[i] = w;
+          }
+        }
+      }
+    }
+    S.saveCursor++;
+  }
+  S.save.cells = S.saveCursor;
+  S.save.blockEntities = out.blockEntities.size();
+  S.save.palette = out.palette.size();
+  if (S.saveCursor >= S.save.total) return endSave("");
+  if (S.ticks % 10 == 0) {
+    std::lock_guard lock(gMutex);
+    gSaveStatus = S.save;
+  }
+}
+
+/** Hopper counters: what is in each hopper now is counted and taken out. */
+void runHoppers(void *src, const schematic::PaletteIndex *pal) {
+  std::vector<std::array<int, 3>> want;
+  std::uint64_t reset;
+  {
+    std::lock_guard lock(gMutex);
+    want = gHoppers;
+    reset = gHopperReset;
+  }
+  if (want.empty() && S.hoppers.empty()) return;
+  const bool zero = reset != S.hopperReset;
+  S.hopperReset = reset;
+  bool changed = zero || want.size() != S.hoppers.size();
+  std::vector<Server::Hopper> next;
+  for (const auto &w : want) {
+    auto it = std::find_if(S.hoppers.begin(), S.hoppers.end(), [&](const Server::Hopper &h) {
+      return h.count.x == w[0] && h.count.y == w[1] && h.count.z == w[2];
+    });
+    if (it != S.hoppers.end() && !zero) {
+      next.push_back(std::move(*it));
+      continue;
+    }
+    Server::Hopper h;
+    h.count.x = w[0], h.count.y = w[1], h.count.z = w[2];
+    h.source = src;
+    changed = true;
+    next.push_back(std::move(h));
+  }
+  S.hoppers = std::move(next);
+  for (auto &h : S.hoppers) {
+    auto &c = h.count;
+    if (h.source != src) continue; // another dimension's: kept as it is
+    const bool was = c.found;
+    c.found = false;
+    const BlockPos pos{c.x, c.y, c.z};
+    const auto block = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
+    if (pal && block && pal->nameOf(block) == "minecraft:hopper") {
+      const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
+      if (heapPtr(actor) && actor != h.actor) {
+        h.actor = actor;
+        h.container = containerOf(actor);
+        if (!h.container) {
+          S.map.load();
+          h.container = containerOf(actor);
+        }
+      }
+      if (heapPtr(actor) && h.container && slotOf(rd(h.container), kSlotRemoveItem) == gCode.removeItem) {
+        c.found = true;
+        c.ticks++;
+        auto *container = reinterpret_cast<void *>(h.container);
+        const int size = std::clamp(virtualFn<ContainerSizeFn>(container, kSlotContainerSize)(container), 0, 5);
+        for (int i = 0; i < size; i++) {
+          const auto stack = reinterpret_cast<std::uintptr_t>(virtualFn<ContainerItemFn>(container, kSlotContainerItem)(container, i));
+          if (!stack || !heapPtr(stack) || rd(stack) != gCode.stackVt) continue;
+          InvSlot slot;
+          if (!readStack(stack, slot) || slot.item.empty() || slot.count <= 0) continue;
+          virtualFn<RemoveItemFn>(container, kSlotRemoveItem)(container, i, slot.count);
+          h.items[slot.item] += std::uint64_t(slot.count);
+          c.total += std::uint64_t(slot.count);
+          changed = true;
+        }
+      }
+    }
+    changed = changed || was != c.found;
+  }
+  if (!changed && S.ticks % 20 != 0) return;
+  std::vector<HopperCount> list;
+  for (auto &h : S.hoppers) {
+    h.count.items.assign(h.items.begin(), h.items.end());
+    std::sort(h.count.items.begin(), h.count.items.end(),
+              [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
+    list.push_back(h.count);
+  }
+  std::lock_guard lock(gMutex);
+  gHopperCounts = std::move(list);
+}
+
+/** Another world: what was kept for this one goes. */
+void forgetWorld() {
+  S.undo.clear();
+  S.hoppers.clear();
+  if (S.save.active) endSave("换了世界，没保存");
+  std::lock_guard lock(gMutex);
+  gHoppers.clear();
+  gHopperCounts.clear();
+}
+
 /**
  * Easy place: the player placed these by hand (the game turned them by where the player looked); once the block
  * is in, the same block in the structure's state goes in its place. Something else there: left alone.
@@ -1936,14 +2264,14 @@ void serverTick(void *self) {
   if (self == S.player || !S.player || now - S.lastTick >= std::chrono::seconds(2)) countTick(now);
   if (self != S.player) {
     if (S.player && now - S.lastTick < std::chrono::seconds(2)) return; // another player on this host: keep the first
-    S.undo.clear(); // another world
+    forgetWorld();
     S.player = self;
     gServerPlayer = self;
     S.found = false;
     S.nextDiscover = S.ticks;
     S.lastWanted.clear();
   } else if (now - S.lastTick > std::chrono::seconds(20)) {
-    S.undo.clear();
+    forgetWorld();
     S.found = false; // probably another world: look again (a short pause keeps what was found)
     S.nextDiscover = S.ticks;
   }
@@ -2048,6 +2376,9 @@ void serverTick(void *self) {
     runPreview(src, replaceable.get(), pal.get(), *view);
   }
   if (S.ticks % 4 == 2) runComparators(src);
+  runLook(src, replaceable.get(), pal.get());
+  runSave(src, pal.get());
+  if (gCode.removeItem && gCode.stacks) runHoppers(src, pal.get());
   {
     std::shared_ptr<const ErrorScan> scan;
     {
@@ -2345,6 +2676,27 @@ bool install(std::string &status) {
               hasWord(*mod, actorLoad, 8, kMovX20X2) && hasWord(*mod, actorLoad, 8, kMovX19X1);
     for (std::size_t i = 0; ok && i < 4; i++) ok = word(left + i * 4) == kInputLeft[i];
     c.blockData = ok;
+    // saving: the tag's write, the output it writes to, the block actor's save
+    const auto outVt = mod->findVtable("StringByteOutput");
+    const auto tagWrite = code(c.tagVt, kSlotTagWrite), bytes = code(outVt, kSlotOutBytes),
+               str = code(outVt, kSlotOutString), shortFn = code(outVt, kSlotOutShort),
+               actorSave = code(actorVt, kSlotActorSave);
+    bool save = ok && tagWrite && bytes && str && shortFn && actorSave && word(tagWrite) == kMovW2Zero &&
+                (word(tagWrite + 4) & 0xFC000000u) == 0x14000000u && word(bytes) == kLdrX0X0_8 &&
+                hasWord(*mod, str, 12, kLdrX8X8_38) && hasWord(*mod, shortFn, 10, kMovW2_2) &&
+                hasWord(*mod, shortFn, 12, kLdrX8X8_50) && hasWord(*mod, actorSave, 8, kMovX19X2);
+    for (std::size_t i = 0; save && i < kOutSlots; i++) save = code(outVt, i) != 0;
+    if (save) {
+      gOutVtable[0] = rd(outVt - 16); // offset to top, type info
+      gOutVtable[1] = rd(outVt - 8);
+      for (std::size_t i = 0; i < kOutSlots; i++) gOutVtable[2 + i] = slotOf(outVt, i);
+      gOutVtable[2 + kSlotOutBytes] = reinterpret_cast<std::uintptr_t>(&outputWriteBytes);
+    }
+    c.save = save;
+  }
+  if (const auto contVt = mod->findVtable("Container")) {
+    const auto fn = slotOf(contVt, kSlotRemoveItem);
+    if (mod->isCode(fn) && hasWord(*mod, fn, 16, kLdrX8X8_40) && hasWord(*mod, fn, 40, kLdrX8X8_68)) c.removeItem = fn;
   }
 
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
@@ -2367,9 +2719,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: save=%d removeItem=%d blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.save, c.removeItem != 0, c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -2398,6 +2750,7 @@ void workerUpdate() {
   BlockInfo info;
   for (auto block : *blocks)
     if (tags.read(map, block, info)) index->add(std::move(info.name), std::move(info.states), block);
+  if (tags.tagOffset() != SIZE_MAX) gBlockTagOff = tags.tagOffset();
   auto rep = index->replaceable();
   auto replaceable = std::make_shared<std::unordered_set<std::uintptr_t>>(rep.begin(), rep.end());
   auto railList = index->handlesWhere(&schematic::isRail);
@@ -2696,6 +3049,72 @@ std::string blockName(std::uintptr_t block) {
     pal = gPalette;
   }
   return pal ? pal->nameOf(block) : std::string();
+}
+
+void requestLook(int id, double reach) {
+  std::lock_guard lock(gMutex);
+  gLookRequest = LookRequest{id, reach};
+  gLookResult.reset();
+}
+
+std::optional<LookResult> takeLook() {
+  std::lock_guard lock(gMutex);
+  return std::exchange(gLookResult, std::nullopt);
+}
+
+std::uint64_t startSave(const SaveBox &box) {
+  std::lock_guard lock(gMutex);
+  gSaveBox = box;
+  gSaveGen++;
+  gSaveStatus = {};
+  gSaveStatus.gen = gSaveGen;
+  gSaveStatus.active = true;
+  gSaved.reset();
+  return gSaveGen;
+}
+
+SaveStatus saveStatus() {
+  std::lock_guard lock(gMutex);
+  return gSaveStatus;
+}
+
+std::shared_ptr<const schematic::StructureOut> takeSaved() {
+  std::lock_guard lock(gMutex);
+  return std::exchange(gSaved, nullptr);
+}
+
+bool canSave() {
+  std::lock_guard lock(gMutex);
+  return gInstallDone && gCode.save && gCode.chunks;
+}
+
+bool toggleHopper(int x, int y, int z, bool &nowOn) {
+  std::lock_guard lock(gMutex);
+  if (!gInstallDone || !gCode.removeItem) return false;
+  const std::array<int, 3> cell{x, y, z};
+  if (std::erase(gHoppers, cell)) {
+    nowOn = false;
+    return true;
+  }
+  if (gHoppers.size() >= 4) return false;
+  gHoppers.push_back(cell);
+  nowOn = true;
+  return true;
+}
+
+void resetHoppers() {
+  std::lock_guard lock(gMutex);
+  gHopperReset++;
+}
+
+std::vector<HopperCount> hopperCounts() {
+  std::lock_guard lock(gMutex);
+  return gHopperCounts;
+}
+
+bool canCountHoppers() {
+  std::lock_guard lock(gMutex);
+  return gInstallDone && gCode.removeItem && gCode.stacks;
 }
 
 std::string heldItem() {

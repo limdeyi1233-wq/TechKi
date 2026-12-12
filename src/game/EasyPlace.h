@@ -84,8 +84,11 @@ void setNoInteract(bool on);
  * 自动按键挂上了（handReady）才有用。
  */
 void setSweep(bool on, bool flipForward);
-/** 扫放看的：附近投影里缺的格子（worker 线程，约每 0.15 秒；从检查结果来）。 */
-void setSweepCells(const std::vector<schematic::Vec3i> &cells);
+/**
+ * 扫放看的（worker 线程，约每 0.15 秒；从检查结果来）：附近投影里缺的、现在放得下的格子，和世界里有方块的格子
+ * （射线停在那里）。
+ */
+void setSweepCells(const std::vector<schematic::Vec3i> &missing, const std::vector<schematic::Vec3i> &solid);
 bool noInteractReady();
 std::string noInteractStatus();
 /** 点了两次游戏都没放的方块格子（种子要耕地这类）：打印机改成直接放。换了结构或摆放就清掉。 */

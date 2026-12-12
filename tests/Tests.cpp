@@ -1939,6 +1939,63 @@ static void testEasyPlace() {
   d = decide(q, pal, expected, world);
   CHECK((d.action == Action::Block && d.why == Why::WrongItem && d.item == "minecraft:stone"));
 
+  { // 漏斗朝东放进旁边的漏斗：单人站立不互动时可以点那个漏斗（一次放对），不然只能先随便贴一面
+    std::vector<BlockSpec> palH = {spec("minecraft:air"), spec("minecraft:hopper", {{"facing_direction", 5}})};
+    std::map<std::tuple<int, int, int>, std::string> w2{{{6, 0, 0}, "minecraft:hopper"}};
+    WorldFn worldH = [&](int x, int y, int z) -> const std::string * {
+      if (auto it = w2.find({x, y, z}); it != w2.end()) return &it->second;
+      return y < 0 ? &stone : &air;
+    };
+    ExpectedFn expH = [](int x, int y, int z) { return x == 5 && y == 0 && z == 0 ? 1 : -1; };
+    Query h;
+    h.ray = {{3, 0, 0}, {4, 0, 0}, {5, 0, 0}, {6, 0, 0}};
+    h.held = "minecraft:hopper";
+    auto hd = decide(h, palH, expH, worldH);
+    CHECK((hd.action == Action::Redirect && !hd.click.exact && hd.click.support == Vec3i{5, -1, 0}));
+    h.sneakClicks = true;
+    hd = decide(h, palH, expH, worldH);
+    CHECK((hd.action == Action::Redirect && hd.click.exact && hd.click.face == 4 && hd.click.support == Vec3i{6, 0, 0}));
+    CHECK((sneakClickable("minecraft:hopper") && sneakClickable("minecraft:chest") &&
+           !sneakClickable("minecraft:lever") && !sneakClickable("minecraft:oak_door") && !sneakClickable("minecraft:stone")));
+  }
+  { // 铁轨要站在方块上：下面空着时不从旁边点（游戏不让放），拦下说下面要先有方块
+    std::vector<BlockSpec> palR = {spec("minecraft:air"), spec("minecraft:golden_rail", {{"rail_direction", 1}})};
+    std::map<std::tuple<int, int, int>, std::string> w3{{{6, 3, 0}, "minecraft:stone"}};
+    WorldFn worldR = [&](int x, int y, int z) -> const std::string * {
+      if (auto it = w3.find({x, y, z}); it != w3.end()) return &it->second;
+      return y < 0 ? &stone : &air;
+    };
+    ExpectedFn expR = [](int x, int y, int z) { return x == 5 && y == 3 && z == 0 ? 1 : -1; };
+    Query r;
+    r.ray = {{3, 3, 0}, {4, 3, 0}, {5, 3, 0}};
+    r.held = "minecraft:golden_rail";
+    auto rd = decide(r, palR, expR, worldR);
+    CHECK((rd.action == Action::Block && rd.why == Why::NoFloor && rd.target == Vec3i{5, 3, 0}));
+    w3[{5, 2, 0}] = "minecraft:hopper"; // 下面有了（漏斗也行）：点漏斗的顶要潜行，不然从旁边的石头点
+    rd = decide(r, palR, expR, worldR);
+    CHECK((rd.action == Action::Redirect && rd.click.support == Vec3i{6, 3, 0}));
+    CHECK((needsFloor(palR[1]) && needsFloor(spec("minecraft:redstone_wire")) &&
+           needsFloor(spec("minecraft:oak_door", {{"upper_block_bit", 0}})) &&
+           !needsFloor(spec("minecraft:oak_door", {{"upper_block_bit", 1}})) && !needsFloor(spec("minecraft:stone")) &&
+           !needsFloor(spec("minecraft:lantern", {{"hanging", 1}})) && !needsFloor(spec("minecraft:sea_lantern"))));
+  }
+  { // 活塞头：不用放，点活塞的面放东西进那格会堵上（拦下）；空着算放对，材料不算
+    std::vector<BlockSpec> palP = {spec("minecraft:air"), spec("minecraft:piston_arm_collision", {{"facing_direction", 1}})};
+    ExpectedFn expP = [](int x, int y, int z) { return x == 0 && y == 0 && z == 5 ? 1 : -1; };
+    Query pq;
+    pq.ray = {{0, 1, 5}};
+    pq.hitBlock = true;
+    pq.hit = {0, -1, 5};
+    pq.hitFace = 1;
+    pq.held = "minecraft:stone";
+    auto pd = decide(pq, palP, expP, world);
+    CHECK((pd.action == Action::Block && pd.why == Why::Follows));
+    CHECK(schematic::compareBlock(palP[1], "minecraft:air", {}) == schematic::CellStatus::Correct);
+    CHECK(schematic::itemFor(palP[1]).second == 0);
+    CHECK(schematic::comesByItself("minecraft:sticky_piston_arm_collision"));
+    CHECK(schematic::compareBlock(palP[0], "minecraft:piston_arm_collision", {}) == schematic::CellStatus::Correct);
+    CHECK(schematic::compareBlock(palP[0], "minecraft:stone", {}) == schematic::CellStatus::Extra);
+  }
   { // 点歪了：射线从 (3,0,0) 上面 0.8 格过去，没穿过它
     std::vector<BlockSpec> pal2 = {spec("minecraft:air"), spec("minecraft:stone")};
     int wantZ = 0;

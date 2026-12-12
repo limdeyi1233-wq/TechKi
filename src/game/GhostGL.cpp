@@ -85,6 +85,7 @@ precision highp float;
 uniform sampler2D uTex;
 uniform vec2 uTileSize;
 uniform float uOutline;
+uniform float uTint;
 in vec2 vLocal;
 in vec2 vTile;
 in float vShade;
@@ -98,6 +99,7 @@ void main() {
   vec3 rgb = c.rgb * vShade;
   vec2 d = min(vEdge, vSize - vEdge);
   if (uOutline > 0.5 && min(d.x, d.y) < 0.03) rgb *= 0.4;
+  rgb = mix(rgb, vec3(0.55, 0.85, 1.0) * (0.45 + 0.6 * dot(rgb, vec3(0.3, 0.59, 0.11))), uTint);
   oColor = vec4(rgb, 1.0);
 }
 )";
@@ -205,7 +207,7 @@ struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
   GLuint prog = 0, comp = 0, emptyVao = 0;
-  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uScene = -1, uAlpha = -1, uKey = -1, uOut = -1;
+  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uTint = -1, uScene = -1, uAlpha = -1, uKey = -1, uOut = -1;
   GLuint fbo = 0, colorTex = 0, depthRb = 0;
   int fbW = 0, fbH = 0;
   MeshSlot ghosts, entities;
@@ -294,6 +296,7 @@ bool initGL() {
   gGL.uTex = glGetUniformLocation(gGL.prog, "uTex");
   gGL.uTileSize = glGetUniformLocation(gGL.prog, "uTileSize");
   gGL.uOutline = glGetUniformLocation(gGL.prog, "uOutline");
+  gGL.uTint = glGetUniformLocation(gGL.prog, "uTint");
   return true;
 }
 
@@ -655,6 +658,7 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
   const auto &a = *mesh.atlas;
   glUniform2f(gGL.uTileSize, float(a.tile) / float(a.width), float(a.tile) / float(a.height));
   glUniform1f(gGL.uOutline, view.outlines ? 1.0f : 0.0f);
+  glUniform1f(gGL.uTint, std::clamp(view.tint, 0.0f, 1.0f));
   glActiveTexture(GL_TEXTURE0);
   glBindSampler(0, 0);
   glBindTexture(GL_TEXTURE_2D, slot.tex);

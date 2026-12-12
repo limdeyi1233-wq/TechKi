@@ -34,6 +34,7 @@ struct Settings {
   int ghostStyle = 1;        // missing blocks: 0 outlines, 1 see-through textured blocks
   int ghostDetail = 0;       // texture pieces per face side (1, 2, 4 or 16); 0 = by distance
   float ghostAlpha = 0.55f;  // opacity of the textured blocks
+  bool ghostBlue = true;     // textured blocks tinted light blue, no outlines (as Java's projection mods)
   int gl3dLag = 0;           // 3D: draw with the camera of this many frames back
   bool gl3d = true;          // draw the textured blocks with OpenGL in the game's frame (falls back to the overlay)
   bool locked = false;      // position, turn, mirrors and file are fixed until unlocked

@@ -277,6 +277,23 @@ const void *worldBlock(const Ctx &c, int x, int y, int z) {
 }
 
 /**
+ * 拿着 item 点箱子、漏斗这类会不会当作潜行（useItemOnDetour 那样：单人「站立不互动」开着、是方块物品）：
+ * 是的话它们也能拿来贴着放（漏斗朝着漏斗、箱子放，方向一次就对）。
+ */
+bool sneakClicksFor(const std::string &item) {
+  return gNoInteract.load(std::memory_order_relaxed) && gUseItemOnOrig && !item.empty() &&
+         item.find("bucket") == std::string::npos && schematic::isBlockItem(item) && server::inLocalWorld();
+}
+
+/** 世界里这格的方块能点着放（实心、不会打开；sneak 时箱子、漏斗这类也行）。 */
+bool clickable(const std::string *n, bool sneak) {
+  return n && !schematic::isReplaceable(*n) && (!se::isInteractive(*n) || (sneak && se::sneakClickable(*n)));
+}
+
+/** 世界里这格有方块（会打开的也算）：铁轨、红石线这类要站在上面。 */
+bool occupied(const std::string *n) { return n && !schematic::isReplaceable(*n); }
+
+/**
  * 点击的射线：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
  * 否则用 HitResult 里的射线（不像样就用相机朝向）。
  */
@@ -535,14 +552,18 @@ std::shared_ptr<const Plan> currentPlan() {
   return gPlan;
 }
 
-se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false) {
+/** exactRay：不找射线旁边的（扫放）；skip(x,y,z)：这些格子当作投影外面（扫放刚放不下的）。 */
+se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false,
+                       const std::function<bool(int, int, int)> &skip = {}) {
+  q.sneakClicks = sneakClicksFor(q.held);
   std::lock_guard lock(gReadMutex);
   ensureMap();
   q.protect = gProtect.load(std::memory_order_relaxed);
   q.airPlace = gAir.load(std::memory_order_relaxed);
   q.tolerance = !exactRay && gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
   return se::decide(
-      q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
+      q, plan.expected,
+      [&](int x, int y, int z) { return skip && skip(x, y, z) ? -1 : expectedAt(plan, x, y, z); },
       [&](int x, int y, int z) { return blockName(worldBlock(c, x, y, z)); });
 }
 
@@ -582,8 +603,19 @@ std::atomic<std::int64_t> gUserHoldAt{0}; // 玩家自己按住放置键（不�
 // 扫放（手机）：屏幕上的「扫放」开关亮着时，准星扫到投影里缺的格子就替玩家按一下使用键。要不要按只看相机和
 // worker 给的缺的格子（不碰游戏里的东西：tapPoll 时玩家可能已经没了），放不放、怎么放在按下去的钩子里定
 std::atomic_bool gSweep{false}, gSweepFlip{false};
-std::shared_ptr<const std::unordered_set<std::uint64_t>> gSweepCells; // gMutex：附近缺的格子（cellKey）
+struct SweepCells {
+  std::unordered_set<std::uint64_t> missing; // 附近缺的格子（cellKey）
+  std::unordered_set<std::uint64_t> solid;   // 附近世界里有方块的（射线停在这里）
+};
+std::shared_ptr<const SweepCells> gSweepCells; // gMutex
 std::int64_t gSweepNext = 0; // 客户端线程：这之前不看准星
+struct SweepSkip {
+  std::int64_t until = 0;
+  int fails = 0;
+};
+std::unordered_map<std::uint64_t, SweepSkip> gSweepSkip; // 客户端线程：按了放不下的格子，过一会儿再试（越试越久）
+schematic::Vec3i gSweepAim{};                            // 客户端线程：sweepWants 看中的格子
+bool gSweepAimSet = false;
 struct SweepStuck {          // 客户端线程：按了没放下：相机不动就不再按
   bool on = false;
   float pos[3]{}, dir[3]{};
@@ -605,10 +637,24 @@ bool sweepCamera(float pos[3], float dir[3]) {
   return std::isfinite(dir[0]) && std::isfinite(dir[1]) && std::isfinite(dir[2]);
 }
 
-/** 扫放按了这一下没放下（或游戏没反应）：相机挪开以前、1.5 秒内不再按。 */
+/** 扫放按了这一下游戏没反应（对着生物、开着界面）：相机挪开以前、1.5 秒内不再按。 */
 void sweepStuck(std::int64_t now) {
   gSweepStuck.on = sweepCamera(gSweepStuck.pos, gSweepStuck.dir);
   gSweepStuck.until = now + 1500000000;
+}
+
+bool sweepSkipped(int x, int y, int z, std::int64_t now) {
+  const auto it = gSweepSkip.find(cellKey(x, y, z));
+  return it != gSweepSkip.end() && now < it->second.until;
+}
+
+/** 这格按了放不下（下面还没方块、游戏不让放、拿不到物品……）：3 秒、6 秒……最多 30 秒内扫放不再为它按。 */
+void sweepSkip(const schematic::Vec3i &c, std::int64_t now) {
+  if (gSweepSkip.size() > 512)
+    std::erase_if(gSweepSkip, [&](const auto &kv) { return now - kv.second.until > 60000000000LL; });
+  auto &s = gSweepSkip[cellKey(c.x, c.y, c.z)];
+  s.fails = std::min(s.fails + 1, 10);
+  s.until = now + std::int64_t(s.fails) * 3000000000LL;
 }
 
 /** 手上的是不是投影里用得到的（空手也算）：是的话才替玩家换，剑、吃的、工具不动。 */
@@ -752,6 +798,7 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
   gPendingSet = false;
   gPickArrived++;
   std::optional<se::Click> click;
+  const bool sneak = sneakClicksFor(gPending.item);
   {
     std::lock_guard lock(gReadMutex);
     ensureMap();
@@ -760,11 +807,9 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
     if (!in || !schematic::isReplaceable(*in) || expectedAt(plan, t.x, t.y, t.z) != gPending.palette) return false;
     click = se::chooseClick(
         plan.expected[std::size_t(gPending.palette)], t,
-        [&](int x, int y, int z) {
-          const auto *n = blockName(worldBlock(c, x, y, z));
-          return n && !schematic::isReplaceable(*n) && !se::isInteractive(*n);
-        },
-        -1, gAir.load(std::memory_order_relaxed));
+        [&](int x, int y, int z) { return clickable(blockName(worldBlock(c, x, y, z)), sneak); }, -1,
+        gAir.load(std::memory_order_relaxed),
+        [&](int x, int y, int z) { return occupied(blockName(worldBlock(c, x, y, z))); });
   }
   if (!click) return false;
   se::Decision d;
@@ -806,12 +851,13 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
   waiting = false;
   se::Query q;
   if (!sweepQuery(c, q, hand)) return {};
-  auto d = decideFor(c, plan, q, true);
+  const auto skip = [now](int x, int y, int z) { return sweepSkipped(x, y, z, now); };
+  auto d = decideFor(c, plan, q, true, skip);
   if (hand == 0) switch (pickFor(c, plan, d, q.held, now)) {
     case Pick::Waiting: waiting = true; return {};
     case Pick::Switched:
       q.held = d.item;
-      d = decideFor(c, plan, q, true);
+      d = decideFor(c, plan, q, true, skip);
       break;
     default: break;
     }
@@ -827,9 +873,12 @@ bool sweepPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, boo
   if (r) {
     gHoldLast = now;
     gSwept++;
+    gSweepSkip.erase(cellKey(d.target.x, d.target.y, d.target.z));
   } else {
-    sweepStuck(now);
+    if (gSweepAimSet) sweepSkip(gSweepAim, now);
+    if (d.action == se::Action::Redirect) sweepSkip(d.target, now); // 游戏不让放
   }
+  gSweepAimSet = false;
   return r;
 }
 
@@ -1054,13 +1103,12 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
            (!in || schematic::isReplaceable(*in));
   }
   if (!in || !schematic::isReplaceable(*in) || std::size_t(op.palette) >= plan.expected.size()) return false;
+  const bool sneak = sneakClicksFor(op.item);
   const auto choice = se::chooseClick(
       plan.expected[std::size_t(op.palette)], op.cell,
-      [&](int x, int y, int z) {
-        const auto *n = blockName(worldBlock(c, x, y, z));
-        return n && !schematic::isReplaceable(*n) && !se::isInteractive(*n);
-      },
-      -1, gAir.load(std::memory_order_relaxed));
+      [&](int x, int y, int z) { return clickable(blockName(worldBlock(c, x, y, z)), sneak); }, -1,
+      gAir.load(std::memory_order_relaxed),
+      [&](int x, int y, int z) { return occupied(blockName(worldBlock(c, x, y, z))); });
   if (!choice) return false;
   click = *choice;
   return true;
@@ -1201,7 +1249,7 @@ bool sweepWants(std::int64_t now) {
     if (dx * dx + dy * dy + dz * dz < 0.25f * 0.25f && dot > 0.999f && now < gSweepStuck.until) return false;
     gSweepStuck.on = false;
   }
-  std::shared_ptr<const std::unordered_set<std::uint64_t>> cells;
+  std::shared_ptr<const SweepCells> cells;
   std::vector<schematic::Vec3i> placed;
   {
     std::lock_guard lock(gMutex);
@@ -1210,16 +1258,19 @@ bool sweepWants(std::int64_t now) {
     for (const auto &[cell, at] : gPlaced)
       if (at >= from) placed.push_back(cell);
   }
-  if (!cells || cells->empty()) return false;
-  auto wanted = [&](int x, int y, int z) {
-    if (!cells->count(cellKey(x, y, z))) return false;
-    for (const auto &p : placed)
-      if (p.x == x && p.y == y && p.z == z) return false;
-    return true;
-  };
+  if (!cells || cells->missing.empty()) return false;
   const auto ray = render::rayCells({pos[0], pos[1], pos[2]}, {dir[0], dir[1], dir[2]}, 6.0, 64);
-  for (std::size_t i = 1; i < ray.size(); i++) // 眼睛那格不算
-    if (wanted(ray[i].x, ray[i].y, ray[i].z)) return true;
+  for (std::size_t i = 1; i < ray.size(); i++) { // 眼睛那格不算
+    const auto &r = ray[i];
+    const auto key = cellKey(r.x, r.y, r.z);
+    bool justPlaced = false;
+    for (const auto &p : placed) justPlaced = justPlaced || (p.x == r.x && p.y == r.y && p.z == r.z);
+    if (justPlaced || cells->solid.count(key)) break; // 射线停在真方块上（和轻松放置找格子一样）
+    if (!cells->missing.count(key) || sweepSkipped(r.x, r.y, r.z, now)) continue;
+    gSweepAim = {r.x, r.y, r.z};
+    gSweepAimSet = true;
+    return true;
+  }
   return false;
 }
 
@@ -1237,7 +1288,11 @@ bool tapPoll(bool live) {
     } else if (gTapConsumed) {
       gHandMisses = 0;
     }
-    if (gLastTap == Tap::Sweep && !gTapConsumed) sweepStuck(now); // 游戏没调放方块（对着生物、开着界面）
+    if (gLastTap == Tap::Sweep && !gTapConsumed) { // 游戏没调放方块（对着生物、开着界面）
+      sweepStuck(now);
+      if (gSweepAimSet) sweepSkip(gSweepAim, now);
+      gSweepAimSet = false;
+    }
     gLastTap = Tap::None;
   }
   if (now - gUserHoldAt.load(std::memory_order_relaxed) < 200000000) return false; // 玩家自己按着
@@ -1282,12 +1337,14 @@ void setSweep(bool on, bool flipForward) {
   gSweepFlip = flipForward;
 }
 
-void setSweepCells(const std::vector<schematic::Vec3i> &cells) {
-  std::shared_ptr<const std::unordered_set<std::uint64_t>> p;
-  if (!cells.empty()) {
-    auto set = std::make_shared<std::unordered_set<std::uint64_t>>();
-    set->reserve(cells.size());
-    for (const auto &c : cells) set->insert(cellKey(c.x, c.y, c.z));
+void setSweepCells(const std::vector<schematic::Vec3i> &missing, const std::vector<schematic::Vec3i> &solid) {
+  std::shared_ptr<const SweepCells> p;
+  if (!missing.empty()) {
+    auto set = std::make_shared<SweepCells>();
+    set->missing.reserve(missing.size());
+    for (const auto &c : missing) set->missing.insert(cellKey(c.x, c.y, c.z));
+    set->solid.reserve(solid.size());
+    for (const auto &c : solid) set->solid.insert(cellKey(c.x, c.y, c.z));
     p = std::move(set);
   }
   std::lock_guard lock(gMutex);
@@ -1348,15 +1405,7 @@ void workerUpdate() {
 thread_local bool tSneakAs = false;
 
 /** 站着点它会打开界面、改状态的方块里，拿着方块时该放而不是互动的（门、拉杆、按钮、放东西进去的照旧）。 */
-bool noInteractBlock(std::string_view name) {
-  if (!se::isInteractive(name)) return false;
-  const auto n = name.substr(name.find(':') + 1);
-  for (std::string_view keep : {"door", "fence_gate", "button", "lever", "flower_pot", "composter", "cauldron",
-                                "campfire", "decorated_pot", "frame", "chiseled_bookshelf", "cake", "respawn_anchor",
-                                "vault", "trial_spawner", "end_portal_frame", "lectern", "jukebox"})
-    if (n.find(keep) != std::string_view::npos) return false;
-  return true;
-}
+bool noInteractBlock(std::string_view name) { return se::sneakClickable(name); }
 
 bool sneakInputDetour(void *ctx) { return tSneakAs || reinterpret_cast<SneakInputFn>(gSneakInputOrig)(ctx); }
 
@@ -1515,7 +1564,7 @@ std::string status() {
          (gPickProblem.empty() ? "" : "  " + gPickProblem);
   if (gSweep.load(std::memory_order_relaxed))
     s += "\n扫放：按了 " + std::to_string(gSweepTaps.load()) + " 下，放下 " + std::to_string(gSwept.load()) + " 个，附近缺 " +
-         std::to_string(gSweepCells ? gSweepCells->size() : 0) + " 格";
+         std::to_string(gSweepCells ? gSweepCells->missing.size() : 0) + " 格";
   return s;
 }
 

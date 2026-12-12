@@ -21,7 +21,7 @@ bool stateIs(const BlockSpec &b, const char *key, std::int32_t value) {
 } // namespace
 
 std::pair<std::string, int> itemFor(const BlockSpec &b) {
-  if (b.isAir() || b.isVoid()) return {{}, 0};
+  if (b.isAir() || b.isVoid() || comesByItself(b.name)) return {{}, 0};
   if (stateIs(b, "upper_block_bit", 1) || stateIs(b, "head_piece_bit", 1)) return {{}, 0};
   if (const auto liquid = liquidFamily(b.name); !liquid.empty()) { // a bucket for still liquid; flowing comes by itself
     if (!isLiquidSource(b)) return {{}, 0};

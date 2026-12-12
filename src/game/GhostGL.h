@@ -40,6 +40,7 @@ struct View {
   bool fovHorizontal = false;
   float alpha = 0.55f;
   bool outlines = true;
+  float tint = 0; // 0..1: how far the textured blocks turn light blue (as Java's projection mods draw them)
   int lagFrames = 0; // draw with the camera of this many frames before the latest
   // The overlay's screen size: its width / height is the aspect the overlay's outlines line up with in the game.
   float overlayW = 0, overlayH = 0;

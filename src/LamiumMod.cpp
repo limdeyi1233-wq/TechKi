@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.61.0";
+constexpr const char *kVersion = "0.62.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1089,6 +1089,8 @@ private:
          "越细越慢；3D 绘制打开时不用调"},
         {"view", "缺的方块", "ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1",
          "1", ""},
+        {"view", "缺的方块", "ghostBlue", "材质方块染成浅蓝", ConfigType::Toggle, b(s.ghostBlue), "", "",
+         "像 Java 版投影那样：浅蓝色、不描边，和放好的真方块一眼分得清；关掉是原色带黑边"},
         {"view", "缺的方块", "showExtra", "标出多余的方块", ConfigType::Toggle, b(s.showExtra), "", "",
          "结构里是空气、世界里有方块的位置（紫框，报错模式打开时画）"},
         {"view", "3D 绘制", "gl3d", "3D 绘制材质方块", ConfigType::Toggle, b(s.gl3d), "", "",
@@ -1515,6 +1517,8 @@ private:
       if (auto v = parseInt(value)) mSettings.ghostDetail = *v <= 0 ? 0 : *v >= 4 ? 16 : *v == 3 ? 4 : *v;
     } else if (key == "ghostAlpha") {
       mSettings.ghostAlpha = std::clamp(float(std::atof(std::string(value).c_str())), 0.1f, 1.0f);
+    } else if (key == "ghostBlue") {
+      mSettings.ghostBlue = parseBool(value);
     } else if (key == "gl3dLag") {
       if (auto v = parseInt(value)) mSettings.gl3dLag = std::clamp(*v, 0, 4);
     } else if (key == "gl3d") {
@@ -2131,6 +2135,8 @@ private:
             t += "这一格要" + schematic::displayName(n->item, s.chineseNames);
             break;
           case schematic::easy::Why::NoSupport: t += "这一格旁边没有能贴着放的方块"; break;
+          case schematic::easy::Why::NoFloor: t += "这一格下面要先有方块（铁轨、红石线这类放不到空中）"; break;
+          case schematic::easy::Why::Follows: t += "这一格是活塞头、门的上半这类，自己会出来，不用放"; break;
           case schematic::easy::Why::WantsAir: t += "投影里这一格是空的"; break;
           case schematic::easy::Why::WantsLiquid:
             t += "投影里这一格是" + std::string(n->item.find("lava") != std::string::npos ? "岩浆" : "水");
@@ -3234,6 +3240,9 @@ private:
       };
       for (const auto &c : mChecks) {
         const auto &want = mExpected[std::size_t(c.palette)];
+        // 活塞头：活塞推出来时才有，不画成缺的
+        if (schematic::comesByItself(want.name) && (c.status == CellStatus::Missing || c.status == CellStatus::Unknown))
+          continue;
         std::uint32_t color = kGhost;
         int priority = 1;
         // 放错 / 方向不对 / 多余的框只在报错模式里画
@@ -3413,7 +3422,9 @@ private:
       }
       return;
     }
-    const auto view = glView(s, s.ghostAlpha, W, H);
+    auto view = glView(s, s.ghostAlpha, W, H);
+    view.tint = s.ghostBlue ? 0.4f : 0.0f;
+    view.outlines = !s.ghostBlue;
     // The cells were not classified again (nothing read changed): the same mesh.
     const auto textures = std::uint64_t(mTextureGen.load());
     if (mScene && mSceneChecks == mChecksGen && mSceneTextures == textures) {
@@ -3440,7 +3451,7 @@ private:
     for (const auto &c : mChecks) {
       if (c.palette < 0 || std::size_t(c.palette) >= st.palette.size()) continue;
       const auto &want = mExpected[std::size_t(c.palette)];
-      if (want.isAir() || want.isVoid()) continue;
+      if (want.isAir() || want.isVoid() || schematic::comesByItself(want.name)) continue;
       if (c.status == CellStatus::Missing) {
         if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
       } else if (c.status == CellStatus::Unknown) {
@@ -3542,6 +3553,8 @@ private:
         } else if (dye >= 0) {
           for (auto &c : colors) c = (c & 0xFF000000u) | dyeShade(dye, int(c >> 16) & 255, int(c >> 8) & 255, int(c & 255));
         }
+        if (s.ghostBlue) // light blue, as the 3D renderer draws them
+          for (auto &c : colors) c = (c & 0xFF000000u) | blueTint(c);
         it = colorCache.emplace(key, std::move(colors)).first;
       }
       return it->second;
@@ -3857,6 +3870,16 @@ private:
     const double k = r < 0 ? 1.0 : 0.55 + 0.45 * (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
     auto ch = [&](int shift) { return std::uint32_t(std::clamp(int(((rgb >> shift) & 255) * k + 0.5), 0, 255)) << shift; };
     return ch(16) | ch(8) | ch(0);
+  }
+
+  /** 0xRRGGBB of a texture pixel (0x..RRGGBB) turned light blue, as the 3D renderer's shader does it. */
+  static std::uint32_t blueTint(std::uint32_t c) {
+    const double r = ((c >> 16) & 255) / 255.0, g = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
+    const double k = 0.45 + 0.6 * (0.3 * r + 0.59 * g + 0.11 * b), t = 0.4;
+    auto ch = [&](double v, double blue, int shift) {
+      return std::uint32_t(std::clamp(int((v + (blue * k - v) * t) * 255 + 0.5), 0, 255)) << shift;
+    };
+    return ch(r, 0.55, 16) | ch(g, 0.85, 8) | ch(b, 1.0, 0);
   }
 
   /** Rough width of a line of text: CJK about a square, the rest about half. */
@@ -4268,10 +4291,13 @@ private:
     return mSweepModuleOn && mSweepOn && s.easyPlace && projectionShown();
   }
 
-  /** 扫放：附近（相机 7.5 格内）检查出来缺的、要放方块的格子交给轻松放置，约每 0.15 秒。 */
+  /**
+   * 扫放：附近（相机 7.5 格内）检查出来缺的、现在放得下的格子交给轻松放置，约每 0.15 秒：活塞头这类不用放的、
+   * 没有物品能放的、要站在方块上而下面（结构里那格）还空着的不算。还有世界里有方块的格子，射线停在那里。
+   */
   void planSweep(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
     if (!sweeping(s) || !lf.structure || !cam.valid) {
-      if (mSweepCells) game::easy::setSweepCells({});
+      if (mSweepCells) game::easy::setSweepCells({}, {});
       mSweepCells = false;
       return;
     }
@@ -4279,16 +4305,31 @@ private:
     if (now < mNextSweep) return;
     mNextSweep = now + std::chrono::milliseconds(150);
     constexpr double r2 = 7.5 * 7.5; // 扫放看准星 6 格内的
-    std::vector<schematic::Vec3i> cells;
+    auto nearCam = [&](const Check &c) {
+      const double vx = c.x + 0.5 - cam.position[0], vy = c.y + 0.5 - cam.position[1], vz = c.z + 0.5 - cam.position[2];
+      return vx * vx + vy * vy + vz * vz <= r2;
+    };
+    std::unordered_set<std::uint64_t> checked, solid;
+    std::vector<schematic::Vec3i> missing, solidCells;
+    for (const auto &c : mChecks) {
+      checked.insert(game::packPos(c.x, c.y, c.z));
+      if (c.worldSolid) {
+        solid.insert(game::packPos(c.x, c.y, c.z));
+        if (nearCam(c)) solidCells.push_back({c.x, c.y, c.z});
+      }
+    }
     for (const auto &c : mChecks) {
       if (c.status != schematic::CellStatus::Missing || c.palette < 0 || std::size_t(c.palette) >= mExpected.size())
         continue;
       const auto &want = mExpected[std::size_t(c.palette)];
-      if (want.isAir() || want.isVoid()) continue;
-      const double vx = c.x + 0.5 - cam.position[0], vy = c.y + 0.5 - cam.position[1], vz = c.z + 0.5 - cam.position[2];
-      if (vx * vx + vy * vy + vz * vz <= r2) cells.push_back({c.x, c.y, c.z});
+      if (want.isAir() || want.isVoid() || schematic::comesByItself(want.name) || !nearCam(c)) continue;
+      if (schematic::heldItemFor(want).first.empty()) continue; // 门的上半这类：跟着下半来
+      if (schematic::easy::needsFloor(want) && checked.count(game::packPos(c.x, c.y - 1, c.z)) &&
+          !solid.count(game::packPos(c.x, c.y - 1, c.z)))
+        continue; // 下面那格还没放
+      missing.push_back({c.x, c.y, c.z});
     }
-    game::easy::setSweepCells(cells);
+    game::easy::setSweepCells(missing, solidCells);
     mSweepCells = true;
   }
 

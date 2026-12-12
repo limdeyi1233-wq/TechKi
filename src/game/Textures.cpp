@@ -346,16 +346,36 @@ constexpr const char *kSideFaces[] = {"side", "north", "south", "east", "west", 
 constexpr const char *kUpFaces[] = {"up", "side", "north", "down"};
 constexpr const char *kDownFaces[] = {"down", "side", "north", "up"};
 
+/** "piston_arm_collision" -> "pistonArmCollision": blocks.json still keys a few blocks by their old names. */
+std::string camelName(const std::string &snake) {
+  std::string out;
+  bool up = false;
+  for (char ch : snake) {
+    if (ch == '_') {
+      up = true;
+      continue;
+    }
+    out += up && ch >= 'a' && ch <= 'z' ? char(ch - 'a' + 'A') : ch;
+    up = false;
+  }
+  return out;
+}
+
 const json *blockEntry(const Library &lib, const std::string &shortName) {
   const json *entry = nullptr;
   for (const auto &k : {shortName, "minecraft:" + shortName})
     if (auto it = lib.blocks.find(k); it != lib.blocks.end() && it->is_object()) entry = &*it;
+  if (!entry && shortName.find('_') != std::string::npos) // seaLantern, tripWire, pistonArmCollision, movingBlock…
+    if (auto it = lib.blocks.find(camelName(shortName)); it != lib.blocks.end() && it->is_object()) entry = &*it;
   return entry;
 }
 
 /** Texture key of a block's face: the first of `faces` it names, else any. */
 std::optional<std::string> textureKey(const Library &lib, const std::string &shortName,
                                       Faces faces = kSideFaces) {
+  // Piston heads: blocks.json gives them the piston's inside; the face that pushes looks like this
+  if (shortName == "piston_arm_collision") return std::string("piston_top_normal");
+  if (shortName == "sticky_piston_arm_collision") return std::string("piston_top_sticky");
   const json *entry = blockEntry(lib, shortName);
   if (!entry) return std::nullopt;
   const json *tex = nullptr;

@@ -25,6 +25,12 @@ bool isReplaceable(std::string_view name) {
   return false;
 }
 
+bool comesByItself(std::string_view name) {
+  const auto n = shortName(name);
+  return n == "piston_arm_collision" || n == "sticky_piston_arm_collision" || n == "moving_block" ||
+         n == "pistonArmCollision" || n == "stickyPistonArmCollision" || n == "movingBlock";
+}
+
 bool isRail(std::string_view name) {
   const auto n = shortName(name);
   return n == "rail" || n == "golden_rail" || n == "detector_rail" || n == "activator_rail";
@@ -93,7 +99,9 @@ std::string_view runningName(std::string_view name) {
 CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates) {
   const bool wantAir = expected.isAir();
   const bool haveNothing = isReplaceable(actualName);
-  if (wantAir) return haveNothing ? CellStatus::Correct : CellStatus::Extra;
+  if (wantAir) // a piston pushed out by redstone is not an extra block
+    return haveNothing || comesByItself(actualName) ? CellStatus::Correct : CellStatus::Extra;
+  if (comesByItself(expected.name) && haveNothing) return CellStatus::Correct; // the piston is not out
   // Still water / lava: placed with a bucket. A bubble column is still water over soul sand or magma: the game
   // turns the water into the column by itself, so either counts.
   if (isLiquidSource(expected)) {

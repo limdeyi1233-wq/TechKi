@@ -30,6 +30,13 @@ Rule ruleFor(const BlockSpec &want);
 
 /** 点了会打开、切换的方块（箱子、门、按钮……）：不拿来贴着放，也不拦对它们的点击。 */
 bool isInteractive(std::string_view name);
+/**
+ * 会打开的方块里，当作潜行点就不打开、直接贴着放的（箱子、漏斗、熔炉、中继器……）：单人「站立不互动」用。
+ * 门、拉杆、按钮、花盆、炼药锅这类不算（照旧互动）。
+ */
+bool sneakClickable(std::string_view name);
+/** 要站在方块上的（铁轨、红石线、中继器、地毯、压力板、花草、门……）：下面没有方块时游戏不让放。 */
+bool needsFloor(const BlockSpec &want);
 
 /** 点哪个方块（support）的哪一面：目标格 = support + kFaceDir[face]。hit 是点中的位置（世界坐标）。 */
 struct Click {
@@ -45,10 +52,11 @@ struct Click {
  * preferFace：先试这一面（-1 没有），一般是玩家实际点的方块贴着目标格的那一面。
  * 先找放出来和投影一样的面；没有就随便贴一面（exact = false），方向之后再改。
  * allowAir：旁边一个方块都没有时，直接点目标格本身（空中放置）。
+ * hasBlock(x,y,z)：世界里那格有方块（会打开的也算）；给了的话，要站在方块上的（needsFloor）下面没方块就不点。
  */
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace = -1,
-                                 bool allowAir = false);
+                                 bool allowAir = false, const std::function<bool(int, int, int)> &hasBlock = {});
 
 enum class Action : std::uint8_t {
   Vanilla,  // 照原样放
@@ -63,6 +71,8 @@ enum class Why : std::uint8_t {
   WantsAir,  // 投影里这格是空的
   Turned,    // 放了，但旁边没有合适的面，方向可能和投影不一样（不是拦下）
   WantsLiquid, // 投影里这格是水或岩浆（item：对应的桶）
+  NoFloor,     // 要站在方块上的（铁轨、红石线……），下面还没有方块
+  Follows,     // 投影里这格是活塞头、门的上半这类：自己会出来，不用放东西进去
 };
 
 struct Decision {
@@ -89,6 +99,8 @@ struct Query {
   // from、dir：射线的起点和方向（单位向量），ray 是它穿过的格子
   float tolerance = 0;
   float from[3]{}, dir[3]{};
+  // 单人「站立不互动」开着、手上是方块：箱子、漏斗这类（sneakClickable）点了当作潜行，也能拿来贴着放
+  bool sneakClicks = false;
 };
 
 /** 投影里这格要什么：调色板序号，-1 不在投影里（外面、隐藏的层、结构空位）。 */

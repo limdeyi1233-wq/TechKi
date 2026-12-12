@@ -101,10 +101,48 @@ bool isInteractive(std::string_view name) {
          n.ends_with("campfire") || n == "vault" || n == "trial_spawner";
 }
 
+bool sneakClickable(std::string_view name) {
+  if (!isInteractive(name)) return false;
+  const auto n = shortOf(name);
+  for (std::string_view keep : {"door", "fence_gate", "button", "lever", "flower_pot", "composter", "cauldron",
+                                "campfire", "decorated_pot", "frame", "chiseled_bookshelf", "cake", "respawn_anchor",
+                                "vault", "trial_spawner", "end_portal_frame", "lectern", "jukebox"})
+    if (n.find(keep) != std::string_view::npos) return false;
+  return true;
+}
+
+bool needsFloor(const BlockSpec &want) {
+  const auto n = shortOf(want.name);
+  if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
+      n.ends_with("carpet") || n.ends_with("pressure_plate") || n.ends_with("standing_sign") ||
+      n == "standing_banner" || n.ends_with("candle") || n.ends_with("cake") || n == "snow_layer" ||
+      n == "flower_pot" || n == "sea_pickle" || n.ends_with("sapling") || n.ends_with("_tulip") ||
+      n == "cactus" || n == "reeds" || n == "sugar_cane" || n == "kelp" || n == "seagrass")
+    return true;
+  if (n.ends_with("_door")) return !numState(want, "upper_block_bit").value_or(0); // 下半
+  if (n.ends_with("lantern") && n != "sea_lantern" && n.find("jack_o") == std::string_view::npos)
+    return !numState(want, "hanging").value_or(0);
+  if (n.ends_with("_stem")) // 西瓜、南瓜茎（不是菌柄、绯红、诡异的茎）
+    return n.find("mushroom") == std::string_view::npos && n.find("crimson") == std::string_view::npos &&
+           n.find("warped") == std::string_view::npos;
+  static constexpr std::array<std::string_view, 43> kPlants = {
+      "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
+      "lily_of_the_valley", "wither_rose", "torchflower", "closed_eyeblossom", "open_eyeblossom", "red_flower",
+      "yellow_flower", "short_grass", "tallgrass", "fern", "deadbush", "short_dry_grass", "tall_dry_grass", "bush",
+      "firefly_bush", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "crimson_roots",
+      "warped_roots", "nether_sprouts", "wheat", "carrots", "potatoes", "beetroot", "sweet_berry_bush",
+      "torchflower_crop", "pitcher_crop", "nether_wart", "double_plant", "tall_grass", "large_fern", "pink_petals",
+      "wildflowers", "leaf_litter"};
+  for (auto k : kPlants)
+    if (n == k) return true;
+  return false;
+}
+
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace,
-                                 bool allowAir) {
+                                 bool allowAir, const std::function<bool(int, int, int)> &hasBlock) {
   const Rule r = ruleFor(want);
+  if (hasBlock && needsFloor(want) && !hasBlock(target.x, target.y - 1, target.z)) return std::nullopt;
   // 火、灵魂火：打火石点下面方块的顶（灵魂火要下面是灵魂沙、灵魂土）；下面还没有方块就不点，空中也点不出来
   const auto wn = shortOf(want.name);
   const bool fire = wn == "fire" || wn == "soul_fire";
@@ -225,8 +263,14 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   };
   auto canClick = [&](int x, int y, int z) {
     const auto *n = world(x, y, z);
-    return n && !isReplaceable(*n) && !isInteractive(*n);
+    return n && !isReplaceable(*n) && (!isInteractive(*n) || (q.sneakClicks && sneakClickable(*n)));
   };
+  auto hasBlock = [&](int x, int y, int z) {
+    const auto *n = world(x, y, z);
+    return n && !isReplaceable(*n);
+  };
+  // 要站在方块上的、下面还没有方块：拦下时说清楚（不是旁边没有方块）
+  auto noFloor = [&](const BlockSpec &w, const Vec3i &t) { return needsFloor(w) && !hasBlock(t.x, t.y - 1, t.z); };
 
   const int ti = findTarget(q.ray, palette, expected, world, d.target);
 
@@ -245,12 +289,12 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     if (q.hitBlock)
       for (int f = 0; f < 6; f++)
         if (Vec3i{q.hit.x + kFaceDir[f][0], q.hit.y + kFaceDir[f][1], q.hit.z + kFaceDir[f][2]} == d.target) prefer = f;
-    if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace)) {
+    if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace, hasBlock)) {
       d.action = Action::Redirect;
       d.click = *c;
     } else if (!q.redirectOnly) {
       d.action = Action::Block;
-      d.why = Why::NoSupport;
+      d.why = noFloor(w, d.target) ? Why::NoFloor : Why::NoSupport;
     }
     return d;
   }
@@ -276,7 +320,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
           n.why = Why::WrongItem;
           return n;
         }
-        if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace)) {
+        if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace, hasBlock)) {
           Decision n;
           n.action = Action::Redirect;
           n.target = cell;
@@ -320,16 +364,23 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     return d;
   }
   d.item = heldItemFor(pw).first;
-  if (d.item.empty()) return d; // 门的上半之类：跟着下半来
+  if (d.item.empty()) { // 活塞头、门的上半之类：自己会出来，放别的东西进去就堵上了
+    d.action = Action::Block;
+    d.why = Why::Follows;
+    return d;
+  }
   if (q.held != d.item) {
     d.action = Action::Block;
     d.why = Why::WrongItem;
     return d;
   }
   // 东西对：按投影的方向放（必要时换一个邻居点）。
-  if (auto c = chooseClick(pw, p, canClick, q.hitFace)) {
+  if (auto c = chooseClick(pw, p, canClick, q.hitFace, false, hasBlock)) {
     d.action = Action::Redirect;
     d.click = *c;
+  } else if (noFloor(pw, p)) {
+    d.action = Action::Block;
+    d.why = Why::NoFloor;
   }
   return d;
 }

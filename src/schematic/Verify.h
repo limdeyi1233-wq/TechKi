@@ -22,6 +22,12 @@ bool isReplaceable(std::string_view name);
 /** Rails: the game turns them toward their neighbours when it places them, so they may need setting again. */
 bool isRail(std::string_view name);
 
+/**
+ * Piston heads and blocks being pushed: there only while a piston is out, never placed. Empty counts as right, no
+ * item places them, and they are not drawn as missing.
+ */
+bool comesByItself(std::string_view name);
+
 /** "water" for water, flowing_water and bubble_column, "lava" for lava and flowing_lava, else empty. */
 std::string_view liquidFamily(std::string_view name);
 

@@ -138,6 +138,18 @@ bool needsFloor(const BlockSpec &want) {
   return false;
 }
 
+namespace {
+
+/** 点这一面放下去，方向（贴哪面、轴、上下半）和投影一样。 */
+bool faceAllowed(const Rule &r, int f) {
+  if (!(r.faces >> f & 1)) return false;
+  if (r.half == Half::Top && f == 1) return false;    // 点下面方块的顶 = 下半
+  if (r.half == Half::Bottom && f == 0) return false; // 点上面方块的底 = 上半
+  return true;
+}
+
+} // namespace
+
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace,
                                  bool allowAir, const std::function<bool(int, int, int)> &hasBlock) {
@@ -147,12 +159,7 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   const auto wn = shortOf(want.name);
   const bool fire = wn == "fire" || wn == "soul_fire";
   if (fire) allowAir = false;
-  auto allowed = [&](int f) {
-    if (!(r.faces >> f & 1)) return false;
-    if (r.half == Half::Top && f == 1) return false;    // 点下面方块的顶 = 下半
-    if (r.half == Half::Bottom && f == 0) return false; // 点上面方块的底 = 上半
-    return true;
-  };
+  auto allowed = [&](int f) { return faceAllowed(r, f); };
   int order[7], n = 0;
   if (preferFace >= 0 && preferFace < 6) order[n++] = preferFace;
   for (int f : {1, 2, 3, 4, 5, 0})
@@ -271,6 +278,23 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   };
   // 要站在方块上的、下面还没有方块：拦下时说清楚（不是旁边没有方块）
   auto noFloor = [&](const BlockSpec &w, const Vec3i &t) { return needsFloor(w) && !hasBlock(t.x, t.y - 1, t.z); };
+  // 方向放不对时：放对要贴着的某一格投影里要放方块、现在空着，而且那格自己现在就能按投影放对——先放它，
+  // 这格再放就对了（只看一层：两格互相等着时谁也不等）
+  auto exactSoon = [&](const BlockSpec &w, const Vec3i &t) {
+    const Rule r = ruleFor(w);
+    for (int f = 0; f < 6; f++) {
+      if (!faceAllowed(r, f)) continue;
+      const Vec3i s{t.x - kFaceDir[f][0], t.y - kFaceDir[f][1], t.z - kFaceDir[f][2]};
+      const auto *n = world(s.x, s.y, s.z);
+      if (!n || !isReplaceable(*n)) continue;
+      const int si = at(s);
+      if (!wantsPlacing(si, palette)) continue;
+      const auto &sw = palette[std::size_t(si)];
+      if (isInteractive(sw.name) && !(q.sneakClicks && sneakClickable(sw.name))) continue; // 放好了也点不了
+      if (const auto c = chooseClick(sw, s, canClick, -1, false, hasBlock); c && c->exact) return true;
+    }
+    return false;
+  };
 
   const int ti = findTarget(q.ray, palette, expected, world, d.target);
 
@@ -290,6 +314,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       for (int f = 0; f < 6; f++)
         if (Vec3i{q.hit.x + kFaceDir[f][0], q.hit.y + kFaceDir[f][1], q.hit.z + kFaceDir[f][2]} == d.target) prefer = f;
     if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace, hasBlock)) {
+      if (!c->exact && (q.patient || !q.canFix) && exactSoon(w, d.target)) {
+        d.why = Why::WaitSupport;
+        if (!q.redirectOnly) d.action = Action::Block;
+        return d;
+      }
       d.action = Action::Redirect;
       d.click = *c;
     } else if (!q.redirectOnly) {
@@ -321,6 +350,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
           return n;
         }
         if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace, hasBlock)) {
+          if (!c->exact && exactSoon(w, cell)) continue; // 先放它要贴着的那格
           Decision n;
           n.action = Action::Redirect;
           n.target = cell;
@@ -376,6 +406,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   }
   // 东西对：按投影的方向放（必要时换一个邻居点）。
   if (auto c = chooseClick(pw, p, canClick, q.hitFace, false, hasBlock)) {
+    if (!c->exact && !q.canFix && exactSoon(pw, p)) {
+      d.action = Action::Block;
+      d.why = Why::WaitSupport;
+      return d;
+    }
     d.action = Action::Redirect;
     d.click = *c;
   } else if (noFloor(pw, p)) {

@@ -556,6 +556,7 @@ std::shared_ptr<const Plan> currentPlan() {
 se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false,
                        const std::function<bool(int, int, int)> &skip = {}) {
   q.sneakClicks = sneakClicksFor(q.held);
+  q.canFix = gFix.load(std::memory_order_relaxed) && !plan.handles.empty() && server::inLocalWorld();
   std::lock_guard lock(gReadMutex);
   ensureMap();
   q.protect = gProtect.load(std::memory_order_relaxed);
@@ -839,6 +840,7 @@ bool sweepQuery(const Ctx &c, se::Query &q, std::uint8_t hand) {
   std::copy(dir, dir + 3, q.dir);
   q.hitBlock = false;
   q.redirectOnly = true; // 只放投影里缺的，别的一律不做
+  q.patient = true;      // 方向放不对、先放旁边一格就对的，先放旁边的
   q.held = heldName(c.player, hand);
   return !schematic::isEntityItem(q.held);
 }
@@ -1033,6 +1035,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     if (r) gHoldLast = now;
     return r;
   }
+  if (d.why == se::Why::WaitSupport) note(d, d.why);
   return orig(gm, stack, a2, a3);
 }
 

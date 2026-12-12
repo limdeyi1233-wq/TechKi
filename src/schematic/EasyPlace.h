@@ -73,6 +73,7 @@ enum class Why : std::uint8_t {
   WantsLiquid, // 投影里这格是水或岩浆（item：对应的桶）
   NoFloor,     // 要站在方块上的（铁轨、红石线……），下面还没有方块
   Follows,     // 投影里这格是活塞头、门的上半这类：自己会出来，不用放东西进去
+  WaitSupport, // 方向放不对：它要贴着的那格投影里有方块、还没放（那格现在就放得对），先放那格
 };
 
 struct Decision {
@@ -101,6 +102,10 @@ struct Query {
   float from[3]{}, dir[3]{};
   // 单人「站立不互动」开着、手上是方块：箱子、漏斗这类（sneakClickable）点了当作潜行，也能拿来贴着放
   bool sneakClicks = false;
+  // 放下后能改成投影的方向（单人的改方向）。false（服务器）时，方向放不对、而先放旁边一格就放得对的格子拦下
+  bool canFix = true;
+  // 自动放的（扫放）：方向放不对、先放旁边一格就放得对的格子这次不放（单人也是，省得放了再改）
+  bool patient = false;
 };
 
 /** 投影里这格要什么：调色板序号，-1 不在投影里（外面、隐藏的层、结构空位）。 */

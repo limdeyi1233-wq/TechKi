@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.62.0";
+constexpr const char *kVersion = "0.63.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2137,6 +2137,9 @@ private:
           case schematic::easy::Why::NoSupport: t += "这一格旁边没有能贴着放的方块"; break;
           case schematic::easy::Why::NoFloor: t += "这一格下面要先有方块（铁轨、红石线这类放不到空中）"; break;
           case schematic::easy::Why::Follows: t += "这一格是活塞头、门的上半这类，自己会出来，不用放"; break;
+          case schematic::easy::Why::WaitSupport:
+            t += "现在放方向会错（服务器上改不了方向），先放它要贴着的旁边那格";
+            break;
           case schematic::easy::Why::WantsAir: t += "投影里这一格是空的"; break;
           case schematic::easy::Why::WantsLiquid:
             t += "投影里这一格是" + std::string(n->item.find("lava") != std::string::npos ? "岩浆" : "水");

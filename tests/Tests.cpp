@@ -1958,6 +1958,34 @@ static void testEasyPlace() {
     CHECK((sneakClickable("minecraft:hopper") && sneakClickable("minecraft:chest") &&
            !sneakClickable("minecraft:lever") && !sneakClickable("minecraft:oak_door") && !sneakClickable("minecraft:stone")));
   }
+  { // 东西向的铁链：贴着它的那格（东西方向）还没放、那格现在就放得对时，服务器上和扫放先放那格；单人直接点照放再改
+    std::vector<BlockSpec> palC = {spec("minecraft:air"), spec("minecraft:iron_chain", {{"pillar_axis", std::string("x")}})};
+    std::map<std::tuple<int, int, int>, std::string> w4{{{8, 0, 0}, "minecraft:stone"}}; // 西头的柱子
+    WorldFn worldC = [&](int x, int y, int z) -> const std::string * {
+      if (auto it = w4.find({x, y, z}); it != w4.end()) return &it->second;
+      return y < 0 ? &stone : &air;
+    };
+    ExpectedFn expC = [](int x, int y, int z) { return (x == 9 || x == 10) && y == 0 && z == 0 ? 1 : -1; };
+    Query cq;
+    cq.ray = {{10, 2, 0}, {10, 1, 0}, {10, 0, 0}};
+    cq.held = "minecraft:iron_chain";
+    auto cd = decide(cq, palC, expC, worldC);
+    CHECK((cd.action == Action::Redirect && !cd.click.exact && cd.click.support == Vec3i{10, -1, 0}));
+    cq.canFix = false;
+    cd = decide(cq, palC, expC, worldC);
+    CHECK((cd.action == Action::Block && cd.why == Why::WaitSupport && cd.target == Vec3i{10, 0, 0}));
+    cq.canFix = true;
+    cq.patient = cq.redirectOnly = true;
+    cd = decide(cq, palC, expC, worldC);
+    CHECK((cd.action == Action::Vanilla && cd.why == Why::WaitSupport));
+    cq.ray = {{9, 2, 0}, {9, 1, 0}, {9, 0, 0}}; // 挨着柱子的那格：点柱子的东面，一次放对
+    cd = decide(cq, palC, expC, worldC);
+    CHECK((cd.action == Action::Redirect && cd.click.exact && cd.click.face == 5 && cd.click.support == Vec3i{8, 0, 0}));
+    w4.erase({8, 0, 0}); // 没有柱子：两格互相等不出来，照放（单人放下后改方向）
+    cq.ray = {{10, 2, 0}, {10, 1, 0}, {10, 0, 0}};
+    cd = decide(cq, palC, expC, worldC);
+    CHECK((cd.action == Action::Redirect && !cd.click.exact));
+  }
   { // 铁轨要站在方块上：下面空着时不从旁边点（游戏不让放），拦下说下面要先有方块
     std::vector<BlockSpec> palR = {spec("minecraft:air"), spec("minecraft:golden_rail", {{"rail_direction", 1}})};
     std::map<std::tuple<int, int, int>, std::string> w3{{{6, 3, 0}, "minecraft:stone"}};

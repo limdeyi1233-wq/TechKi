@@ -11,7 +11,9 @@
 #include <unordered_set>
 #include <vector>
 
+#include "schematic/McStructure.h"
 #include "schematic/PaletteIndex.h"
+#include "schematic/Placement.h"
 
 namespace lamium::game::server {
 
@@ -23,7 +25,25 @@ struct PlaceOp {
   std::uintptr_t block = 0; // the game's Block, from palette()
   bool extra = false;       // the second layer: the water of a waterlogged block
   bool update = false;      // paste with neighbour updates (water that the game turns into a bubble column)
+  std::uint32_t data = 0;   // paste: 1 + index of its block entity in the list startPaste got; 0 = none
 };
+
+/**
+ * A block entity from the structure (container contents with names and enchantments, sign text, bed colour…),
+ * loaded into the game's own once the block is in: the game reads it as it reads its save files.
+ */
+struct BlockData {
+  std::shared_ptr<const std::string> nbt; // schematic::BlockExtra::nbt
+  bool paired = false;                    // a double chest's half
+  int pairX = 0, pairZ = 0;               // the other half, in the world
+  [[nodiscard]] explicit operator bool() const { return nbt != nullptr; }
+};
+
+/** The block entity of the structure at world cell x, y, z as placed; empty when it has none. */
+BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z);
+
+/** Whether the game's functions for loading block entities checked out (false until the server side installed). */
+bool canLoadBlockData();
 
 struct PrintOp {
   PlaceOp place;
@@ -33,6 +53,7 @@ struct PrintOp {
   PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
   bool fix = false;  // a rail turned the wrong way: set it again, no item taken
   bool keep = false; // the item is needed but not used up (flint and steel for fire)
+  BlockData data;    // creative: loaded into the block once it is down
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */
@@ -41,8 +62,11 @@ std::shared_ptr<const schematic::PaletteIndex> palette();
 /** Worker thread, every frame: reads the game's block list once the server side has found it. */
 void workerUpdate();
 
-/** A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet. */
-void startPaste(std::vector<PlaceOp> ops);
+/**
+ * A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet. An op with data gets
+ * that block entity right after its block (also when the block was there already).
+ */
+void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data = {});
 void stopPaste();
 
 /** B: places planned cells near the player with items from the inventory. */
@@ -128,9 +152,10 @@ PlayerInfo playerInfo();
 /**
  * Easy place (single player / hosted worlds): the player just placed a block at op's position by hand; once it is
  * there and is the same kind of block as op.block turned another way (by where the player looked), it gets
- * op.block's facing, axis, half and the like. Watched for two seconds.
+ * op.block's facing, axis, half and the like. Watched for two seconds. In creative mode, data (a chest's contents…)
+ * goes into it once it is that block. turn false: only that, the block is not turned.
  */
-void fixPlaced(const PlaceOp &op);
+void fixPlaced(const PlaceOp &op, BlockData data = {}, bool turn = true);
 /** Blocks turned by fixPlaced so far. */
 std::uint64_t fixesDone();
 

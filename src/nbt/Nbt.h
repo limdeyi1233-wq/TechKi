@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <span>
+#include <string_view>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -74,5 +75,44 @@ enum class Endian { Little, Big };
 
 /** Parses one named root tag. Throws ParseError on malformed input. */
 NamedRoot parse(std::span<const std::uint8_t> data, Endian endian = Endian::Little);
+
+/**
+ * Writes little-endian NBT, the way Bedrock keeps it: the entries of one compound (what the game's
+ * CompoundTag::load reads), finished by End. Entries go into the innermost open compound; inside an open list,
+ * values have no name (the name given is ignored) and the list's length is filled in by endList.
+ */
+class Writer {
+public:
+  void byteTag(std::string_view name, std::int8_t v);
+  void shortTag(std::string_view name, std::int16_t v);
+  void intTag(std::string_view name, std::int32_t v);
+  void stringTag(std::string_view name, std::string_view v);
+  /** Any tag, copied as it is. */
+  void tag(std::string_view name, const Tag &t);
+  /** Entries written by another Writer (its bytes before finish), added to the open compound. */
+  void raw(std::string_view entries) { mOut.append(entries); }
+  void beginCompound(std::string_view name);
+  void endCompound();
+  void beginList(std::string_view name, TagType element);
+  void endList();
+  /** Bytes so far: the open compound's entries, without End. */
+  [[nodiscard]] const std::string &bytes() const { return mOut; }
+  /** The finished payload: closes what is open and adds the outer compound's End. */
+  std::string finish();
+
+private:
+  struct Open {
+    bool list = false;
+    std::size_t countAt = 0; // lists: where the length goes
+    std::int32_t count = 0;
+  };
+  std::string mOut;
+  std::vector<Open> mOpen;
+
+  void header(TagType type, std::string_view name);
+  void payload(const Tag &t);
+  template <typename T> void put(T v) { mOut.append(reinterpret_cast<const char *>(&v), sizeof v); }
+  void putString(std::string_view s);
+};
 
 } // namespace lamium::nbt

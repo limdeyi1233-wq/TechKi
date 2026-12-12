@@ -1,5 +1,6 @@
 #include "schematic/JavaBlocks.h"
 
+#include <climits>
 #include <array>
 #include <mutex>
 #include <span>
@@ -365,7 +366,7 @@ std::optional<Converted> javaToBedrock(const JavaBlock &java) {
       break;
     }
   if (!target) { // closest state: most matching properties, then fewest extra ones
-    int best = -1;
+    int best = INT_MIN; // any state of the block beats none, even with every property missing
     for (const auto &e : t.byName.at(std::string(name))) {
       int score = 0;
       for (const auto &[p, v] : e.props)

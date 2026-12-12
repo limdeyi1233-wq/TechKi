@@ -2,6 +2,12 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <map>
+#include <memory>
+
+#include "schematic/JavaBlocks.h"
+#include "schematic/Materials.h"
 
 namespace lamium::schematic {
 
@@ -36,10 +42,11 @@ std::int64_t intAt(const Compound &c, std::string_view name, std::int64_t fallba
   return t ? t->asInt(fallback) : fallback;
 }
 
-void addItem(BlockExtra &out, std::string id, std::int64_t count) {
+void addItem(BlockExtra &out, std::string id, std::int64_t count, bool java) {
   if (id.empty() || count <= 0) return;
   if (id.find(':') == std::string::npos) id = "minecraft:" + id;
   if (id == "minecraft:air") return;
+  if (java) id = javaItemToBedrock(id);
   for (auto &[name, n] : out.items)
     if (name == id) {
       n += count;
@@ -48,33 +55,33 @@ void addItem(BlockExtra &out, std::string id, std::int64_t count) {
   out.items.emplace_back(std::move(id), count);
 }
 
-void readItems(BlockExtra &out, const List *items, int depth);
+void readItems(BlockExtra &out, const List *items, int depth, bool java);
 
 /** One item stack: Bedrock {Name, Count, tag{Items}}, Java {id, Count / count, tag{BlockEntityTag{Items}} or
  *  components{"minecraft:container": [{slot, item}]}}. Boxes' contents are counted too. */
-void readItem(BlockExtra &out, const Compound &item, int depth) {
+void readItem(BlockExtra &out, const Compound &item, int depth, bool java) {
   std::string id = stringAt(item, "Name");
   if (id.empty()) id = stringAt(item, "id");
   const auto count = item.find("Count") ? intAt(item, "Count", 1) : intAt(item, "count", 1);
-  addItem(out, id, count);
+  addItem(out, id, count, java);
   if (depth >= 2) return;
   for (int k = 0; k < count && k < 64; k++) { // every box in the stack (boxes do not stack, but be safe)
     if (const Compound *tag = compoundAt(item, "tag")) {
-      readItems(out, listAt(*tag, "Items"), depth + 1);
-      if (const Compound *bet = compoundAt(*tag, "BlockEntityTag")) readItems(out, listAt(*bet, "Items"), depth + 1);
+      readItems(out, listAt(*tag, "Items"), depth + 1, java);
+      if (const Compound *bet = compoundAt(*tag, "BlockEntityTag")) readItems(out, listAt(*bet, "Items"), depth + 1, java);
     }
     if (const Compound *comp = compoundAt(item, "components"))
       if (const List *slots = listAt(*comp, "minecraft:container"))
         for (const auto &s : slots->items)
           if (const Compound *sc = s->asCompound())
-            if (const Compound *inner = compoundAt(*sc, "item")) readItem(out, *inner, depth + 1);
+            if (const Compound *inner = compoundAt(*sc, "item")) readItem(out, *inner, depth + 1, java);
   }
 }
 
-void readItems(BlockExtra &out, const List *items, int depth) {
+void readItems(BlockExtra &out, const List *items, int depth, bool java) {
   if (!items) return;
   for (const auto &t : items->items)
-    if (const Compound *c = t->asCompound()) readItem(out, *c, depth);
+    if (const Compound *c = t->asCompound()) readItem(out, *c, depth, java);
 }
 
 /** Lines of one side of a sign: Bedrock {Text}, Java {messages: [json x4]}. */
@@ -160,11 +167,190 @@ std::string plainText(std::string_view json) {
   return out;
 }
 
-BlockExtra readBlockEntity(const Compound &c) {
+namespace {
+
+/** Text of a name or sign line: a JSON string (older Java), a text compound (Java 1.21.5+) or plain text. */
+std::string textOf(const Tag *t) {
+  if (!t) return {};
+  if (const auto *s = t->asString()) return plainText(*s);
+  std::string out;
+  if (const Compound *c = t->asCompound()) {
+    out = stringAt(*c, "text");
+    if (const List *extra = listAt(*c, "extra"))
+      for (const auto &e : extra->items) out += textOf(e.get());
+  } else if (const List *l = t->asList()) {
+    for (const auto &e : l->items) out += textOf(e.get());
+  }
+  return out;
+}
+
+/** The name an item was given (an anvil, a name tag): Bedrock tag.display.Name, Java custom_name / display.Name. */
+std::string itemName(const Compound &item) {
+  if (const Compound *comp = compoundAt(item, "components"))
+    if (const Tag *n = comp->find("minecraft:custom_name")) return textOf(n);
+  if (const Compound *tag = compoundAt(item, "tag"))
+    if (const Compound *display = compoundAt(*tag, "display"))
+      if (const Tag *n = display->find("Name")) return textOf(n);
+  return {};
+}
+
+/** Bedrock blocks whose Java "Items" list converts slot for slot. */
+bool holdsItems(std::string_view b) {
+  auto has = [&](std::string_view part) { return b.find(part) != std::string_view::npos; };
+  return (has("chest") && !has("ender")) || has("barrel") || b == "hopper" || b == "dispenser" || b == "dropper" ||
+         has("furnace") || has("smoker") || b == "brewing_stand" || has("shulker_box") || b == "chiseled_bookshelf" ||
+         b == "crafter";
+}
+
+bool javaItemOk(const Compound &item) {
+  auto id = stringAt(item, "id");
+  if (id.empty() || id == "minecraft:air" || id == "air") return false;
+  return (item.find("Count") ? intAt(item, "Count", 1) : intAt(item, "count", 1)) > 0;
+}
+
+/** Java enchantments of an item: components {levels: {id: lvl}} / {id: lvl}, or tag [{id, lvl}]. */
+void javaEnchantments(const Compound &item, std::vector<std::pair<int, int>> &out) {
+  if (const Compound *comp = compoundAt(item, "components"))
+    for (const char *key : {"minecraft:enchantments", "minecraft:stored_enchantments"})
+      if (const Compound *e = compoundAt(*comp, key)) {
+        const Compound *levels = compoundAt(*e, "levels");
+        for (const auto &[id, lvl] : (levels ? levels : e)->entries)
+          if (const int b = bedrockEnchantment(id); b >= 0 && lvl->asInt(-1) > 0) out.emplace_back(b, int(lvl->asInt()));
+      }
+  if (const Compound *tag = compoundAt(item, "tag"))
+    for (const char *key : {"Enchantments", "StoredEnchantments"})
+      if (const List *l = listAt(*tag, key))
+        for (const auto &t : l->items)
+          if (const Compound *e = t->asCompound())
+            if (const int b = bedrockEnchantment(stringAt(*e, "id")); b >= 0) out.emplace_back(b, int(intAt(*e, "lvl", 1)));
+}
+
+void writeJavaItem(nbt::Writer &w, const Compound &item, int slot, int depth);
+
+/** A Java box's contents in an item: components container [{slot, item}] or tag.BlockEntityTag.Items. */
+void writeJavaContents(nbt::Writer &w, const Compound &item, int depth) {
+  std::vector<std::pair<int, const Compound *>> inside;
+  if (const Compound *comp = compoundAt(item, "components"))
+    if (const List *l = listAt(*comp, "minecraft:container"))
+      for (const auto &t : l->items)
+        if (const Compound *e = t->asCompound())
+          if (const Compound *in = compoundAt(*e, "item"); in && javaItemOk(*in)) inside.emplace_back(int(intAt(*e, "slot", 0)), in);
+  if (const Compound *tag = compoundAt(item, "tag"))
+    if (const Compound *bet = compoundAt(*tag, "BlockEntityTag"))
+      if (const List *l = listAt(*bet, "Items"))
+        for (const auto &t : l->items)
+          if (const Compound *in = t->asCompound(); in && javaItemOk(*in)) inside.emplace_back(int(intAt(*in, "Slot", 0)), in);
+  if (inside.empty() || depth >= 3) return;
+  w.beginList("Items", nbt::TagType::Compound);
+  for (const auto &[slot, in] : inside) {
+    w.beginCompound({});
+    writeJavaItem(w, *in, slot, depth + 1);
+    w.endCompound();
+  }
+  w.endList();
+}
+
+/** One item in Bedrock form, into the open compound: Name, Count, Damage (aux), Slot, tag {display, Damage, ench, Items}. */
+void writeJavaItem(nbt::Writer &w, const Compound &item, int slot, int depth) {
+  int aux = 0;
+  const auto id = javaItemToBedrock(stringAt(item, "id"), &aux);
+  const auto count = item.find("Count") ? intAt(item, "Count", 1) : intAt(item, "count", 1);
+  w.stringTag("Name", id);
+  w.byteTag("Count", std::int8_t(std::clamp<std::int64_t>(count, 1, 127)));
+  w.shortTag("Damage", std::int16_t(aux));
+  w.byteTag("WasPickedUp", 0);
+  if (slot >= 0) w.byteTag("Slot", std::int8_t(slot));
+  const auto name = itemName(item);
+  std::int64_t damage = 0;
+  if (const Compound *comp = compoundAt(item, "components")) damage = intAt(*comp, "minecraft:damage", 0);
+  if (const Compound *tag = compoundAt(item, "tag"); tag && !damage) damage = intAt(*tag, "Damage", 0);
+  std::vector<std::pair<int, int>> ench;
+  javaEnchantments(item, ench);
+  nbt::Writer inner;
+  writeJavaContents(inner, item, depth);
+  if (name.empty() && damage <= 0 && ench.empty() && inner.bytes().empty()) return;
+  w.beginCompound("tag");
+  if (!name.empty()) {
+    w.beginCompound("display");
+    w.stringTag("Name", name);
+    w.endCompound();
+  }
+  if (damage > 0) w.intTag("Damage", std::int32_t(damage));
+  if (!ench.empty()) {
+    w.beginList("ench", nbt::TagType::Compound);
+    for (const auto &[e, lvl] : ench) {
+      w.beginCompound({});
+      w.shortTag("id", std::int16_t(e));
+      w.shortTag("lvl", std::int16_t(std::clamp(lvl, 1, 255)));
+      w.endCompound();
+    }
+    w.endList();
+  }
+  w.raw(inner.bytes());
+  w.endCompound();
+}
+
+/** Sign text colour as Bedrock keeps it (ARGB), from a Java dye name. */
+std::int32_t signColor(std::string_view dye) {
+  for (int i = 0; i < 16; i++)
+    if (kDyes[std::size_t(i)] == dye) return i == 15 ? std::int32_t(0xFF000000u) : std::int32_t(0xFF000000u | dyeRgb(i));
+  return std::int32_t(0xFF000000u);
+}
+
+/** One side of a Java sign (1.20+: {messages, color, has_glowing_text}; older: Text1..4, Color, GlowingText). */
+void writeSignSide(nbt::Writer &w, std::string_view key, const Compound *side, const Compound &sign) {
+  std::string text, color;
+  bool glow = false;
+  if (side) {
+    if (const List *m = listAt(*side, "messages"))
+      for (std::size_t i = 0; i < m->items.size(); i++) text += (i ? "\n" : "") + textOf(m->items[i].get());
+    color = stringAt(*side, "color");
+    glow = intAt(*side, "has_glowing_text", 0) != 0;
+  } else {
+    for (int i = 1; i <= 4; i++) text += (i > 1 ? "\n" : "") + textOf(sign.find("Text" + std::to_string(i)));
+    color = stringAt(sign, "Color");
+    glow = intAt(sign, "GlowingText", 0) != 0;
+  }
+  while (!text.empty() && text.back() == '\n') text.pop_back();
+  w.beginCompound(key);
+  w.stringTag("Text", text);
+  w.intTag("SignTextColor", signColor(color.empty() ? "black" : color));
+  w.byteTag("IgnoreLighting", glow ? 1 : 0);
+  w.byteTag("HideGlowOutline", 0);
+  w.byteTag("PersistFormatting", 1);
+  w.stringTag("TextOwner", "");
+  w.endCompound();
+}
+
+void writeJavaSign(nbt::Writer &w, const Compound &c) {
+  const Compound *front = compoundAt(c, "front_text");
+  if (!front && !c.find("Text1")) return;
+  writeSignSide(w, "FrontText", front, c);
+  if (const Compound *back = compoundAt(c, "back_text")) writeSignSide(w, "BackText", back, c);
+  w.byteTag("IsWaxed", intAt(c, "is_waxed", 0) ? 1 : 0);
+}
+
+/** What both editions show: contents (materials), sign text, colour, and the container's slots. */
+BlockExtra readShown(const Compound &c, bool java) {
   BlockExtra out;
-  readItems(out, listAt(c, "Items"), 0);
+  readItems(out, listAt(c, "Items"), 0, java);
   for (const char *one : {"RecordItem", "book", "Book", "item"}) // jukebox, lectern, decorated pot
-    if (const Compound *item = compoundAt(c, one)) readItem(out, *item, 0);
+    if (const Compound *item = compoundAt(c, one)) readItem(out, *item, 0, java);
+  if (const List *items = listAt(c, "Items"))
+    for (const auto &t : items->items)
+      if (const Compound *item = t->asCompound()) {
+        ItemSlot slot;
+        slot.id = stringAt(*item, "Name");
+        if (slot.id.empty()) slot.id = stringAt(*item, "id");
+        if (slot.id.empty()) continue;
+        if (slot.id.find(':') == std::string::npos) slot.id = "minecraft:" + slot.id;
+        if (slot.id == "minecraft:air") continue;
+        if (java) slot.id = javaItemToBedrock(slot.id);
+        slot.count = int(item->find("Count") ? intAt(*item, "Count", 1) : intAt(*item, "count", 1));
+        slot.slot = int(intAt(*item, "Slot", std::int64_t(out.slots.size())));
+        slot.name = itemName(*item);
+        out.slots.push_back(std::move(slot));
+      }
   // Signs: Bedrock FrontText/BackText {Text} (older: Text), Java front_text/back_text (older: Text1..Text4).
   std::string front = signSide(compoundAt(c, "FrontText"));
   if (front.empty()) front = signSide(compoundAt(c, "front_text"));
@@ -181,6 +367,71 @@ BlockExtra readBlockEntity(const Compound &c) {
   if (const Tag *t = c.find("color")) out.color = int(t->asInt(-1));
   else if (const Tag *t2 = c.find("Base")) out.color = 15 - int(t2->asInt(0));
   if (out.color < 0 || out.color > 15) out.color = -1;
+  return out;
+}
+
+} // namespace
+
+BlockExtra readBlockEntity(const Compound &c) {
+  BlockExtra out = readShown(c, false);
+  const auto id = stringAt(c, "id");
+  if (id != "PistonArm" && id != "MovingBlock") {
+    nbt::Writer w;
+    for (const auto &[k, t] : c.entries)
+      if (k != "x" && k != "y" && k != "z" && k != "pairx" && k != "pairz") w.tag(k, *t);
+    out.nbt = std::make_shared<const std::string>(w.bytes());
+  }
+  if (c.find("pairx") && c.find("pairz") && c.find("x") && c.find("z")) {
+    const auto dx = intAt(c, "pairx", 0) - intAt(c, "x", 0), dz = intAt(c, "pairz", 0) - intAt(c, "z", 0);
+    if (std::abs(dx) + std::abs(dz) == 1) {
+      out.pairDx = std::int8_t(dx);
+      out.pairDz = std::int8_t(dz);
+    }
+  }
+  return out;
+}
+
+BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pairDx, int pairDz, bool lead) {
+  BlockExtra out = readShown(c, true);
+  std::string_view b = block.name;
+  if (b.substr(0, 10) == "minecraft:") b.remove_prefix(10);
+  nbt::Writer w;
+  const bool brewing = b == "brewing_stand";
+  if (holdsItems(b)) {
+    w.beginList("Items", nbt::TagType::Compound);
+    if (const List *items = listAt(c, "Items"))
+      for (const auto &t : items->items)
+        if (const Compound *item = t->asCompound(); item && javaItemOk(*item)) {
+          int slot = int(intAt(*item, "Slot", 0));
+          if (brewing && slot >= 0 && slot <= 4) slot = std::array{1, 2, 3, 0, 4}[std::size_t(slot)];
+          w.beginCompound({});
+          writeJavaItem(w, *item, slot, 0);
+          w.endCompound();
+        }
+    w.endList();
+  }
+  if (b == "jukebox")
+    if (const Compound *record = compoundAt(c, "RecordItem"); record && javaItemOk(*record)) {
+      w.beginCompound("RecordItem");
+      writeJavaItem(w, *record, -1, 0);
+      w.endCompound();
+    }
+  if (const Tag *name = c.find("CustomName")) {
+    const auto text = textOf(name);
+    if (!text.empty()) w.stringTag("CustomName", text);
+  }
+  if (b.size() >= 4 && b.substr(b.size() - 4) == "sign") writeJavaSign(w, c);
+  if (b == "bed" && block.color >= 0) w.byteTag("color", std::int8_t(block.color));
+  if ((b == "standing_banner" || b == "wall_banner") && block.color >= 0) {
+    w.intTag("Base", 15 - block.color);
+    w.intTag("Type", 0);
+  }
+  if (std::abs(pairDx) + std::abs(pairDz) == 1 && (b == "chest" || b == "trapped_chest")) {
+    out.pairDx = std::int8_t(pairDx);
+    out.pairDz = std::int8_t(pairDz);
+    w.byteTag("pairlead", lead ? 1 : 0);
+  }
+  if (!w.bytes().empty()) out.nbt = std::make_shared<const std::string>(w.bytes());
   return out;
 }
 
@@ -225,6 +476,51 @@ void applyBlockColors(McStructure &s) {
     }
     s.blocks[cell] = it->second;
   }
+}
+
+std::string javaItemToBedrock(std::string_view javaId, int *aux) {
+  if (aux) *aux = 0;
+  std::string id(javaId);
+  if (id.find(':') == std::string::npos) id = "minecraft:" + id;
+  // Items that are no block, under another name in Bedrock.
+  static const std::map<std::string, std::string, std::less<>> kRenamed = {
+      {"minecraft:map", "minecraft:empty_map"},
+      {"minecraft:nether_brick", "minecraft:netherbrick"},
+      {"minecraft:item_frame", "minecraft:frame"},
+      {"minecraft:glow_item_frame", "minecraft:glow_frame"},
+      {"minecraft:scute", "minecraft:turtle_scute"},
+      {"minecraft:zombified_piglin_spawn_egg", "minecraft:zombie_pigman_spawn_egg"},
+      {"minecraft:tipped_arrow", "minecraft:arrow"},
+  };
+  if (auto it = kRenamed.find(id); it != kRenamed.end()) return it->second;
+  JavaBlock java;
+  java.name = id;
+  if (const auto c = javaToBedrock(java)) {
+    BlockSpec block;
+    block.name = c->block.name; // its default state: the lower half of a door, a single slab
+    auto [item, n] = heldItemFor(block);
+    if (item.empty()) item = itemFor(block).first;
+    if (!item.empty() && item != "minecraft:air") {
+      if (aux && item == "minecraft:bed") *aux = std::max(0, dyeFromName(id));
+      if (aux && item == "minecraft:banner") *aux = 15 - std::max(0, dyeFromName(id));
+      return item;
+    }
+  }
+  return id;
+}
+
+int bedrockEnchantment(std::string_view javaId) {
+  if (auto p = javaId.find(':'); p != std::string_view::npos) javaId.remove_prefix(p + 1);
+  static constexpr std::array<std::string_view, 41> kIds = {
+      "protection", "fire_protection", "feather_falling", "blast_protection", "projectile_protection", "thorns",
+      "respiration", "depth_strider", "aqua_affinity", "sharpness", "smite", "bane_of_arthropods", "knockback",
+      "fire_aspect", "looting", "efficiency", "silk_touch", "unbreaking", "fortune", "power", "punch", "flame",
+      "infinity", "luck_of_the_sea", "lure", "frost_walker", "mending", "binding_curse", "vanishing_curse",
+      "impaling", "riptide", "loyalty", "channeling", "multishot", "piercing", "quick_charge", "soul_speed",
+      "swift_sneak", "wind_burst", "density", "breach"};
+  for (std::size_t i = 0; i < kIds.size(); i++)
+    if (kIds[i] == javaId) return int(i);
+  return -1;
 }
 
 } // namespace lamium::schematic

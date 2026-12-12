@@ -11,8 +11,26 @@
 
 namespace lamium::schematic {
 
-/** Reads a block entity in Bedrock (Name, Count, FrontText, color) or Java (id, count, front_text) form. */
+/**
+ * Reads a block entity of a Bedrock file (Name, Count, FrontText, color): what it shows, and all of it for pasting
+ * (BlockExtra::nbt), except piston arms and moving blocks, which hold world positions.
+ */
 BlockExtra readBlockEntity(const nbt::Compound &c);
+
+/**
+ * Reads a block entity of a Java file (id, count, front_text) at a cell holding `block` (already in Bedrock form).
+ * BlockExtra::nbt gets what converts: containers' items (Bedrock ids, counts, names, enchantments, damage, boxes'
+ * contents), container names, sign text, bed and banner colours; pairDx / pairDz say where a double chest's other
+ * half is (0, 0: a single chest), and lead which half leads.
+ */
+BlockExtra readJavaBlockEntity(const nbt::Compound &c, const BlockSpec &block, int pairDx = 0, int pairDz = 0,
+                               bool lead = false);
+
+/** The Bedrock item for a Java item id ("minecraft:oak_door" -> "minecraft:wooden_door"), and its aux value. */
+std::string javaItemToBedrock(std::string_view javaId, int *aux = nullptr);
+
+/** Bedrock enchantment id for a Java enchantment ("minecraft:sharpness" -> 9), or -1. */
+int bedrockEnchantment(std::string_view javaId);
 
 /** Dye colour of a Java block name ("minecraft:red_bed" -> 14), 0..15 in Java order; -1 if none. */
 int dyeFromName(std::string_view javaName);

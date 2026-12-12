@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -32,11 +33,28 @@ struct Size {
   [[nodiscard]] std::int64_t volume() const { return std::int64_t(x) * y * z; }
 };
 
+/** One slot of a container, as the structure has it. */
+struct ItemSlot {
+  int slot = 0;
+  std::string id;   // Bedrock item id ("minecraft:redstone")
+  int count = 0;
+  std::string name; // renamed in an anvil: the name, else empty
+};
+
 /** What a block entity holds that the projection uses (see schematic/BlockEntities.h). */
 struct BlockExtra {
   std::vector<std::pair<std::string, std::int64_t>> items; // container contents (and boxes' contents), item ids
   std::string text;                                        // sign text: lines joined by '\n', back side after "--"
   int color = -1;                                          // beds and banners: 0..15 in Java dye order
+  std::vector<ItemSlot> slots;                             // the container's own slots, in file order
+  /**
+   * The block entity as the game loads it: the entries of a Bedrock NBT compound (little-endian, no End), without
+   * x, y, z and a double chest's pairx / pairz, which depend on where it is placed. Null when there is none.
+   */
+  std::shared_ptr<const std::string> nbt;
+  std::int8_t pairDx = 0, pairDz = 0; // double chest: where the other half is, in the structure's own frame
+
+  [[nodiscard]] bool empty() const { return items.empty() && text.empty() && color < 0 && slots.empty() && !nbt; }
 };
 
 /** An entity saved with the structure (mob, minecart, armour stand…): shown on the projection, never placed. */
@@ -62,7 +80,7 @@ public:
   std::string javaFormat;               // "Litematica" etc. when converted from a Java edition file, else empty
   std::vector<std::string> javaUnknown; // Java blocks with no Bedrock equivalent: left out (kept as void)
   int javaInexact = 0;                  // Java states whose properties did not all match: closest state taken
-  std::map<std::size_t, BlockExtra> blockExtras; // by cell index; only block entities with something to show
+  std::map<std::size_t, BlockExtra> blockExtras; // by cell index; block entities with something to show or paste
   std::vector<EntityInfo> entities;
 
   [[nodiscard]] std::size_t index(int x, int y, int z) const {

@@ -24,6 +24,7 @@
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "game/SoulFreecam.h"
+#include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/Verify.h"
 
@@ -95,6 +96,14 @@ constexpr std::uint32_t kMovW3_3 = 0x52800063;       // mov w3, #3
 constexpr std::uint32_t kLdrX6SetBlock = 0xF9407D06; // ldr x6, [x8, #0xf8]: slot 31
 constexpr std::uint32_t kLdrbW8X1_18 = 0x39406028;   // ldrb w8, [x1, #0x18]: optional<string> engaged flag
 constexpr std::uint32_t kMovX5Zero = 0xAA1F03E5;     // mov x5, xzr: no user data for the new stack
+// Block entities: CompoundTag::load(IDataInput&) returns Bedrock::Result<void> in memory and starts with
+// mov w2, wzr (depth 0); CompoundTag::getId is mov w0, #10; StringByteInput::numBytesLeft is size - position;
+// BlockActor::load(ILevel&, CompoundTag const&, DataLoadHelper&) keeps the tag and the level first.
+constexpr std::size_t kSlotTagLoad = 4, kSlotTagId = 6, kSlotInputLeft = 11, kSlotActorLoad = 2;
+constexpr std::size_t kResultOk = 0x40; // Bedrock::Result<void>: set when there was no error
+constexpr std::uint32_t kMovW2Zero = 0x2A1F03E2, kMovW0_10 = 0x52800140;
+constexpr std::uint32_t kInputLeft[4] = {0xF9400C08, 0xF9400409, 0xCB090100, kRet}; // ldr x8,[x0,#0x18]; ldr x9,[x0,#8]; sub
+constexpr std::uint32_t kMovX20X2 = 0xAA0203F4, kMovX19X1 = 0xAA0103F3;
 
 struct BlockPos {
   int x, y, z;
@@ -137,6 +146,12 @@ struct OptionalDimension { // std::optional<DimensionType>: returned in x0
 using LastDeathPosFn = OptionalBlockPos (*)(const void *player);
 using LastDeathDimFn = OptionalDimension (*)(const void *player);
 using HasDiedFn = bool (*)(const void *player);
+struct TagResult { // Bedrock::Result<void>, returned in memory (x8): room to spare
+  alignas(16) std::uint8_t bytes[256];
+};
+using TagLoadFn = TagResult (*)(void *tag, void *input);
+using TagDtorFn = void (*)(void *tag);
+using ActorLoadFn = void (*)(void *actor, void *level, const void *tag, void *helper);
 
 /** What the game code told us at install; fixed afterwards. */
 struct Code {
@@ -159,6 +174,10 @@ struct Code {
   bool equipment = false; // the equipment list functions checked out
   bool sendArmor = false;
   std::uintptr_t stackCopy = 0, stackDtor = 0; // 0: put armor on by swapping bytes (the game misses the change)
+  // block entities: CompoundTag, StringByteInput, DefaultDataLoadHelper (first function slots); the game's code
+  std::uintptr_t tagVt = 0, inputVt = 0, helperVt = 0;
+  std::uintptr_t codeLo = 0, codeHi = 0;
+  bool blockData = false;
 };
 
 std::mutex gMutex; // everything in this block
@@ -169,6 +188,7 @@ Code gCode;
 void *gOriginal = nullptr; // written by the hook library
 // worker -> server
 std::shared_ptr<const std::vector<PlaceOp>> gPasteOps;
+std::shared_ptr<const std::vector<BlockData>> gPasteData;
 std::uint64_t gPasteGen = 0;
 bool gPasteStop = false;
 bool gPrinterOn = false;
@@ -190,7 +210,13 @@ Clock::time_point gHotbarNamesAt{};
 std::array<Clock::time_point, 9> gSlotChanged{};
 std::optional<HotbarLayout> gLayout; // gMutex
 std::atomic<void *> gServerPlayer{nullptr};
-std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
+struct FixRequest {
+  PlaceOp op;
+  BlockData data;
+  bool turn = true;
+};
+std::vector<FixRequest> gFixQueue; // easy place: blocks to set to the structure's state once there
+std::atomic<std::uint64_t> gBlockDataLoaded{0}, gBlockDataFailed{0};
 std::atomic<std::uint64_t> gFixesDone{0};
 std::atomic_bool gActive{false};
 bool gPaletteFailed = false;
@@ -214,6 +240,7 @@ std::string gFoundReport, gInstallReport;
 struct PasteStatus {
   bool active = false, finished = false;
   std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0;
+  std::size_t filled = 0; // block entities loaded (chests' contents…)
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
 std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
@@ -353,7 +380,9 @@ struct Server {
   // paste
   std::uint64_t pasteGen = 0;
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
+  std::shared_ptr<const std::vector<BlockData>> pasteData;
   std::vector<PlaceOp> pasteRetry;
+  std::vector<PlaceOp> pasteFillLater; // the block is in, its block entity was not yet: tried once more
   std::size_t pasteCursor = 0;
   std::uint64_t pasteNextRetry = 0;
   std::vector<PlaceOp> pasteRails; // set again at the end: rails placed later turn their neighbours
@@ -390,6 +419,10 @@ struct Server {
     std::uint64_t until = 0; // tick
     std::uintptr_t seen = 0; // the block there when last looked
     int sets = 0;
+    BlockData data; // creative: loaded once the block is there
+    bool filled = false;
+    int fillTries = 0;
+    bool turn = true; // false: only the contents
   };
   std::vector<Fix> fixes;
 } S;
@@ -753,6 +786,61 @@ bool creative() {
   return heapPtr(g) && rd(g) != gCode.survivalVt;
 }
 
+/** The level the player is in: the whole ServerLevel (ILevel is its first base), or null. */
+void *serverLevel() {
+  if (!S.levelOff || !S.player) return nullptr;
+  const auto p = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.levelOff);
+  if (!heapPtr(p)) return nullptr;
+  const auto vt = rd(p);
+  if (!vt || vt < gCode.codeLo) return nullptr;
+  const auto top = *reinterpret_cast<const std::int64_t *>(vt - 16);
+  return reinterpret_cast<void *>(p + std::uintptr_t(top));
+}
+
+/**
+ * Loads a block entity of the structure into the one at x, y, z: a CompoundTag read from the bytes (with this
+ * position and the double chest's other half), then the block actor's own load, as when the chunk is read from the
+ * save. False when there is no block actor there (yet) or the bytes did not read.
+ */
+bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
+  if (!gCode.blockData || !d.nbt) return false;
+  void *level = serverLevel();
+  if (!level) return false;
+  const BlockPos pos{x, y, z};
+  void *actor = virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos);
+  const auto a = reinterpret_cast<std::uintptr_t>(actor);
+  if (!a || !heapPtr(a)) return false;
+  const auto load = slotOf(rd(a), kSlotActorLoad);
+  if (load < gCode.codeLo || load >= gCode.codeHi) return false;
+  nbt::Writer w;
+  w.raw(*d.nbt);
+  w.intTag("x", x);
+  w.intTag("y", y);
+  w.intTag("z", z);
+  if (d.paired) {
+    w.intTag("pairx", d.pairX);
+    w.intTag("pairz", d.pairZ);
+  }
+  const std::string bytes = w.finish();
+  struct Input { // StringByteInput
+    std::uintptr_t vt;
+    std::size_t position;
+    const char *data;
+    std::size_t size;
+  } input{gCode.inputVt, 0, bytes.data(), bytes.size()};
+  alignas(16) std::uintptr_t tag[4] = {gCode.tagVt, 0, 0, 0}; // vtable, std::map {begin, root, size}
+  tag[1] = reinterpret_cast<std::uintptr_t>(&tag[2]);           // empty: begin is the end node
+  const TagResult r = reinterpret_cast<TagLoadFn>(slotOf(gCode.tagVt, kSlotTagLoad))(tag, &input);
+  const bool ok = (r.bytes[kResultOk] & 1) != 0;
+  if (ok) {
+    std::uintptr_t helper = gCode.helperVt; // DefaultDataLoadHelper: positions and ids as they are
+    reinterpret_cast<ActorLoadFn>(load)(actor, level, tag, &helper);
+  }
+  reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag); // complete destructor: frees the entries
+  (ok ? gBlockDataLoaded : gBlockDataFailed).fetch_add(1, std::memory_order_relaxed);
+  return ok;
+}
+
 bool isRailBlock(const std::unordered_set<std::uintptr_t> *rails, const void *block) {
   return rails && rails->count(reinterpret_cast<std::uintptr_t>(block));
 }
@@ -764,11 +852,14 @@ bool fixRail(void *src, const PlaceOp &op, const std::unordered_set<std::uintptr
   return setBlock(src, op, flags);
 }
 
-void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops, std::uint64_t gen, bool stop,
+void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
+              const std::shared_ptr<const std::vector<BlockData>> &data, std::uint64_t gen, bool stop,
               const std::unordered_set<std::uintptr_t> *rails) {
   if (gen != S.pasteGen) {
     S.pasteGen = gen;
     S.pasteOps = ops;
+    S.pasteData = data;
+    S.pasteFillLater.clear();
     S.pasteRails.clear();
     S.pasteFixPasses = 0;
     S.pasteRetry.clear();
@@ -785,6 +876,12 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
     maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
   }
   const auto deadline = Clock::now() + std::chrono::milliseconds(5);
+  auto fill = [&](const PlaceOp &op, bool again) {
+    if (!op.data || !S.pasteData || op.data > S.pasteData->size()) return;
+    if (loadBlockData(src, op.x, op.y, op.z, (*S.pasteData)[op.data - 1])) S.paste.filled++;
+    else if (again) S.pasteFillLater.push_back(op);
+  };
+  for (const auto &op : std::exchange(S.pasteFillLater, {})) fill(op, false);
   const auto &list = *S.pasteOps;
   for (int n = 0; S.pasteCursor < list.size() && n < 4096; n++) {
     if ((n & 63) == 63 && Clock::now() > deadline) break;
@@ -795,10 +892,12 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
     }
     if (getBlock(src, op) == reinterpret_cast<const void *>(op.block)) {
       S.paste.same++;
+      fill(op, true);
       continue;
     }
     if (setBlock(src, op, op.update ? kFlagsPrint : kFlagsPaste)) {
       S.paste.placed++;
+      fill(op, true);
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
     } else if (op.extra) {
       S.paste.same++; // the block there takes no water (or water cannot be set): not tried again
@@ -810,7 +909,7 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
     if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
       for (const auto &op : S.pasteRails) fixRail(src, op, rails, kFlagsPaste);
       S.pasteFixPasses++;
-    } else if (S.pasteRetry.empty()) {
+    } else if (S.pasteRetry.empty() && S.pasteFillLater.empty()) {
       S.paste.active = false;
       S.paste.finished = true;
     } else if (S.ticks >= S.pasteNextRetry) { // try the rest again every two seconds
@@ -898,6 +997,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     }
     printed++;
     S.printBudget -= 1;
+    if (free && op.data && !op.place.extra) loadBlockData(src, op.place.x, op.place.y, op.place.z, op.data);
     if (op.hasCompanion) {
       const auto *there = getBlock(src, op.companion);
       if (replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
@@ -1545,6 +1645,15 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
   std::erase_if(S.fixes, [&](Server::Fix &f) {
     if (S.ticks > f.until) return true;
     const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.op));
+    if (f.data && !f.filled && have && creative()) { // its contents once it is the structure's block
+      bool same = have == f.op.block;
+      if (!same) {
+        const auto h = pal.specOf(have), w = pal.specOf(f.op.block);
+        same = h && w && h->name == w->name;
+      }
+      if (same) f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
+    }
+    if (!f.turn) return f.filled; // only the contents: done once they are in
     if (!have || have == f.seen) return false;
     f.seen = have;
     if (have == f.op.block || f.sets >= 3) return false;
@@ -1601,6 +1710,7 @@ void serverTick(void *self) {
   }
 
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
+  std::shared_ptr<const std::vector<BlockData>> pasteData;
   std::shared_ptr<const std::vector<PrintOp>> plan;
   std::shared_ptr<const std::vector<EntityPrintOp>> entityOps;
   std::string entityKey;
@@ -1619,6 +1729,7 @@ void serverTick(void *self) {
       stockBuilding = gStockBuilding;
     }
     pasteOps = gPasteOps;
+    pasteData = gPasteData;
     pasteGen = gPasteGen;
     stop = std::exchange(gPasteStop, false);
     plan = gPrintPlan;
@@ -1638,10 +1749,10 @@ void serverTick(void *self) {
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
     pal = gPalette;
-    for (const auto &op : gFixQueue) {
+    for (const auto &[op, data, turn] : gFixQueue) {
       // the same cell again: watch it from now
       std::erase_if(S.fixes, [&](const Server::Fix &f) { return f.op.x == op.x && f.op.y == op.y && f.op.z == op.z; });
-      if (S.fixes.size() < 256) S.fixes.push_back({op, S.ticks + 40});
+      if (S.fixes.size() < 256) S.fixes.push_back({op, S.ticks + 40, 0, 0, data, false, 0, turn});
     }
     gFixQueue.clear();
   }
@@ -1673,7 +1784,7 @@ void serverTick(void *self) {
     view.emplace();
     runPreview(src, replaceable.get(), pal.get(), *view);
   }
-  runPaste(src, pasteOps, pasteGen, stop, rails.get());
+  runPaste(src, pasteOps, pasteData, pasteGen, stop, rails.get());
   std::string missing, note;
   std::uint64_t printed = 0;
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
@@ -1924,6 +2035,28 @@ bool install(std::string &status) {
     }
   }
 
+  // Block entities (paste / print the structure's chest contents…): every function checked by its code.
+  for (const auto &seg : mod->segments())
+    if (seg.exec) {
+      if (!c.codeLo || seg.start < c.codeLo) c.codeLo = seg.start;
+      c.codeHi = std::max(c.codeHi, seg.start + seg.size);
+    }
+  {
+    c.tagVt = mod->findVtable("CompoundTag");
+    c.inputVt = mod->findVtable("StringByteInput");
+    c.helperVt = mod->findVtable("DefaultDataLoadHelper");
+    const auto actorVt = mod->findVtable("BlockActor");
+    auto code = [&](std::uintptr_t vt, std::size_t slot) { return vt && mod->isCode(slotOf(vt, slot)) ? slotOf(vt, slot) : 0; };
+    const auto tagLoad = code(c.tagVt, kSlotTagLoad), tagId = code(c.tagVt, kSlotTagId), tagDtor = code(c.tagVt, 0);
+    const auto left = code(c.inputVt, kSlotInputLeft), helperDtor = code(c.helperVt, 0);
+    const auto actorLoad = code(actorVt, kSlotActorLoad);
+    bool ok = tagLoad && tagId && tagDtor && left && helperDtor && actorLoad && word(tagLoad) == kMovW2Zero &&
+              word(tagId) == kMovW0_10 && word(tagId + 4) == kRet && word(helperDtor) == kRet &&
+              hasWord(*mod, actorLoad, 8, kMovX20X2) && hasWord(*mod, actorLoad, 8, kMovX19X1);
+    for (std::size_t i = 0; ok && i < 4; i++) ok = word(left + i * 4) == kInputLeft[i];
+    c.blockData = ok;
+  }
+
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
   if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
   gCode = c;
@@ -1944,9 +2077,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: blockData=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.blockData, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -1987,9 +2120,12 @@ void workerUpdate() {
   gRails = std::move(rails);
 }
 
-void startPaste(std::vector<PlaceOp> ops) {
+void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data) {
+  auto list = std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
+  auto entities = std::make_shared<const std::vector<BlockData>>(std::move(data));
   std::lock_guard lock(gMutex);
-  gPasteOps = std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
+  gPasteOps = std::move(list);
+  gPasteData = std::move(entities);
   gPasteGen++;
   gPasteStop = false;
 }
@@ -2026,9 +2162,32 @@ std::vector<std::size_t> takePrintedEntities() {
 
 void setActive(bool active) { gActive = active; }
 
-void fixPlaced(const PlaceOp &op) {
+void fixPlaced(const PlaceOp &op, BlockData data, bool turn) {
   std::lock_guard lock(gMutex);
-  if (gFixQueue.size() < 64) gFixQueue.push_back(op);
+  if (gFixQueue.size() < 64) gFixQueue.push_back({op, std::move(data), turn});
+}
+
+bool canLoadBlockData() {
+  std::lock_guard lock(gMutex);
+  return gCode.blockData;
+}
+
+BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z) {
+  const auto local = schematic::toLocal(x - p.origin.x, y - p.origin.y, z - p.origin.z, st.size, p.transform);
+  if (!local) return {};
+  const auto it = st.blockExtras.find(st.index(local->x, local->y, local->z));
+  if (it == st.blockExtras.end() || !it->second.nbt) return {};
+  BlockData d;
+  d.nbt = it->second.nbt;
+  if (it->second.pairDx || it->second.pairDz) { // the other half, turned with the placement
+    const auto a = schematic::toPlaced(local->x, local->y, local->z, st.size, p.transform);
+    const auto b = schematic::toPlaced(local->x + it->second.pairDx, local->y, local->z + it->second.pairDz, st.size,
+                                       p.transform);
+    d.paired = true;
+    d.pairX = x + (b.x - a.x);
+    d.pairZ = z + (b.z - a.z);
+  }
+  return d;
 }
 
 std::uint64_t fixesDone() { return gFixesDone.load(std::memory_order_relaxed); }
@@ -2143,6 +2302,7 @@ std::vector<std::string> statusLines() {
     std::snprintf(buf, sizeof(buf), "粘贴：%s 已放 %zu，本来就对 %zu%s", p.active ? "进行中" : "完成", p.placed, p.same,
                   p.waiting ? ("，等区块加载 " + std::to_string(p.waiting) + "（走近一点）").c_str() : "");
     out.emplace_back(buf);
+    if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));
     if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));
   }
   if (gPrinterOn) {

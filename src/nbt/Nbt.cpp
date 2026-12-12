@@ -177,4 +177,127 @@ NamedRoot parse(std::span<const std::uint8_t> data, Endian endian) {
   return root;
 }
 
+void Writer::header(TagType type, std::string_view name) {
+  if (!mOpen.empty() && mOpen.back().list) {
+    mOpen.back().count++;
+    return;
+  }
+  put(static_cast<std::uint8_t>(type));
+  putString(name);
+}
+
+void Writer::putString(std::string_view s) {
+  const auto n = static_cast<std::uint16_t>(std::min<std::size_t>(s.size(), 0xFFFF));
+  put(n);
+  mOut.append(s.data(), n);
+}
+
+void Writer::byteTag(std::string_view name, std::int8_t v) {
+  header(TagType::Byte, name);
+  put(v);
+}
+
+void Writer::shortTag(std::string_view name, std::int16_t v) {
+  header(TagType::Short, name);
+  put(v);
+}
+
+void Writer::intTag(std::string_view name, std::int32_t v) {
+  header(TagType::Int, name);
+  put(v);
+}
+
+void Writer::stringTag(std::string_view name, std::string_view v) {
+  header(TagType::String, name);
+  putString(v);
+}
+
+void Writer::tag(std::string_view name, const Tag &t) {
+  header(t.type, name);
+  payload(t);
+}
+
+void Writer::payload(const Tag &t) {
+  switch (t.type) {
+  case TagType::Byte: put(std::get<std::int8_t>(t.value)); break;
+  case TagType::Short: put(std::get<std::int16_t>(t.value)); break;
+  case TagType::Int: put(std::get<std::int32_t>(t.value)); break;
+  case TagType::Long: put(std::get<std::int64_t>(t.value)); break;
+  case TagType::Float: put(std::get<float>(t.value)); break;
+  case TagType::Double: put(std::get<double>(t.value)); break;
+  case TagType::ByteArray: {
+    const auto &v = std::get<std::vector<std::int8_t>>(t.value);
+    put(static_cast<std::int32_t>(v.size()));
+    mOut.append(reinterpret_cast<const char *>(v.data()), v.size());
+    break;
+  }
+  case TagType::String: putString(std::get<std::string>(t.value)); break;
+  case TagType::List: {
+    const auto &l = std::get<List>(t.value);
+    put(static_cast<std::uint8_t>(l.elementType));
+    put(static_cast<std::int32_t>(l.size()));
+    if (l.elementType == TagType::Int)
+      for (const auto v : l.ints) put(v);
+    else
+      for (const auto &item : l.items) payload(*item);
+    break;
+  }
+  case TagType::Compound:
+    for (const auto &[name, child] : std::get<Compound>(t.value).entries) {
+      put(static_cast<std::uint8_t>(child->type));
+      putString(name);
+      payload(*child);
+    }
+    put(static_cast<std::uint8_t>(TagType::End));
+    break;
+  case TagType::IntArray: {
+    const auto &v = std::get<std::vector<std::int32_t>>(t.value);
+    put(static_cast<std::int32_t>(v.size()));
+    for (const auto x : v) put(x);
+    break;
+  }
+  case TagType::LongArray: {
+    const auto &v = std::get<std::vector<std::int64_t>>(t.value);
+    put(static_cast<std::int32_t>(v.size()));
+    for (const auto x : v) put(x);
+    break;
+  }
+  default: break;
+  }
+}
+
+void Writer::beginCompound(std::string_view name) {
+  header(TagType::Compound, name);
+  mOpen.push_back({});
+}
+
+void Writer::endCompound() {
+  if (mOpen.empty() || mOpen.back().list) return;
+  mOpen.pop_back();
+  put(static_cast<std::uint8_t>(TagType::End));
+}
+
+void Writer::beginList(std::string_view name, TagType element) {
+  header(TagType::List, name);
+  put(static_cast<std::uint8_t>(element));
+  mOpen.push_back({true, mOut.size(), 0});
+  put(std::int32_t(0));
+}
+
+void Writer::endList() {
+  if (mOpen.empty() || !mOpen.back().list) return;
+  const auto n = mOpen.back().count;
+  std::memcpy(mOut.data() + mOpen.back().countAt, &n, sizeof n);
+  mOpen.pop_back();
+}
+
+std::string Writer::finish() {
+  while (!mOpen.empty()) {
+    if (mOpen.back().list) endList();
+    else endCompound();
+  }
+  put(static_cast<std::uint8_t>(TagType::End));
+  return std::move(mOut);
+}
+
 } // namespace lamium::nbt

@@ -76,6 +76,7 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
       {"melon_stem", "melon_seeds"},
       {"cocoa", "cocoa_beans"},
       {"sweet_berry_bush", "sweet_berries"},
+      {"reeds", "sugar_cane"},
       {"cave_vines", "glow_berries"},
       {"cave_vines_head_with_berries", "glow_berries"},
       {"cave_vines_body_with_berries", "glow_berries"},

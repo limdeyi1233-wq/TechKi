@@ -28,6 +28,7 @@
 #include "schematic/Materials.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/BlockEntities.h"
+#include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
@@ -1105,7 +1106,7 @@ static void testBlockEntities(const char *dir) {
   CHECK(chest.items.size() == 3);
   const auto jm = schematic::countMaterials(j, 0, 0);
   CHECK(count(jm, "minecraft:iron_ingot") == 67 && count(jm, "minecraft:diamond") == 5 &&
-        count(jm, "minecraft:shulker_box") == 1 && count(jm, "minecraft:chest") == 1);
+        count(jm, "minecraft:undyed_shulker_box") == 1 && count(jm, "minecraft:chest") == 1);
   CHECK(j.blockExtras.at(j.index(1, 0, 0)).text == "Hello\n\xe4\xb8\x96\xe7\x95\x8c\n--\nback");
   CHECK(nameAt(j, 2, 0, 0) == "minecraft:bed" && j.palette[std::size_t(j.at(2, 0, 0))].color == 14);
   CHECK(schematic::countMaterials(j, 1, 0).empty());
@@ -1139,6 +1140,203 @@ static void testBlockEntities(const char *dir) {
   }
   CHECK(!schematic::looksLikeStructure(std::string(dir) + "/sample.zip"));
   CHECK(!schematic::looksLikeStructure(std::string(dir) + "/sgpk_sample.LICENSE"));
+}
+
+/** Entries from nbt::Writer, parsed back as a compound. */
+static nbt::NamedRoot parseEntries(std::string_view payload) {
+  std::vector<std::uint8_t> b{10, 0, 0};
+  b.insert(b.end(), payload.begin(), payload.end());
+  return nbt::parse(b, nbt::Endian::Little);
+}
+
+static void testBlockEntityData(const char *dir) {
+  std::printf("  block entity data\n");
+  using nbt::TagType;
+  // Writer: nested compounds and lists come back as written.
+  {
+    nbt::Writer w;
+    w.intTag("a", -5);
+    w.beginList("L", TagType::Compound);
+    for (int i = 0; i < 3; i++) {
+      w.beginCompound("ignored");
+      w.byteTag("Slot", std::int8_t(i));
+      w.stringTag("Name", "minecraft:stone");
+      w.endCompound();
+    }
+    w.endList();
+    w.beginCompound("c");
+    w.shortTag("s", 300);
+    w.endCompound();
+    const auto r = parseEntries(w.finish());
+    const auto &c = *r.tag->asCompound();
+    CHECK(c.find("a") && c.find("a")->asInt() == -5);
+    const auto *l = c.find("L") ? c.find("L")->asList() : nullptr;
+    CHECK(l && l->items.size() == 3 && l->items[2]->asCompound()->find("Slot")->asInt() == 2);
+    CHECK(c.find("c") && c.find("c")->asCompound()->find("s")->asInt() == 300);
+    // tag(): any parsed tag copied, int lists included.
+    nbt::Writer w2;
+    for (const auto &[k, t] : c.entries) w2.tag(k, *t);
+    const auto again = parseEntries(w2.finish());
+    CHECK(again.tag->asCompound()->entries.size() == 3);
+  }
+  auto build = [](auto &&fill) {
+    nbt::Writer w;
+    fill(w);
+    return parseEntries(w.finish());
+  };
+  auto itemsOf = [](const schematic::BlockExtra &e) -> nbt::NamedRoot {
+    return e.nbt ? parseEntries(*e.nbt + std::string(1, '\0')) : nbt::NamedRoot{};
+  };
+  // Java hopper: a renamed item (JSON name), an enchanted sword, a door; Bedrock ids, counts and slots.
+  {
+    const auto java = build([](nbt::Writer &w) {
+      w.stringTag("id", "minecraft:hopper");
+      w.intTag("x", 7);
+      w.stringTag("CustomName", "{\"text\":\"Sorter\"}");
+      w.beginList("Items", TagType::Compound);
+      w.beginCompound({});
+      w.byteTag("Slot", 0);
+      w.stringTag("id", "minecraft:redstone");
+      w.intTag("count", 41);
+      w.beginCompound("components");
+      w.stringTag("minecraft:custom_name", "\"Sort A\"");
+      w.endCompound();
+      w.endCompound();
+      w.beginCompound({});
+      w.byteTag("Slot", 1);
+      w.stringTag("id", "minecraft:diamond_sword");
+      w.byteTag("Count", 1);
+      w.beginCompound("components");
+      w.beginCompound("minecraft:enchantments");
+      w.beginCompound("levels");
+      w.intTag("minecraft:sharpness", 5);
+      w.endCompound();
+      w.endCompound();
+      w.intTag("minecraft:damage", 12);
+      w.endCompound();
+      w.endCompound();
+      w.beginCompound({});
+      w.byteTag("Slot", 4);
+      w.stringTag("id", "minecraft:oak_door");
+      w.byteTag("Count", 3);
+      w.endCompound();
+      w.endList();
+    });
+    schematic::BlockSpec hopper{"minecraft:hopper", {}};
+    const auto e = schematic::readJavaBlockEntity(*java.tag->asCompound(), hopper);
+    CHECK(e.slots.size() == 3 && e.slots[0].name == "Sort A" && e.slots[0].count == 41 && e.slots[2].slot == 4 &&
+          e.slots[2].id == "minecraft:wooden_door");
+    const auto r = itemsOf(e);
+    const auto *c = r.tag ? r.tag->asCompound() : nullptr;
+    CHECK(c && c->find("CustomName") && *c->find("CustomName")->asString() == "Sorter" && !c->find("x"));
+    const auto *items = c && c->find("Items") ? c->find("Items")->asList() : nullptr;
+    CHECK(items && items->items.size() == 3);
+    if (items && items->items.size() == 3) {
+      const auto &a = *items->items[0]->asCompound();
+      CHECK(*a.find("Name")->asString() == "minecraft:redstone" && a.find("Count")->asInt() == 41 &&
+            a.find("Slot")->asInt() == 0);
+      const auto *tag = a.find("tag")->asCompound();
+      CHECK(*tag->find("display")->asCompound()->find("Name")->asString() == "Sort A");
+      const auto &sword = *items->items[1]->asCompound();
+      const auto *st = sword.find("tag")->asCompound();
+      CHECK(st->find("Damage")->asInt() == 12);
+      const auto *ench = st->find("ench")->asList();
+      CHECK(ench && ench->items.size() == 1 && ench->items[0]->asCompound()->find("id")->asInt() == 9 &&
+            ench->items[0]->asCompound()->find("lvl")->asInt() == 5);
+      CHECK(*items->items[2]->asCompound()->find("Name")->asString() == "minecraft:wooden_door");
+    }
+  }
+  // Java brewing stand: the ingredient goes from slot 3 to Bedrock's slot 0; a box keeps its contents.
+  {
+    const auto java = build([](nbt::Writer &w) {
+      w.beginList("Items", TagType::Compound);
+      w.beginCompound({});
+      w.byteTag("Slot", 3);
+      w.stringTag("id", "minecraft:nether_wart");
+      w.byteTag("Count", 2);
+      w.endCompound();
+      w.endList();
+    });
+    const auto e = schematic::readJavaBlockEntity(*java.tag->asCompound(), {"minecraft:brewing_stand", {}});
+    const auto r = itemsOf(e);
+    CHECK(r.tag && r.tag->asCompound()->find("Items")->asList()->items[0]->asCompound()->find("Slot")->asInt() == 0);
+    const auto chest = build([](nbt::Writer &w) {
+      w.beginList("Items", TagType::Compound);
+      w.beginCompound({});
+      w.byteTag("Slot", 0);
+      w.stringTag("id", "minecraft:red_shulker_box");
+      w.byteTag("Count", 1);
+      w.beginCompound("components");
+      w.beginList("minecraft:container", TagType::Compound);
+      w.beginCompound({});
+      w.intTag("slot", 26);
+      w.beginCompound("item");
+      w.stringTag("id", "minecraft:iron_ingot");
+      w.intTag("count", 64);
+      w.endCompound();
+      w.endCompound();
+      w.endList();
+      w.endCompound();
+      w.endCompound();
+      w.endList();
+    });
+    const auto e2 = schematic::readJavaBlockEntity(*chest.tag->asCompound(), {"minecraft:chest", {}}, 1, 0, true);
+    CHECK(e2.pairDx == 1 && e2.pairDz == 0);
+    const auto r2 = itemsOf(e2);
+    const auto &box = *r2.tag->asCompound()->find("Items")->asList()->items[0]->asCompound();
+    const auto &inner = *box.find("tag")->asCompound()->find("Items")->asList()->items[0]->asCompound();
+    CHECK(*inner.find("Name")->asString() == "minecraft:iron_ingot" && inner.find("Slot")->asInt() == 26 &&
+          inner.find("Count")->asInt() == 64);
+    CHECK(r2.tag->asCompound()->find("pairlead")->asInt() == 1);
+  }
+  // Bedrock: kept as it is, without x, y, z and the pair's coordinates; the pair as an offset.
+  {
+    const auto bed = build([](nbt::Writer &w) {
+      w.stringTag("id", "Chest");
+      w.intTag("x", 100);
+      w.intTag("y", 64);
+      w.intTag("z", -20);
+      w.intTag("pairx", 100);
+      w.intTag("pairz", -21);
+      w.byteTag("pairlead", 0);
+      w.beginList("Items", TagType::Compound);
+      w.beginCompound({});
+      w.byteTag("Slot", 5);
+      w.stringTag("Name", "minecraft:hopper");
+      w.byteTag("Count", 7);
+      w.beginCompound("tag");
+      w.beginCompound("display");
+      w.stringTag("Name", "Box");
+      w.endCompound();
+      w.endCompound();
+      w.endCompound();
+      w.endList();
+    });
+    const auto e = schematic::readBlockEntity(*bed.tag->asCompound());
+    CHECK(e.pairDx == 0 && e.pairDz == -1);
+    CHECK(e.slots.size() == 1 && e.slots[0].slot == 5 && e.slots[0].name == "Box" && e.slots[0].count == 7);
+    const auto r = itemsOf(e);
+    const auto &c = *r.tag->asCompound();
+    CHECK(!c.find("x") && !c.find("pairx") && c.find("pairlead") && c.find("Items") && c.find("id"));
+    const auto arm = build([](nbt::Writer &w) { w.stringTag("id", "PistonArm"); });
+    CHECK(!schematic::readBlockEntity(*arm.tag->asCompound()).nbt);
+  }
+  // Files: the Java chest's items and the bed's colour go to the game; the Bedrock file's block entities as they are.
+  const auto j = schematic::loadStructure(std::string(dir) + "/sgpk_java_be.sgpk");
+  const auto &chest = j.blockExtras.at(j.index(0, 0, 0));
+  CHECK(chest.nbt && chest.slots.size() >= 2);
+  if (const auto *bedExtra = j.blockExtras.count(j.index(2, 0, 0)) ? &j.blockExtras.at(j.index(2, 0, 0)) : nullptr) {
+    const auto r = itemsOf(*bedExtra);
+    CHECK(r.tag && r.tag->asCompound()->find("color") && r.tag->asCompound()->find("color")->asInt() == 14);
+  }
+  const auto b = schematic::loadStructure(std::string(dir) + "/sgpk_bedrock_be.sgpk");
+  for (const auto &[cell, extra] : b.blockExtras) CHECK(extra.nbt != nullptr);
+  CHECK(schematic::javaItemToBedrock("minecraft:sugar_cane") == "minecraft:sugar_cane" &&
+        schematic::javaItemToBedrock("minecraft:map") == "minecraft:empty_map" &&
+        schematic::javaItemToBedrock("minecraft:repeater") == "minecraft:repeater");
+  int aux = 0;
+  CHECK(schematic::javaItemToBedrock("minecraft:blue_bed", &aux) == "minecraft:bed" && aux == 11);
+  CHECK(schematic::bedrockEnchantment("minecraft:mending") == 26 && schematic::bedrockEnchantment("x:y") == -1);
 }
 
 static void testJavaFiles(const char *dir) {
@@ -2248,6 +2446,7 @@ int main(int argc, char **argv) {
     testJavaFiles(argv[1]);
     testSgpk(argv[1]);
     testBlockEntities(argv[1]);
+    testBlockEntityData(argv[1]);
   }
   testCameraScan();
   testJavaBlocks();

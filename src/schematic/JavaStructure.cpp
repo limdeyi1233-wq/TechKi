@@ -72,7 +72,22 @@ public:
     *wet = c->waterlogged;
     mS.palette.push_back(c->block);
     if (takesColor(c->block.name)) mS.palette.back().color = std::int8_t(dyeFromName(java.name)); // red_bed
-    return std::int32_t(mS.palette.size() - 1);
+    const auto index = std::int32_t(mS.palette.size() - 1);
+    // A double chest's half: the other one is clockwise of its facing for the left half, else counter-clockwise.
+    if (java.name == "minecraft:chest" || java.name == "minecraft:trapped_chest") {
+      const auto type = java.props.find("type"), facing = java.props.find("facing");
+      if (type != java.props.end() && facing != java.props.end() && type->second != "single") {
+        static constexpr std::array<std::string_view, 4> kRound = {"north", "east", "south", "west"};
+        static constexpr int kDx[4] = {0, 1, 0, -1}, kDz[4] = {-1, 0, 1, 0};
+        for (int f = 0; f < 4; f++)
+          if (kRound[std::size_t(f)] == facing->second) {
+            const bool left = type->second == "left";
+            const int d = (f + (left ? 1 : 3)) % 4;
+            mChestPair[index] = {kDx[d], kDz[d], left};
+          }
+      }
+    }
+    return index;
   }
 
   /** Index of still water in the palette, added on first use. */
@@ -96,8 +111,15 @@ public:
   /** Keeps what a block entity at a cell has to show. */
   void blockEntity(std::size_t cell, const Compound &c) {
     if (cell >= mS.blocks.size()) return;
-    auto extra = readBlockEntity(c);
-    if (extra.items.empty() && extra.text.empty() && extra.color < 0) return;
+    const auto index = mS.blocks[cell];
+    static const BlockSpec kNone;
+    const BlockSpec &block = index >= 0 && std::size_t(index) < mS.palette.size() ? mS.palette[std::size_t(index)] : kNone;
+    const auto pair = mChestPair.find(index);
+    auto extra = mS.javaFormat.empty() ? readBlockEntity(c) // a Bedrock .sgpk
+                 : pair == mChestPair.end()
+                     ? readJavaBlockEntity(c, block)
+                     : readJavaBlockEntity(c, block, pair->second.dx, pair->second.dz, pair->second.lead);
+    if (extra.empty()) return;
     mS.blockExtras[cell] = std::move(extra);
   }
 
@@ -116,8 +138,13 @@ public:
   }
 
 private:
+  struct Pair {
+    int dx = 0, dz = 0;
+    bool lead = false;
+  };
   McStructure &mS;
   std::int32_t mWater = -1;
+  std::unordered_map<std::int32_t, Pair> mChestPair; // palette index -> where the other half of the chest is
 };
 
 /** An int array or int list of three, as x, y, z. */

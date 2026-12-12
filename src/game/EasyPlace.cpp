@@ -372,9 +372,17 @@ void note(const se::Decision &d, se::Why why) {
  * 门的两半一起改；床改方向要挪床头，不动。
  */
 bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette, bool force = false) {
-  if (!(force || gFix.load(std::memory_order_relaxed)) || palette < 0 || std::size_t(palette) >= plan.handles.size() ||
-      std::size_t(palette) >= plan.expected.size() || !plan.handles[std::size_t(palette)])
+  if (palette < 0 || std::size_t(palette) >= plan.handles.size() || std::size_t(palette) >= plan.expected.size() ||
+      !plan.handles[std::size_t(palette)])
     return false;
+  // 创造模式：箱子、漏斗这些放下后装进结构里的东西（改名的分类物品也一样）
+  server::BlockData data;
+  if (plan.structure && !plan.structure->blockExtras.empty())
+    data = server::blockDataAt(*plan.structure, plan.placement, cell.x, cell.y, cell.z);
+  if (!(force || gFix.load(std::memory_order_relaxed))) {
+    if (data) server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]}, std::move(data), false);
+    return false;
+  }
   const auto &want = plan.expected[std::size_t(palette)];
   if (want.states.count("head_piece_bit")) return false; // 床：转方向就是换一格放床头，不动
   if (auto half = want.states.find("upper_block_bit"); half != want.states.end()) {
@@ -389,7 +397,7 @@ bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette, bool 
     server::fixPlaced({cell.x, cell.y + 1, cell.z, plan.handles[std::size_t(above)]});
     return true;
   }
-  server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]});
+  server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]}, std::move(data));
   // 铁轨放下时游戏会把旁边（同高、高一格、低一格）已有的铁轨掰过来接上：投影里的这些也看着，弯了就改回去
   if (schematic::isRail(want.name))
     for (int dy = -1; dy <= 1; dy++)

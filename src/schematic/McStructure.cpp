@@ -120,7 +120,7 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
       const auto cell = std::strtoull(key.c_str(), &end, 10);
       if (end == key.c_str() || *end || cell >= s.blocks.size()) continue;
       auto extra = readBlockEntity(*data->asCompound());
-      if (!extra.items.empty() || !extra.text.empty() || extra.color >= 0) s.blockExtras[cell] = std::move(extra);
+      if (!extra.empty()) s.blockExtras[cell] = std::move(extra);
     }
   // Entities: absolute positions; the structure's lowest corner was at structure_world_origin when it was saved.
   if (const Tag *t = structure.find("entities"); t && t->asList()) {

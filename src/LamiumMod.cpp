@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.65.0";
+constexpr const char *kVersion = "0.66.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1140,7 +1140,7 @@ private:
         {"printer", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
          "从眼睛算"},
         {"printer", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
-         "直接改世界，按两次确认，先备份存档"},
+         "直接改世界，按两次确认，先备份存档。箱子、漏斗、熔炉等连里面的东西（改过名的、附魔的也一样）一起粘贴"},
         {"printer", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
         {"printer", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
          "结构里是空气的位置"},
@@ -4018,6 +4018,8 @@ private:
     const auto &p = s.placement;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     std::vector<game::server::PlaceOp> ops, waterOps;
+    std::vector<game::server::BlockData> data; // chests' contents, sign text…: loaded right after their block
+    const bool withData = game::server::canLoadBlockData() && !st.blockExtras.empty();
     std::size_t unknown = 0;
     for (int y = 0; y < fp.y; y++) {
       if (!schematic::layerShown(p, y)) continue;
@@ -4039,6 +4041,11 @@ private:
             continue;
           }
           ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
+          if (withData && !want.isAir())
+            if (auto d = game::server::blockDataAt(st, p, p.origin.x + x, p.origin.y + y, p.origin.z + z)) {
+              data.push_back(std::move(d));
+              ops.back().data = std::uint32_t(data.size());
+            }
           if (const auto w = schematic::waterIn(st, local->x, local->y, local->z); w >= 0 && mHandles[std::size_t(w)])
             waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(w)], true});
           if (ops.size() >= 8'000'000) break;
@@ -4046,11 +4053,13 @@ private:
     }
     const auto n = ops.size();
     ops.insert(ops.end(), waterOps.begin(), waterOps.end()); // the water once the blocks that hold it are in
-    game::server::startPaste(std::move(ops));
+    const auto filled = data.size();
+    game::server::startPaste(std::move(ops), std::move(data));
     mPasteShown = true;
     notice("开始粘贴 " + std::to_string(n) + " 个方块" +
            (unknown ? "（" + std::to_string(unknown) + " 个游戏里没有对应方块，跳过）" : std::string()) +
-           (p.layerMode != schematic::LayerMode::All ? "，只粘贴分层显示的部分" : ""));
+           (p.layerMode != schematic::LayerMode::All ? "，只粘贴分层显示的部分" : "") +
+           (filled ? "，连同 " + std::to_string(filled) + " 个方块实体（箱子里的东西、告示牌的字等）" : std::string()));
   }
 
   /**
@@ -4151,7 +4160,7 @@ private:
           continue;
         auto [item, n] = schematic::heldItemFor(want);
         if (item.empty()) continue; // upper halves come with their lower half
-        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2,
+        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix, false, {}}, c.y, d2,
                   schematic::isLiquidSource(want)};
         cand.op.keep = schematic::keptItem(item);
         if (isBubbleColumn(want)) { // the game refuses the column itself: pour still water, it makes the column
@@ -4190,8 +4199,11 @@ private:
       std::vector<game::server::PrintOp> plan;
       std::vector<game::easy::HandOp> handOps;
       plan.reserve(cands.size());
+      const bool withData = !st.blockExtras.empty() && game::server::canLoadBlockData();
       for (auto &c : cands) {
         if (!c.hand) {
+          if (withData && !c.liquid && !c.op.fix) // creative: the chest goes down with its contents
+            c.op.data = game::server::blockDataAt(st, s.placement, c.op.place.x, c.op.place.y, c.op.place.z);
           plan.push_back(std::move(c.op));
           continue;
         }
@@ -4507,6 +4519,7 @@ private:
     const game::BlockInfo *have = nullptr;
     render::Cell at{};
     int layer = 0;
+    std::optional<std::size_t> cell; // the structure's own cell there
     for (std::size_t i = 1; i < cells.size(); i++) { // skip the cell the eye is in
       const auto &c = cells[i];
       if (c.x < o.x || c.y < o.y || c.z < o.z || c.x >= o.x + fp.x || c.y >= o.y + fp.y || c.z >= o.z + fp.z) continue;
@@ -4524,6 +4537,7 @@ private:
       have = info;
       at = c;
       layer = c.y - o.y;
+      cell = st.index(local->x, local->y, local->z);
       break;
     }
     if (mEasyPreview) { // 轻松放置开着：说的是它要放的那一格
@@ -4533,6 +4547,9 @@ private:
       if (const auto *read = readAt(c.x, c.y, c.z)) have = read;
       at = {c.x, c.y, c.z};
       layer = c.y - o.y;
+      cell.reset();
+      if (auto local = schematic::toLocal(c.x - o.x, c.y - o.y, c.z - o.z, st.size, p.transform))
+        cell = st.index(local->x, local->y, local->z);
     }
     if (!want && !have) return;
 
@@ -4602,6 +4619,53 @@ private:
          "坐标 " + std::to_string(at.x) + ", " + std::to_string(at.y) + ", " + std::to_string(at.z) + "   第 " +
              std::to_string(layer) + " 层",
          kGrey, 14);
+    if (cell)
+      if (auto it = st.blockExtras.find(*cell); it != st.blockExtras.end() && !it->second.slots.empty())
+        drawStructureContents(out, s, it->second, wantBlock ? want->name : std::string(), at, x0, y0 + 120, W);
+  }
+
+  /**
+   * What the structure's container at a cell holds, slot by slot (furnaces, hoppers…) or by item, with the names
+   * items were given; whether the world's container there holds the same, when the container preview read it.
+   */
+  void drawStructureContents(std::vector<DrawCommand> &out, const Settings &s, const schematic::BlockExtra &extra,
+                             const std::string &block, const render::Cell &at, float x, float y, float W) {
+    const auto name = [&](const schematic::ItemSlot &sl) {
+      return schematic::displayName(sl.id, s.chineseNames) + " ×" + std::to_string(sl.count) +
+             (sl.name.empty() ? std::string() : "「" + clip(sl.name, 24) + "」");
+    };
+    std::vector<HudLine> lines;
+    lines.push_back({"结构里装着（" + std::to_string(extra.slots.size()) + " 格有东西）", kYellow});
+    const bool furnace = block.find("furnace") != std::string::npos || block.find("smoker") != std::string::npos;
+    const bool brewing = block.find("brewing_stand") != std::string::npos;
+    if (extra.slots.size() <= 5) {
+      for (const auto &sl : extra.slots) {
+        std::string label = "第 " + std::to_string(sl.slot + 1) + " 格";
+        if (furnace && sl.slot >= 0 && sl.slot < 3) label = std::array{"要烧的", "燃料", "烧好的"}[std::size_t(sl.slot)];
+        if (brewing && sl.slot >= 0 && sl.slot < 5)
+          label = std::array{"材料", "药水 1", "药水 2", "药水 3", "燃料"}[std::size_t(sl.slot)];
+        lines.push_back({label + "：" + name(sl), kWhite});
+      }
+    } else {
+      std::map<std::pair<std::string, std::string>, int> merged; // (item, given name) -> count
+      for (const auto &sl : extra.slots) merged[{sl.id, sl.name}] += sl.count;
+      std::vector<schematic::ItemSlot> v;
+      for (const auto &[k, n] : merged) v.push_back({0, k.first, n, k.second});
+      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.count > b.count; });
+      const std::size_t shown = std::min<std::size_t>(v.size(), 10);
+      for (std::size_t i = 0; i < shown; i++) lines.push_back({name(v[i]), kWhite});
+      if (v.size() > shown) lines.push_back({"还有 " + std::to_string(v.size() - shown) + " 种…", kGrey});
+    }
+    if (const auto view = game::server::containerView(); view.valid && view.x == at.x && view.y == at.y && view.z == at.z) {
+      std::vector<std::pair<std::string, int>> wantSlots(view.slots.size());
+      bool same = true;
+      for (const auto &sl : extra.slots)
+        if (sl.slot >= 0 && std::size_t(sl.slot) < wantSlots.size()) wantSlots[std::size_t(sl.slot)] = {sl.id, sl.count};
+        else same = false;
+      for (std::size_t i = 0; i < view.slots.size() && same; i++) same = view.slots[i] == wantSlots[i];
+      lines.push_back(same ? HudLine{"✓ 世界里这个容器和结构里一样", kGreen} : HudLine{"✗ 世界里这个容器装的和结构里不一样", kWrong});
+    }
+    drawLinesBox(out, lines, x, y, 17, false, W);
   }
 
   /** Layers the layer settings show, as structure-local y. */

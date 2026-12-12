@@ -28,6 +28,8 @@ std::pair<std::string, int> itemFor(const BlockSpec &b) {
     return {"minecraft:" + std::string(liquid) + "_bucket", 1};
   }
   std::string name = b.name;
+  // Fire: lit with flint and steel on the block under it (on soul sand or soul soil it is soul fire)
+  if (name == "minecraft:fire" || name == "minecraft:soul_fire") return {"minecraft:flint_and_steel", 1};
   // minecraft:double_stone_block_slab -> minecraft:stone_block_slab, minecraft:oak_double_slab -> minecraft:oak_slab
   if (auto p = name.find("double_stone_block_slab"); p != std::string::npos) {
     name.erase(p, 7);
@@ -88,7 +90,7 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
   };
   if (!liquidFamily(b.name).empty()) return {name, n}; // the bucket
   static const std::string_view kNone[] = {
-      "fire", "soul_fire", "portal", "end_portal",
+      "portal", "end_portal",
       "end_gateway", "piston_arm_collision", "sticky_piston_arm_collision", "moving_block",
       "frosted_ice", "light_block", "barrier", "structure_void", "air"};
   for (auto k : kNone)
@@ -118,6 +120,8 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
     auto [name, n] = itemFor(s.palette[i]);
     if (n) byName[name] += perPalette[i] * n;
   }
+  for (auto &[name, count] : byName)
+    if (keptItem(name)) count = 1; // one flint and steel lights them all
   // The water of waterlogged blocks: a bucket each.
   if (!s.waterLayer.empty())
     for (int x = 0; x < s.size.x; x++)
@@ -145,6 +149,8 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
   });
   return out;
 }
+
+bool keptItem(std::string_view item) { return item == "minecraft:flint_and_steel" || item == "flint_and_steel"; }
 
 int stackSize(std::string_view item) {
   auto ends = [&](std::string_view s) { return item.size() >= s.size() && item.substr(item.size() - s.size()) == s; };

@@ -242,6 +242,7 @@ bool isCrossName(std::string_view n) {
     if (n == k) return true;
   if (n.ends_with("_stem")) // melon and pumpkin stems, not the nether logs or mushroom stems
     return !has(n, "mushroom") && !has(n, "crimson") && !has(n, "warped");
+  if (n == "fire" || n == "soul_fire") return true;
   return n.ends_with("sapling") || n.ends_with("_torch") || n == "torch" || n.ends_with("_coral") ||
          n.ends_with("_coral_fan") || n.ends_with("amethyst_bud") || n == "amethyst_cluster";
 }

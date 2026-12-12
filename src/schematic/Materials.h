@@ -29,9 +29,16 @@ std::pair<std::string, int> itemFor(const BlockSpec &block);
 /**
  * Item the player holds to place a block, by game id: like itemFor, but with the item's own id where it
  * differs from the block's ("minecraft:redstone" for redstone_wire). {"", 0} also for blocks no item places
- * (flowing liquids, fire, portals, piston heads). Still water and lava: their buckets.
+ * (flowing liquids, portals, piston heads). Still water and lava: their buckets. Fire and soul fire: flint and
+ * steel (on the block under them).
  */
 std::pair<std::string, int> heldItemFor(const BlockSpec &block);
+
+/**
+ * Items used to place a block but not used up (flint and steel lights fire and soul fire): one is enough, however
+ * many blocks need it.
+ */
+bool keptItem(std::string_view item);
 
 /** How many of an item make a stack: 64, 16 for signs and banners, 1 for buckets and beds. */
 int stackSize(std::string_view item);

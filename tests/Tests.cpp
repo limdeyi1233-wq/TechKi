@@ -954,6 +954,13 @@ static void testUpgradeBedrock() {
   CHECK((schematic::isBlockItem("minecraft:stone") && schematic::isBlockItem("minecraft:redstone") &&
          schematic::isBlockItem("minecraft:repeater") && schematic::isBlockItem("minecraft:iron_chain") &&
          !schematic::isBlockItem("minecraft:diamond_sword") && !schematic::isBlockItem("minecraft:bread")));
+  // Fire and soul fire: lit with flint and steel, which is not a block item and is not used up.
+  CHECK((schematic::heldItemFor({"minecraft:soul_fire", {}}).first == "minecraft:flint_and_steel" &&
+         schematic::heldItemFor({"minecraft:fire", {{"age", 3}}}).first == "minecraft:flint_and_steel" &&
+         schematic::keptItem("minecraft:flint_and_steel") && !schematic::keptItem("minecraft:stone") &&
+         !schematic::isBlockItem("minecraft:flint_and_steel")));
+  CHECK(schematic::compareBlock({"minecraft:soul_fire", {{"age", 0}}}, "minecraft:soul_fire", {{"age", 9}}) ==
+        schematic::CellStatus::Correct);
   auto [log, c6] = up({"minecraft:log", {{"old_log_type", std::string("spruce")}, {"pillar_axis", std::string("x")}}});
   CHECK((c6 && log.name == "minecraft:spruce_log" && str(log, "pillar_axis") == "x" && log.states.size() == 1));
   auto [slab, c7] = up({"minecraft:stone_slab", {{"stone_slab_type", std::string("stone_brick")}, {"top_slot_bit", 1}}});
@@ -1892,6 +1899,14 @@ static void testEasyPlace() {
   CHECK((ruleFor(spec("minecraft:hopper", {{"facing_direction", 0}})).faces == 1 << 1));
   CHECK((ruleFor(spec("minecraft:furnace", {{"facing_direction", 3}})).faces == 0x3f));
   CHECK((ruleFor(spec("minecraft:lever", {{"lever_direction", std::string("up_east_west")}})).faces == 1 << 1));
+  { // fire: only on the top of the block under it, never in the air or from the side
+    auto solidAt = [](int sx, int sy, int sz) { return [=](int x, int y, int z) { return x == sx && y == sy && z == sz; }; };
+    const auto fire = spec("minecraft:soul_fire", {{"age", 0}});
+    const auto below = chooseClick(fire, {0, 1, 0}, solidAt(0, 0, 0), -1, true);
+    CHECK((below && below->face == 1 && below->support == Vec3i{0, 0, 0} && below->exact));
+    CHECK(!chooseClick(fire, {0, 1, 0}, solidAt(1, 1, 0), -1, true));
+    CHECK(!chooseClick(fire, {0, 1, 0}, solidAt(9, 9, 9), -1, true));
+  }
   CHECK((isInteractive("minecraft:chest") && isInteractive("minecraft:spruce_trapdoor") && !isInteractive("minecraft:stone") &&
         !isInteractive("minecraft:bedrock")));
 

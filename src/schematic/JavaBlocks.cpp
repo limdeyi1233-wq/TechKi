@@ -243,7 +243,7 @@ bool isBlockItem(std::string_view item) {
     for (const auto &[name, keys] : t.bedrockKeys) {
       BlockSpec b;
       b.name = std::string(kNs) + name;
-      if (auto held = heldItemFor(b).first; !held.empty()) items.insert(std::move(held));
+      if (auto held = heldItemFor(b).first; !held.empty() && !keptItem(held)) items.insert(std::move(held));
     }
   });
   return items.count(std::string(item)) > 0;

@@ -102,8 +102,9 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
     return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;
   }
   if (expected.name == actualName || runningName(expected.name) == runningName(actualName)) {
+    const bool fire = shortName(expected.name) == "fire" || shortName(expected.name) == "soul_fire";
     for (const auto &[key, value] : expected.states) {
-      if (isVolatileState(key)) continue;
+      if (isVolatileState(key) || (fire && key == "age")) continue; // fire ages by itself
       auto it = actualStates.find(key);
       if (it == actualStates.end() || it->second != value) return CellStatus::WrongState;
     }

@@ -882,7 +882,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     if (op.place.extra) // water into a block: read back whether the game kept it
       (placed && getBlock(src, op.place) == reinterpret_cast<const void *>(op.place.block) ? gWaterSet : gWaterRefused)++;
     if (!placed) continue;
-    if (!free) {
+    if (!free && !op.keep) {
       auto &used = inv[std::size_t(slot)];
       constexpr std::string_view kBucket = "minecraft:bucket", kFull = "_bucket";
       if (gCode.reinit && used.count == 1 && op.item.size() > kFull.size() &&

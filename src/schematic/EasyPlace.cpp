@@ -68,6 +68,7 @@ Rule ruleFor(const BlockSpec &want) {
   if (n.find("amethyst") != std::string_view::npos)
     if (const auto *bf = strState(want, "minecraft:block_face"))
       if (const int f = faceByName(*bf); f >= 0) r.faces = bit(f);
+  if (n == "fire" || n == "soul_fire") r.faces = bit(1);
   if (const auto *l = strState(want, "lever_direction")) {
     if (l->starts_with("up")) r.faces = bit(1);
     else if (l->starts_with("down")) r.faces = bit(0);
@@ -104,6 +105,10 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace,
                                  bool allowAir) {
   const Rule r = ruleFor(want);
+  // 火、灵魂火：打火石点下面方块的顶（灵魂火要下面是灵魂沙、灵魂土）；下面还没有方块就不点，空中也点不出来
+  const auto wn = shortOf(want.name);
+  const bool fire = wn == "fire" || wn == "soul_fire";
+  if (fire) allowAir = false;
   auto allowed = [&](int f) {
     if (!(r.faces >> f & 1)) return false;
     if (r.half == Half::Top && f == 1) return false;    // 点下面方块的顶 = 下半
@@ -115,6 +120,7 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   for (int f : {1, 2, 3, 4, 5, 0})
     if (f != preferFace) order[n++] = f;
   for (const bool strict : {true, false}) {
+    if (fire && !strict) break;
     for (int i = 0; i < n; i++) {
       const int f = order[i];
       if (strict && !allowed(f)) continue;

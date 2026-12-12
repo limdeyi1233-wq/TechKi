@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.60.0";
+constexpr const char *kVersion = "0.61.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -3826,7 +3826,8 @@ private:
     }
     for (std::size_t i = 0; i < missing.size(); i++)
       if (missing[i])
-        if (auto [item, n] = schematic::itemFor(mExpected[i]); n) mMissingNear[item] += n * missing[i];
+        if (auto [item, n] = schematic::itemFor(mExpected[i]); n)
+          mMissingNear[item] = schematic::keptItem(item) ? 1 : mMissingNear[item] + n * missing[i];
   }
 
   /** 报错模式: a cell that just went wrong (it was empty, or air that should stay air, in the last pass). */
@@ -4108,6 +4109,7 @@ private:
         if (item.empty()) continue; // upper halves come with their lower half
         Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2,
                   schematic::isLiquidSource(want)};
+        cand.op.keep = schematic::keptItem(item);
         if (isBubbleColumn(want)) { // the game refuses the column itself: pour still water, it makes the column
           if (!mWaterHandle) continue;
           cand.op.place.block = mWaterHandle;

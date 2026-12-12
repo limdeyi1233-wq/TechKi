@@ -32,6 +32,7 @@ struct PrintOp {
   bool hasCompanion = false;
   PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
   bool fix = false;  // a rail turned the wrong way: set it again, no item taken
+  bool keep = false; // the item is needed but not used up (flint and steel for fire)
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */

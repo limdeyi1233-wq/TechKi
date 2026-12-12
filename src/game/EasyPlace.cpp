@@ -535,12 +535,12 @@ std::shared_ptr<const Plan> currentPlan() {
   return gPlan;
 }
 
-se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q) {
+se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false) {
   std::lock_guard lock(gReadMutex);
   ensureMap();
   q.protect = gProtect.load(std::memory_order_relaxed);
   q.airPlace = gAir.load(std::memory_order_relaxed);
-  q.tolerance = gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
+  q.tolerance = !exactRay && gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
   return se::decide(
       q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
       [&](int x, int y, int z) { return blockName(worldBlock(c, x, y, z)); });
@@ -674,7 +674,10 @@ bool switchHotbar(const Ctx &c, int slot, const std::string &item) {
   if (!inv) return false;
   auto *selected = reinterpret_cast<std::int32_t *>(inv + layout->selected);
   const std::int32_t before = *selected;
-  if (before < 0 || before >= 9 || !server::setServerSelected(slot)) return false;
+  if (before < 0 || before >= 9) return false;
+  // 服务器那边刚换过这一格（提前放进快捷栏、拿过来的），客户端看到的还是旧的：这时切过去，放下的是服务器那格的东西
+  if (!server::hotbarSlotAgrees(slot, item)) return false;
+  if (!server::setServerSelected(slot)) return false;
   *selected = slot;
   if (heldName(c.player, 0) == item) {
     gSwitches++;
@@ -777,41 +780,38 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
 
 bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now);
 
-/** 准星现在对着的（HitResult）当作一次点击。对着生物、手上是矿车这类时 false（扫放不管）。 */
-bool crosshairQuery(const Ctx &c, se::Query &q, std::uint8_t hand) {
-  std::int32_t type;
-  std::memcpy(&type, c.hr + kHrType, sizeof(type));
-  if (type == 1 || type == 2) return false; // 生物（够得着、够不着的）
-  q.ray = rayOf(c, 6.0, q.from, q.dir);
+/**
+ * 扫放的这一下当作点向屏幕中间（相机的射线，6 格内）：和看要不要按的是同一条线，不用 HitResult（手机上它跟着
+ * 手指，没按着时是旧的）。手上是矿车这类时 false。
+ */
+bool sweepQuery(const Ctx &c, se::Query &q, std::uint8_t hand) {
+  float pos[3], dir[3];
+  if (!sweepCamera(pos, dir)) return false;
+  const auto cells = render::rayCells({pos[0], pos[1], pos[2]}, {dir[0], dir[1], dir[2]}, 6.0, 64);
+  for (std::size_t i = 1; i < cells.size(); i++) q.ray.push_back({cells[i].x, cells[i].y, cells[i].z}); // 眼睛那格不算
   if (q.ray.empty()) return false;
-  q.hitBlock = type == 0;
-  if (q.hitBlock) {
-    BlockPos pos;
-    std::memcpy(&pos, c.hr + kHrBlock, sizeof(pos));
-    q.hit = {pos.x, pos.y, pos.z};
-    q.hitFace = c.hr[kHrFace];
-    if (q.hitFace > 5) return false;
-  } else {
-    q.redirectOnly = true;
-  }
+  std::copy(pos, pos + 3, q.from);
+  std::copy(dir, dir + 3, q.dir);
+  q.hitBlock = false;
+  q.redirectOnly = true; // 只放投影里缺的，别的一律不做
   q.held = heldName(c.player, hand);
   return !schematic::isEntityItem(q.held);
 }
 
 /**
- * 准星对着的这一下怎么放：只放投影里缺的（改道放），手上不是要的就换上（快捷栏里有的马上切）。
- * 投影外面、对着箱子、手上是吃的这些都不照原样做。Redirect 才值得按。
+ * 扫放这一下怎么放：屏幕中间的射线先穿过的投影里缺的那格（不找旁边的），手上不是要的就换上（快捷栏里有的
+ * 马上切）。投影外面、对着箱子、手上是吃的这些都不照原样做。
  */
 se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, std::int64_t now, bool &waiting) {
   waiting = false;
   se::Query q;
-  if (!crosshairQuery(c, q, hand)) return {};
-  auto d = decideFor(c, plan, q);
+  if (!sweepQuery(c, q, hand)) return {};
+  auto d = decideFor(c, plan, q, true);
   if (hand == 0) switch (pickFor(c, plan, d, q.held, now)) {
     case Pick::Waiting: waiting = true; return {};
     case Pick::Switched:
       q.held = d.item;
-      d = decideFor(c, plan, q);
+      d = decideFor(c, plan, q, true);
       break;
     default: break;
     }
@@ -1184,8 +1184,8 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
 }
 
 /**
- * 扫放：相机的射线（6 格内）穿过 worker 给的缺的格子、或离射线一格以内有（「点歪了也能放」开着时）就 true，
- * 替玩家按一下使用键，按下去由 sweepPlace 照准星放。刚放下的格子不算（worker 还没读到）。
+ * 扫放：相机的射线（6 格内）穿过 worker 给的缺的格子就 true，替玩家按一下使用键，按下去由 sweepPlace 照同一条
+ * 射线放。刚放下的格子不算（worker 还没读到）。
  */
 bool sweepWants(std::int64_t now) {
   if (!gSweep.load(std::memory_order_relaxed) || !gOn.load(std::memory_order_relaxed) || now < gSweepNext)
@@ -1211,7 +1211,6 @@ bool sweepWants(std::int64_t now) {
       if (at >= from) placed.push_back(cell);
   }
   if (!cells || cells->empty()) return false;
-  const float tol = gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
   auto wanted = [&](int x, int y, int z) {
     if (!cells->count(cellKey(x, y, z))) return false;
     for (const auto &p : placed)
@@ -1219,18 +1218,8 @@ bool sweepWants(std::int64_t now) {
     return true;
   };
   const auto ray = render::rayCells({pos[0], pos[1], pos[2]}, {dir[0], dir[1], dir[2]}, 6.0, 64);
-  for (std::size_t i = 1; i < ray.size(); i++) { // 眼睛那格不算
-    const auto &r = ray[i];
-    if (wanted(r.x, r.y, r.z)) return true;
-    if (tol <= 0) continue;
-    for (const auto &f : se::kFaceDir) {
-      const int x = r.x + f[0], y = r.y + f[1], z = r.z + f[2];
-      const float vx = x + 0.5f - pos[0], vy = y + 0.5f - pos[1], vz = z + 0.5f - pos[2];
-      const float t = vx * dir[0] + vy * dir[1] + vz * dir[2];
-      const float off2 = vx * vx + vy * vy + vz * vz - t * t;
-      if (t >= 1.0f && off2 <= tol * tol && wanted(x, y, z)) return true;
-    }
-  }
+  for (std::size_t i = 1; i < ray.size(); i++) // 眼睛那格不算
+    if (wanted(ray[i].x, ray[i].y, ray[i].z)) return true;
   return false;
 }
 

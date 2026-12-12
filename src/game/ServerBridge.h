@@ -77,6 +77,12 @@ void requestSelect(const std::string &item);
 void setHotbarStock(std::vector<std::string> items, std::shared_ptr<const std::unordered_set<std::string>> building);
 /** How many items setHotbarStock put in the hotbar so far. */
 std::uint64_t hotbarStocked();
+/**
+ * Single player: whether the client may switch straight to hotbar slot `slot` for `item`. False while the server
+ * side has just changed that slot (stocked, fetched: the client has not been told yet) or holds something else
+ * there, so the click would put down the server's item, not the one the client sees.
+ */
+bool hotbarSlotAgrees(int slot, const std::string &item);
 
 /** Where a Player keeps its hotbar: found on the server player, and the client player is the same class. */
 struct HotbarLayout {

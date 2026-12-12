@@ -184,6 +184,10 @@ bool gReselect = false; // requestSelect: once, even with auto select off or the
 std::vector<std::string> gStock; // setHotbarStock
 std::shared_ptr<const std::unordered_set<std::string>> gStockBuilding;
 std::atomic<std::uint64_t> gStocked{0};
+// The server's hotbar as runStock last read it, and when each slot was last changed here (gMutex)
+std::array<std::string, 9> gHotbarNames;
+Clock::time_point gHotbarNamesAt{};
+std::array<Clock::time_point, 9> gSlotChanged{};
 std::optional<HotbarLayout> gLayout; // gMutex
 std::atomic<void *> gServerPlayer{nullptr};
 std::vector<PlaceOp> gFixQueue; // easy place: blocks to set to the structure's state once they are there
@@ -994,6 +998,13 @@ int fetchSlot(const std::vector<InvSlot> &inv, int selected) {
   return best < 0 ? selected : best;
 }
 
+/** A hotbar slot's contents changed here: the client's view of it is behind for a while. */
+void slotChanged(int slot) {
+  if (slot < 0 || slot >= kHotbarSlots) return;
+  std::lock_guard lock(gMutex);
+  gSlotChanged[std::size_t(slot)] = Clock::now();
+}
+
 void selectSlot(int slot, int selected) {
   const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
   *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
@@ -1047,7 +1058,13 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
     }
     S.slotUsed[std::size_t(target)] = S.ticks; // not taken away again at once
     gStocked.fetch_add(1, std::memory_order_relaxed);
+    slotChanged(target);
     changed = true;
+  }
+  {
+    std::lock_guard lock(gMutex);
+    for (int i = 0; i < kHotbarSlots; i++) gHotbarNames[std::size_t(i)] = inv[std::size_t(i)].item;
+    gHotbarNamesAt = Clock::now();
   }
   if (changed) virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
 }
@@ -1072,6 +1089,7 @@ void runSelect(const std::string &wanted, std::string &note) {
   for (int i = kHotbarSlots; i < kInventorySlots; i++)
     if (inv[std::size_t(i)].item == wanted && gCode.sendInventory) {
       if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(target)])) return;
+      slotChanged(target);
       selectSlot(target, selected);
       note = "从背包换到第 " + std::to_string(target + 1) + " 格";
       return;
@@ -1086,6 +1104,7 @@ void runSelect(const std::string &wanted, std::string &note) {
         }
     auto *stack = reinterpret_cast<void *>(inv[std::size_t(target)].stack);
     virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, wanted.data(), wanted.size(), 1, 0);
+    slotChanged(target);
     selectSlot(target, selected);
     const auto after = readInventory();
     note = !after.empty() && after[std::size_t(target)].item == wanted
@@ -2057,6 +2076,14 @@ void setHotbarStock(std::vector<std::string> items, std::shared_ptr<const std::u
 }
 
 std::uint64_t hotbarStocked() { return gStocked.load(std::memory_order_relaxed); }
+
+bool hotbarSlotAgrees(int slot, const std::string &item) {
+  if (slot < 0 || slot >= kHotbarSlots) return false;
+  std::lock_guard lock(gMutex);
+  const auto now = Clock::now();
+  if (now - gSlotChanged[std::size_t(slot)] < std::chrono::milliseconds(500)) return false;
+  return now - gHotbarNamesAt > std::chrono::milliseconds(500) || gHotbarNames[std::size_t(slot)] == item;
+}
 
 void requestSelect(const std::string &item) {
   std::lock_guard lock(gMutex);

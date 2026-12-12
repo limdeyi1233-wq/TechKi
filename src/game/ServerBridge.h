@@ -261,11 +261,24 @@ struct ErrorCell {
 struct ErrorReport {
   const ErrorScan *scan = nullptr; // what it is for
   bool done = false;               // a whole pass (else the first one, still going)
+  std::uint64_t startTick = 0;     // the server tick the pass started
   std::size_t checked = 0, total = 0; // cells of the structure checked in this pass, all of them
+  std::size_t scanned = 0;            // cells gone through in this pass (air and unloaded ones too)
   std::size_t missing = 0, wrongBlock = 0, wrongState = 0, extra = 0, unloaded = 0;
   std::vector<ErrorCell> cells; // at most 100000
 };
 std::shared_ptr<const ErrorReport> errorReport();
+/**
+ * The cells the list shows, read again every tick: placing the right block takes one out at once, without waiting
+ * for the next pass. For scan only (another scan's cells are not read).
+ */
+void watchErrors(const ErrorScan *scan, std::vector<ErrorCell> cells);
+struct ErrorLive {
+  const ErrorScan *scan = nullptr;
+  std::uint64_t tick = 0;       // the server tick they were read
+  std::vector<ErrorCell> cells; // the watched cells now: status Correct when fixed, Unknown when not known
+};
+std::shared_ptr<const ErrorLive> errorLive();
 /** The name of the game's Block ("" not known). */
 std::string blockName(std::uintptr_t block);
 

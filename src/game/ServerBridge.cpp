@@ -333,6 +333,9 @@ bool gPreview = false;
 ContainerView gView;
 std::shared_ptr<const ErrorScan> gErrorScan;          // worker -> server
 std::shared_ptr<const ErrorReport> gErrorReport;      // server -> worker
+const ErrorScan *gErrorWatchFor = nullptr;            // worker -> server: cells to read every tick
+std::vector<ErrorCell> gErrorWatch;
+std::shared_ptr<const ErrorLive> gErrorLive;          // server -> worker
 // BlockSource::getChunk(int x, int z) -> LevelChunk* (null: not loaded); checked in its code at install
 constexpr std::size_t kSlotGetChunkXZ = 40;
 constexpr std::uint32_t kStpW1W2Sp = 0x29000BE1, kLdrX8X8_148 = 0xF940A508; // stp w1, w2, [sp]; ldr x8, [x8, #0x148]
@@ -1792,6 +1795,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     S.errorVerdicts.clear();
     std::lock_guard lock(gMutex);
     gErrorReport.reset();
+    gErrorLive.reset();
   }
   if (!scan || !scan->structure || !scan->expected || !scan->handles || !pal || !gCode.chunks) return;
   const auto &st = *scan->structure;
@@ -1801,13 +1805,52 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
   const auto fp = schematic::footprint(st.size, p.transform.rot);
   const std::size_t total = std::size_t(std::max(fp.x, 0)) * std::size_t(std::max(fp.y, 0)) * std::size_t(std::max(fp.z, 0));
   if (!total || expected.size() != st.palette.size() || handles.size() != expected.size()) return;
+  // What the structure wants at palette idx against the game's Block have there (cached by the pair).
+  const auto verdict = [&](std::int32_t idx, std::uintptr_t have) {
+    if (have && have == handles[std::size_t(idx)]) return schematic::CellStatus::Correct;
+    const std::uint64_t key = (std::uint64_t(std::uint32_t(idx)) << 44) ^ std::uint64_t(have);
+    auto it = S.errorVerdicts.find(key);
+    if (it == S.errorVerdicts.end()) {
+      auto status = schematic::CellStatus::Unknown;
+      if (const auto spec = pal->specOf(have))
+        status = schematic::compareBlock(expected[std::size_t(idx)], spec->name, spec->states);
+      it = S.errorVerdicts.emplace(key, std::uint8_t(status)).first;
+    }
+    return schematic::CellStatus(it->second);
+  };
+  { // the cells on the list, every tick
+    std::vector<ErrorCell> watch;
+    {
+      std::lock_guard lock(gMutex);
+      if (gErrorWatchFor == scan.get()) watch = gErrorWatch;
+    }
+    if (!watch.empty()) {
+      for (auto &c : watch) {
+        if (c.palette < 0 || std::size_t(c.palette) >= expected.size()) {
+          c.status = schematic::CellStatus::Unknown;
+          continue;
+        }
+        const BlockPos pos{c.x, c.y, c.z};
+        c.have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
+        c.status = verdict(c.palette, c.have);
+      }
+      auto live = std::make_shared<ErrorLive>();
+      live->scan = scan.get();
+      live->tick = S.ticks;
+      live->cells = std::move(watch);
+      std::lock_guard lock(gMutex);
+      gErrorLive = std::move(live);
+    }
+  }
   if (!S.errorPass) {
     S.errorPass = std::make_shared<ErrorReport>();
     S.errorPass->scan = scan.get();
+    S.errorPass->startTick = S.ticks;
   }
   auto &r = *S.errorPass;
   const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
-  const auto deadline = Clock::now() + std::chrono::microseconds(2500);
+  // The first pass fast; later ones (the list's own cells are read every tick) lighter on the game's tick.
+  const auto deadline = Clock::now() + std::chrono::microseconds(S.errorFirstDone ? 1000 : 2500);
   const auto floorDiv = [](int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); };
   for (int n = 0; S.errorCursor < total; n++) {
     if ((n & 255) == 255 && Clock::now() > deadline) break;
@@ -1829,16 +1872,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     r.checked++;
     const BlockPos pos{wx, wy, wz};
     const auto have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
-    if (have && have == handles[std::size_t(idx)]) continue;
-    const std::uint64_t key = (std::uint64_t(std::uint32_t(idx)) << 44) ^ std::uint64_t(have);
-    auto it = S.errorVerdicts.find(key);
-    if (it == S.errorVerdicts.end()) {
-      auto status = schematic::CellStatus::Unknown;
-      if (const auto spec = pal->specOf(have))
-        status = schematic::compareBlock(expected[std::size_t(idx)], spec->name, spec->states);
-      it = S.errorVerdicts.emplace(key, std::uint8_t(status)).first;
-    }
-    const auto status = schematic::CellStatus(it->second);
+    const auto status = verdict(idx, have);
     switch (status) {
     case schematic::CellStatus::Missing: r.missing++; break;
     case schematic::CellStatus::WrongBlock: r.wrongBlock++; break;
@@ -1850,6 +1884,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
       r.cells.push_back({wx, wy, wz, status, idx, have});
   }
   r.total = total;
+  r.scanned = S.errorCursor;
   if (S.errorCursor >= total) { // the pass is done: shown, and the next one starts
     r.done = true;
     S.errorFirstDone = true;
@@ -3040,6 +3075,18 @@ void setErrorScan(std::shared_ptr<const ErrorScan> scan) {
 std::shared_ptr<const ErrorReport> errorReport() {
   std::lock_guard lock(gMutex);
   return Clock::now() - gLastTick < std::chrono::seconds(2) ? gErrorReport : nullptr;
+}
+
+void watchErrors(const ErrorScan *scan, std::vector<ErrorCell> cells) {
+  std::lock_guard lock(gMutex);
+  gErrorWatchFor = scan;
+  gErrorWatch = std::move(cells);
+  if (gErrorLive && gErrorLive->scan != scan) gErrorLive.reset();
+}
+
+std::shared_ptr<const ErrorLive> errorLive() {
+  std::lock_guard lock(gMutex);
+  return Clock::now() - gLastTick < std::chrono::seconds(2) ? gErrorLive : nullptr;
 }
 
 std::string blockName(std::uintptr_t block) {

@@ -70,7 +70,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.70.0";
+constexpr const char *kVersion = "0.71.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -593,11 +593,20 @@ private:
   const game::server::ErrorReport *mErrorNearFrom = nullptr;
   int mErrorNearAt[3] = {0, 0, 0};
   std::vector<game::server::ErrorCell> mErrorNear; // the nearest few of the report
+  // Cells the server found fixed since the report (pos -> server tick): off the list and the totals until a pass
+  // that started later sees them; and the latest reading of the watched cells.
+  std::unordered_map<std::uint64_t, std::uint64_t> mErrorFixed;
+  std::unordered_map<std::uint64_t, game::server::ErrorCell> mErrorLiveCells;
+  std::uint64_t mErrorFixedGen = 0, mErrorNearGen = ~0ull, mErrorLiveTick = ~0ull, mErrorAdjustGen = ~0ull;
+  const game::server::ErrorReport *mErrorFixedFor = nullptr, *mErrorAdjustFor = nullptr;
+  std::size_t mErrorAdjust[4] = {0, 0, 0, 0}; // fixed cells of the report: missing, wrong block, wrong state, extra
+  std::vector<game::server::ErrorCell> mErrorWatch; // what the server reads every tick
   std::atomic_int mReplaceAsk{0}; // 1 replace the aimed block with the held one, 2 undo the last, 3 undo all
   // 保存选区 / 漏斗计数器: what the server is asked to look at; a save asked for, the one going on
   static constexpr int kLookCorner1 = 1, kLookCorner2 = 2, kLookHopper = 3;
   std::atomic<long long> mServerWantedUntil{0}; // ms: the server side stays on until then (a look asked for)
   std::atomic_bool mSaveRequest{false};
+  std::atomic_bool mSelectProjection{false}; // the selection to the projection's box (the worker has the structure)
   bool mSaving = false; // worker
   std::uint64_t mSaveGen = 0;
   std::string mSaveFileName;
@@ -1157,6 +1166,8 @@ private:
         // Saving a box of the world.
         {"tools", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内；单人或本机开的世界"},
         {"tools", "选区", "selCorner2", "角 2 设为准星对着的方块", ConfigType::Button, "", "", "", ""},
+        {"tools", "选区", "selProjection", "设成投影的范围", ConfigType::Button, "", "", "",
+         "框住当前投影占的整块地方：照着投影搭好或改过以后，一下就能存成新的结构文件"},
         {"tools", "选区", "selX1", "角 1 X", ConfigType::Text, std::to_string(s.selX1), "", "", ""},
         {"tools", "选区", "selY1", "角 1 Y", ConfigType::Text, std::to_string(s.selY1), "", "", ""},
         {"tools", "选区", "selZ1", "角 1 Z", ConfigType::Text, std::to_string(s.selZ1), "", "", ""},
@@ -1741,6 +1752,10 @@ private:
     }
     if (key == "saveSel") {
       mSaveRequest = true;
+      return;
+    }
+    if (key == "selProjection") {
+      mSelectProjection = true;
       return;
     }
     if (key == "hopperReset") {
@@ -2543,6 +2558,7 @@ private:
                                 s.hopperCounter || mSaving || nowMs < mServerWantedUntil.load() ||
                                 nowMs < mPasteArmedUntil.load());
         if (auto look = game::server::takeLook()) onLook(s, *look);
+        if (mSelectProjection.exchange(false)) selectProjection(s, *lf);
         if (mSaveRequest.exchange(false)) startSaveSelection(s);
         if (mSaving) pollSave();
         if (const int ask = mReplaceAsk.exchange(0)) replaceBlocks(s, *lf, ask);
@@ -2903,7 +2919,7 @@ private:
     if (s.containerPreview) drawContainer(out, s, W, H);
     float rightBottom = H * 0.36f - 10;
     if (s.errorList && lf.structure) rightBottom = drawErrorList(out, s, cam, W, H);
-    if (s.hopperCounter) drawHoppers(out, s, rightBottom + 10, W);
+    if (s.hopperCounter) drawHoppers(out, s, cam, rightBottom + 10, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
@@ -4385,6 +4401,7 @@ private:
         mErrorScan.reset();
         mErrorScanKey.clear();
         game::server::setErrorScan(nullptr);
+        forgetErrorCells();
       }
       return;
     }
@@ -4411,7 +4428,43 @@ private:
     scan->listExtra = s.errorListExtra;
     mErrorScan = scan;
     mErrorSel = 0;
+    forgetErrorCells();
     game::server::setErrorScan(std::move(scan));
+  }
+
+  void forgetErrorCells() {
+    mErrorFixed.clear();
+    mErrorLiveCells.clear();
+    mErrorFixedGen++;
+    mErrorWatch.clear();
+    mErrorFixedFor = nullptr;
+    mErrorNearFrom = nullptr;
+    game::server::watchErrors(nullptr, {});
+  }
+
+  static std::uint64_t cellKey(int x, int y, int z) {
+    return (std::uint64_t(std::uint32_t(x) & 0x3FFFFFF) << 38) | (std::uint64_t(std::uint32_t(y) & 0xFFF) << 26) |
+           std::uint64_t(std::uint32_t(z) & 0x3FFFFFF);
+  }
+
+  /** The latest readings of the listed cells, and a report's start: what is fixed, and since when. */
+  void takeErrorLive(const game::server::ErrorReport &r) {
+    if (mErrorFixedFor != &r) { // a pass that started after a fix has seen it
+      mErrorFixedFor = &r;
+      if (std::erase_if(mErrorFixed, [&](const auto &kv) { return kv.second <= r.startTick; })) mErrorFixedGen++;
+    }
+    const auto live = game::server::errorLive();
+    if (!live || live->scan != mErrorScan.get() || live->tick == mErrorLiveTick) return;
+    mErrorLiveTick = live->tick;
+    mErrorLiveCells.clear();
+    for (const auto &c : live->cells) {
+      const auto k = cellKey(c.x, c.y, c.z);
+      if (c.status == schematic::CellStatus::Correct) {
+        if (mErrorFixed.emplace(k, live->tick).second) mErrorFixedGen++;
+      } else if (c.status != schematic::CellStatus::Unknown) {
+        mErrorLiveCells[k] = c;
+      }
+    }
   }
 
   /** The error list: totals, the nearest problems, and a marker on the chosen one. */
@@ -4425,40 +4478,75 @@ private:
       lines.emplace_back("错误列表：正在检查…", kGrey);
     } else {
       const auto &r = *report;
+      takeErrorLive(r);
+      if (mErrorAdjustFor != &r || mErrorAdjustGen != mErrorFixedGen) { // the totals without the fixed cells
+        mErrorAdjustFor = &r;
+        mErrorAdjustGen = mErrorFixedGen;
+        std::fill(std::begin(mErrorAdjust), std::end(mErrorAdjust), 0);
+        if (!mErrorFixed.empty())
+          for (const auto &c : r.cells)
+            if (mErrorFixed.count(cellKey(c.x, c.y, c.z))) {
+              const int i = c.status == schematic::CellStatus::Missing      ? 0
+                            : c.status == schematic::CellStatus::WrongBlock ? 1
+                            : c.status == schematic::CellStatus::WrongState ? 2
+                                                                            : 3;
+              mErrorAdjust[i]++;
+            }
+      }
+      const auto less = [](std::size_t a, std::size_t b) { return a > b ? a - b : 0; };
+      const std::size_t missing = less(r.missing, mErrorAdjust[0]), wrongBlock = less(r.wrongBlock, mErrorAdjust[1]),
+                        wrongState = less(r.wrongState, mErrorAdjust[2]), extra = less(r.extra, mErrorAdjust[3]);
       char buf[200];
-      const std::size_t bad = r.missing + r.wrongBlock + r.wrongState;
+      const std::size_t bad = missing + wrongBlock + wrongState;
       if (!r.done)
-        std::snprintf(buf, sizeof(buf), "错误列表（检查中 %zu%%）", r.total ? (r.checked + r.unloaded) * 100 / r.total : 0);
+        std::snprintf(buf, sizeof(buf), "错误列表（检查中 %zu%%）", r.total ? r.scanned * 100 / r.total : 0);
       else
-        std::snprintf(buf, sizeof(buf), "错误列表：%s", bad || r.extra ? "" : "全部正确 ✓");
+        std::snprintf(buf, sizeof(buf), "错误列表：%s", bad || extra ? "" : "全部正确 ✓");
       lines.emplace_back(buf, bad ? kYellow : kGreen);
-      if (bad || r.extra) {
-        std::snprintf(buf, sizeof(buf), "缺 %zu   放错 %zu   方向不对 %zu   多余 %zu", r.missing, r.wrongBlock, r.wrongState,
-                      r.extra);
+      if (bad || extra) {
+        std::snprintf(buf, sizeof(buf), "缺 %zu   放错 %zu   方向不对 %zu   多余 %zu", missing, wrongBlock, wrongState,
+                      extra);
         lines.emplace_back(buf, kWhite);
       }
       if (r.unloaded) lines.emplace_back("区块没加载、没查：" + std::to_string(r.unloaded) + " 格（走近点）", kGrey);
-      // The nearest, again when the report or the player's block changes.
       const int at[3] = {int(std::floor(cam.position[0])), int(std::floor(cam.position[1])), int(std::floor(cam.position[2]))};
-      if (mErrorNearFrom != report.get() || !std::equal(at, at + 3, mErrorNearAt)) {
+      // The nearest not fixed, again when the report, the fixed cells or the player's block change. The server reads
+      // them (and a few more, the next in line) every tick.
+      if (mErrorNearFrom != report.get() || mErrorNearGen != mErrorFixedGen || !std::equal(at, at + 3, mErrorNearAt)) {
         mErrorNearFrom = report.get();
+        mErrorNearGen = mErrorFixedGen;
         std::copy(at, at + 3, mErrorNearAt);
         auto d2 = [&](const game::server::ErrorCell &c) {
           const double dx = c.x + 0.5 - cam.position[0], dy = c.y + 0.5 - cam.position[1], dz = c.z + 0.5 - cam.position[2];
           return dx * dx + dy * dy + dz * dz;
         };
-        mErrorNear.clear();
+        constexpr std::size_t kWatched = 16;
+        std::vector<game::server::ErrorCell> near;
         for (const auto &c : r.cells) {
-          if (mErrorNear.size() < 8) {
-            mErrorNear.push_back(c);
-          } else if (d2(c) < d2(mErrorNear.back())) {
-            mErrorNear.back() = c;
-          } else {
-            continue;
-          }
-          std::sort(mErrorNear.begin(), mErrorNear.end(), [&](const auto &a, const auto &b) { return d2(a) < d2(b); });
+          if (near.size() == kWatched && d2(c) >= d2(near.back())) continue;
+          if (!mErrorFixed.empty() && mErrorFixed.count(cellKey(c.x, c.y, c.z))) continue;
+          if (near.size() < kWatched)
+            near.push_back(c);
+          else
+            near.back() = c;
+          std::sort(near.begin(), near.end(), [&](const auto &a, const auto &b) { return d2(a) < d2(b); });
         }
+        const bool same = near.size() == mErrorWatch.size() &&
+                          std::equal(near.begin(), near.end(), mErrorWatch.begin(), [](const auto &a, const auto &b) {
+                            return a.x == b.x && a.y == b.y && a.z == b.z;
+                          });
+        if (!same) {
+          mErrorWatch = near;
+          game::server::watchErrors(mErrorScan.get(), near);
+        }
+        if (near.size() > 8) near.resize(8);
+        mErrorNear = std::move(near);
       }
+      for (auto &c : mErrorNear) // as the server read it last
+        if (const auto it = mErrorLiveCells.find(cellKey(c.x, c.y, c.z)); it != mErrorLiveCells.end()) {
+          c.status = it->second.status;
+          c.have = it->second.have;
+        }
       const int sel = mErrorNear.empty() ? 0 : int(unsigned(mErrorSel.load()) % mErrorNear.size());
       for (std::size_t i = 0; i < mErrorNear.size(); i++) {
         const auto &c = mErrorNear[i];
@@ -4497,8 +4585,10 @@ private:
   }
 
   /** A box around the cell with a beam up, or an arrow at the screen edge toward it when it is not in view. */
-  void drawCellMarker(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H,
-                      int x, int y, int z, std::uint32_t color) {
+  /** Where the box's top is on screen, when it is drawn (off screen: an arrow if offScreenArrow, else nothing). */
+  std::optional<std::array<float, 2>> drawCellMarker(std::vector<DrawCommand> &out, const Settings &s,
+                                                     const game::CameraState &cam, float W, float H, int x, int y,
+                                                     int z, std::uint32_t color, bool offScreenArrow = true) {
     render::Camera c;
     c.eye = {cam.position[0], cam.position[1], cam.position[2]};
     c.useForward = true;
@@ -4525,9 +4615,10 @@ private:
       q = {at.x + fwd.x * k, at.y + fwd.y * k, at.z + fwd.z * k};
     }
     const auto pt = proj.point(q);
-    if (!pt) return;
+    if (!pt) return std::nullopt;
     const float sx = (*pt)[0], sy = (*pt)[1];
     if (depth < 0.1 || sx < 0 || sx > W || sy < 0 || sy > H) {
+      if (!offScreenArrow) return std::nullopt;
       const float cx = W / 2, cy = H / 2, m = 48;
       float dx = sx - cx, dy = sy - cy;
       if (std::abs(dx) < 1e-3f && std::abs(dy) < 1e-3f) dy = 1;
@@ -4537,7 +4628,7 @@ private:
       const float tipX = ex + ux * 16, tipY = ey + uy * 16;
       line(out, {ex - uy * 10, ey + ux * 10, tipX, tipY}, color, 4);
       line(out, {ex + uy * 10, ey - ux * 10, tipX, tipY}, color, 4);
-      return;
+      return std::nullopt;
     }
     const double e = 0.02;
     const double x0 = x - e, y0 = y - e, z0 = z - e, x1 = x + 1 + e, y1 = y + 1 + e, z1 = z + 1 + e;
@@ -4548,6 +4639,8 @@ private:
     for (const auto &ed : kEdges)
       if (auto l = proj.segment(corners[ed[0]], corners[ed[1]])) line(out, *l, color, 3);
     if (auto l = proj.segment({at.x, y + 1.0, at.z}, {at.x, y + 4.0, at.z})) line(out, *l, color, 2);
+    if (const auto top = proj.point({at.x, y + 1.0, at.z})) return std::array<float, 2>{(*top)[0], (*top)[1]};
+    return std::nullopt;
   }
 
   // ---- 保存选区, 漏斗计数器 (worker thread) ----
@@ -4605,6 +4698,27 @@ private:
     while (!out.empty() && (out.front() == ' ' || out.front() == '.')) out.erase(out.begin());
     while (!out.empty() && (out.back() == ' ' || out.back() == '.')) out.pop_back();
     return out.empty() ? std::string("选区") : out;
+  }
+
+  void selectProjection(Settings &s, const LoadedFile &lf) {
+    if (!lf.structure) {
+      notice("还没有投影：先在「投影」页选一个结构文件");
+      return;
+    }
+    const auto fp = schematic::footprint(lf.structure->size, s.placement.transform.rot);
+    const auto &o = s.placement.origin;
+    s.selX1 = o.x, s.selY1 = o.y, s.selZ1 = o.z;
+    s.selX2 = o.x + fp.x - 1, s.selY2 = o.y + fp.y - 1, s.selZ2 = o.z + fp.z - 1;
+    s.selShow = true;
+    {
+      std::lock_guard lock(mMutex);
+      mSettings.selX1 = s.selX1, mSettings.selY1 = s.selY1, mSettings.selZ1 = s.selZ1;
+      mSettings.selX2 = s.selX2, mSettings.selY2 = s.selY2, mSettings.selZ2 = s.selZ2;
+      mSettings.selShow = true;
+      saveSettings(settingsFile(), mSettings);
+    }
+    mMenuDirty = true;
+    notice("选区设成了投影的范围：" + std::to_string(fp.x) + "×" + std::to_string(fp.y) + "×" + std::to_string(fp.z));
   }
 
   void startSaveSelection(const Settings &s) {
@@ -4684,7 +4798,8 @@ private:
   }
 
   /** The hopper counters, at the right side from top. */
-  void drawHoppers(std::vector<DrawCommand> &out, const Settings &s, float top, float W) {
+  void drawHoppers(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top, float W,
+                   float H) {
     std::vector<HudLine> lines;
     const auto list = game::server::hopperCounts();
     if (!game::server::inLocalWorld()) lines.emplace_back("漏斗计数器：只在单人或本机开的世界", kGrey);
@@ -4711,6 +4826,12 @@ private:
         lines.emplace_back(buf, kWhite);
       }
       if (h.items.size() > 4) lines.emplace_back("   还有 " + std::to_string(h.items.size() - 4) + " 种", kGrey);
+      // In the world: a box around the hopper with its number, when it is on screen.
+      if (h.found && cam.valid)
+        if (const auto at = drawCellMarker(out, s, cam, W, H, h.x, h.y, h.z, kYellow, false)) {
+          const std::string label = "漏斗 " + std::to_string(i + 1);
+          text(out, (*at)[0] - textWidth(label, 18) / 2, (*at)[1] - 22, label, kYellow, 18);
+        }
     }
     drawLinesBox(out, lines, W - 12, top, 19, true, W);
   }

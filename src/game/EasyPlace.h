@@ -78,6 +78,14 @@ std::string handStatus();
  * 当作潜行着，像潜行那样放在点的那一面外面；人不蹲。门、拉杆、按钮、花盆这类照旧互动。
  */
 void setNoInteract(bool on);
+/**
+ * 扫放（手机点不过来）：开着时准星扫到投影里缺的格子，就替玩家按一下使用键放进去（和手动点的一样，按轻松放置
+ * 的速度；手上不是要的照「自动换物品」换）。只放投影里的：对着生物、投影外面、箱子这些时不按。要轻松放置开着，
+ * 自动按键挂上了（handReady）才有用。
+ */
+void setSweep(bool on, bool flipForward);
+/** 扫放看的：附近投影里缺的格子（worker 线程，约每 0.15 秒；从检查结果来）。 */
+void setSweepCells(const std::vector<schematic::Vec3i> &cells);
 bool noInteractReady();
 std::string noInteractStatus();
 /** 点了两次游戏都没放的方块格子（种子要耕地这类）：打印机改成直接放。换了结构或摆放就清掉。 */

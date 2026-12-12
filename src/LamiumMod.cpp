@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.58.0";
+constexpr const char *kVersion = "0.59.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -75,6 +75,8 @@ constexpr const char *kSwitchModule = "techki.projection.switch";
 constexpr const char *kSwitchId = "techki.projection.switch.toggle";
 constexpr const char *kMatSwitchModule = "techki.projection.matswitch";
 constexpr const char *kMatSwitchId = "techki.projection.matswitch.toggle";
+constexpr const char *kSweepModule = "techki.projection.sweep";
+constexpr const char *kSweepId = "techki.projection.sweep.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 // A block just placed hides its ghost this long, or until a read shows it (one that never came back: shown again).
 constexpr int kPlacedHideMs = 3000;
@@ -534,6 +536,7 @@ public:
     }
     registerSwitch();
     registerMaterialsSwitch();
+    registerSweepSwitch();
     mRunning = true;
     mWorker = std::thread([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
@@ -548,6 +551,9 @@ public:
     pl::modmenu::unregisterModule(kSwitchModule);
     pl::modmenu::unregisterButton(kMatSwitchId);
     pl::modmenu::unregisterModule(kMatSwitchModule);
+    pl::modmenu::unregisterButton(kSweepId);
+    pl::modmenu::unregisterModule(kSweepModule);
+    game::easy::setSweep(false, false);
     pl::modmenu::unregisterModule(kModuleId);
     mSelf.getLogger().info("Disabled");
     return true;
@@ -608,6 +614,11 @@ private:
   std::optional<std::pair<schematic::Vec3i, int>> mEasyPreview;
   std::atomic_bool mDump{false};
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
+  std::atomic_bool mSweepModuleOn{true};  // the 扫放 switch is on screen
+  std::atomic_bool mSweepOn{false};       // ... and lit
+  bool mSweepWas = false;                 // worker: last state, for the notice
+  bool mSweepCells = false;               // cells handed to Easy Place
+  std::chrono::steady_clock::time_point mNextSweep{};
   std::atomic_bool mSwitchOn{false};       // the on-screen switch is lit (starts off, as the launcher shows it)
   std::atomic_int mSwitchChanged{-1};      // last change for the notice: 0 / 1
   // Bill of materials for the current file and layer settings; worker thread only.
@@ -1814,6 +1825,35 @@ private:
     }
   }
 
+  /** The on-screen "扫放" switch: lit = Easy Place taps for the player wherever the crosshair sweeps the projection. */
+  void registerSweepSwitch() {
+    const bool module = pl::modmenu::ModuleBuilder(kSweepModule, "TechKi · 扫放开关")
+                            .modId(mSelf.getId())
+                            .description("屏幕上的「扫放」开关（轻松放置用）：亮着时准星扫到投影里缺的格子就自动放，"
+                                         "不用一下一下点。只放投影里的。关掉这一项就不显示开关。")
+                            .defaultEnabled(true)
+                            .onToggle([](std::string_view, bool on) {
+                              instance().mSweepModuleOn = on;
+                              if (!on) instance().mSweepOn = false;
+                            })
+                            .registerModule();
+    const bool button = module && pl::modmenu::ButtonBuilder(kSweepId, "TechKi 扫放开关")
+                                      .moduleId(kSweepModule)
+                                      .modId(mSelf.getId())
+                                      .label("扫放")
+                                      .behavior(pl::modmenu::ButtonBehavior::Toggle)
+                                      .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+                                      .onEvent([](std::string_view, pl::modmenu::ButtonEvent e, float value) {
+                                        if (e == pl::modmenu::ButtonEvent::StateChanged)
+                                          instance().mSweepOn = value > 0.5f;
+                                      })
+                                      .registerButton();
+    if (!button) {
+      mSelf.getLogger().warn("Failed to register the sweep switch");
+      mSweepModuleOn = false;
+    }
+  }
+
   [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }
 
   void notice(std::string text) {
@@ -2073,6 +2113,15 @@ private:
         game::easy::set({s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         game::easy::setNoInteract(s.noInteract);
+        if (const bool sweep = mSweepModuleOn && mSweepOn; sweep != mSweepWas) {
+          mSweepWas = sweep;
+          if (sweep)
+            notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（设置「投影：轻松放置」）"
+                   : !game::easy::handReady()    ? "扫放：自动按键没挂上，用不了"
+                   : !projectionShown()          ? "扫放：开了，不过投影现在隐藏着"
+                                                 : "扫放：开了。准星扫到投影里缺的格子就放，再点一下关掉");
+        }
+        game::easy::setSweep(sweeping(s), s.flipForward);
         if (auto n = game::easy::takeNote(); n && s.errorAlert) { // 报错模式关着：拦下也不提示
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";
@@ -2147,6 +2196,7 @@ private:
         game::input::setAttack(false, 10);
         game::input::setHoldAttack(false);
         game::input::setUse(false, 4);
+        game::easy::setSweep(false, false);
         game::server::setTools(false, false, 3);
         game::server::setContainerPreview(false);
         game::server::setNoBreakCooldown(false);
@@ -2272,6 +2322,7 @@ private:
     planAutoPlace(s, lf, cam);
     planEasy(s, lf);
     planStock(s, lf, cam);
+    planSweep(s, lf, cam);
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
     updateEntityScene(s, lf, cam, W, H);
     if (s.easyPlace) {
@@ -4211,6 +4262,34 @@ private:
    * Easy Place's item pick and the hand printer: the items of the missing blocks nearest the crosshair (up to 8) are
    * kept in the hotbar ahead of time, so switching to them is instant instead of a trip to the server.
    */
+  [[nodiscard]] bool sweeping(const Settings &s) const {
+    return mSweepModuleOn && mSweepOn && s.easyPlace && projectionShown();
+  }
+
+  /** 扫放：附近（相机 7.5 格内）检查出来缺的、要放方块的格子交给轻松放置，约每 0.15 秒。 */
+  void planSweep(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
+    if (!sweeping(s) || !lf.structure || !cam.valid) {
+      if (mSweepCells) game::easy::setSweepCells({});
+      mSweepCells = false;
+      return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < mNextSweep) return;
+    mNextSweep = now + std::chrono::milliseconds(150);
+    constexpr double r2 = 7.5 * 7.5; // 扫放看准星 6 格内的
+    std::vector<schematic::Vec3i> cells;
+    for (const auto &c : mChecks) {
+      if (c.status != schematic::CellStatus::Missing || c.palette < 0 || std::size_t(c.palette) >= mExpected.size())
+        continue;
+      const auto &want = mExpected[std::size_t(c.palette)];
+      if (want.isAir() || want.isVoid()) continue;
+      const double vx = c.x + 0.5 - cam.position[0], vy = c.y + 0.5 - cam.position[1], vz = c.z + 0.5 - cam.position[2];
+      if (vx * vx + vy * vy + vz * vz <= r2) cells.push_back({c.x, c.y, c.z});
+    }
+    game::easy::setSweepCells(cells);
+    mSweepCells = true;
+  }
+
   void planStock(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
     const bool on = ((s.easyPlace && s.easyPick) || handPrinting(s)) && lf.structure && cam.valid && projectionShown();
     if (!on) {

@@ -571,7 +571,7 @@ const Plan *gPlanItemsFor = nullptr;
 std::atomic<std::uint64_t> gSwitches{0};    // 快捷栏直接切换的次数
 
 // 我们按的使用键（客户端线程）：按下时记下，游戏接着调的 buildBlock / useItem 按它来放
-enum class Tap : std::uint8_t { None, Pick, Hand };
+enum class Tap : std::uint8_t { None, Pick, Hand, Sweep };
 bool gTapConsumed = true;   // 客户端线程：上一下有没有走到我们的钩子
 Tap gLastTap = Tap::None;   // 客户端线程：上一下是为什么按的
 int gHandMisses = 0;        // 客户端线程：打印机按了游戏却没调放方块的次数（连续）
@@ -579,6 +579,37 @@ std::int64_t gHandIdleUntil = 0; // 客户端线程：打印机到这个时间�
 std::atomic<Tap> gTap{Tap::None}; // 客户端线程写；钩子在服务器线程也会看一眼
 std::atomic<std::int64_t> gTapAt{0};
 std::atomic<std::int64_t> gUserHoldAt{0}; // 玩家自己按住放置键（不是我们按的）最近一次
+// 扫放（手机）：屏幕上的「扫放」开关亮着时，准星扫到投影里缺的格子就替玩家按一下使用键。要不要按只看相机和
+// worker 给的缺的格子（不碰游戏里的东西：tapPoll 时玩家可能已经没了），放不放、怎么放在按下去的钩子里定
+std::atomic_bool gSweep{false}, gSweepFlip{false};
+std::shared_ptr<const std::unordered_set<std::uint64_t>> gSweepCells; // gMutex：附近缺的格子（cellKey）
+std::int64_t gSweepNext = 0; // 客户端线程：这之前不看准星
+struct SweepStuck {          // 客户端线程：按了没放下：相机不动就不再按
+  bool on = false;
+  float pos[3]{}, dir[3]{};
+  std::int64_t until = 0;
+} gSweepStuck;
+std::atomic<std::uint64_t> gSweepTaps{0}, gSwept{0};
+
+std::uint64_t cellKey(int x, int y, int z) {
+  return (std::uint64_t(std::uint32_t(x) & 0x3ffffff) << 38) | (std::uint64_t(std::uint32_t(y) & 0xfff) << 26) |
+         std::uint64_t(std::uint32_t(z) & 0x3ffffff);
+}
+
+/** 相机现在的位置和朝向（朝向照设置里的「前后反了」翻过来）。 */
+bool sweepCamera(float pos[3], float dir[3]) {
+  const auto cam = latestCamera();
+  if (!cam.valid) return false;
+  const float flip = gSweepFlip.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
+  for (int k = 0; k < 3; k++) pos[k] = cam.position[k], dir[k] = cam.forward[k] * flip;
+  return std::isfinite(dir[0]) && std::isfinite(dir[1]) && std::isfinite(dir[2]);
+}
+
+/** 扫放按了这一下没放下（或游戏没反应）：相机挪开以前、1.5 秒内不再按。 */
+void sweepStuck(std::int64_t now) {
+  gSweepStuck.on = sweepCamera(gSweepStuck.pos, gSweepStuck.dir);
+  gSweepStuck.until = now + 1500000000;
+}
 
 /** 手上的是不是投影里用得到的（空手也算）：是的话才替玩家换，剑、吃的、工具不动。 */
 bool buildingItem(const Plan &plan, const std::string &held) {
@@ -746,13 +777,73 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
 
 bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now);
 
+/** 准星现在对着的（HitResult）当作一次点击。对着生物、手上是矿车这类时 false（扫放不管）。 */
+bool crosshairQuery(const Ctx &c, se::Query &q, std::uint8_t hand) {
+  std::int32_t type;
+  std::memcpy(&type, c.hr + kHrType, sizeof(type));
+  if (type == 1 || type == 2) return false; // 生物（够得着、够不着的）
+  q.ray = rayOf(c, 6.0, q.from, q.dir);
+  if (q.ray.empty()) return false;
+  q.hitBlock = type == 0;
+  if (q.hitBlock) {
+    BlockPos pos;
+    std::memcpy(&pos, c.hr + kHrBlock, sizeof(pos));
+    q.hit = {pos.x, pos.y, pos.z};
+    q.hitFace = c.hr[kHrFace];
+    if (q.hitFace > 5) return false;
+  } else {
+    q.redirectOnly = true;
+  }
+  q.held = heldName(c.player, hand);
+  return !schematic::isEntityItem(q.held);
+}
+
+/**
+ * 准星对着的这一下怎么放：只放投影里缺的（改道放），手上不是要的就换上（快捷栏里有的马上切）。
+ * 投影外面、对着箱子、手上是吃的这些都不照原样做。Redirect 才值得按。
+ */
+se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, std::int64_t now, bool &waiting) {
+  waiting = false;
+  se::Query q;
+  if (!crosshairQuery(c, q, hand)) return {};
+  auto d = decideFor(c, plan, q);
+  if (hand == 0) switch (pickFor(c, plan, d, q.held, now)) {
+    case Pick::Waiting: waiting = true; return {};
+    case Pick::Switched:
+      q.held = d.item;
+      d = decideFor(c, plan, q);
+      break;
+    default: break;
+    }
+  return d;
+}
+
+/** 扫放按的那一下：照准星现在对着的放。 */
+bool sweepPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now) {
+  bool waiting;
+  const auto d = sweepDecision(c, plan, hand, now, waiting);
+  if (waiting) return false; // 叫服务器拿了：到手后「拿到后放」那一下放
+  const bool r = d.action == se::Action::Redirect && redirect(gm, c, plan, d, hand, sim);
+  if (r) {
+    gHoldLast = now;
+    gSwept++;
+  } else {
+    sweepStuck(now);
+  }
+  return r;
+}
+
 /** 这次 buildBlock / useItem 是我们按的使用键引起的：照它来放（不照准星），true 时 r 是结果。 */
 bool ourTap(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, bool &r) {
   const std::int64_t now = nowNs();
   const Tap tap = gTap.exchange(Tap::None);
   if (now - gTapAt.load() > 250000000) return false; // 太久了：不是它引起的
   gTapConsumed = true;
-  r = tap == Tap::Hand ? handPlace(gm, c, plan, hand, sim, now) : placePending(gm, c, plan, hand, sim, now);
+  switch (tap) {
+  case Tap::Hand: r = handPlace(gm, c, plan, hand, sim, now); break;
+  case Tap::Sweep: r = sweepPlace(gm, c, plan, hand, sim, now); break;
+  default: r = placePending(gm, c, plan, hand, sim, now); break;
+  }
   return true;
 }
 
@@ -1092,6 +1183,57 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
   return any;
 }
 
+/**
+ * 扫放：相机的射线（6 格内）穿过 worker 给的缺的格子、或离射线一格以内有（「点歪了也能放」开着时）就 true，
+ * 替玩家按一下使用键，按下去由 sweepPlace 照准星放。刚放下的格子不算（worker 还没读到）。
+ */
+bool sweepWants(std::int64_t now) {
+  if (!gSweep.load(std::memory_order_relaxed) || !gOn.load(std::memory_order_relaxed) || now < gSweepNext)
+    return false;
+  const int ms = gHoldMs.load(std::memory_order_relaxed);
+  if (now - gHoldLast < std::int64_t(ms > 0 ? ms : kGameHoldMs) * 1000000 - 8000000) return false; // 照设的速度
+  gSweepNext = now + 30000000; // 最多每 30 毫秒看一次
+  float pos[3], dir[3];
+  if (!sweepCamera(pos, dir)) return false;
+  if (gSweepStuck.on) {
+    const float dx = pos[0] - gSweepStuck.pos[0], dy = pos[1] - gSweepStuck.pos[1], dz = pos[2] - gSweepStuck.pos[2];
+    const float dot = dir[0] * gSweepStuck.dir[0] + dir[1] * gSweepStuck.dir[1] + dir[2] * gSweepStuck.dir[2];
+    if (dx * dx + dy * dy + dz * dz < 0.25f * 0.25f && dot > 0.999f && now < gSweepStuck.until) return false;
+    gSweepStuck.on = false;
+  }
+  std::shared_ptr<const std::unordered_set<std::uint64_t>> cells;
+  std::vector<schematic::Vec3i> placed;
+  {
+    std::lock_guard lock(gMutex);
+    cells = gSweepCells;
+    const auto from = Clock::now() - std::chrono::milliseconds(3000);
+    for (const auto &[cell, at] : gPlaced)
+      if (at >= from) placed.push_back(cell);
+  }
+  if (!cells || cells->empty()) return false;
+  const float tol = gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
+  auto wanted = [&](int x, int y, int z) {
+    if (!cells->count(cellKey(x, y, z))) return false;
+    for (const auto &p : placed)
+      if (p.x == x && p.y == y && p.z == z) return false;
+    return true;
+  };
+  const auto ray = render::rayCells({pos[0], pos[1], pos[2]}, {dir[0], dir[1], dir[2]}, 6.0, 64);
+  for (std::size_t i = 1; i < ray.size(); i++) { // 眼睛那格不算
+    const auto &r = ray[i];
+    if (wanted(r.x, r.y, r.z)) return true;
+    if (tol <= 0) continue;
+    for (const auto &f : se::kFaceDir) {
+      const int x = r.x + f[0], y = r.y + f[1], z = r.z + f[2];
+      const float vx = x + 0.5f - pos[0], vy = y + 0.5f - pos[1], vz = z + 0.5f - pos[2];
+      const float t = vx * dir[0] + vy * dir[1] + vz * dir[2];
+      const float off2 = vx * vx + vy * vy + vz * vz - t * t;
+      if (t >= 1.0f && off2 <= tol * tol && wanted(x, y, z)) return true;
+    }
+  }
+  return false;
+}
+
 /** InputAssist 每个输入刻问一次（客户端线程）：现在要不要替玩家按一下使用键。 */
 bool tapPoll(bool live) {
   if (!live || !gHooked) return false;
@@ -1106,6 +1248,7 @@ bool tapPoll(bool live) {
     } else if (gTapConsumed) {
       gHandMisses = 0;
     }
+    if (gLastTap == Tap::Sweep && !gTapConsumed) sweepStuck(now); // 游戏没调放方块（对着生物、开着界面）
     gLastTap = Tap::None;
   }
   if (now - gUserHoldAt.load(std::memory_order_relaxed) < 200000000) return false; // 玩家自己按着
@@ -1122,6 +1265,7 @@ bool tapPoll(bool live) {
     gHandBudget = 0;
   }
   gHandBudgetAt = now;
+  if (tap == Tap::None && sweepWants(now)) tap = Tap::Sweep;
   if (tap == Tap::None && gHandOn.load(std::memory_order_relaxed) && now >= gHandIdleUntil && gHandBudget >= 1) {
     std::lock_guard lock(gMutex);
     if (gHandOps && !gHandOps->empty() && gPlan && gPlan->structure) tap = Tap::Hand;
@@ -1131,6 +1275,7 @@ bool tapPoll(bool live) {
   gTapAt = now;
   gLastTap = tap;
   gTapConsumed = false;
+  if (tap == Tap::Sweep) gSweepTaps++;
   return true;
 }
 
@@ -1142,6 +1287,23 @@ void setHandPrinter(bool on, int perSecond) {
 }
 
 void setNoInteract(bool on) { gNoInteract = on && noInteractReady(); }
+
+void setSweep(bool on, bool flipForward) {
+  gSweep = on && handReady();
+  gSweepFlip = flipForward;
+}
+
+void setSweepCells(const std::vector<schematic::Vec3i> &cells) {
+  std::shared_ptr<const std::unordered_set<std::uint64_t>> p;
+  if (!cells.empty()) {
+    auto set = std::make_shared<std::unordered_set<std::uint64_t>>();
+    set->reserve(cells.size());
+    for (const auto &c : cells) set->insert(cellKey(c.x, c.y, c.z));
+    p = std::move(set);
+  }
+  std::lock_guard lock(gMutex);
+  gSweepCells = std::move(p);
+}
 
 bool noInteractReady() { return gHooked && gUseItemOnOrig; }
 
@@ -1362,6 +1524,9 @@ std::string status() {
          std::to_string(gPickAsks.load()) + " 次（拿到后放 " + std::to_string(gPickArrived.load()) + "，没拿到 " +
          std::to_string(gPickMissed.load()) + "），提前放进快捷栏 " + std::to_string(server::hotbarStocked()) + " 个" +
          (gPickProblem.empty() ? "" : "  " + gPickProblem);
+  if (gSweep.load(std::memory_order_relaxed))
+    s += "\n扫放：按了 " + std::to_string(gSweepTaps.load()) + " 下，放下 " + std::to_string(gSwept.load()) + " 个，附近缺 " +
+         std::to_string(gSweepCells ? gSweepCells->size() : 0) + " 格";
   return s;
 }
 

@@ -34,6 +34,7 @@
 #include <pl/ModMenu.hpp>
 #include <pl/ModMenuConfig.hpp>
 
+#include "MenuLimits.h"
 #include "Settings.h"
 #include "Waypoints.h"
 #include "FigureStore.h"
@@ -69,7 +70,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.69.0";
+constexpr const char *kVersion = "0.69.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -533,10 +534,8 @@ public:
 
   bool enable() {
     scanFiles();
-    if (!registerMenu()) {
-      mSelf.getLogger().error("Failed to register the Mod Menu module");
-      return false;
-    }
+    // Without the menu the rest still works (switch buttons, drawing with the saved settings).
+    if (!registerMenu()) mSelf.getLogger().error("Failed to register the Mod Menu module");
     registerSwitch();
     registerMaterialsSwitch();
     registerSweepSwitch();
@@ -1411,8 +1410,10 @@ private:
 
     pl::modmenu::ModuleBuilder menu(kModuleId, "TechKi");
     menu.modId(mSelf.getId())
-        .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）和 StructGenPack 的 .sgpk。结构文件放在：" + schematicsDir().string() +
-                     "；材质包（.zip/.mcpack 或 png 图片）放在：" + texturesDir().string())
+        .description(menulimits::fit("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）和 StructGenPack 的 .sgpk。结构文件放在：" +
+                                         schematicsDir().string() + "；材质包（.zip/.mcpack 或 png 图片）放在：" +
+                                         texturesDir().string(),
+                                     menulimits::kMaxDescription))
         .defaultEnabled(true)
         .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
@@ -1456,19 +1457,43 @@ private:
         return firstSeen[std::string(a.category) + "|" + a.section] < firstSeen[std::string(b.category) + "|" + b.section];
       });
     }
+    // Within what the launcher takes (MenuLimits.h): past any limit it refuses the whole module. The plain list
+    // gets the first 128 entries (older launchers show only it); the category pages get them all.
+    namespace ml = menulimits;
+    if (items.size() > ml::kMaxNodes) items.resize(ml::kMaxNodes);
+    std::size_t optionsLeft = ml::kMaxOptions, plainCount = 0;
     std::unordered_map<std::string, std::vector<std::string>> choices;
     for (const auto &it : items) {
       const bool choice = it.type == ConfigType::Radio;
       const bool slider = it.type == ConfigType::SliderInt || it.type == ConfigType::SliderFloat;
-      menu.config(it.key, it.hint.empty() ? it.title : it.title + "（" + it.hint + "）", it.type, it.value,
-                  choice || slider ? it.min : "", slider ? it.max : "");
+      std::vector<std::string> labels;
+      if (choice) {
+        std::string_view rest = it.min;
+        while (!rest.empty()) {
+          const auto comma = rest.find(',');
+          labels.push_back(ml::fit(std::string(rest.substr(0, comma)), ml::kMaxString));
+          rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        }
+        if (labels.size() > optionsLeft) labels.resize(optionsLeft);
+        optionsLeft -= labels.size();
+      }
+      const std::string title = ml::fit(it.title, ml::kMaxString), hint = ml::fit(it.hint, ml::kMaxDescription),
+                        value = ml::fit(it.value, ml::kMaxString);
+      if (plainCount < ml::kMaxPlainConfigs) {
+        plainCount++;
+        menu.config(it.key, ml::fit(hint.empty() ? title : title + "（" + hint + "）", ml::kMaxString), it.type, value,
+                    choice   ? ml::join(labels, ml::optionsThatFit(labels, ml::kMaxString))
+                    : slider ? it.min
+                             : "",
+                    slider ? it.max : "");
+      }
       pl::modmenu::ConfigNodeV2 node;
       node.id = it.key;
       node.key = it.key;
       node.category = it.category;
       node.section = it.section;
-      node.title = it.title;
-      node.description = it.hint;
+      node.title = title;
+      node.description = hint;
       node.type = it.type == ConfigType::Toggle        ? ConfigControlTypeV2::Toggle
                   : it.type == ConfigType::SliderInt   ? ConfigControlTypeV2::SliderInt
                   : it.type == ConfigType::SliderFloat ? ConfigControlTypeV2::SliderFloat
@@ -1476,8 +1501,8 @@ private:
                   : it.type == ConfigType::Button      ? ConfigControlTypeV2::Button
                                                        : ConfigControlTypeV2::Choice;
       if (it.type != ConfigType::Button) {
-        node.defaultValue = it.value;
-        node.currentValue = it.value;
+        node.defaultValue = value;
+        node.currentValue = value;
         node.hasCurrentValue = true;
       }
       if (slider) {
@@ -1485,13 +1510,6 @@ private:
         node.maxValue = it.max;
       }
       if (choice) {
-        auto &labels = choices[it.key];
-        std::string_view rest = it.min;
-        while (!rest.empty()) {
-          const auto comma = rest.find(',');
-          labels.emplace_back(rest.substr(0, comma));
-          rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
-        }
         for (std::size_t i = 0; i < labels.size(); i++) {
           pl::modmenu::ConfigOptionV2 option;
           option.value = std::to_string(i);
@@ -1500,6 +1518,7 @@ private:
         }
         node.choiceStyle = labels.size() > 4 ? pl::modmenu::ConfigChoiceStyleV2::Dropdown
                                              : pl::modmenu::ConfigChoiceStyleV2::Segmented;
+        choices[it.key] = std::move(labels);
       }
       schema.node(std::move(node));
     }
@@ -1507,7 +1526,11 @@ private:
       std::lock_guard lock(mMutex);
       mChoiceLabels = std::move(choices);
     }
-    if (!menu.registerModule()) return false;
+    if (!menu.registerModule()) {
+      mSelf.getLogger().error("The launcher refused the menu: {} entries", items.size());
+      return false;
+    }
+    mSelf.getLogger().info("Menu: {} entries, {} in the plain list", items.size(), plainCount);
     // Looked up at run time: a launcher without category pages still loads the mod, with the plain list.
     using SetSchemaFn = bool (*)(std::string_view, std::string_view);
     static const auto setSchema = reinterpret_cast<SetSchemaFn>(dlsym(

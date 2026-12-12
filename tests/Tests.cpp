@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "MenuLimits.h"
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
 #include "bot/BotCommand.h"
@@ -878,6 +879,24 @@ static void testBrArchive() {
   bad[16 + 252] = 200; // first entry runs past the end
   CHECK(!assets::readBrArchive(bad));
   CHECK(!assets::readBrArchive(std::span<const std::uint8_t>(bytes.data(), 20))); // records cut off
+}
+
+static void testMenuLimits() {
+  namespace ml = menulimits;
+  CHECK(ml::fit("abc", 3) == "abc");
+  const std::string zh = "投影投影投影"; // 18 bytes, 3 each
+  const std::string cut = ml::fit(zh, 10);
+  CHECK(cut.size() <= 10);
+  CHECK(cut == "投影…"); // 6 + 3: never half a character
+  CHECK(ml::fit(std::string(3000, 'a'), ml::kMaxString).size() == ml::kMaxString);
+  const std::vector<std::string> opts = {"aa", "bbb", "c"};
+  CHECK(ml::optionsThatFit(opts, 100) == 3);
+  CHECK(ml::optionsThatFit(opts, 6) == 2); // "aa,bbb"
+  CHECK(ml::optionsThatFit(opts, 5) == 1);
+  CHECK(ml::join(opts, 2) == "aa,bbb");
+  std::vector<std::string> many(400, "some/folder/a long structure name.mcstructure");
+  const auto n = ml::optionsThatFit(many, ml::kMaxString);
+  CHECK(n > 0 && n < many.size() && ml::join(many, n).size() <= ml::kMaxString);
 }
 
 static void testNames() {
@@ -2529,6 +2548,7 @@ int main(int argc, char **argv) {
   testHeldItem();
   testShapes();
   testNames();
+  testMenuLimits();
   testBrArchive();
   testVerify();
   testMemory();

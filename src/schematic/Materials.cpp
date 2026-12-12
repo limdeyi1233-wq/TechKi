@@ -67,6 +67,7 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
       {"lit_deepslate_redstone_ore", "deepslate_redstone_ore"},
       {"daylight_detector_inverted", "daylight_detector"},
       {"tripwire", "string"},
+      {"trip_wire", "string"},
       {"wheat", "wheat_seeds"},
       {"carrots", "carrot"},
       {"potatoes", "potato"},

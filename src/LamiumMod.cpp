@@ -67,7 +67,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.64.0";
+constexpr const char *kVersion = "0.65.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2143,6 +2143,21 @@ private:
           case schematic::easy::Why::WaitSupport:
             t += "现在放方向会错（服务器上改不了方向），先放它要贴着的旁边那格";
             break;
+          case schematic::easy::Why::FaceBed: {
+            std::string dir;
+            if (lf->structure)
+              if (const int i = expectedAt(s, *lf->structure, n->cell.x, n->cell.y, n->cell.z);
+                  i >= 0 && std::size_t(i) < mExpected.size())
+                switch (schematic::easy::bedFacing(mExpected[std::size_t(i)])) {
+                case 2: dir = "北"; break;
+                case 3: dir = "南"; break;
+                case 4: dir = "西"; break;
+                case 5: dir = "东"; break;
+                default: break;
+                }
+            t += "床头朝人面朝的方向放，面朝" + (dir.empty() ? std::string("床头那边") : dir) + "再点（不然床头会进别的格子）";
+            break;
+          }
           case schematic::easy::Why::WantsAir: t += "投影里这一格是空的"; break;
           case schematic::easy::Why::WantsLiquid:
             t += "投影里这一格是" + std::string(n->item.find("lava") != std::string::npos ? "岩浆" : "水");

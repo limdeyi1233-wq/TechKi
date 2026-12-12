@@ -631,7 +631,7 @@ static void testVerify() {
     CHECK(schematic::compareBlock({"minecraft:carved_pumpkin", {}}, "minecraft:lit_pumpkin", {}) ==
           CellStatus::WrongBlock); // a jack o'lantern is another block
     CHECK(schematic::compareBlock({"minecraft:daylight_detector", {}}, "minecraft:daylight_detector_inverted", {}) ==
-          CellStatus::WrongBlock);
+          CellStatus::WrongState); // the same block clicked once: placed with the same item, set by easy place's fix
     CHECK(schematic::compareBlock({"minecraft:hopper", StateMap{{"facing_direction", 2}, {"toggle_bit", 0}}},
                                   "minecraft:hopper", StateMap{{"facing_direction", 2}, {"toggle_bit", 1}}) ==
           CellStatus::Correct);
@@ -1985,6 +1985,83 @@ static void testEasyPlace() {
     cq.ray = {{10, 2, 0}, {10, 1, 0}, {10, 0, 0}};
     cd = decide(cq, palC, expC, worldC);
     CHECK((cd.action == Action::Redirect && !cd.click.exact));
+  }
+  { // 门只能点下面方块的顶（点旁边墙的侧面游戏不放）；活板门点它挂的那一面；床头朝人面朝的方向
+    std::map<std::tuple<int, int, int>, std::string> w5{{{6, 0, 0}, "minecraft:stone"}, {{6, 1, 0}, "minecraft:stone"}};
+    WorldFn world5 = [&](int x, int y, int z) -> const std::string * {
+      if (auto it = w5.find({x, y, z}); it != w5.end()) return &it->second;
+      return y < 0 ? &stone : &air;
+    };
+    std::vector<BlockSpec> palD = {spec("minecraft:air"), spec("minecraft:wooden_door", {{"upper_block_bit", 0}}),
+                                   spec("minecraft:wooden_door", {{"upper_block_bit", 1}})};
+    ExpectedFn expD = [](int x, int y, int z) { return x == 5 && z == 0 ? (y == 0 ? 1 : y == 1 ? 2 : -1) : -1; };
+    Query dq;
+    dq.ray = {{3, 0, 0}, {4, 0, 0}, {5, 0, 0}, {6, 0, 0}};
+    dq.hitBlock = true;
+    dq.hit = {6, 0, 0};
+    dq.hitFace = 4;
+    dq.held = "minecraft:wooden_door";
+    auto dd = decide(dq, palD, expD, world5);
+    CHECK((dd.action == Action::Redirect && dd.click.face == 1 && dd.click.support == Vec3i{5, -1, 0}));
+    w5[{5, -1, 0}] = "minecraft:chest"; // 下面是箱子（点了会打开）：不从墙的侧面点，对着空气放
+    dq.airPlace = true;
+    dd = decide(dq, palD, expD, world5);
+    CHECK((dd.action == Action::Redirect && dd.click.air));
+    w5.erase({5, -1, 0});
+    CHECK(needsFloor(spec("minecraft:sunflower", {{"upper_block_bit", 0}})));
+
+    std::vector<BlockSpec> palT = {spec("minecraft:air"),
+                                   spec("minecraft:oak_trapdoor", {{"direction", 0}, {"upside_down_bit", 1}, {"open_bit", 0}})};
+    ExpectedFn expT = [](int x, int y, int z) { return x == 5 && y == 0 && z == 0 ? 1 : -1; };
+    Query tq;
+    tq.ray = {{3, 0, 0}, {4, 0, 0}, {5, 0, 0}, {6, 0, 0}};
+    tq.held = "minecraft:oak_trapdoor";
+    auto td = decide(tq, palT, expT, world5);
+    CHECK((td.action == Action::Redirect && !td.click.exact)); // 朝东要点西边方块的东面，西边还没有
+    w5[{4, 0, 0}] = "minecraft:stone";
+    tq.ray = {{5, 2, 0}, {5, 1, 0}, {5, 0, 0}};
+    td = decide(tq, palT, expT, world5);
+    CHECK((td.action == Action::Redirect && td.click.exact && td.click.face == 5 && td.click.support == Vec3i{4, 0, 0} &&
+           td.click.hit[1] > 0.5f));
+
+    std::vector<BlockSpec> palB = {spec("minecraft:air"), spec("minecraft:bed", {{"direction", 3}, {"head_piece_bit", 0}}),
+                                   spec("minecraft:bed", {{"direction", 3}, {"head_piece_bit", 1}})};
+    ExpectedFn expB = [](int x, int y, int z) { return y == 0 && z == 3 ? (x == 1 ? 1 : x == 2 ? 2 : -1) : -1; };
+    Query bq;
+    bq.ray = {{1, 2, 3}, {1, 1, 3}, {1, 0, 3}};
+    bq.held = "minecraft:bed";
+    bq.facing = 2; // 面朝北，床要床头朝东
+    auto bd = decide(bq, palB, expB, world5);
+    CHECK((bd.action == Action::Block && bd.why == Why::FaceBed));
+    bq.facing = 5;
+    bd = decide(bq, palB, expB, world5);
+    CHECK((bd.action == Action::Redirect && bd.target == Vec3i{1, 0, 3}));
+    CHECK((bedFacing(palB[1]) == 5 && bedFacing(palB[2]) == -1));
+  }
+  { // 红石类：点亮的灯、反相阳光探测器、铜灯、绊线
+    CHECK((schematic::heldItemFor(spec("minecraft:trip_wire")).first == "minecraft:string"));
+    const auto inverted = spec("minecraft:daylight_detector_inverted", {{"redstone_signal", 0}});
+    CHECK(schematic::compareBlock(inverted, "minecraft:daylight_detector", {{"redstone_signal", 0}}) ==
+          schematic::CellStatus::WrongState);
+    auto turned = turnedLike(spec("minecraft:daylight_detector", {{"redstone_signal", 3}}), inverted);
+    CHECK((turned && turned->name == "minecraft:daylight_detector_inverted"));
+    CHECK(schematic::compareBlock(spec("minecraft:copper_bulb", {{"lit", 1}, {"powered_bit", 0}}), "minecraft:copper_bulb",
+                                  {{"lit", 0}, {"powered_bit", 0}}) == schematic::CellStatus::Correct);
+    // 点着放好的灯（投影里是点亮的灯）往外放：不是往灯里叠东西，照常看外面那格（投影里是空的：拦下）
+    std::vector<BlockSpec> palL = {spec("minecraft:air"), spec("minecraft:lit_redstone_lamp")};
+    std::map<std::tuple<int, int, int>, std::string> w6{{{2, 0, 0}, "minecraft:redstone_lamp"}};
+    WorldFn world6 = [&](int x, int y, int z) -> const std::string * {
+      if (auto it = w6.find({x, y, z}); it != w6.end()) return &it->second;
+      return y < 0 ? &stone : &air;
+    };
+    ExpectedFn expL = [](int x, int y, int z) { return y == 0 && z == 0 && (x == 2 || x == 3) ? (x == 2 ? 1 : 0) : -1; };
+    Query lq;
+    lq.hitBlock = true;
+    lq.hit = {2, 0, 0};
+    lq.hitFace = 5;
+    lq.held = "minecraft:redstone_lamp";
+    auto ld = decide(lq, palL, expL, world6);
+    CHECK((ld.action == Action::Block && ld.why == Why::WantsAir && ld.target == Vec3i{3, 0, 0}));
   }
   { // 铁轨要站在方块上：下面空着时不从旁边点（游戏不让放），拦下说下面要先有方块
     std::vector<BlockSpec> palR = {spec("minecraft:air"), spec("minecraft:golden_rail", {{"rail_direction", 1}})};

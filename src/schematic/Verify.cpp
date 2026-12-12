@@ -111,14 +111,22 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
   }
   if (expected.name == actualName || runningName(expected.name) == runningName(actualName)) {
     const bool fire = shortName(expected.name) == "fire" || shortName(expected.name) == "soul_fire";
+    const bool bulb = shortName(expected.name).ends_with("copper_bulb"); // lit: toggled by redstone pulses
     for (const auto &[key, value] : expected.states) {
-      if (isVolatileState(key) || (fire && key == "age")) continue; // fire ages by itself
+      if (isVolatileState(key) || (fire && key == "age") || (bulb && key == "lit")) continue; // fire ages by itself
       auto it = actualStates.find(key);
       if (it == actualStates.end() || it->second != value) return CellStatus::WrongState;
     }
     return CellStatus::Correct;
   }
   if (isReplaceable(expected.name) && haveNothing) return CellStatus::Correct;
+  // An inverted daylight detector is the same block clicked once: its state, not another block.
+  auto plainDetector = [](std::string_view n) {
+    n = shortName(n);
+    return n == "daylight_detector_inverted" ? std::string_view("daylight_detector") : n;
+  };
+  if (plainDetector(expected.name) == "daylight_detector" && plainDetector(actualName) == "daylight_detector")
+    return CellStatus::WrongState;
   return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;
 }
 

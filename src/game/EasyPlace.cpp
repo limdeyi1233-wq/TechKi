@@ -552,11 +552,14 @@ std::shared_ptr<const Plan> currentPlan() {
   return gPlan;
 }
 
+int lookFacing();
+
 /** exactRay：不找射线旁边的（扫放）；skip(x,y,z)：这些格子当作投影外面（扫放刚放不下的）。 */
 se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false,
                        const std::function<bool(int, int, int)> &skip = {}) {
   q.sneakClicks = sneakClicksFor(q.held);
   q.canFix = gFix.load(std::memory_order_relaxed) && !plan.handles.empty() && server::inLocalWorld();
+  q.facing = lookFacing();
   std::lock_guard lock(gReadMutex);
   ensureMap();
   q.protect = gProtect.load(std::memory_order_relaxed);
@@ -636,6 +639,16 @@ bool sweepCamera(float pos[3], float dir[3]) {
   const float flip = gSweepFlip.load(std::memory_order_relaxed) ? -1.0f : 1.0f;
   for (int k = 0; k < 3; k++) pos[k] = cam.position[k], dir[k] = cam.forward[k] * flip;
   return std::isfinite(dir[0]) && std::isfinite(dir[1]) && std::isfinite(dir[2]);
+}
+
+/** 人面朝的水平方向（面号 2 北、3 南、4 西、5 东），相机读不到时 -1：放床时床头朝这边。 */
+int lookFacing() {
+  float pos[3], dir[3];
+  if (!sweepCamera(pos, dir)) return -1;
+  const float ax = std::fabs(dir[0]), az = std::fabs(dir[2]);
+  if (ax < 0.05f && az < 0.05f) return -1; // 正对着上下：看不出
+  if (ax > az) return dir[0] > 0 ? 5 : 4;
+  return dir[2] > 0 ? 3 : 2;
 }
 
 /** 扫放按了这一下游戏没反应（对着生物、开着界面）：相机挪开以前、1.5 秒内不再按。 */
@@ -1035,7 +1048,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     if (r) gHoldLast = now;
     return r;
   }
-  if (d.why == se::Why::WaitSupport) note(d, d.why);
+  if (d.why == se::Why::WaitSupport || d.why == se::Why::FaceBed) note(d, d.why);
   return orig(gm, stack, a2, a3);
 }
 

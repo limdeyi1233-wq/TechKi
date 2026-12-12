@@ -18,6 +18,9 @@ constexpr std::string_view kNs = "minecraft:";
 
 std::string_view shortOf(std::string_view n) { return n.starts_with(kNs) ? n.substr(kNs.size()) : n; }
 
+/** 门（不是活板门）：wooden_door、iron_door、spruce_door、copper_door…… */
+bool isDoorName(std::string_view n) { return n.ends_with("door") && !n.ends_with("trapdoor"); }
+
 const std::string *strState(const BlockSpec &b, std::string_view key) {
   auto it = b.states.find(key);
   return it == b.states.end() ? nullptr : std::get_if<std::string>(&it->second);
@@ -75,6 +78,14 @@ Rule ruleFor(const BlockSpec &want) {
     else if (const int f = faceByName(*l); f >= 0) r.faces = bit(f);
   }
   if (n.ends_with("standing_sign") || n == "standing_banner") r.faces = bit(1);
+  // 门：基岩版只能点下面方块的顶放（DoorItem 点别的面不放）
+  if (isDoorName(n)) r.faces = bit(1);
+  // 活板门：点侧面时挂在点的那个方块上，朝向就是点的那一面（direction 0 东、1 西、2 南、3 北）
+  if (n.ends_with("trapdoor"))
+    if (const auto dir = numState(want, "direction"); dir && *dir >= 0 && *dir <= 3) {
+      constexpr int kFace[4] = {5, 4, 3, 2};
+      r.faces = bit(kFace[*dir]);
+    }
   if (n.ends_with("hanging_sign")) r.faces = numState(want, "hanging").value_or(0) ? bit(0) : kSides;
   if (n == "pointed_dripstone") r.faces = numState(want, "hanging").value_or(0) ? bit(0) : bit(1);
   if (n == "bell")
@@ -111,6 +122,13 @@ bool sneakClickable(std::string_view name) {
   return true;
 }
 
+int bedFacing(const BlockSpec &want) {
+  if (shortOf(want.name) != "bed" || numState(want, "head_piece_bit").value_or(0)) return -1;
+  const auto dir = numState(want, "direction"); // 0 南、1 西、2 北、3 东：床头在床脚的这一边
+  constexpr int kFace[4] = {3, 4, 2, 5};
+  return dir && *dir >= 0 && *dir <= 3 ? kFace[*dir] : -1;
+}
+
 bool needsFloor(const BlockSpec &want) {
   const auto n = shortOf(want.name);
   if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
@@ -125,14 +143,14 @@ bool needsFloor(const BlockSpec &want) {
   if (n.ends_with("_stem")) // 西瓜、南瓜茎（不是菌柄、绯红、诡异的茎）
     return n.find("mushroom") == std::string_view::npos && n.find("crimson") == std::string_view::npos &&
            n.find("warped") == std::string_view::npos;
-  static constexpr std::array<std::string_view, 43> kPlants = {
+  static constexpr std::array<std::string_view, 48> kPlants = {
       "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
       "lily_of_the_valley", "wither_rose", "torchflower", "closed_eyeblossom", "open_eyeblossom", "red_flower",
       "yellow_flower", "short_grass", "tallgrass", "fern", "deadbush", "short_dry_grass", "tall_dry_grass", "bush",
       "firefly_bush", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "crimson_roots",
       "warped_roots", "nether_sprouts", "wheat", "carrots", "potatoes", "beetroot", "sweet_berry_bush",
       "torchflower_crop", "pitcher_crop", "nether_wart", "double_plant", "tall_grass", "large_fern", "pink_petals",
-      "wildflowers", "leaf_litter"};
+      "wildflowers", "leaf_litter", "sunflower", "lilac", "rose_bush", "peony", "pitcher_plant"};
   for (auto k : kPlants)
     if (n == k) return true;
   return false;
@@ -159,13 +177,15 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   const auto wn = shortOf(want.name);
   const bool fire = wn == "fire" || wn == "soul_fire";
   if (fire) allowAir = false;
+  // 门只能点顶面（或者点这一格本身，就是对着空气放）：别的面游戏不放
+  const bool topOnly = fire || isDoorName(wn);
   auto allowed = [&](int f) { return faceAllowed(r, f); };
   int order[7], n = 0;
   if (preferFace >= 0 && preferFace < 6) order[n++] = preferFace;
   for (int f : {1, 2, 3, 4, 5, 0})
     if (f != preferFace) order[n++] = f;
   for (const bool strict : {true, false}) {
-    if (fire && !strict) break;
+    if (topOnly && !strict) break;
     for (int i = 0; i < n; i++) {
       const int f = order[i];
       if (strict && !allowed(f)) continue;
@@ -309,6 +329,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       d.why = Why::WrongItem;
       return d;
     }
+    if (const int need = bedFacing(w); need >= 0 && q.facing >= 0 && q.facing != need) {
+      d.why = Why::FaceBed;
+      if (!q.redirectOnly) d.action = Action::Block;
+      return d;
+    }
     int prefer = -1;
     if (q.hitBlock)
       for (int f = 0; f < 6; f++)
@@ -351,6 +376,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
         }
         if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace, hasBlock)) {
           if (!c->exact && exactSoon(w, cell)) continue; // 先放它要贴着的那格
+          if (const int need = bedFacing(w); need >= 0 && q.facing >= 0 && q.facing != need) continue;
           Decision n;
           n.action = Action::Redirect;
           n.target = cell;
@@ -369,7 +395,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     if (isInteractive(*hitName)) return d; // 开箱子、按按钮
     // 叠进点中的方块（第二块半砖、更多蜡烛……）：那一格要的就是手上的东西。
     if (const int hi = at(q.hit); hi >= 0 && heldItemFor(palette[std::size_t(hi)]).first == q.held &&
-                                  *hitName != palette[std::size_t(hi)].name)
+                                  runningName(*hitName) != runningName(palette[std::size_t(hi)].name))
       return d;
   }
   if (q.hitFace < 0 || q.hitFace > 5) return d;
@@ -404,6 +430,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.why = Why::WrongItem;
     return d;
   }
+  if (const int need = bedFacing(pw); need >= 0 && q.facing >= 0 && q.facing != need) {
+    d.action = Action::Block;
+    d.why = Why::FaceBed;
+    return d;
+  }
   // 东西对：按投影的方向放（必要时换一个邻居点）。
   if (auto c = chooseClick(pw, p, canClick, q.hitFace, false, hasBlock)) {
     if (!c->exact && !q.canFix && exactSoon(pw, p)) {
@@ -425,6 +456,7 @@ bool sameKind(std::string_view a, std::string_view b) {
     n = shortOf(n);
     for (std::string_view p : {"unpowered_", "powered_", "unlit_", "lit_"})
       if (n.starts_with(p)) return n.substr(p.size());
+    if (n == "daylight_detector_inverted") return n.substr(0, n.size() - 9);
     return n;
   };
   return kind(a) == kind(b);
@@ -446,6 +478,12 @@ std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want
   if (!sameKind(have.name, want.name)) return std::nullopt;
   BlockSpec out = have;
   bool changed = false;
+  // 阳光探测器：反相的是另一个名字（点一下就换），按投影换过去
+  if (const auto wn = shortOf(want.name), hn = shortOf(have.name);
+      wn != hn && (wn == "daylight_detector_inverted" || hn == "daylight_detector_inverted")) {
+    out.name = want.name;
+    changed = true;
+  }
   for (const auto &[key, value] : want.states) {
     if (!isTurnState(key)) continue;
     auto it = out.states.find(key);

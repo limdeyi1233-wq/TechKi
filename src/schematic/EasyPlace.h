@@ -74,6 +74,7 @@ enum class Why : std::uint8_t {
   NoFloor,     // 要站在方块上的（铁轨、红石线……），下面还没有方块
   Follows,     // 投影里这格是活塞头、门的上半这类：自己会出来，不用放东西进去
   WaitSupport, // 方向放不对：它要贴着的那格投影里有方块、还没放（那格现在就放得对），先放那格
+  FaceBed,     // 床头朝人面朝的方向：人朝向和投影里的床不一样，放下去床头会进别的格子
 };
 
 struct Decision {
@@ -106,7 +107,12 @@ struct Query {
   bool canFix = true;
   // 自动放的（扫放）：方向放不对、先放旁边一格就放得对的格子这次不放（单人也是，省得放了再改）
   bool patient = false;
+  // 人面朝的水平方向（面号 2 北、3 南、4 西、5 东），-1 不知道：床头朝这边
+  int facing = -1;
 };
+
+/** 床脚（投影里的）要人面朝的方向（面号 2..5），不是床脚 -1。 */
+int bedFacing(const BlockSpec &want);
 
 /** 投影里这格要什么：调色板序号，-1 不在投影里（外面、隐藏的层、结构空位）。 */
 using ExpectedFn = std::function<int(int, int, int)>;

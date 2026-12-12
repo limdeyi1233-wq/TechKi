@@ -70,7 +70,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.69.1";
+constexpr const char *kVersion = "0.69.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -557,6 +557,7 @@ public:
     pl::modmenu::unregisterModule(kSweepModule);
     game::easy::setSweep(false, false);
     pl::modmenu::unregisterModule(kModuleId);
+    mMenuPages = false;
     mSelf.getLogger().info("Disabled");
     return true;
   }
@@ -579,6 +580,7 @@ private:
   std::atomic_bool mModuleOn{true};
   std::atomic_bool mRunning{false};
   std::atomic_bool mRescan{false};
+  bool mMenuPages = false; // registered, with its category pages (registerMenu: enable, then the worker only)
   std::atomic_bool mMenuDirty{false};       // re-register the menu (layer changed by a button, new height)
   std::atomic_int mLayerMax{383};           // top layer of the loaded structure, for the slider
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
@@ -1526,17 +1528,24 @@ private:
       std::lock_guard lock(mMutex);
       mChoiceLabels = std::move(choices);
     }
+    // Looked up at run time: a launcher without category pages still loads the mod, with the plain list.
+    using SetSchemaFn = bool (*)(std::string_view, std::string_view);
+    static const auto setSchema = reinterpret_cast<SetSchemaFn>(dlsym(
+        RTLD_DEFAULT, "_ZN2pl7modmenu19setConfigSchemaJsonENSt6__ndk117basic_string_viewIcNS1_11char_traitsIcEEEES5_"));
+    const std::string schemaJson = schema.toJson();
+    // Already in the menu with category pages: change them in place. The launcher sees the new revision within a
+    // second and redraws the open page where it is; registering again would close it, lose the tab and the scroll
+    // position, turn the module back on and start the revision over (an open page then misses the change).
+    if (mMenuPages && setSchema && setSchema(kModuleId, schemaJson)) return true;
+    pl::modmenu::unregisterModule(kModuleId);
+    mMenuPages = false;
     if (!menu.registerModule()) {
       mSelf.getLogger().error("The launcher refused the menu: {} entries", items.size());
       return false;
     }
     mSelf.getLogger().info("Menu: {} entries, {} in the plain list", items.size(), plainCount);
-    // Looked up at run time: a launcher without category pages still loads the mod, with the plain list.
-    using SetSchemaFn = bool (*)(std::string_view, std::string_view);
-    static const auto setSchema = reinterpret_cast<SetSchemaFn>(dlsym(
-        RTLD_DEFAULT, "_ZN2pl7modmenu19setConfigSchemaJsonENSt6__ndk117basic_string_viewIcNS1_11char_traitsIcEEEES5_"));
-    if (!setSchema || !setSchema(kModuleId, schema.toJson()))
-      mSelf.getLogger().warn("Category menu not taken; the plain list stays");
+    mMenuPages = setSchema && setSchema(kModuleId, schemaJson);
+    if (!mMenuPages) mSelf.getLogger().warn("Category menu not taken; the plain list stays");
     return true;
   }
 
@@ -2367,10 +2376,7 @@ private:
         std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
         mMenuDirty = true;
       }
-      if (mMenuDirty.exchange(false)) {
-        pl::modmenu::unregisterModule(kModuleId);
-        registerMenu();
-      }
+      if (mMenuDirty.exchange(false)) registerMenu();
       if (mModuleOn) {
         Settings s;
         {

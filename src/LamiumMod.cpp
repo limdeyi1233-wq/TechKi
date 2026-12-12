@@ -70,7 +70,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.69.2";
+constexpr const char *kVersion = "0.70.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1107,17 +1107,12 @@ private:
         {"place", "方向", "mirrorZ", "前后镜像 (Z)", ConfigType::Toggle, b(p.transform.mirrorZ), "", "", ""},
         {"place", "锁定", "locked", "锁定投影位置", ConfigType::Toggle, b(s.locked), "", "",
          "确认好位置后打开，防止误改位置/旋转/镜像/文件"},
-        {"place", "替换方块", "replaceAimed", "把准星对着的这种换成手上的", ConfigType::Button, "", "", "",
-         "准星对着投影里的一个方块、手上拿着要换成的方块，按一下：投影里所有这种方块（同名的，台阶楼梯的方向等照旧）都换成手上的，"
-         "显示、材料清单、轻松放置、打印机、一键粘贴都照新的来。每个结构文件分开记、会保存。读手上的东西要单人或本机开的世界"},
-        {"place", "替换方块", "replaceUndo", "撤销上一次替换", ConfigType::Button, "", "", "", ""},
-        {"place", "替换方块", "replaceClear", "撤销所有替换", ConfigType::Button, "", "", "", replaceSummary(s)},
         // Layers.
-        {"layer", "分层", "layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
+        {"place", "分层", "layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
          "全部,只显示一层,这一层及以下", "", ""},
-        {"layer", "分层", "layerUp", "上一层 ▲", ConfigType::Button, "", "", "", ""},
-        {"layer", "分层", "layerDown", "下一层 ▼", ConfigType::Button, "", "", "", ""},
-        {"layer", "分层", "layer", "层", ConfigType::SliderInt, std::to_string(std::min(p.layer, mLayerMax.load())), "0",
+        {"place", "分层", "layerUp", "上一层 ▲", ConfigType::Button, "", "", "", ""},
+        {"place", "分层", "layerDown", "下一层 ▼", ConfigType::Button, "", "", "", ""},
+        {"place", "分层", "layer", "层", ConfigType::SliderInt, std::to_string(std::min(p.layer, mLayerMax.load())), "0",
          layerMax, "从下往上，0 开始"},
         // How it looks.
         {"view", "缺的方块", "ghostStyle", "缺的方块显示成", ConfigType::Radio, std::to_string(s.ghostStyle),
@@ -1154,29 +1149,34 @@ private:
         {"build", "错误列表", "errorNext", "指向下一个", ConfigType::Button, "", "", "", "标记换到列表里的下一个（按距离排）"},
         {"build", "错误列表", "errorListExtra", "也列出多余的方块", ConfigType::Toggle, b(s.errorListExtra), "", "",
          "结构里是空气、世界里有方块的格子也列出来（总数总会算）"},
+        {"build", "替换方块", "replaceAimed", "把准星对着的这种换成手上的", ConfigType::Button, "", "", "",
+         "准星对着投影里的一个方块、手上拿着要换成的方块，按一下：投影里所有这种方块（同名的，台阶楼梯的方向等照旧）都换成手上的，"
+         "显示、材料清单、轻松放置、打印机、一键粘贴都照新的来。每个结构文件分开记、会保存。读手上的东西要单人或本机开的世界"},
+        {"build", "替换方块", "replaceUndo", "撤销上一次替换", ConfigType::Button, "", "", "", ""},
+        {"build", "替换方块", "replaceClear", "撤销所有替换", ConfigType::Button, "", "", "", replaceSummary(s)},
         // Saving a box of the world.
-        {"save", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内；单人或本机开的世界"},
-        {"save", "选区", "selCorner2", "角 2 设为准星对着的方块", ConfigType::Button, "", "", "", ""},
-        {"save", "选区", "selX1", "角 1 X", ConfigType::Text, std::to_string(s.selX1), "", "", ""},
-        {"save", "选区", "selY1", "角 1 Y", ConfigType::Text, std::to_string(s.selY1), "", "", ""},
-        {"save", "选区", "selZ1", "角 1 Z", ConfigType::Text, std::to_string(s.selZ1), "", "", ""},
-        {"save", "选区", "selX2", "角 2 X", ConfigType::Text, std::to_string(s.selX2), "", "", ""},
-        {"save", "选区", "selY2", "角 2 Y", ConfigType::Text, std::to_string(s.selY2), "", "", ""},
-        {"save", "选区", "selZ2", "角 2 Z", ConfigType::Text, std::to_string(s.selZ2), "", "", ""},
-        {"save", "选区", "selShow", "显示选区", ConfigType::Toggle, b(s.selShow), "", "",
+        {"tools", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内；单人或本机开的世界"},
+        {"tools", "选区", "selCorner2", "角 2 设为准星对着的方块", ConfigType::Button, "", "", "", ""},
+        {"tools", "选区", "selX1", "角 1 X", ConfigType::Text, std::to_string(s.selX1), "", "", ""},
+        {"tools", "选区", "selY1", "角 1 Y", ConfigType::Text, std::to_string(s.selY1), "", "", ""},
+        {"tools", "选区", "selZ1", "角 1 Z", ConfigType::Text, std::to_string(s.selZ1), "", "", ""},
+        {"tools", "选区", "selX2", "角 2 X", ConfigType::Text, std::to_string(s.selX2), "", "", ""},
+        {"tools", "选区", "selY2", "角 2 Y", ConfigType::Text, std::to_string(s.selY2), "", "", ""},
+        {"tools", "选区", "selZ2", "角 2 Z", ConfigType::Text, std::to_string(s.selZ2), "", "", ""},
+        {"tools", "选区", "selShow", "显示选区", ConfigType::Toggle, b(s.selShow), "", "",
          "黄框画出选区，角 1 绿、角 2 红。现在：" + selSize},
-        {"save", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
-        {"save", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
+        {"tools", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
+        {"tools", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
          "存成 .mcstructure 放进结构文件夹，可以直接选来投影、粘贴，也能用结构方块加载。存方块、方块里的水、"
          "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界；选区里的区块都要已加载，"
          "最多 400 万格。现在：" + selSize},
         // Hopper counters.
-        {"counter", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
+        {"tools", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
          "屏幕右边列出每个计数器：数了多少、每小时多少（按游戏刻算）、多久了、都有什么"},
-        {"counter", "漏斗计数器", "hopperAim", "准星对着的漏斗设为计数器（再按取消）", ConfigType::Button, "", "", "",
+        {"tools", "漏斗计数器", "hopperAim", "准星对着的漏斗设为计数器（再按取消）", ConfigType::Button, "", "", "",
          "进入这个漏斗的物品每刻都被数完删掉（像 Java 版 Carpet 的计数器），漏斗别朝着别的容器。最多 4 个；"
          "单人或本机开的世界，退出世界就清掉"},
-        {"counter", "漏斗计数器", "hopperReset", "全部清零", ConfigType::Button, "", "", "", ""},
+        {"tools", "漏斗计数器", "hopperReset", "全部清零", ConfigType::Button, "", "", "", ""},
         {"easy", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
@@ -1196,7 +1196,7 @@ private:
         {"easy", "放对", "noInteractEasy", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
          "和「玩家」页「放置」里的是同一个开关。开着时（单人）：拿着方块点熔炉、箱子、漏斗这类方块不打开界面，"
          "直接放在点的那一面外面，轻松放置也会点着它们放（漏斗口朝着漏斗一次放对）；关掉就照常打开"},
-        {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
+        {"easy", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"printer", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
          "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
@@ -1388,11 +1388,11 @@ private:
     }
 
     { // 多个投影
-      items.push_back({"multi", "其他投影", "extrasShown", "显示其他投影", ConfigType::Toggle, b(s.extrasShown), "", "",
+      items.push_back({"place", "其他投影", "extrasShown", "显示其他投影", ConfigType::Toggle, b(s.extrasShown), "", "",
                        "列表里的投影和当前投影一起显示。它们只画缺的方块（3D 绘制时带材质，不然画线框），放对了的不画，"
                        "外框淡紫色、上面写着文件名；轻松放置、打印机、粘贴、错误列表、材料清单只对当前投影"});
-      items.push_back({"multi", "其他投影", "extraAdd", "把当前投影留一份在这里", ConfigType::Button, "", "", "",
-                       "当前投影（文件、位置、方向）加进列表，一直显示在原地；然后在「投影：结构与位置」里换文件或挪位置，"
+      items.push_back({"place", "其他投影", "extraAdd", "把当前投影留一份在这里", ConfigType::Button, "", "", "",
+                       "当前投影（文件、位置、方向）加进列表，一直显示在原地；然后在上面换文件或挪位置，"
                        "就是另一个投影。最多 8 个，按世界不分开"});
       if (!s.extras.empty()) {
         std::vector<std::string> names;
@@ -1401,12 +1401,12 @@ private:
                           std::to_string(e.origin.z) + (e.visible ? "" : "（隐藏）"));
         const int sel = std::clamp(extraSel, 0, int(s.extras.size()) - 1);
         const auto &e = s.extras[std::size_t(sel)];
-        items.push_back({"multi", "列表", "extraSel", "选一个", ConfigType::Radio, std::to_string(sel), joinOptions(names),
+        items.push_back({"place", "投影列表", "extraSel", "选一个", ConfigType::Radio, std::to_string(sel), joinOptions(names),
                          "", ""});
-        items.push_back({"multi", "列表", "extraVisible", "显示这一个", ConfigType::Toggle, b(e.visible), "", "", ""});
-        items.push_back({"multi", "列表", "extraSwap", "和当前投影互换", ConfigType::Button, "", "", "",
+        items.push_back({"place", "投影列表", "extraVisible", "显示这一个", ConfigType::Toggle, b(e.visible), "", "", ""});
+        items.push_back({"place", "投影列表", "extraSwap", "和当前投影互换", ConfigType::Button, "", "", "",
                          "选中的变成当前投影（就能对它轻松放置、打印、粘贴），原来的当前投影放进列表里它的位置"});
-        items.push_back({"multi", "列表", "extraDelete", "从列表里删掉", ConfigType::Button, "", "", "", ""});
+        items.push_back({"place", "投影列表", "extraDelete", "从列表里删掉", ConfigType::Button, "", "", "", ""});
       }
     }
 
@@ -1423,15 +1423,12 @@ private:
         });
     using pl::modmenu::ConfigControlTypeV2;
     pl::modmenu::ConfigSchemaBuilder schema;
-    schema.category("place", "投影：结构与位置", "选文件，摆好位置和方向")
-        .category("multi", "投影：多个投影", "同时显示好几个投影")
-        .category("layer", "投影：分层", "一层一层地搭")
-        .category("view", "投影：显示", "缺的方块怎么画，屏幕上显示什么")
-        .category("easy", "投影：轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品")
-        .category("printer", "投影：打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）")
-        .category("build", "投影：建造", "报错模式、错误列表")
-        .category("save", "保存选区", "把世界里框出的一块存成结构文件（单人或本机开的世界）")
-        .category("counter", "漏斗计数器", "数进入漏斗的物品，算每小时产量（单人或本机开的世界）")
+    schema.category("place", "投影", "选结构文件，摆好位置和方向；分层；同时显示好几个投影")
+        .category("view", "投影显示", "缺的方块怎么画，屏幕上显示什么")
+        .category("easy", "轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品")
+        .category("printer", "打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）")
+        .category("build", "报错与替换", "放错了提醒、列出所有错的地方；把投影里的一种方块换成另一种")
+        .category("tools", "技术工具", "把世界里框出的一块存成结构文件、漏斗计数器（单人或本机开的世界）")
         .category("shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle +
                                        "，按世界分开保存")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
@@ -1442,9 +1439,8 @@ private:
         .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
         .defaultCategory("place");
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
-      static constexpr std::string_view kTabs[] = {"place", "multi",  "layer", "view",    "easy",   "printer",
-                                                   "build", "save",   "shape", "wp",      "hud",    "counter",
-                                                   "assist", "player", "soul", "align"};
+      static constexpr std::string_view kTabs[] = {"place", "view", "easy",   "printer", "build", "tools", "shape",
+                                                   "wp",    "hud",  "assist", "player",  "soul",  "align"};
       const auto tab = [](std::string_view c) {
         for (std::size_t i = 0; i < std::size(kTabs); i++)
           if (c == kTabs[i]) return i;
@@ -1462,10 +1458,78 @@ private:
     // Within what the launcher takes (MenuLimits.h): past any limit it refuses the whole module. The plain list
     // gets the first 128 entries (older launchers show only it); the category pages get them all.
     namespace ml = menulimits;
-    if (items.size() > ml::kMaxNodes) items.resize(ml::kMaxNodes);
+    if (items.size() > ml::kMaxNodes / 2) items.resize(ml::kMaxNodes / 2); // room for a section header each
+    // On the category pages a detail shows only while the setting it belongs to is on, so a page lists what is in
+    // use (the plain list of older launchers shows everything).
+    using Op = pl::modmenu::ConfigConditionOpV2;
+    struct ShownWhen {
+      std::string_view key, on; // key shows while setting on is on (Truthy), or equals / differs from value
+      Op op;
+      std::string_view value;
+    };
+    static constexpr ShownWhen kShownWhen[] = {
+        {"layerUp", "layerMode", Op::NotEquals, "0"},     {"layerDown", "layerMode", Op::NotEquals, "0"},
+        {"layer", "layerMode", Op::NotEquals, "0"},       {"ghostDetail", "ghostStyle", Op::Equals, "1"},
+        {"ghostAlpha", "ghostStyle", Op::Equals, "1"},    {"ghostBlue", "ghostStyle", Op::Equals, "1"},
+        {"gl3dLag", "gl3d", Op::Truthy, ""},              {"easyProtect", "easyPlace", Op::Truthy, ""},
+        {"easyFix", "easyPlace", Op::Truthy, ""},         {"noInteractEasy", "easyPlace", Op::Truthy, ""},
+        {"easyNear", "easyPlace", Op::Truthy, ""},        {"easyAir", "easyPlace", Op::Truthy, ""},
+        {"easyPick", "easyPlace", Op::Truthy, ""},        {"easyRate", "easyPlace", Op::Truthy, ""},
+        {"printerSpeed", "printer", Op::Truthy, ""},      {"printerHand", "printer", Op::Truthy, ""},
+        {"reach", "printer", Op::Truthy, ""},             {"errorNext", "errorList", Op::Truthy, ""},
+        {"errorListExtra", "errorList", Op::Truthy, ""},  {"deathTemporary", "deathPoints", Op::Truthy, ""},
+        {"hudCorner", "infoHud", Op::Truthy, ""},         {"hudSize", "infoHud", Op::Truthy, ""},
+        {"hudCoords", "infoHud", Op::Truthy, ""},         {"hudScaled", "infoHud", Op::Truthy, ""},
+        {"hudChunk", "infoHud", Op::Truthy, ""},          {"hudFacing", "infoHud", Op::Truthy, ""},
+        {"hudSpeed", "infoHud", Op::Truthy, ""},          {"hudTarget", "infoHud", Op::Truthy, ""},
+        {"hudLight", "infoHud", Op::Truthy, ""},          {"hudFps", "infoHud", Op::Truthy, ""},
+        {"hudTps", "infoHud", Op::Truthy, ""},            {"hudClock", "infoHud", Op::Truthy, ""},
+        {"nightStrength", "nightVision", Op::Truthy, ""}, {"redstoneHideZero", "redstonePower", Op::Truthy, ""},
+        {"redstoneRadius", "redstonePower", Op::Truthy, ""}, {"edgeMargin", "edgeGuard", Op::Truthy, ""},
+        {"attackTicks", "autoAttack", Op::Truthy, ""},    {"useTicks", "autoUse", Op::Truthy, ""},
+        {"toolGuardLeft", "toolGuard", Op::Truthy, ""},   {"autoElytraDurability", "autoElytra", Op::Truthy, ""},
+        {"soulSpeed", "soul", Op::Truthy, ""},            {"soulMaxDistance", "soul", Op::Truthy, ""},
+        {"soulFlyBack", "soul", Op::Truthy, ""},          {"soulRestoreLook", "soul", Op::Truthy, ""},
+        {"soulLeaveOnHit", "soul", Op::Truthy, ""},       {"soulSeeBody", "soul", Op::Truthy, ""},
+        {"soulHideHand", "soul", Op::Truthy, ""},         {"soulHideHud", "soul", Op::Truthy, ""},
+        {"fov", "fovSource", Op::Equals, "1"},
+    };
+    const auto shownWhen = [](std::string_view key) -> const ShownWhen * {
+      for (const auto &w : kShownWhen)
+        if (w.key == key) return &w;
+      return nullptr;
+    };
+    const auto condition = [](const ShownWhen &w) {
+      pl::modmenu::ConfigConditionV2 c;
+      c.key = std::string(w.on);
+      c.op = w.op;
+      c.value = std::string(w.value);
+      return c;
+    };
     std::size_t optionsLeft = ml::kMaxOptions, plainCount = 0;
     std::unordered_map<std::string, std::vector<std::string>> choices;
-    for (const auto &it : items) {
+    std::string sectionId;
+    for (std::size_t i = 0; i < items.size(); i++) {
+      const auto &it = items[i];
+      // A header that folds starts each section of a page; hidden with its entries when they all are.
+      const auto sameSection = [&](const Item &o) {
+        return std::string_view(o.category) == it.category && std::string_view(o.section) == it.section;
+      };
+      if (i == 0 || !sameSection(items[i - 1])) {
+        pl::modmenu::ConfigNodeV2 head;
+        head.id = sectionId = std::string("sec:") + it.category + ":" + it.section;
+        head.category = it.category;
+        head.title = it.section;
+        head.type = ConfigControlTypeV2::Section;
+        head.collapsible = true;
+        const ShownWhen *common = shownWhen(it.key);
+        for (std::size_t j = i + 1; common && j < items.size() && sameSection(items[j]); j++)
+          if (const auto *w = shownWhen(items[j].key); !w || w->on != common->on || w->op != common->op ||
+                                                         w->value != common->value)
+            common = nullptr;
+        if (common) head.visibleWhen.push_back(condition(*common));
+        schema.node(std::move(head));
+      }
       const bool choice = it.type == ConfigType::Radio;
       const bool slider = it.type == ConfigType::SliderInt || it.type == ConfigType::SliderFloat;
       std::vector<std::string> labels;
@@ -1493,9 +1557,10 @@ private:
       node.id = it.key;
       node.key = it.key;
       node.category = it.category;
-      node.section = it.section;
+      node.section = sectionId;
       node.title = title;
       node.description = hint;
+      if (const auto *w = shownWhen(it.key)) node.visibleWhen.push_back(condition(*w));
       node.type = it.type == ConfigType::Toggle        ? ConfigControlTypeV2::Toggle
                   : it.type == ConfigType::SliderInt   ? ConfigControlTypeV2::SliderInt
                   : it.type == ConfigType::SliderFloat ? ConfigControlTypeV2::SliderFloat
@@ -2399,7 +2464,7 @@ private:
         if (const bool sweep = mSweepModuleOn && mSweepOn; sweep != mSweepWas) {
           mSweepWas = sweep;
           if (sweep)
-            notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（设置「投影：轻松放置」）"
+            notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（菜单「轻松放置」页）"
                    : !game::easy::handReady()    ? "扫放：自动按键没挂上，用不了"
                    : !projectionShown()          ? "扫放：开了，不过投影现在隐藏着"
                                                  : "扫放：开了。准星扫到投影里缺的格子就放，再点一下关掉");
@@ -2631,7 +2696,7 @@ private:
     }
     if (!mExtraViews.empty()) {
       y += 26;
-      text(out, x, y, "另外显示 " + std::to_string(mExtraViews.size()) + " 个投影（菜单「投影：多个投影」）", kOtherBox, 20);
+      text(out, x, y, "另外显示 " + std::to_string(mExtraViews.size()) + " 个投影（菜单「投影」页最下面）", kOtherBox, 20);
     }
     y += 28;
     const auto cam = game::latestCamera();
@@ -4615,7 +4680,7 @@ private:
     const auto &sz = made->size;
     notice("已保存 " + path.filename().string() + "：" + std::to_string(sz.x) + "×" + std::to_string(sz.y) + "×" +
            std::to_string(sz.z) + "，" + std::to_string(made->palette.size()) + " 种方块，" +
-           std::to_string(made->blockEntities.size()) + " 个方块实体。在「投影：结构与位置」里选它");
+           std::to_string(made->blockEntities.size()) + " 个方块实体。在菜单「投影」页里选它");
   }
 
   /** The hopper counters, at the right side from top. */

@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "game/CameraProbe.h"
+#include "render/Mips.h"
 
 namespace lamium::game::ghostgl {
 
@@ -89,6 +90,7 @@ uniform sampler2D uTex;
 uniform vec2 uTileSize;
 uniform float uOutline;
 uniform float uTint;
+uniform float uSolid; // > 0.5: into the depth only, every pixel (the blocks already built)
 in vec2 vLocal;
 in vec2 vTile;
 in float vShade;
@@ -98,10 +100,20 @@ out vec4 oColor;
 void main() {
   vec2 l = clamp(vLocal, vec2(0.001), vec2(0.999));
   vec4 c = texture(uTex, vTile + l * uTileSize);
+  vec2 fw = max(fwidth(vEdge), vec2(1e-5)); // blocks per pixel along the quad's edges
+  if (uSolid > 0.5) {
+    oColor = vec4(0.0);
+    return;
+  }
   if (c.a < 0.5) discard;
   vec3 rgb = c.rgb * vShade;
-  vec2 d = min(vEdge, vSize - vEdge);
-  if (uOutline > 0.5 && min(d.x, d.y) < 0.03) rgb *= 0.4;
+  if (uOutline > 0.5) { // about a pixel wide whatever the distance, soft at its sides; gone when the block is tiny
+    vec2 px = min(vEdge, vSize - vEdge) / fw;
+    float width = clamp(0.025 / max(fw.x, fw.y), 1.0, 3.0);
+    float line = 1.0 - smoothstep(width - 0.5, width + 0.5, min(px.x, px.y));
+    line *= 1.0 - smoothstep(0.08, 0.25, max(fw.x, fw.y));
+    rgb *= 1.0 - 0.6 * line;
+  }
   rgb = mix(rgb, vec3(0.55, 0.85, 1.0) * (0.45 + 0.6 * dot(rgb, vec3(0.3, 0.59, 0.11))), uTint);
   oColor = vec4(rgb, 1.0);
 }
@@ -131,13 +143,14 @@ void main() {
     oColor = c;
     return;
   }
-  if (c.a < 0.5) discard;
   if (uKey.w > 0.5) {
-    if (distance(c.rgb, uKey.rgb) > 0.2) discard;
+    if (c.a < 0.5 || distance(c.rgb, uKey.rgb) > 0.2) discard;
     oColor = uOut;
-  } else {
-    oColor = vec4(c.rgb, uAlpha);
+    return;
   }
+  // Edges drawn with several samples cover part of the pixel: that much of the block's colour.
+  if (c.a < 0.004) discard;
+  oColor = vec4(min(c.rgb / c.a, vec3(1.0)), uAlpha * c.a);
 }
 )";
 
@@ -204,15 +217,27 @@ struct MeshSlot {
   std::shared_ptr<const Mesh> meshKeep;
   const Atlas *atlas = nullptr;
   std::shared_ptr<const Atlas> atlasKeep;
+  int mipLevels = 0; // of the uploaded atlas
 };
+
+using FramebufferTexture2DMultisampleFn = void(GL_APIENTRY *)(GLenum, GLenum, GLenum, GLuint, GLint, GLsizei);
+using RenderbufferStorageMultisampleFn = void(GL_APIENTRY *)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
 
 struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
   GLuint prog = 0, comp = 0, emptyVao = 0;
-  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uTint = -1, uScene = -1, uAlpha = -1, uKey = -1, uOut = -1;
+  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uTint = -1, uSolid = -1, uScene = -1, uAlpha = -1,
+        uKey = -1, uOut = -1;
   GLuint fbo = 0, colorTex = 0, depthRb = 0;
   int fbW = 0, fbH = 0;
+  // Smooth: the blocks drawn with several samples a pixel. With GL_EXT_multisampled_render_to_texture straight into
+  // colorTex (the samples stay in the GPU's tile memory), else into renderbuffers copied into colorTex.
+  bool msChecked = false, msBroken = false, msImplicit = false;
+  int msSamples = 0, msW = 0, msH = 0;
+  GLuint msFbo = 0, msColorRb = 0, msDepthRb = 0;
+  FramebufferTexture2DMultisampleFn fbTexMs = nullptr;
+  RenderbufferStorageMultisampleFn rbStorageMs = nullptr;
   MeshSlot ghosts, entities;
   std::array<MeshSlot, kMaxExtraMeshes> extras;
   // The helpers.
@@ -301,6 +326,7 @@ bool initGL() {
   gGL.uTileSize = glGetUniformLocation(gGL.prog, "uTileSize");
   gGL.uOutline = glGetUniformLocation(gGL.prog, "uOutline");
   gGL.uTint = glGetUniformLocation(gGL.prog, "uTint");
+  gGL.uSolid = glGetUniformLocation(gGL.prog, "uSolid");
   return true;
 }
 
@@ -381,7 +407,8 @@ bool initShapes() {
   return true;
 }
 
-void uploadTexture(GLuint tex, const Atlas &a) {
+/** Uploads the atlas (and its smaller levels when it has them); returns the number of smaller levels. */
+int uploadTexture(GLuint tex, const Atlas &a) {
   glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -389,10 +416,21 @@ void uploadTexture(GLuint tex, const Atlas &a) {
   glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
   glBindTexture(GL_TEXTURE_2D, tex);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, a.width, a.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, a.rgba.data());
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  int levels = 0;
+  if (a.mipmaps) {
+    int w = a.width, h = a.height;
+    for (const auto &level : render::atlasMips(a.rgba, a.width, a.height, a.tile)) {
+      w /= 2, h /= 2;
+      glTexImage2D(GL_TEXTURE_2D, ++levels, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, level.data());
+    }
+  }
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  return levels;
 }
 
 bool ensureTarget(int w, int h) {
@@ -422,13 +460,70 @@ bool ensureTarget(int w, int h) {
   return true;
 }
 
+/** The multisampled buffer for smooth drawing (4 samples); false when the GPU has none (then drawn without). */
+bool ensureMsTarget(int w, int h) {
+  if (gGL.msBroken || !ensureTarget(w, h)) return false;
+  if (gGL.msFbo && gGL.msW == w && gGL.msH == h) return true;
+  if (!gGL.msChecked) {
+    gGL.msChecked = true;
+    GLint most = 0;
+    glGetIntegerv(GL_MAX_SAMPLES, &most); // the same number as GL_MAX_SAMPLES_EXT
+    gGL.msSamples = std::min(4, int(most));
+    const auto *ext = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+    if (ext && std::strstr(ext, "GL_EXT_multisampled_render_to_texture")) {
+      gGL.fbTexMs = reinterpret_cast<FramebufferTexture2DMultisampleFn>(
+          eglGetProcAddress("glFramebufferTexture2DMultisampleEXT"));
+      gGL.rbStorageMs =
+          reinterpret_cast<RenderbufferStorageMultisampleFn>(eglGetProcAddress("glRenderbufferStorageMultisampleEXT"));
+    }
+    gGL.msImplicit = gGL.fbTexMs && gGL.rbStorageMs;
+  }
+  if (gGL.msSamples < 2) {
+    gGL.msBroken = true;
+    return false;
+  }
+  if (!gGL.msFbo) {
+    glGenFramebuffers(1, &gGL.msFbo);
+    glGenRenderbuffers(1, &gGL.msDepthRb);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, gGL.msFbo);
+  auto attach = [&] {
+    if (gGL.msImplicit) {
+      glBindRenderbuffer(GL_RENDERBUFFER, gGL.msDepthRb);
+      gGL.rbStorageMs(GL_RENDERBUFFER, gGL.msSamples, GL_DEPTH_COMPONENT24, w, h);
+      gGL.fbTexMs(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gGL.colorTex, 0, gGL.msSamples);
+    } else {
+      if (!gGL.msColorRb) glGenRenderbuffers(1, &gGL.msColorRb);
+      glBindRenderbuffer(GL_RENDERBUFFER, gGL.msColorRb);
+      glRenderbufferStorageMultisample(GL_RENDERBUFFER, gGL.msSamples, GL_RGBA8, w, h);
+      glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, gGL.msColorRb);
+      glBindRenderbuffer(GL_RENDERBUFFER, gGL.msDepthRb);
+      glRenderbufferStorageMultisample(GL_RENDERBUFFER, gGL.msSamples, GL_DEPTH_COMPONENT24, w, h);
+    }
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gGL.msDepthRb);
+    return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+  };
+  bool ok = attach();
+  if (!ok && gGL.msImplicit) { // the extension's way did not work: the plain one
+    gGL.msImplicit = false;
+    ok = attach();
+  }
+  if (!ok) {
+    gGL.msBroken = true;
+    return false;
+  }
+  gGL.msW = w;
+  gGL.msH = h;
+  return true;
+}
+
 /** Everything the drawing below changes, put back afterwards: the game caches its own GL state. */
 struct SavedState {
   GLint program, vao, arrayBuf, activeTex, tex0, sampler0, drawFbo, readFbo, rbo, viewport[4];
   GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA, depthFunc, unpackAlign, unpackBuf,
       unpackRow, unpackSkipPx, unpackSkipRows;
-  GLboolean blend, depthTest, cull, scissor, stencil, dither, polyOffset, alphaCoverage, rasterDiscard, depthMask,
-      colorMask[4];
+  GLboolean blend, depthTest, cull, scissor, stencil, dither, polyOffset, alphaCoverage, sampleCoverage, rasterDiscard,
+      depthMask, colorMask[4];
   GLfloat clearColor[4], clearDepth;
 
   void save() {
@@ -463,6 +558,7 @@ struct SavedState {
     dither = glIsEnabled(GL_DITHER);
     polyOffset = glIsEnabled(GL_POLYGON_OFFSET_FILL);
     alphaCoverage = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    sampleCoverage = glIsEnabled(GL_SAMPLE_COVERAGE);
     rasterDiscard = glIsEnabled(GL_RASTERIZER_DISCARD);
     glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
     glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
@@ -500,6 +596,7 @@ struct SavedState {
     set(GL_DITHER, dither);
     set(GL_POLYGON_OFFSET_FILL, polyOffset);
     set(GL_SAMPLE_ALPHA_TO_COVERAGE, alphaCoverage);
+    set(GL_SAMPLE_COVERAGE, sampleCoverage);
     set(GL_RASTERIZER_DISCARD, rasterDiscard);
     glDepthMask(depthMask);
     glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
@@ -630,7 +727,7 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
     slot.meshKeep = meshPtr;
   }
   if (slot.atlas != mesh.atlas.get()) {
-    uploadTexture(slot.tex, *mesh.atlas);
+    slot.mipLevels = uploadTexture(slot.tex, *mesh.atlas);
     slot.atlas = mesh.atlas.get();
     slot.atlasKeep = mesh.atlas;
   }
@@ -638,8 +735,9 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
   if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
   if (!ensureTarget(w, h)) return false;
 
-  // The blocks, nearest surface only, into our own buffer.
-  glBindFramebuffer(GL_FRAMEBUFFER, gGL.fbo);
+  // The blocks, nearest surface only, into our own buffer (smooth: with several samples a pixel).
+  const bool ms = view.smooth && ensureMsTarget(w, h);
+  glBindFramebuffer(GL_FRAMEBUFFER, ms ? gGL.msFbo : gGL.fbo);
   glViewport(0, 0, w, h);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_STENCIL_TEST);
@@ -648,6 +746,7 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
   glDisable(GL_DITHER);
   glDisable(GL_POLYGON_OFFSET_FILL);
   glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  glDisable(GL_SAMPLE_COVERAGE);
   glDisable(GL_RASTERIZER_DISCARD);
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
@@ -666,8 +765,29 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
   glActiveTexture(GL_TEXTURE0);
   glBindSampler(0, 0);
   glBindTexture(GL_TEXTURE_2D, slot.tex);
+  if (slot.mipLevels)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, view.smooth ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
   glBindVertexArray(slot.vao);
-  glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
+  // The blocks already built: only their depth, so the ghosts behind them are hidden.
+  const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
+  if (occ) {
+    glUniform1f(gGL.uSolid, 1);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDrawElements(GL_TRIANGLES, GLsizei(occ), GL_UNSIGNED_INT, nullptr);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  }
+  glUniform1f(gGL.uSolid, 0);
+  glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size() - occ), GL_UNSIGNED_INT,
+                 reinterpret_cast<const void *>(occ * sizeof(std::uint32_t)));
+  if (ms && !gGL.msImplicit) { // the samples averaged into colorTex
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, gGL.msFbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gGL.fbo);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  }
+  // What is not needed any more: the GPU need not write it out.
+  static constexpr GLenum kDone[2] = {GL_DEPTH_ATTACHMENT, GL_COLOR_ATTACHMENT0};
+  glBindFramebuffer(GL_FRAMEBUFFER, ms ? gGL.msFbo : gGL.fbo);
+  glInvalidateFramebuffer(GL_FRAMEBUFFER, ms && !gGL.msImplicit ? 2 : 1, kDone);
 
   composite(view.alpha, w, h);
   return true;
@@ -802,14 +922,15 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     shapes = gShapes;
     shapeView = gShapeView;
   }
-  if (mesh && (mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty())) mesh.reset();
+  if (mesh && (mesh->indices.size() <= mesh->occluderIndexCount || !mesh->atlas || mesh->atlas->rgba.empty()))
+    mesh.reset();
   if (helpers && (helpers->indices.size() <= helpers->occluderIndexCount || !helpers->font ||
                   helpers->font->rgba.empty()))
     helpers.reset();
   if (shapes && shapes->indices.empty()) shapes.reset();
   if (entities && (entities->indices.empty() || !entities->atlas || entities->atlas->rgba.empty())) entities.reset();
   std::erase_if(extras, [](const std::shared_ptr<const Mesh> &m) {
-    return !m || m->indices.empty() || !m->atlas || m->atlas->rgba.empty();
+    return !m || m->indices.size() <= m->occluderIndexCount || !m->atlas || m->atlas->rgba.empty();
   });
   if (extras.size() > kMaxExtraMeshes) extras.resize(kMaxExtraMeshes);
   if (!mesh && !helpers && !shapes && !entities && extras.empty()) return;
@@ -872,11 +993,16 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (ok) {
     gLastDrawMs = nowMs();
     if (gFrames.fetch_add(1) % 30 == 0) {
+      char smooth[40] = "关";
+      if (view.smooth && gGL.msBroken)
+        std::snprintf(smooth, sizeof(smooth), "不支持");
+      else if (view.smooth)
+        std::snprintf(smooth, sizeof(smooth), "%d×%s", gGL.msSamples, gGL.msImplicit ? "" : "（复制）");
       char buf[400];
       std::snprintf(buf, sizeof(buf),
-                    "3D：正在绘制 画面 %d×%d 界面 %.0f×%.0f 游戏视口 %d×%d FOV %.1f° 宽高比 %.3f（%s，游戏 %.3f） 延迟 %d 帧",
+                    "3D：正在绘制 画面 %d×%d 界面 %.0f×%.0f 游戏视口 %d×%d FOV %.1f° 宽高比 %.3f（%s，游戏 %.3f） 延迟 %d 帧 平滑 %s",
                     w, h, double(view.overlayW), double(view.overlayH), saved.viewport[2], saved.viewport[3],
-                    gUsed.fovDeg, gUsed.aspect, gUsed.aspectFrom, double(cam.aspect), view.lagFrames);
+                    gUsed.fovDeg, gUsed.aspect, gUsed.aspectFrom, double(cam.aspect), view.lagFrames, smooth);
       setStatus(buf);
     }
   }

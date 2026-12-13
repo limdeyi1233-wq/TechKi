@@ -1,0 +1,132 @@
+#include "render/GhostMesh.h"
+
+#include <cmath>
+#include <unordered_map>
+#include <unordered_set>
+
+#include "game/BlockReader.h"
+
+namespace lamium::render {
+
+bool seeThrough(std::string_view name) {
+  static constexpr std::string_view kParts[] = {"glass", "leaves", "slime", "honey_block", "barrier", "spawner",
+                                                "beacon", "conduit", "grate", "mangrove_roots", "structure_void",
+                                                "light_block", "vault"};
+  for (auto part : kParts)
+    if (name.find(part) != std::string_view::npos) return true;
+  return name.find("ice") != std::string_view::npos && name.find("packed_ice") == std::string_view::npos &&
+         name.find("blue_ice") == std::string_view::npos;
+}
+
+
+std::shared_ptr<const game::ghostgl::Mesh>
+ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
+          const std::shared_ptr<const game::ghostgl::Atlas> &atlasPtr,
+          const std::function<const Shape &(int)> &shapeOf,
+          const std::function<bool(const MeshCell &, Shape &)> &joined, const MeshWorld *world) {
+  auto mesh = std::make_shared<game::ghostgl::Mesh>();
+  mesh->origin[0] = o.x, mesh->origin[1] = o.y, mesh->origin[2] = o.z;
+  mesh->atlas = atlasPtr;
+  std::unordered_map<std::uint64_t, int> ghosts;
+  for (const auto &c : cells) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
+  std::unordered_set<std::uint64_t> built;
+  if (world) {
+    built.reserve(world->built.size());
+    for (const auto &b : world->built) built.insert(game::packPos(b.x, b.y, b.z));
+    // Their faces not against another one.
+    for (const auto &b : world->built)
+      for (int axis = 0; axis < 3; axis++)
+        for (int side = 0; side < 2; side++) {
+          int n[3] = {b.x, b.y, b.z};
+          n[axis] += side ? 1 : -1;
+          if (built.count(game::packPos(n[0], n[1], n[2]))) continue;
+          const auto base = std::uint32_t(mesh->vertices.size());
+          for (int k = 0; k < 4; k++) {
+            float at[3];
+            at[axis] = float(side);
+            at[(axis + 1) % 3] = k == 1 || k == 2 ? 1.0f : 0.0f;
+            at[(axis + 2) % 3] = k >= 2 ? 1.0f : 0.0f;
+            game::ghostgl::Vertex v{};
+            v.pos[0] = float(b.x - o.x) + at[0], v.pos[1] = float(b.y - o.y) + at[1], v.pos[2] = float(b.z - o.z) + at[2];
+            v.shade = 1;
+            v.edge[0] = v.edge[1] = 0.5f, v.size[0] = v.size[1] = 1;
+            mesh->vertices.push_back(v);
+          }
+          for (std::uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + k);
+        }
+    mesh->occluderIndexCount = std::uint32_t(mesh->indices.size());
+  }
+  const bool shadows = world && world->fullAt;
+  const auto &atlas = *atlasPtr;
+  const int cols = atlas.width / atlas.tile;
+  Shape joinedOut;
+  for (const auto &cell : cells) {
+    const auto *c = &cell;
+    const Shape *shape = &shapeOf(c->palette);
+    if (joined(cell, joinedOut)) shape = &joinedOut;
+    for (const auto &q : shape->quads) {
+      if (q.onSide) {
+        const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
+        const auto np = game::packPos(c->x + nx, c->y + ny, c->z + nz);
+        if (auto it = ghosts.find(np); it != ghosts.end() && hiddenBy(q, shapeOf(it->second))) continue;
+        if (built.count(np)) continue; // against a whole block already there
+      }
+      // Smooth lighting: each corner of a face on the block's side darker for each whole cube touching it in front.
+      float ao[4] = {1, 1, 1, 1};
+      if (shadows && q.onSide) {
+        static constexpr float kAo[4] = {0.55f, 0.7f, 0.85f, 1.0f};
+        const int axis = std::abs(q.n.x) > 0.5 ? 0 : std::abs(q.n.y) > 0.5 ? 1 : 2;
+        const int t1 = (axis + 1) % 3, t2 = (axis + 2) % 3;
+        const int front[3] = {c->x + int(std::lround(q.n.x)), c->y + int(std::lround(q.n.y)),
+                              c->z + int(std::lround(q.n.z))};
+        auto full = [&](int d1, int d2) {
+          int at[3] = {front[0], front[1], front[2]};
+          at[t1] += d1, at[t2] += d2;
+          return world->fullAt(at[0], at[1], at[2]);
+        };
+        for (int k = 0; k < 4; k++) {
+          const double a = k == 1 || k == 2 ? 1 : 0, b = k >= 2 ? 1 : 0;
+          const double at[3] = {q.o.x + q.u.x * a + q.v.x * b, q.o.y + q.u.y * a + q.v.y * b,
+                                q.o.z + q.u.z * a + q.v.z * b};
+          const int s1 = at[t1] < 0.25 ? -1 : at[t1] > 0.75 ? 1 : 0, s2 = at[t2] < 0.25 ? -1 : at[t2] > 0.75 ? 1 : 0;
+          const bool side1 = s1 && full(s1, 0), side2 = s2 && full(0, s2), corner = s1 && s2 && full(s1, s2);
+          ao[k] = kAo[side1 && side2 ? 0 : 3 - int(side1) - int(side2) - int(corner)];
+        }
+      }
+      const std::size_t at = std::size_t(c->palette) * kTexFaces;
+      int tile = at + std::size_t(q.tex) < atlas.tileOf.size() ? atlas.tileOf[at + std::size_t(q.tex)] : -1;
+      if (tile < 0 && at + 2 < atlas.tileOf.size()) tile = atlas.tileOf[at + 2]; // the side
+      tile = std::max(tile, 0);
+      const float tu = float((tile % cols) * atlas.tile) / float(atlas.width);
+      const float tv = float((tile / cols) * atlas.tile) / float(atlas.height);
+      const float bx = float(c->x - o.x + q.o.x), by = float(c->y - o.y + q.o.y),
+                  bz = float(c->z - o.z + q.o.z);
+      const float lu = float(std::sqrt(q.u.x * q.u.x + q.u.y * q.u.y + q.u.z * q.u.z));
+      const float lv = float(std::sqrt(q.v.x * q.v.x + q.v.y * q.v.y + q.v.z * q.v.z));
+      const bool outline = !q.twoSided; // plants and rails: the quad's edge is not the block's
+      const auto base = std::uint32_t(mesh->vertices.size());
+      auto vert = [&](float a, float b, float light) {
+        game::ghostgl::Vertex v{};
+        v.pos[0] = bx + float(q.u.x) * a + float(q.v.x) * b;
+        v.pos[1] = by + float(q.u.y) * a + float(q.v.y) * b;
+        v.pos[2] = bz + float(q.u.z) * a + float(q.v.z) * b;
+        v.local[0] = q.t0u + (q.t1u - q.t0u) * a;
+        v.local[1] = q.t0v + (q.t1v - q.t0v) * b;
+        turnTexture(v.local[0], v.local[1], q.texRot);
+        v.tile[0] = tu, v.tile[1] = tv;
+        v.shade = q.shade * light;
+        v.edge[0] = outline ? lu * a : 0.5f, v.edge[1] = outline ? lv * b : 0.5f;
+        v.size[0] = outline ? lu : 1.0f, v.size[1] = outline ? lv : 1.0f;
+        mesh->vertices.push_back(v);
+      };
+      vert(0, 0, ao[0]), vert(1, 0, ao[1]), vert(1, 1, ao[2]), vert(0, 1, ao[3]);
+      // Split along the diagonal whose ends are alike, so a dark corner stays a corner, not a stripe.
+      static constexpr std::uint32_t kSplit[2][6] = {{0, 1, 2, 0, 2, 3}, {0, 1, 3, 1, 2, 3}};
+      const bool other = std::abs(ao[0] - ao[2]) > std::abs(ao[1] - ao[3]) + 1e-4f;
+      for (std::uint32_t k : kSplit[other]) mesh->indices.push_back(base + k);
+    }
+  }
+  return mesh;
+}
+
+} // namespace lamium::render

@@ -1,0 +1,41 @@
+// The ghost blocks as one textured mesh for the GL renderer (game/GhostGL): faces between ghosts or against built
+// blocks left out, corners shaded like the game's smooth lighting, the built blocks first as occluders.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string_view>
+#include <vector>
+
+#include "game/GhostGL.h"
+#include "render/Shapes.h"
+#include "schematic/Placement.h"
+
+namespace lamium::render {
+
+struct MeshCell {
+  int x, y, z, palette;
+};
+
+/** Blocks that fill their cell but are seen through (glass, leaves, ice…): they hide nothing behind them. */
+bool seeThrough(std::string_view name);
+
+/** What is around the ghost blocks (ghostMesh). */
+struct MeshWorld {
+  std::function<bool(int, int, int)> fullAt; // the finished structure has a whole cube here: shadows in corners
+  // Whole cubes of the structure already built: the ghost faces against them are left out, and they hide the
+  // ghosts behind them (drawn into the depth only).
+  std::vector<schematic::Vec3i> built;
+};
+
+/**
+ * The textured ghost blocks of cells as one mesh (faces between two of them left out). With a world: corners
+ * shaded as the game's smooth lighting does, and the blocks already built first, as occluders.
+ */
+std::shared_ptr<const game::ghostgl::Mesh>
+ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
+          const std::shared_ptr<const game::ghostgl::Atlas> &atlasPtr,
+          const std::function<const Shape &(int)> &shapeOf,
+          const std::function<bool(const MeshCell &, Shape &)> &joined, const MeshWorld *world = nullptr);
+
+} // namespace lamium::render

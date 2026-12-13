@@ -23,6 +23,8 @@ add_library(lamium_core STATIC
     src/schematic/EasyPlace.cpp
     src/render/Projection.cpp
     src/render/Shapes.cpp
+    src/render/Mips.cpp
+    src/render/GhostMesh.cpp
     src/render/Figures.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp

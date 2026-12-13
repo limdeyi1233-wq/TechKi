@@ -131,6 +131,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.ghostAlpha = std::clamp(j.value("ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
   s.ghostBlue = j.value("ghostBlue", s.ghostBlue);
   s.gl3d = j.value("gl3d", s.gl3d);
+  s.gl3dSmooth = j.value("gl3dSmooth", s.gl3dSmooth);
   s.gl3dLag = std::clamp(j.value("gl3dLag", s.gl3dLag), 0, 4);
   s.showTarget = j.value("showTarget", s.showTarget);
   s.autoSelect = j.value("autoSelect", s.autoSelect);
@@ -262,6 +263,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"ghostAlpha", s.ghostAlpha},
       {"ghostBlue", s.ghostBlue},
       {"gl3d", s.gl3d},
+      {"gl3dSmooth", s.gl3dSmooth},
       {"gl3dLag", s.gl3dLag},
       {"showTarget", s.showTarget},
       {"autoSelect", s.autoSelect},

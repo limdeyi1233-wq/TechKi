@@ -48,6 +48,7 @@
 #include "schematic/Entities.h"
 #include "render/Shapes.h"
 #include "render/Figures.h"
+#include "render/GhostMesh.h"
 #include "game/GhostGL.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
@@ -71,7 +72,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.74.0";
+constexpr const char *kVersion = "0.75.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1151,6 +1152,8 @@ private:
          "结构里是空气、世界里有方块的位置（紫框，报错模式打开时画）"},
         {"view", "3D 绘制", "gl3d", "3D 绘制材质方块", ConfigType::Toggle, b(s.gl3d), "", "",
          "清楚、不限数量；不正常就关掉"},
+        {"view", "3D 绘制", "gl3dSmooth", "平滑（抗锯齿）", ConfigType::Toggle, b(s.gl3dSmooth), "", "",
+         "方块边缘不起锯齿，远处的材质不闪；卡的话关掉"},
         {"view", "3D 绘制", "gl3dLag", "3D 画面延迟（帧）", ConfigType::SliderInt, std::to_string(s.gl3dLag), "0", "4",
          "转视角时方块超前就调大，落后就调小"},
         {"view", "范围和线条", "radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48", ""},
@@ -1503,7 +1506,8 @@ private:
         {"layerUp", "layerMode", Op::NotEquals, "0"},     {"layerDown", "layerMode", Op::NotEquals, "0"},
         {"layer", "layerMode", Op::NotEquals, "0"},       {"ghostDetail", "ghostStyle", Op::Equals, "1"},
         {"ghostAlpha", "ghostStyle", Op::Equals, "1"},    {"ghostBlue", "ghostStyle", Op::Equals, "1"},
-        {"gl3dLag", "gl3d", Op::Truthy, ""},              {"easyProtect", "easyPlace", Op::Truthy, ""},
+        {"gl3dLag", "gl3d", Op::Truthy, ""},              {"gl3dSmooth", "gl3d", Op::Truthy, ""},
+        {"easyProtect", "easyPlace", Op::Truthy, ""},
         {"easyFix", "easyPlace", Op::Truthy, ""},         {"noInteractEasy", "easyPlace", Op::Truthy, ""},
         {"easyNear", "easyPlace", Op::Truthy, ""},        {"easyAir", "easyPlace", Op::Truthy, ""},
         {"easyPick", "easyPlace", Op::Truthy, ""},        {"easyRate", "easyPlace", Op::Truthy, ""},
@@ -1821,6 +1825,8 @@ private:
       mSettings.ghostBlue = parseBool(value);
     } else if (key == "gl3dLag") {
       if (auto v = parseInt(value)) mSettings.gl3dLag = std::clamp(*v, 0, 4);
+    } else if (key == "gl3dSmooth") {
+      mSettings.gl3dSmooth = parseBool(value);
     } else if (key == "gl3d") {
       mSettings.gl3d = parseBool(value);
       if (mSettings.gl3d) mGlCrashed = false;
@@ -3180,6 +3186,7 @@ private:
     view.fovHorizontal = s.fovHorizontal;
     view.alpha = alpha;
     view.lagFrames = s.gl3dLag;
+    view.smooth = s.gl3dSmooth;
     view.overlayW = W;
     view.overlayH = H;
     return view;
@@ -3888,6 +3895,7 @@ private:
     const int cols = std::max(1, int(std::ceil(std::sqrt(double(count)))));
     const int rows = (count + cols - 1) / cols;
     atlas->tile = kTile;
+    atlas->mipmaps = true;
     atlas->width = cols * kTile;
     atlas->height = rows * kTile;
     atlas->rgba.assign(std::size_t(atlas->width) * std::size_t(atlas->height) * 4, 0);
@@ -3900,67 +3908,8 @@ private:
     return atlas;
   }
 
-  struct MeshCell {
-    int x, y, z, palette;
-  };
-
-  /** The textured ghost blocks of cells as one mesh (faces between two of them left out). */
-  static std::shared_ptr<const game::ghostgl::Mesh>
-  ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
-            const std::shared_ptr<const game::ghostgl::Atlas> &atlasPtr,
-            const std::function<const render::Shape &(int)> &shapeOf,
-            const std::function<bool(const MeshCell &, render::Shape &)> &joined) {
-    auto mesh = std::make_shared<game::ghostgl::Mesh>();
-    mesh->origin[0] = o.x, mesh->origin[1] = o.y, mesh->origin[2] = o.z;
-    mesh->atlas = atlasPtr;
-    std::unordered_map<std::uint64_t, int> ghosts;
-    for (const auto &c : cells) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
-    const auto &atlas = *atlasPtr;
-    const int cols = atlas.width / atlas.tile;
-    render::Shape joinedOut;
-    for (const auto &cell : cells) {
-      const auto *c = &cell;
-      const render::Shape *shape = &shapeOf(c->palette);
-      if (joined(cell, joinedOut)) shape = &joinedOut;
-      for (const auto &q : shape->quads) {
-        if (q.onSide) {
-          const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
-          if (auto it = ghosts.find(game::packPos(c->x + nx, c->y + ny, c->z + nz));
-              it != ghosts.end() && render::hiddenBy(q, shapeOf(it->second)))
-            continue;
-        }
-        const std::size_t at = std::size_t(c->palette) * render::kTexFaces;
-        int tile = at + std::size_t(q.tex) < atlas.tileOf.size() ? atlas.tileOf[at + std::size_t(q.tex)] : -1;
-        if (tile < 0 && at + 2 < atlas.tileOf.size()) tile = atlas.tileOf[at + 2]; // the side
-        tile = std::max(tile, 0);
-        const float tu = float((tile % cols) * atlas.tile) / float(atlas.width);
-        const float tv = float((tile / cols) * atlas.tile) / float(atlas.height);
-        const float bx = float(c->x - o.x + q.o.x), by = float(c->y - o.y + q.o.y),
-                    bz = float(c->z - o.z + q.o.z);
-        const float lu = float(std::sqrt(q.u.x * q.u.x + q.u.y * q.u.y + q.u.z * q.u.z));
-        const float lv = float(std::sqrt(q.v.x * q.v.x + q.v.y * q.v.y + q.v.z * q.v.z));
-        const bool outline = !q.twoSided; // plants and rails: the quad's edge is not the block's
-        const auto base = std::uint32_t(mesh->vertices.size());
-        auto vert = [&](float a, float b) {
-          game::ghostgl::Vertex v{};
-          v.pos[0] = bx + float(q.u.x) * a + float(q.v.x) * b;
-          v.pos[1] = by + float(q.u.y) * a + float(q.v.y) * b;
-          v.pos[2] = bz + float(q.u.z) * a + float(q.v.z) * b;
-          v.local[0] = q.t0u + (q.t1u - q.t0u) * a;
-          v.local[1] = q.t0v + (q.t1v - q.t0v) * b;
-          render::turnTexture(v.local[0], v.local[1], q.texRot);
-          v.tile[0] = tu, v.tile[1] = tv;
-          v.shade = q.shade;
-          v.edge[0] = outline ? lu * a : 0.5f, v.edge[1] = outline ? lv * b : 0.5f;
-          v.size[0] = outline ? lu : 1.0f, v.size[1] = outline ? lv : 1.0f;
-          mesh->vertices.push_back(v);
-        };
-        vert(0, 0), vert(1, 0), vert(1, 1), vert(0, 1);
-        for (std::uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + k);
-      }
-    }
-    return mesh;
-  }
+  using MeshCell = render::MeshCell;
+  using MeshWorld = render::MeshWorld;
 
   // ---- 多个投影: the other projections (worker thread) ----
 
@@ -3979,6 +3928,7 @@ private:
     std::shared_ptr<const game::BlockSnapshot> usedSnap, usedNear;
     std::unordered_map<std::uint64_t, std::uint8_t> compared; // (palette, block read) -> status
     std::vector<MeshCell> missing;                           // drawn
+    std::vector<schematic::Vec3i> built;                     // whole cubes already there (they hide the ghosts behind)
     std::uint64_t missingKey = 0;
     std::shared_ptr<const game::ghostgl::Mesh> mesh;
     std::uint64_t meshKey = 0;
@@ -4131,8 +4081,16 @@ private:
         if (c.status == CellStatus::Missing || c.status == CellStatus::Unknown) pending.insert(game::packPos(c.x, c.y, c.z));
       }
       v.missing.clear();
+      v.built.clear();
       std::uint64_t key = 0xcbf29ce484222325ull;
       for (const auto &c : v.cells) {
+        if (c.status == CellStatus::Correct || c.status == CellStatus::WrongState) {
+          if (extraShape(v, c.palette).full && !render::seeThrough(v.expected[std::size_t(c.palette)].name)) {
+            v.built.push_back({c.x, c.y, c.z});
+            key = (key ^ (game::packPos(c.x, c.y, c.z) * 37 + 5)) * 0x100000001B3ull;
+          }
+          continue;
+        }
         if (c.status == CellStatus::Missing) {
           if (!c.exposed && pending.count(game::packPos(c.x, c.y - 1, c.z))) continue; // inside: the layer above what is built
         } else if (c.status != CellStatus::Unknown || !c.exposed) {
@@ -4159,9 +4117,22 @@ private:
         }
         if (!v.mesh || v.meshKey != v.missingKey) {
           v.meshKey = v.missingKey;
-          v.mesh = ghostMesh(v.placement.origin, v.missing, v.atlas, shapeOf, [&](const MeshCell &c, render::Shape &out) {
-            return joinedShapeFor(v.placement, st, st.palette, c.x, c.y, c.z, c.palette, out);
-          });
+          MeshWorld world;
+          world.built = v.built;
+          std::vector<signed char> solidPalette(st.palette.size(), -1);
+          world.fullAt = [&](int x, int y, int z) {
+            const int i = expectedAtP(v.placement, st, x, y, z);
+            if (i < 0) return false;
+            auto &known = solidPalette[std::size_t(i)];
+            if (known < 0) known = extraShape(v, i).full && !render::seeThrough(v.expected[std::size_t(i)].name);
+            return known == 1;
+          };
+          v.mesh = render::ghostMesh(
+              v.placement.origin, v.missing, v.atlas, shapeOf,
+              [&](const MeshCell &c, render::Shape &out) {
+                return joinedShapeFor(v.placement, st, st.palette, c.x, c.y, c.z, c.palette, out);
+              },
+              &world);
         }
         meshes.push_back(v.mesh);
       }
@@ -4259,10 +4230,27 @@ private:
     auto mix = [&key](std::uint64_t v) { key = (key ^ v) * 0x100000001B3ull; };
     mix(std::uint64_t(std::uint32_t(p.origin.x)) << 32 | std::uint32_t(p.origin.z));
     mix(std::uint64_t(std::uint32_t(p.origin.y)) | std::uint64_t(p.layer) << 32 | std::uint64_t(p.layerMode) << 48);
+    // Whole cubes one cannot see through: shadows in the corners next to them, and the built ones hide the ghosts.
+    std::vector<signed char> solidPalette(st.palette.size(), -1);
+    auto solid = [&](int i) {
+      auto &known = solidPalette[std::size_t(i)];
+      if (known < 0)
+        known = std::size_t(i) < mExpected.size() && placedShape(s, st, i).full &&
+                !render::seeThrough(mExpected[std::size_t(i)].name);
+      return known == 1;
+    };
+    MeshWorld world;
     for (const auto &c : mChecks) {
       if (c.palette < 0 || std::size_t(c.palette) >= st.palette.size()) continue;
       const auto &want = mExpected[std::size_t(c.palette)];
       if (want.isAir() || want.isVoid() || schematic::comesByItself(want.name)) continue;
+      if (c.status == CellStatus::Correct || c.status == CellStatus::WrongState) {
+        if (solid(c.palette)) {
+          world.built.push_back({c.x, c.y, c.z});
+          mix(game::packPos(c.x, c.y, c.z) * 37 + 5);
+        }
+        continue;
+      }
       if (c.status == CellStatus::Missing) {
         if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
       } else if (c.status == CellStatus::Unknown) {
@@ -4285,9 +4273,14 @@ private:
     std::vector<MeshCell> meshCells;
     meshCells.reserve(cells.size());
     for (const auto *c : cells) meshCells.push_back({c->x, c->y, c->z, c->palette});
-    auto mesh = ghostMesh(
+    world.fullAt = [&](int x, int y, int z) {
+      const int i = expectedAt(s, st, x, y, z);
+      return i >= 0 && solid(i);
+    };
+    auto mesh = render::ghostMesh(
         p.origin, meshCells, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
-        [&](const MeshCell &c, render::Shape &out) { return joinedShape(s, st, c.x, c.y, c.z, c.palette, out); });
+        [&](const MeshCell &c, render::Shape &out) { return joinedShape(s, st, c.x, c.y, c.z, c.palette, out); },
+        &world);
     mScene = mesh;
     game::ghostgl::setScene(mesh, view);
   }

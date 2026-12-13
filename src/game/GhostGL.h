@@ -22,6 +22,7 @@ struct Vertex {
 struct Atlas {
   int width = 0, height = 0; // pixels
   int tile = 16;             // tile side in pixels
+  bool mipmaps = false;      // smaller copies for far away, tile by tile (tile a power of two)
   std::vector<std::uint8_t> rgba;
   std::vector<int> tileOf; // filled by the caller: which tile shows what (for the ghosts: palette * faces + face)
 };
@@ -29,7 +30,8 @@ struct Atlas {
 struct Mesh {
   double origin[3]{};
   std::vector<Vertex> vertices;
-  std::vector<std::uint32_t> indices; // two triangles per quad
+  std::vector<std::uint32_t> indices;  // two triangles per quad
+  std::uint32_t occluderIndexCount = 0; // the first indices: blocks already in the world, drawn into the depth only
   std::shared_ptr<const Atlas> atlas;
 };
 
@@ -40,6 +42,7 @@ struct View {
   bool fovHorizontal = false;
   float alpha = 0.55f;
   bool outlines = true;
+  bool smooth = true; // 4x multisampling and mipmapped textures (no jagged edges, no shimmer far away)
   float tint = 0; // 0..1: how far the textured blocks turn light blue (as Java's projection mods draw them)
   int lagFrames = 0; // draw with the camera of this many frames before the latest
   // The overlay's screen size: its width / height is the aspect the overlay's outlines line up with in the game.

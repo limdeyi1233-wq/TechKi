@@ -26,6 +26,8 @@
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "render/Figures.h"
+#include "render/Mips.h"
+#include "render/GhostMesh.h"
 #include "schematic/Materials.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/BlockEntities.h"
@@ -1950,6 +1952,109 @@ static void testFigures() {
   CHECK(!game::helpers::buildFigures({}, eye));
 }
 
+static void testMips() {
+  using lamium::render::atlasMips;
+  // Two 4 px tiles: solid red, and green leaves on one pixel of every 2 x 2 (the rest clear black).
+  const int w = 8, h = 4;
+  std::vector<std::uint8_t> rgba(std::size_t(w) * h * 4, 0);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      auto *px = &rgba[(std::size_t(y) * w + std::size_t(x)) * 4];
+      if (x < 4) px[0] = 255, px[3] = 255;
+      else if (x % 2 == 0 && y % 2 == 0) px[1] = 255, px[3] = 255;
+    }
+  const auto levels = atlasMips(rgba, w, h, 4);
+  CHECK(levels.size() == 2);
+  CHECK(levels.size() == 2 && levels[0].size() == 4u * 2 * 4 && levels[1].size() == 2u * 1 * 4);
+  if (levels.size() != 2) return;
+  for (const auto &level : levels) {
+    const int lw = level.size() == 32 ? 4 : 2, lt = lw / 2;
+    int shown = 0;
+    for (std::size_t i = 0; i < level.size() / 4; i++) {
+      const auto *px = &level[i * 4];
+      if (int(i % std::size_t(lw)) < lt) { // the red tile: nothing of the green one
+        CHECK(px[0] == 255 && px[1] == 0 && px[3] == 255);
+      } else if (px[3] >= 128) { // leaves: still there, and green, not darkened by the clear pixels
+        shown++;
+        CHECK(px[1] == 255 && px[0] == 0);
+      }
+    }
+    CHECK(shown >= 1); // a quarter of the pixels: without the scaling the alpha test drops them all
+  }
+  CHECK(atlasMips(rgba, w, h, 3).empty());     // not a power of two
+  CHECK(atlasMips(rgba, w, h + 1, 4).empty()); // not whole tiles
+}
+
+static void testGhostMesh() {
+  using namespace lamium;
+  namespace gl = game::ghostgl;
+  const auto stone = render::blockShape({"minecraft:stone", {}});
+  auto atlas = std::make_shared<gl::Atlas>();
+  atlas->width = atlas->height = atlas->tile = 16;
+  atlas->rgba.assign(16 * 16 * 4, 255);
+  atlas->tileOf.assign(render::kTexFaces, 0);
+  auto shapeOf = [&](int) -> const render::Shape & { return stone; };
+  auto noJoin = [](const render::MeshCell &, render::Shape &) { return false; };
+  const std::vector<render::MeshCell> cells = {{0, 0, 0, 0}};
+  // The top face of the ghost (y = 1 at every corner): its corners' light by x and z.
+  auto top = [](const gl::Mesh &m, std::size_t from) {
+    std::map<std::pair<int, int>, float> light;
+    for (std::size_t i = from; i + 4 <= m.vertices.size(); i += 4) {
+      bool up = true;
+      for (std::size_t k = 0; k < 4; k++) up = up && m.vertices[i + k].pos[1] == 1;
+      if (up)
+        for (std::size_t k = 0; k < 4; k++)
+          light[{int(m.vertices[i + k].pos[0]), int(m.vertices[i + k].pos[2])}] = m.vertices[i + k].shade;
+    }
+    return light;
+  };
+
+  // A built stone east of the ghost, a stone of the structure on top of it (not built yet).
+  render::MeshWorld world;
+  world.built = {{1, 0, 0}};
+  world.fullAt = [](int x, int y, int z) { return (x == 1 && y == 0 && z == 0) || (x == 1 && y == 1 && z == 0); };
+  auto m = render::ghostMesh({0, 0, 0}, cells, atlas, shapeOf, noJoin, &world);
+  CHECK(m->occluderIndexCount == 36);               // the built stone's six faces
+  CHECK(m->indices.size() == 36 + 5 * 6);            // the ghost's face against it left out
+  CHECK(m->vertices.size() == 24 + 5 * 4);
+  auto light = top(*m, 24);
+  CHECK(light.size() == 4);
+  CHECK(std::abs(light[std::make_pair(1, 0)] - 0.85f) < 1e-4f && std::abs(light[std::make_pair(1, 1)] - 0.85f) < 1e-4f); // the stone beside
+  CHECK(light[std::make_pair(0, 0)] == 1 && light[std::make_pair(0, 1)] == 1);
+
+  // Only a corner: that vertex darker, and the quad split so it is in one triangle only.
+  world.built.clear();
+  world.fullAt = [](int x, int y, int z) { return x == 1 && y == 1 && z == 1; };
+  m = render::ghostMesh({0, 0, 0}, cells, atlas, shapeOf, noJoin, &world);
+  CHECK(m->occluderIndexCount == 0 && m->indices.size() == 36);
+  light = top(*m, 0);
+  CHECK(std::abs(light[std::make_pair(1, 1)] - 0.85f) < 1e-4f && light[std::make_pair(0, 0)] == 1 && light[std::make_pair(1, 0)] == 1 && light[std::make_pair(0, 1)] == 1);
+  for (std::size_t i = 0; i < m->indices.size(); i += 6) {
+    std::uint32_t dark = ~0u;
+    for (std::size_t k = i; k < i + 6; k++)
+      if (m->vertices[m->indices[k]].shade < m->vertices[m->indices[i]].shade - 0.01f ||
+          m->vertices[m->indices[k]].shade > m->vertices[m->indices[i]].shade + 0.01f)
+        dark = 0;
+    if (dark == ~0u) continue; // all alike
+    std::map<std::uint32_t, int> uses;
+    for (std::size_t k = i; k < i + 6; k++) uses[m->indices[k]]++;
+    float least = 2;
+    std::uint32_t at = 0;
+    for (auto [v, n] : uses)
+      if (m->vertices[v].shade < least) least = m->vertices[v].shade, at = v;
+    CHECK(uses[at] == 1);
+  }
+
+  // Without a world: as before, no shading and no occluders.
+  m = render::ghostMesh({0, 0, 0}, cells, atlas, shapeOf, noJoin);
+  CHECK(m->occluderIndexCount == 0 && m->indices.size() == 36);
+  for (const auto &[at, l] : top(*m, 0)) CHECK(l == 1);
+
+  CHECK(render::seeThrough("minecraft:glass") && render::seeThrough("minecraft:oak_leaves") &&
+        render::seeThrough("minecraft:ice") && !render::seeThrough("minecraft:packed_ice") &&
+        !render::seeThrough("minecraft:stone"));
+}
+
 static void testHelpers() {
   using namespace lamium::game;
   // A stone block with redstone dust (power 15) on it, and dust with no power next to it.
@@ -2677,6 +2782,8 @@ int main(int argc, char **argv) {
   }
   testWriteStructure();
   testWriteSgpk();
+  testMips();
+  testGhostMesh();
   testCameraScan();
   testJavaBlocks();
   testUpgradeBedrock();

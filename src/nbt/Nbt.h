@@ -2,7 +2,9 @@
 // edition's structure files.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <span>
@@ -79,10 +81,12 @@ NamedRoot parse(std::span<const std::uint8_t> data, Endian endian = Endian::Litt
 /**
  * Writes little-endian NBT, the way Bedrock keeps it: the entries of one compound (what the game's
  * CompoundTag::load reads), finished by End. Entries go into the innermost open compound; inside an open list,
- * values have no name (the name given is ignored) and the list's length is filled in by endList.
+ * values have no name (the name given is ignored) and the list's length is filled in by endList. Big-endian (Java's
+ * NBT) when asked.
  */
 class Writer {
 public:
+  explicit Writer(Endian endian = Endian::Little) : mBig(endian == Endian::Big) {}
   void byteTag(std::string_view name, std::int8_t v);
   void shortTag(std::string_view name, std::int16_t v);
   void intTag(std::string_view name, std::int32_t v);
@@ -108,10 +112,16 @@ private:
   };
   std::string mOut;
   std::vector<Open> mOpen;
+  bool mBig = false;
 
   void header(TagType type, std::string_view name);
   void payload(const Tag &t);
-  template <typename T> void put(T v) { mOut.append(reinterpret_cast<const char *>(&v), sizeof v); }
+  template <typename T> void put(T v) {
+    char b[sizeof v];
+    std::memcpy(b, &v, sizeof v);
+    if (mBig) std::reverse(b, b + sizeof v);
+    mOut.append(b, sizeof v);
+  }
   void putString(std::string_view s);
 };
 

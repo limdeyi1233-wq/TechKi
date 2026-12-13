@@ -27,6 +27,11 @@ std::vector<std::uint8_t> gunzipIfNeeded(std::vector<std::uint8_t> data);
 McStructure parseLitematic(std::span<const std::uint8_t> nbt);
 McStructure parseSpongeSchematic(std::span<const std::uint8_t> nbt);
 McStructure parseJavaNbtStructure(std::span<const std::uint8_t> nbt);
+/**
+ * A header flag of .sgpk files TechKi writes (a bit the format leaves free; other readers skip flags): the palette is
+ * Bedrock's, names and states as the game keeps them, even where no state has a number to tell.
+ */
+inline constexpr std::uint32_t kSgpkBedrockPalette = 1u << 16;
 /** StructGenPack (.sgpk): Bedrock or Java palettes, several structures merged at their corners. */
 McStructure parseSgpk(std::span<const std::uint8_t> data);
 

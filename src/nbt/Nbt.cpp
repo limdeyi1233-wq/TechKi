@@ -287,7 +287,10 @@ void Writer::beginList(std::string_view name, TagType element) {
 void Writer::endList() {
   if (mOpen.empty() || !mOpen.back().list) return;
   const auto n = mOpen.back().count;
-  std::memcpy(mOut.data() + mOpen.back().countAt, &n, sizeof n);
+  char b[sizeof n];
+  std::memcpy(b, &n, sizeof n);
+  if (mBig) std::reverse(b, b + sizeof n);
+  std::memcpy(mOut.data() + mOpen.back().countAt, b, sizeof n);
   mOpen.pop_back();
 }
 

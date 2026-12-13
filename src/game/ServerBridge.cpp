@@ -2069,7 +2069,8 @@ void finishPiece() {
   S.saveCellsBefore += std::size_t(S.saving->size.volume());
   {
     std::lock_guard lock(gMutex);
-    gSaved.push_back({int(S.savePiece), int(S.savePieces.size()), std::move(S.saving)});
+    if (gSaveGen == S.saveGen) // not stopped or begun again meanwhile
+      gSaved.push_back({int(S.savePiece), int(S.savePieces.size()), std::move(S.saving)});
   }
   S.saving.reset();
   if (S.savePiece + 1 < S.savePieces.size()) return beginPiece(S.savePiece + 1);
@@ -2127,7 +2128,8 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
       if (all.y1 < minY || all.y2 >= maxY)
         return endSave("超出世界高度（这个维度 " + std::to_string(minY) + " 到 " + std::to_string(maxY - 1) + "）");
     }
-    // Past one file: pieces of the whole height, square-ish and chunk-aligned where they can be, walked in rows.
+    // Past what one piece may hold in memory: pieces of the whole height, square-ish, split on the world's chunk
+    // lines (each 16x16 column of the box in one piece, as a .sgpk wants), walked in rows.
     S.savePieces.clear();
     std::int64_t px = size.x, pz = size.z;
     if (size.volume() > kSavePieceCells) {
@@ -2138,18 +2140,24 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
       pz = std::min<std::int64_t>(size.z, std::max<std::int64_t>(1, area / px));
       if (pz >= 16 && pz < size.z) pz -= pz % 16;
     }
-    const std::int64_t nx = (size.x + px - 1) / px, nz = (size.z + pz - 1) / pz;
-    if (std::uint64_t(nx * nz) > kSaveMaxPieces)
-      return endSave("选区太大：" + std::to_string(size.volume()) + " 格，要分成 " + std::to_string(nx * nz) +
-                     " 个文件（最多 64 个，大约 10 亿格；把选区分开存）");
-    for (std::int64_t ix = 0; ix < nx; ix++)
-      for (std::int64_t j = 0; j < nz; j++) {
-        const std::int64_t iz = ix % 2 ? nz - 1 - j : j; // back and forth: the next piece is beside this one
-        SaveBox b;
-        b.x1 = all.x1 + int(ix * px), b.x2 = int(std::min<std::int64_t>(all.x2, b.x1 + px - 1));
-        b.z1 = all.z1 + int(iz * pz), b.z2 = int(std::min<std::int64_t>(all.z2, b.z1 + pz - 1));
-        b.y1 = all.y1, b.y2 = all.y2;
-        S.savePieces.push_back(b);
+    const auto split = [](int lo, int hi, std::int64_t p) {
+      std::vector<std::array<int, 2>> out;
+      if (p >= std::int64_t(hi) - lo + 1) {
+        out.push_back({lo, hi});
+        return out;
+      }
+      p = std::max<std::int64_t>(16, p - p % 16);
+      for (std::int64_t a = std::int64_t(floorDiv16(lo)) * 16; a <= hi; a += p)
+        out.push_back({int(std::max<std::int64_t>(a, lo)), int(std::min<std::int64_t>(a + p - 1, hi))});
+      return out;
+    };
+    const auto xs = split(all.x1, all.x2, px), zs = split(all.z1, all.z2, pz);
+    if (xs.size() * zs.size() > kSaveMaxPieces)
+      return endSave("选区太大：" + std::to_string(size.volume()) + " 格（最多大约 10 亿格；把选区分开存）");
+    for (std::size_t ix = 0; ix < xs.size(); ix++)
+      for (std::size_t j = 0; j < zs.size(); j++) {
+        const std::size_t iz = ix % 2 ? zs.size() - 1 - j : j; // back and forth: the next piece is beside this one
+        S.savePieces.push_back({xs[ix][0], all.y1, zs[iz][0], xs[ix][1], all.y2, zs[iz][1]});
       }
     S.save.pieces = int(S.savePieces.size());
     S.saveCellsBefore = 0;

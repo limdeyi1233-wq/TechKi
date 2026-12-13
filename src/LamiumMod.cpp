@@ -57,6 +57,7 @@
 #include "schematic/BlockEntities.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
+#include "schematic/SgpkWriter.h"
 #include "schematic/Materials.h"
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
@@ -70,7 +71,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.73.0";
+constexpr const char *kVersion = "0.74.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -615,6 +616,9 @@ private:
   std::filesystem::path mSaveFolder;                   // several pieces: where they go
   std::size_t mSaveWritten = 0, mSaveBlockEntities = 0, mSavePalette = 0; // files written for this save, …
   std::string mSaveLastName, mSaveLastSize;
+  std::unique_ptr<schematic::SgpkWriter> mSgpk; // saving as .sgpk: the pieces go into it as they come
+  std::filesystem::path mSgpkPath;
+  std::uint64_t mSaveBytes = 0; // .sgpk: the file's size
   std::optional<game::server::SaveBox> mSavePieceBox; // the piece being saved, drawn while there are several
   std::chrono::steady_clock::time_point mSaveNoteAt{};
   std::atomic<std::int64_t> mUndoArmedUntil{0};
@@ -1115,8 +1119,8 @@ private:
          "打开：放进新的结构文件会自动出现在列表里，正在用的文件被改过或换掉会自动重新读取（每 2 秒查一次）"},
         {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "", ""},
         {"place", "位置", "moveSaved", "移到存的时候的位置", ConfigType::Button, "", "", "",
-         "回到这个结构文件存下来时在世界里的地方（不转、不镜像）；用 TechKi 或结构方块存的 .mcstructure 才记着位置。"
-         "分块存的几个文件各自按一下，就拼在原处"},
+         "回到这个结构文件存下来时在世界里的地方（不转、不镜像）；TechKi 存的 .sgpk、TechKi 或结构方块存的 .mcstructure "
+         "记着位置。分块存的几个 .mcstructure 各自按一下，就拼在原处"},
         {"place", "位置", "x", "位置 X", ConfigType::Text, std::to_string(p.origin.x), "", "", ""},
         {"place", "位置", "y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y), "", "", ""},
         {"place", "位置", "z", "位置 Z", ConfigType::Text, std::to_string(p.origin.z), "", "", ""},
@@ -1189,11 +1193,15 @@ private:
         {"tools", "选区", "selShow", "显示选区", ConfigType::Toggle, b(s.selShow), "", "",
          "黄框画出选区，角 1 绿、角 2 红。现在：" + selSize},
         {"tools", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
+        {"tools", "保存", "saveFormat", "存成", ConfigType::Radio, std::to_string(s.saveFormat),
+         ".sgpk（一个文件）,.mcstructure（结构方块也能读）", "",
+         ".sgpk 是 StructGenPack 格式：整个选区一个文件，多大都不分开，比 .mcstructure 小得多；投影直接读"
+         "（投影最多读 6400 万格）。.mcstructure 是游戏自己的格式，结构方块也能加载，超过 256×256×256 分成几个文件"
+         "放进同名文件夹"},
         {"tools", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
-         "存成 .mcstructure 放进结构文件夹，可以直接选来投影、粘贴，也能用结构方块加载。存方块、方块里的水、"
-         "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界。"
-         "没加载的区块先跳过，飞过去加载了就接着存；存的时候再按一次就停止。超过 256×256×256 自动分成几个文件"
-         "（青色框是正在存的那块，飞过去），放进同名文件夹，最多 64 个（大约 10 亿格）。现在：" + selSize},
+         "存进结构文件夹，可以直接选来投影、粘贴。存方块、方块里的水、箱子里的东西和告示牌的字（游戏自己的存档数据），"
+         "不存生物等实体。单人或本机开的世界。没加载的区块先跳过，飞过去加载了就接着存；存的时候再按一次就停止。"
+         "大选区一块一块存（青色框是正在存的那块，飞过去），最多大约 10 亿格。现在：" + selSize},
         // Hopper counters.
         {"tools", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
          "屏幕右边列出每个计数器：数了多少、每小时多少（按游戏刻算）、多久了、都有什么"},
@@ -2004,6 +2012,8 @@ private:
       mSettings.selShow = parseBool(value);
     } else if (key == "saveName") {
       mSettings.saveName = std::string(value).substr(0, 120);
+    } else if (key == "saveFormat") {
+      if (auto v = parseInt(value)) mSettings.saveFormat = std::clamp(*v, 0, 1);
     } else if (key == "hopperCounter") {
       mSettings.hopperCounter = parseBool(value);
     } else if (key == "errorAlert") {
@@ -4734,7 +4744,7 @@ private:
     }
     const auto &o = lf.structure->worldOrigin;
     if (!o) {
-      notice("这个文件没记存的时候的位置（只有 .mcstructure 有）");
+      notice("这个文件没记存的时候的位置（TechKi 存的 .sgpk 和 .mcstructure 才有）");
       return;
     }
     {
@@ -4794,8 +4804,7 @@ private:
   void startSaveSelection(const Settings &s) {
     if (mSaving) { // pressed again: stop
       game::server::stopSave();
-      mSaving = false;
-      mSavePieceBox.reset();
+      endSaving();
       mServerWantedUntil = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count() +
@@ -4814,10 +4823,40 @@ private:
     mSaveFileName = safeFileName(s.saveName);
     mSaveWritten = 0;
     mSaveBlockEntities = 0;
+    mSaveBytes = 0;
+    mSgpk.reset();
+    if (s.saveFormat == 0) { // one .sgpk: a new name, the box it holds, a scratch file for its packs (hidden)
+      namespace fs = std::filesystem;
+      std::error_code ec;
+      const fs::path dir = schematicsDir();
+      fs::create_directories(dir, ec);
+      for (int i = 1; i <= 999; i++) {
+        mSgpkPath = dir / ((i == 1 ? mSaveFileName : mSaveFileName + "-" + std::to_string(i)) + ".sgpk");
+        if (!fs::exists(mSgpkPath, ec)) break;
+      }
+      const int x1 = std::min(s.selX1, s.selX2), y1 = std::min(s.selY1, s.selY2), z1 = std::min(s.selZ1, s.selZ2);
+      const schematic::Size size{std::max(s.selX1, s.selX2) - x1 + 1, std::max(s.selY1, s.selY2) - y1 + 1,
+                                 std::max(s.selZ1, s.selZ2) - z1 + 1};
+      mSgpk = std::make_unique<schematic::SgpkWriter>(dir / ("." + mSgpkPath.filename().string() + ".packs"),
+                                                      mSaveFileName, std::array{x1, y1, z1}, size);
+      if (!mSgpk->error().empty()) {
+        notice("保存选区失败：" + mSgpk->error());
+        mSgpk.reset();
+        return;
+      }
+      mSaveLastSize = std::to_string(size.x) + "×" + std::to_string(size.y) + "×" + std::to_string(size.z);
+    }
     mSaveGen = game::server::startSave({s.selX1, s.selY1, s.selZ1, s.selX2, s.selY2, s.selZ2});
     mSaving = true;
     mSaveNoteAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     notice("开始保存选区…");
+  }
+
+  /** The save is over (done, stopped or failed): what it kept goes. */
+  void endSaving() {
+    mSaving = false;
+    mSavePieceBox.reset();
+    mSgpk.reset(); // and its scratch file
   }
 
   void pollSave() {
@@ -4827,14 +4866,12 @@ private:
     while (auto piece = game::server::takeSaved()) // pieces are written as they come: one in memory at a time
       if (!writeSavedPiece(*piece)) {
         game::server::stopSave();
-        mSaving = false;
-        mSavePieceBox.reset();
+        endSaving();
         return;
       }
     if (st.gen == mSaveGen && st.active) {
       if (!game::server::inLocalWorld()) {
-        mSaving = false;
-        mSavePieceBox.reset();
+        endSaving();
         notice("保存选区：离开了世界，没保存完");
       } else if (now >= mSaveNoteAt) {
         mSaveNoteAt = now + std::chrono::seconds(1);
@@ -4849,8 +4886,7 @@ private:
       }
       return;
     }
-    mSaving = false;
-    mSavePieceBox.reset();
+    endSaving();
     if (st.gen != mSaveGen) return;
     if (!st.error.empty()) {
       notice("保存选区失败：" + st.error + (mSaveWritten ? "（已经写好的 " + std::to_string(mSaveWritten) + " 个文件留着）" : ""));
@@ -4866,7 +4902,15 @@ private:
       notice("已保存到文件夹「" + mSaveFolder.filename().string() + "」：" + std::to_string(mSaveWritten) +
              " 个文件，共 " + std::to_string(st.total) + " 格、" + std::to_string(mSaveBlockEntities) +
              " 个方块实体。每个文件记着自己的位置：选它，按「投影」页的「移到存的时候的位置」，几块就拼在原处");
-    else if (mSaveWritten == 1)
+    else if (mSaveWritten == 1 && mSaveBytes) { // .sgpk
+      char mb[32];
+      std::snprintf(mb, sizeof mb, "%.1f MB", double(mSaveBytes) / 1048576.0);
+      notice("已保存 " + mSaveLastName + "：" + mSaveLastSize + "，文件 " + mb + "，" + std::to_string(mSavePalette) +
+             " 种方块，" + std::to_string(mSaveBlockEntities) + " 个方块实体。" +
+             (st.total > std::size_t(schematic::McStructure::kMaxVolume)
+                  ? "超过 6400 万格，投影读不了这么大（StructGenPack 的工具能用）"
+                  : "在菜单「投影」页里选它，「移到存的时候的位置」放回原处"));
+    } else if (mSaveWritten == 1)
       notice("已保存 " + mSaveLastName + "：" + mSaveLastSize + "，" + std::to_string(mSavePalette) + " 种方块，" +
              std::to_string(mSaveBlockEntities) + " 个方块实体。在菜单「投影」页里选它");
   }
@@ -4876,6 +4920,29 @@ private:
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto &made = *piece.structure;
+    if (mSgpk) { // into the .sgpk; written out with the last piece
+      if (!mSgpk->add(made)) {
+        notice("保存选区失败：" + mSgpk->error());
+        return false;
+      }
+      mSaveBlockEntities += made.blockEntities.size();
+      if (piece.piece + 1 < piece.pieces) return true;
+      const fs::path tmp = mSgpkPath.parent_path() / ("." + mSgpkPath.filename().string() + ".tmp");
+      const bool ok = mSgpk->finish(tmp);
+      if (ok) fs::rename(tmp, mSgpkPath, ec);
+      if (!ok || ec) {
+        std::error_code e2;
+        fs::remove(tmp, e2);
+        notice("保存选区失败：" + (ok ? "写不了文件 " + mSgpkPath.string() : mSgpk->error()));
+        return false;
+      }
+      mSaveWritten = 1;
+      mSaveBytes = mSgpk->fileSize();
+      mSavePalette = mSgpk->paletteSize();
+      mSaveLastName = mSgpkPath.filename().string();
+      mSgpk.reset();
+      return true;
+    }
     fs::path dir = schematicsDir(), path;
     if (piece.pieces > 1) {
       if (mSaveWritten == 0) { // the folder: a new one

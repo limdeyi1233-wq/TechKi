@@ -10,6 +10,7 @@ add_library(lamium_core STATIC
     src/nbt/Nbt.cpp
     src/schematic/McStructure.cpp
     src/schematic/JavaStructure.cpp
+    src/schematic/SgpkWriter.cpp
     src/schematic/BlockEntities.cpp
     src/schematic/Entities.cpp
     src/schematic/JavaBlocks.cpp
@@ -33,6 +34,7 @@ add_library(lamium_core STATIC
     src/assets/BrArchive.cpp
     src/assets/Image.cpp)
 target_include_directories(lamium_core PUBLIC src)
+target_link_libraries(lamium_core PUBLIC z) # zlib: the system's (Android has it)
 target_include_directories(lamium_core SYSTEM PRIVATE third_party/stb)
 set_target_properties(lamium_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

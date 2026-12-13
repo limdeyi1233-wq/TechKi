@@ -520,6 +520,7 @@ std::vector<std::vector<SgpkItem>> sgpkPalettes(std::span<const std::uint8_t> ra
   while (!c.done()) {
     const auto count = c.u32();
     if (count > raw.size()) sgpkBroken();
+    previous.clear(); // front coding starts again for each structure
     auto &items = out.emplace_back();
     for (std::uint32_t i = 0; i < count; i++) {
       const auto common = c.varint();
@@ -689,7 +690,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
   if (head.u16() != 1) throw LoadError("SGPK 版本太新，暂不支持");
   head.u16(); // minor: only adds things
   if (head.u32() != 64) sgpkBroken();
-  head.u32();
+  const auto flags = head.u32();
   if (head.le(8) != data.size()) sgpkBroken();
   const auto sectionCount = head.u32();
   std::array<std::uint8_t, 60> headCopy;
@@ -755,7 +756,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
     if (hi[a] - lo[a] > 100000) throw LoadError("SGPK 里的结构相隔太远");
 
   // Bedrock names and typed states (what its .mcstructure converter writes as is), or Java names and properties.
-  bool bedrock = false;
+  bool bedrock = flags & kSgpkBedrockPalette;
   for (const auto &st : structures)
     for (const auto &item : st.palette)
       for (const auto &state : item.states)
@@ -764,6 +765,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
   McStructure s;
   if (!bedrock) s.javaFormat = "SGPK";
   s.size = {int(hi[0] - lo[0]), int(hi[1] - lo[1]), int(hi[2] - lo[2])};
+  if (lo[0] || lo[1] || lo[2]) s.worldOrigin = std::array<int, 3>{int(lo[0]), int(lo[1]), int(lo[2])}; // saved here
   checkSize(s.size);
   s.blocks.assign(std::size_t(s.size.volume()), McStructure::kVoid);
   Builder b(s);
@@ -771,7 +773,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
   for (const auto &st : structures) {
     std::vector<std::int32_t> map(st.palette.size());
     std::vector<char> wet(st.palette.size());
-    for (std::size_t i = 1; i < st.palette.size(); i++) { // 0 is the default (air): left as it is
+    for (std::size_t i = 0; i < st.palette.size(); i++) { // 0 is the default: air, as in a .litematic
       const auto &item = st.palette[i];
       if (bedrock) {
         BlockSpec spec;
@@ -798,7 +800,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
     }
     const int ox = int(st.min[0] - lo[0]), oy = int(st.min[1] - lo[1]), oz = int(st.min[2] - lo[2]);
     auto put = [&](int x, int y, int z, std::uint32_t id) {
-      if (id == 0 || id >= map.size()) return;
+      if (id >= map.size()) return;
       b.set(s.index(ox + x, oy + y, oz + z), map[id], wet[id]);
     };
     const std::uint64_t sy = std::uint64_t(st.size[1]), sz = std::uint64_t(st.size[2]);
@@ -821,7 +823,6 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
         for (std::int64_t z = zs; z < zs + dz; z++)
           for (std::int64_t x = xs; x < xs + dx; x++) {
             const auto id = ids[cell++];
-            if (id == 0) continue;
             const auto wx = bx + x, wy = by + y, wz = bz + z;
             if (wx < 0 || wy < 0 || wz < 0 || wx >= st.size[0] || wy >= st.size[1] || wz >= st.size[2]) sgpkBroken();
             put(int(wx), int(wy), int(wz), id);

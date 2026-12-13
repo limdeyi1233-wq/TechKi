@@ -40,6 +40,7 @@
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
+#include "schematic/SgpkWriter.h"
 #include "schematic/Verify.h"
 
 using namespace lamium;
@@ -1072,19 +1073,21 @@ static void testSgpk(const char *dir) {
   const auto s = schematic::loadStructure(std::string(dir) + "/sgpk_sample.sgpk");
   CHECK(s.javaFormat.empty());
   CHECK(s.size.x == 109 && s.size.y == 25 && s.size.z == 14);
-  CHECK(s.palette.size() == 6 && s.palette[0].name == "minecraft:stone");
-  CHECK(s.palette[1].name == "minecraft:oak_stairs" &&
-        std::get<std::int32_t>(s.palette[1].states.at("weirdo_direction")) == 2 &&
-        std::get<std::int32_t>(s.palette[1].states.at("upside_down_bit")) == 1);
-  CHECK(std::get<std::string>(s.palette[2].states.at("variant")) == "demo");
-  // The reference grid hash: palette ids as in the file (ours + 1, then + 1 - 3 for the second), -1 for empty.
-  auto hash = [&](int ox, int oy, int oz, int shift) {
+  // Each structure's palette whole, its default (0) air as in a .litematic.
+  CHECK(s.palette.size() == 8 && s.palette[0].name == "minecraft:air" && s.palette[1].name == "minecraft:stone");
+  CHECK(s.palette[2].name == "minecraft:oak_stairs" &&
+        std::get<std::int32_t>(s.palette[2].states.at("weirdo_direction")) == 2 &&
+        std::get<std::int32_t>(s.palette[2].states.at("upside_down_bit")) == 1);
+  CHECK(std::get<std::string>(s.palette[3].states.at("variant")) == "demo");
+  CHECK(s.worldOrigin && *s.worldOrigin == (std::array<int, 3>{0, -20, 0})); // the lowest corner
+  // The reference grid hash: palette ids as in the file (ours - base, base 0 then 4), -1 for the default.
+  auto hash = [&](int ox, int oy, int oz, int base) {
     std::uint64_t h = 1469598103934665603ull;
     for (int x = 0; x < 9; x++)
       for (int y = 0; y < 5; y++)
         for (int z = 0; z < 7; z++) {
           const auto i = s.at(ox + x, oy + y, oz + z);
-          const auto raw = std::uint32_t(i < 0 ? -1 : i + 1 - shift);
+          const auto raw = std::uint32_t(i < 0 || i == base ? -1 : i - base);
           for (int b = 0; b < 32; b += 8) {
             h ^= (raw >> b) & 0xFF;
             h *= 1099511628211ull;
@@ -1093,7 +1096,7 @@ static void testSgpk(const char *dir) {
     return h;
   };
   CHECK(hash(0, 20, 0, 0) == 0x251709607b4dd9b6ull);
-  CHECK(hash(100, 0, 7, 3) == 0x251709607b4dd9b6ull);
+  CHECK(hash(100, 0, 7, 4) == 0x251709607b4dd9b6ull);
   CHECK(s.at(50, 10, 3) < 0);
   CHECK(schematic::isStructureFile("a.SGPK"));
 
@@ -1106,9 +1109,9 @@ static void testSgpk(const char *dir) {
   CHECK(j.javaFormat == "SGPK" && j.size.x == 3 && j.size.y == 2 && j.size.z == 2);
   CHECK(name(0, 0, 0) == "minecraft:stone" && name(1, 1, 1) == "minecraft:stone");
   CHECK(name(2, 0, 1) == "minecraft:oak_slab" && j.extraAt(2, 0, 1) >= 0);
-  CHECK(name(2, 0, 0) == "void" && j.extraAt(2, 0, 0) >= 0 &&
+  CHECK(name(2, 0, 0) == "minecraft:air" && j.extraAt(2, 0, 0) >= 0 &&
         j.palette[std::size_t(j.extraAt(2, 0, 0))].name == "minecraft:water");
-  CHECK(name(2, 1, 1) == "void" && j.javaUnknown.empty());
+  CHECK(name(2, 1, 1) == "minecraft:air" && j.javaUnknown.empty());
   std::vector<std::uint8_t> bad(100, 0);
   bool threw = false;
   try {
@@ -1232,6 +1235,145 @@ static void testWriteStructure() {
   const std::string dry = schematic::writeMcStructure(out);
   const auto st2 = schematic::parseMcStructure(std::span(reinterpret_cast<const std::uint8_t *>(dry.data()), dry.size()));
   CHECK(st2.waterLayer.size() == 6 && st2.waterLayer[1] == schematic::McStructure::kVoid);
+}
+
+static void testWriteSgpk() {
+  std::printf("  write .sgpk\n");
+  namespace fs = std::filesystem;
+  using Pairs = std::initializer_list<std::pair<const char *, int>>;
+  auto entries = [](const std::string &name, Pairs bytes, Pairs ints = {},
+                    std::initializer_list<std::pair<const char *, const char *>> strings = {}) {
+    nbt::Writer w;
+    w.stringTag("name", name);
+    w.beginCompound("states");
+    for (auto &[k, v] : bytes) w.byteTag(k, std::int8_t(v));
+    for (auto &[k, v] : ints) w.intTag(k, v);
+    for (auto &[k, v] : strings) w.stringTag(k, v);
+    w.endCompound();
+    w.intTag("version", 18168865);
+    return w.bytes();
+  };
+  // Kinds 0..4 have no number in their states: still read as Bedrock (the file says so). 5, 6: water, a chest.
+  const std::vector<std::string> kinds = {
+      entries("minecraft:air", {}),
+      entries("minecraft:stone", {}),
+      entries("minecraft:oak_log", {}, {}, {{"pillar_axis", "x"}}),
+      entries("minecraft:oak_log", {}, {}, {{"pillar_axis", "z"}}),
+      entries("minecraft:glass", {}),
+      entries("minecraft:water", {}, {{"liquid_depth", 0}}),
+      entries("minecraft:chest", {}, {{"facing_direction", 3}})};
+  const auto kindAt = [](int x, int y, int z) {
+    if (y >= 30) return 0;                     // air: uniform chunks
+    if (y < 10) return 1;                      // stone: uniform, the same record again and again
+    if ((x + z) % 7 == 0) return 2 + (y % 2);  // logs
+    return (x * 3 + y + z * 5) % 11 == 0 ? 4 : 0;
+  };
+  const std::array<int, 3> origin{-20, 60, 5};
+  const schematic::Size size{40, 40, 37};
+  const int chestAt[3] = {25, 15, 20}, waterAt[3] = {5, 12, 6};
+  const fs::path dir = fs::temp_directory_path();
+  const fs::path file = dir / "techki_test.sgpk", scratch = dir / "techki_test.sgpk.packs";
+  for (const bool extras : {true, false}) {
+    // Pieces on the world's chunk lines, added backwards: the packs still go in order. Without extras the pieces
+    // are the box's whole width (a pack holds several rows).
+    const std::vector<std::array<int, 2>> xs =
+        extras ? std::vector<std::array<int, 2>>{std::array{-20, -17}, std::array{-16, -1}, std::array{0, 15}, std::array{16, 19}}
+               : std::vector<std::array<int, 2>>{std::array{-20, 19}};
+    const std::vector<std::array<int, 2>> zs = {std::array{5, 15}, std::array{16, 31}, std::array{32, 41}};
+    {
+      schematic::SgpkWriter w(scratch, "test", origin, size);
+      int k = 0;
+      for (auto ix = xs.rbegin(); ix != xs.rend(); ++ix)
+        for (auto iz = zs.rbegin(); iz != zs.rend(); ++iz, ++k) {
+          schematic::StructureOut p;
+          p.size = {(*ix)[1] - (*ix)[0] + 1, size.y, (*iz)[1] - (*iz)[0] + 1};
+          p.origin[0] = (*ix)[0], p.origin[1] = origin[1], p.origin[2] = (*iz)[0];
+          const int n = extras ? 7 : 5; // without extras, no state with a number anywhere
+          for (int j = 0; j < n; j++) p.palette.push_back(kinds[std::size_t((j + k) % n)]); // each its own order
+          const auto at = [&](int kind) { return std::uint16_t((kind - k % n + n) % n); };
+          p.blocks.resize(std::size_t(p.size.volume()));
+          for (int x = 0; x < p.size.x; x++)
+            for (int y = 0; y < p.size.y; y++)
+              for (int z = 0; z < p.size.z; z++) {
+                const int bx = p.origin[0] + x - origin[0], bz = p.origin[2] + z - origin[2];
+                const std::size_t i = (std::size_t(x) * std::size_t(p.size.y) + std::size_t(y)) * std::size_t(p.size.z) + std::size_t(z);
+                const bool chest = extras && bx == chestAt[0] && y == chestAt[1] && bz == chestAt[2];
+                p.blocks[i] = at(chest ? 6 : kindAt(bx, y, bz));
+                if (extras && bx == waterAt[0] && y == waterAt[1] && bz == waterAt[2]) {
+                  p.water.assign(p.blocks.size(), schematic::StructureOut::kNone);
+                  p.water[i] = at(5);
+                }
+                if (chest) {
+                  nbt::Writer c;
+                  c.stringTag("id", "Chest");
+                  c.beginList("Items", nbt::TagType::Compound);
+                  c.beginCompound("");
+                  c.stringTag("Name", "minecraft:diamond");
+                  c.byteTag("Count", 5);
+                  c.byteTag("Slot", 0);
+                  c.endCompound();
+                  c.endList();
+                  p.blockEntities.push_back({std::int64_t(i), c.bytes()});
+                }
+              }
+          CHECK(w.add(p));
+        }
+      CHECK(w.finish(file));
+      CHECK(w.error().empty());
+    }
+    CHECK(!fs::exists(scratch));
+    std::ifstream in(file, std::ios::binary);
+    const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(in), {}};
+    const auto st = schematic::parseSgpk(data);
+    CHECK(st.size.x == size.x && st.size.y == size.y && st.size.z == size.z);
+    CHECK(st.worldOrigin && *st.worldOrigin == origin);
+    CHECK(st.javaFormat.empty());
+    int bad = 0;
+    for (int x = 0; x < size.x; x++)
+      for (int y = 0; y < size.y; y++)
+        for (int z = 0; z < size.z; z++) {
+          const bool chest = extras && x == chestAt[0] && y == chestAt[1] && z == chestAt[2];
+          const int kind = chest ? 6 : kindAt(x, y, z);
+          static const char *kNames[] = {"minecraft:air", "minecraft:stone", "minecraft:oak_log", "minecraft:oak_log",
+                                         "minecraft:glass", "minecraft:water", "minecraft:chest"};
+          const auto idx = st.at(x, y, z);
+          if (idx < 0 || std::size_t(idx) >= st.palette.size() || st.palette[std::size_t(idx)].name != kNames[kind]) {
+            bad++;
+            continue;
+          }
+          if (kind == 2 || kind == 3) {
+            const auto &states = st.palette[std::size_t(idx)].states;
+            const auto it = states.find("pillar_axis");
+            const auto *v = it == states.end() ? nullptr : std::get_if<std::string>(&it->second);
+            if (!v || *v != (kind == 2 ? "x" : "z")) bad++;
+          }
+        }
+    CHECK(bad == 0);
+    if (extras) {
+      const auto w = st.extraAt(waterAt[0], waterAt[1], waterAt[2]);
+      CHECK(w >= 0 && st.palette[std::size_t(w)].name == "minecraft:water");
+      CHECK(st.extraAt(waterAt[0] + 1, waterAt[1], waterAt[2]) == schematic::McStructure::kVoid);
+      const auto cell = std::size_t(st.index(chestAt[0], chestAt[1], chestAt[2]));
+      CHECK(st.blockExtras.count(cell) == 1);
+      if (st.blockExtras.count(cell)) {
+        const auto &e = st.blockExtras.at(cell);
+        CHECK(e.slots.size() == 1 && e.slots[0].id == "minecraft:diamond" && e.slots[0].count == 5);
+      }
+    }
+    fs::remove(file);
+  }
+  // A chunk left out: no file.
+  {
+    schematic::SgpkWriter w(scratch, "test", {0, 0, 0}, {20, 1, 1});
+    schematic::StructureOut p;
+    p.size = {16, 1, 1};
+    p.palette = {kinds[1]};
+    p.blocks.assign(16, 0);
+    CHECK(w.add(p));
+    CHECK(!w.finish(file));
+  }
+  CHECK(!fs::exists(scratch));
+  fs::remove(file);
 }
 
 static void testBlockEntityData(const char *dir) {
@@ -2534,6 +2676,7 @@ int main(int argc, char **argv) {
     testBlockEntityData(argv[1]);
   }
   testWriteStructure();
+  testWriteSgpk();
   testCameraScan();
   testJavaBlocks();
   testUpgradeBedrock();

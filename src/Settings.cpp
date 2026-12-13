@@ -149,6 +149,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.selZ2 = j.value("selZ2", s.selZ2);
   s.selShow = j.value("selShow", s.selShow);
   s.saveName = j.value("saveName", s.saveName);
+  s.saveFormat = std::clamp(j.value("saveFormat", s.saveFormat), 0, 1);
   s.hopperCounter = j.value("hopperCounter", s.hopperCounter);
   s.noInteract = j.value("noInteract", s.noInteract);
   s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 40);
@@ -279,6 +280,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"selZ2", s.selZ2},
       {"selShow", s.selShow},
       {"saveName", s.saveName},
+      {"saveFormat", s.saveFormat},
       {"hopperCounter", s.hopperCounter},
       {"noInteract", s.noInteract},
       {"easyRate", s.easyRate},

@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <optional>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -82,6 +83,8 @@ public:
   int javaInexact = 0;                  // Java states whose properties did not all match: closest state taken
   std::map<std::size_t, BlockExtra> blockExtras; // by cell index; block entities with something to show or paste
   std::vector<EntityInfo> entities;
+  // Where its lowest corner was in the world when it was saved (.mcstructure's structure_world_origin), if known.
+  std::optional<std::array<int, 3>> worldOrigin;
 
   [[nodiscard]] std::size_t index(int x, int y, int z) const {
     return (std::size_t(x) * size.y + y) * size.z + z;

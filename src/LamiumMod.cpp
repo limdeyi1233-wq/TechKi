@@ -70,7 +70,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.72.0";
+constexpr const char *kVersion = "0.73.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -586,6 +586,7 @@ private:
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
   std::atomic_bool mMatSwitchOn{false};
   std::atomic_bool mMoveHere{false};
+  std::atomic_bool mMoveSaved{false}; // the projection to where its file was saved (the worker has the structure)
   std::atomic_bool mPasteRequest{false}, mPasteStop{false}, mPasteUndo{false};
   std::atomic_int mErrorSel{0}; // the error list's marked entry, among the nearest
   std::shared_ptr<const game::server::ErrorScan> mErrorScan;
@@ -611,6 +612,10 @@ private:
   bool mSaving = false; // worker
   std::uint64_t mSaveGen = 0;
   std::string mSaveFileName;
+  std::filesystem::path mSaveFolder;                   // several pieces: where they go
+  std::size_t mSaveWritten = 0, mSaveBlockEntities = 0, mSavePalette = 0; // files written for this save, …
+  std::string mSaveLastName, mSaveLastSize;
+  std::optional<game::server::SaveBox> mSavePieceBox; // the piece being saved, drawn while there are several
   std::chrono::steady_clock::time_point mSaveNoteAt{};
   std::atomic<std::int64_t> mUndoArmedUntil{0};
   std::atomic<std::int64_t> mPasteArmedUntil{0}; // steady clock ms: a second press before this pastes
@@ -1109,6 +1114,9 @@ private:
         {"place", "结构文件", "hotReload", "热加载", ConfigType::Toggle, b(s.hotReload), "", "",
          "打开：放进新的结构文件会自动出现在列表里，正在用的文件被改过或换掉会自动重新读取（每 2 秒查一次）"},
         {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "", ""},
+        {"place", "位置", "moveSaved", "移到存的时候的位置", ConfigType::Button, "", "", "",
+         "回到这个结构文件存下来时在世界里的地方（不转、不镜像）；用 TechKi 或结构方块存的 .mcstructure 才记着位置。"
+         "分块存的几个文件各自按一下，就拼在原处"},
         {"place", "位置", "x", "位置 X", ConfigType::Text, std::to_string(p.origin.x), "", "", ""},
         {"place", "位置", "y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y), "", "", ""},
         {"place", "位置", "z", "位置 Z", ConfigType::Text, std::to_string(p.origin.z), "", "", ""},
@@ -1183,8 +1191,9 @@ private:
         {"tools", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
         {"tools", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
          "存成 .mcstructure 放进结构文件夹，可以直接选来投影、粘贴，也能用结构方块加载。存方块、方块里的水、"
-         "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界；最多 1600 万格。"
-         "没加载的区块先跳过，飞过去加载了就接着存，存完才写文件；存的时候再按一次就停止。现在：" + selSize},
+         "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界。"
+         "没加载的区块先跳过，飞过去加载了就接着存；存的时候再按一次就停止。超过 256×256×256 自动分成几个文件"
+         "（青色框是正在存的那块，飞过去），放进同名文件夹，最多 64 个（大约 10 亿格）。现在：" + selSize},
         // Hopper counters.
         {"tools", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
          "屏幕右边列出每个计数器：数了多少、每小时多少（按游戏刻算）、多久了、都有什么"},
@@ -1682,8 +1691,8 @@ private:
       editWaypoint(key, value);
       return;
     }
-    if (key == "moveHere" || key == "file" || key == "x" || key == "y" || key == "z" || key == "rot" ||
-        key == "mirrorX" || key == "mirrorZ" || key == "extraSwap") {
+    if (key == "moveHere" || key == "moveSaved" || key == "file" || key == "x" || key == "y" || key == "z" ||
+        key == "rot" || key == "mirrorX" || key == "mirrorZ" || key == "extraSwap") {
       std::lock_guard lock(mMutex);
       if (mSettings.locked && changesPlacement(key, value)) {
         mNotice = "投影已锁定：先关掉菜单里的「锁定投影位置」再改";
@@ -1694,6 +1703,10 @@ private:
     }
     if (key == "moveHere") {
       mMoveHere = true;
+      return;
+    }
+    if (key == "moveSaved") {
+      mMoveSaved = true;
       return;
     }
     if (key == "paste") {
@@ -2568,6 +2581,7 @@ private:
                                 nowMs < mPasteArmedUntil.load());
         if (auto look = game::server::takeLook()) onLook(s, *look);
         if (mSelectProjection.exchange(false)) selectProjection(s, *lf);
+        if (mMoveSaved.exchange(false)) moveToSaved(*lf);
         if (mSaveRequest.exchange(false)) startSaveSelection(s);
         if (mSaving) pollSave();
         if (const int ask = mReplaceAsk.exchange(0)) replaceBlocks(s, *lf, ask);
@@ -3633,6 +3647,10 @@ private:
           kYellow, lw + 1);
       box({s.selX1 + 0.1, s.selY1 + 0.1, s.selZ1 + 0.1}, {s.selX1 + 0.9, s.selY1 + 0.9, s.selZ1 + 0.9}, kGreen, lw + 1);
       box({s.selX2 + 0.15, s.selY2 + 0.15, s.selZ2 + 0.15}, {s.selX2 + 0.85, s.selY2 + 0.85, s.selZ2 + 0.85}, kRed, lw + 1);
+    }
+    if (mSavePieceBox) { // saving in pieces: the one being saved now, to fly to
+      const auto &b = *mSavePieceBox;
+      box({b.x1 + 0.05, b.y1 + 0.05, b.z1 + 0.05}, {b.x2 + 0.95, b.y2 + 0.95, b.z2 + 0.95}, kCyan, lw + 2);
     }
     // 轻松放置：准星对着时会放的格子（白框），刚放下 / 拦下的格子（绿 / 红框）。
     if (mEasyPreview) {
@@ -4709,6 +4727,28 @@ private:
     return out.empty() ? std::string("选区") : out;
   }
 
+  void moveToSaved(const LoadedFile &lf) {
+    if (!lf.structure) {
+      notice("还没有投影：先在「投影」页选一个结构文件");
+      return;
+    }
+    const auto &o = lf.structure->worldOrigin;
+    if (!o) {
+      notice("这个文件没记存的时候的位置（只有 .mcstructure 有）");
+      return;
+    }
+    {
+      std::lock_guard lock(mMutex);
+      auto &p = mSettings.placement;
+      p.origin = {(*o)[0], (*o)[1], (*o)[2]};
+      p.transform = {};
+      saveSettings(settingsFile(), mSettings);
+    }
+    mMenuDirty = true; // the X/Y/Z fields in the menu
+    notice("投影移到了存的时候的位置：" + std::to_string((*o)[0]) + ", " + std::to_string((*o)[1]) + ", " +
+           std::to_string((*o)[2]));
+  }
+
   void cornerToPlayer(int corner) {
     const auto cam = game::latestCamera();
     if (!cam.valid) {
@@ -4755,6 +4795,7 @@ private:
     if (mSaving) { // pressed again: stop
       game::server::stopSave();
       mSaving = false;
+      mSavePieceBox.reset();
       mServerWantedUntil = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::steady_clock::now().time_since_epoch())
                                .count() +
@@ -4771,6 +4812,8 @@ private:
       return;
     }
     mSaveFileName = safeFileName(s.saveName);
+    mSaveWritten = 0;
+    mSaveBlockEntities = 0;
     mSaveGen = game::server::startSave({s.selX1, s.selY1, s.selZ1, s.selX2, s.selY2, s.selZ2});
     mSaving = true;
     mSaveNoteAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
@@ -4780,14 +4823,26 @@ private:
   void pollSave() {
     const auto st = game::server::saveStatus();
     const auto now = std::chrono::steady_clock::now();
+    if (st.gen == mSaveGen) mSavePieceBox = st.active && st.pieces > 1 ? std::optional(st.pieceBox) : std::nullopt;
+    while (auto piece = game::server::takeSaved()) // pieces are written as they come: one in memory at a time
+      if (!writeSavedPiece(*piece)) {
+        game::server::stopSave();
+        mSaving = false;
+        mSavePieceBox.reset();
+        return;
+      }
     if (st.gen == mSaveGen && st.active) {
       if (!game::server::inLocalWorld()) {
         mSaving = false;
-        notice("保存选区：离开了世界，没保存");
+        mSavePieceBox.reset();
+        notice("保存选区：离开了世界，没保存完");
       } else if (now >= mSaveNoteAt) {
         mSaveNoteAt = now + std::chrono::seconds(1);
-        std::string note = "正在保存选区 " + std::to_string(st.total ? st.cells * 100 / st.total : 0) + "%（" +
-                           std::to_string(st.cells) + " / " + std::to_string(st.total) + " 格）";
+        std::string note = "正在保存选区 " + std::to_string(st.total ? st.cells * 100 / st.total : 0) + "%";
+        if (st.pieces > 1)
+          note += "（第 " + std::to_string(st.piece + 1) + " / " + std::to_string(st.pieces) + " 块，青色框）";
+        else
+          note += "（" + std::to_string(st.cells) + " / " + std::to_string(st.total) + " 格）";
         if (st.waitingChunks)
           note += "，还有 " + std::to_string(st.waitingChunks) + " 个区块没加载：飞过去就接着存";
         notice(note + "。再按一次「保存」停止");
@@ -4795,45 +4850,71 @@ private:
       return;
     }
     mSaving = false;
+    mSavePieceBox.reset();
     if (st.gen != mSaveGen) return;
     if (!st.error.empty()) {
-      notice("保存选区失败：" + st.error);
+      notice("保存选区失败：" + st.error + (mSaveWritten ? "（已经写好的 " + std::to_string(mSaveWritten) + " 个文件留着）" : ""));
+      if (mSaveWritten) {
+        scanFiles();
+        mMenuDirty = true;
+      }
       return;
     }
-    const auto made = game::server::takeSaved();
-    if (!made) {
-      notice("保存选区失败：没拿到结构");
-      return;
-    }
+    scanFiles();
+    mMenuDirty = true;
+    if (mSaveWritten > 1)
+      notice("已保存到文件夹「" + mSaveFolder.filename().string() + "」：" + std::to_string(mSaveWritten) +
+             " 个文件，共 " + std::to_string(st.total) + " 格、" + std::to_string(mSaveBlockEntities) +
+             " 个方块实体。每个文件记着自己的位置：选它，按「投影」页的「移到存的时候的位置」，几块就拼在原处");
+    else if (mSaveWritten == 1)
+      notice("已保存 " + mSaveLastName + "：" + mSaveLastSize + "，" + std::to_string(mSavePalette) + " 种方块，" +
+             std::to_string(mSaveBlockEntities) + " 个方块实体。在菜单「投影」页里选它");
+  }
+
+  /** Writes a saved piece: alone into the structure folder, or one of several into a folder of the save's name. */
+  bool writeSavedPiece(const game::server::SavedPiece &piece) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::create_directories(schematicsDir(), ec);
-    fs::path path;
-    for (int i = 1; i <= 999; i++) {
-      path = schematicsDir() / ((i == 1 ? mSaveFileName : mSaveFileName + "-" + std::to_string(i)) + ".mcstructure");
-      if (!fs::exists(path, ec)) break;
+    const auto &made = *piece.structure;
+    fs::path dir = schematicsDir(), path;
+    if (piece.pieces > 1) {
+      if (mSaveWritten == 0) { // the folder: a new one
+        for (int i = 1; i <= 999; i++) {
+          mSaveFolder = dir / (i == 1 ? mSaveFileName : mSaveFileName + "-" + std::to_string(i));
+          if (!fs::exists(mSaveFolder, ec)) break;
+        }
+      }
+      dir = mSaveFolder;
+      path = dir / (mSaveFileName + "_" + std::to_string(piece.piece + 1) + ".mcstructure");
+    } else {
+      for (int i = 1; i <= 999; i++) {
+        path = dir / ((i == 1 ? mSaveFileName : mSaveFileName + "-" + std::to_string(i)) + ".mcstructure");
+        if (!fs::exists(path, ec)) break;
+      }
     }
+    fs::create_directories(dir, ec);
     fs::path tmp = path;
     tmp += ".tmp";
     bool ok;
     {
       std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-      ok = f && schematic::writeMcStructure(*made, f);
+      ok = f && schematic::writeMcStructure(made, f);
       f.close();
       ok = ok && !f.fail();
     }
     if (ok) fs::rename(tmp, path, ec);
     if (!ok || ec) {
       fs::remove(tmp, ec);
-      notice("保存选区失败：写不了文件 " + path.string());
-      return;
+      notice("保存选区失败：写不了文件 " + path.string() + "（存储满了？）");
+      return false;
     }
-    scanFiles();
-    mMenuDirty = true;
-    const auto &sz = made->size;
-    notice("已保存 " + path.filename().string() + "：" + std::to_string(sz.x) + "×" + std::to_string(sz.y) + "×" +
-           std::to_string(sz.z) + "，" + std::to_string(made->palette.size()) + " 种方块，" +
-           std::to_string(made->blockEntities.size()) + " 个方块实体。在菜单「投影」页里选它");
+    mSaveWritten++;
+    mSaveBlockEntities += made.blockEntities.size();
+    mSavePalette = made.palette.size();
+    mSaveLastName = path.filename().string();
+    const auto &sz = made.size;
+    mSaveLastSize = std::to_string(sz.x) + "×" + std::to_string(sz.y) + "×" + std::to_string(sz.z);
+    return true;
   }
 
   /** The hopper counters, at the right side from top. */

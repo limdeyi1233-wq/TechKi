@@ -208,6 +208,9 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
       auto extra = readBlockEntity(*data->asCompound());
       if (!extra.empty()) s.blockExtras[cell] = std::move(extra);
     }
+  if (const Tag *o = top.find("structure_world_origin"))
+    if (const List *l = o->asList(); l && l->elementType == TagType::Int && l->ints.size() == 3)
+      s.worldOrigin = std::array<int, 3>{l->ints[0], l->ints[1], l->ints[2]};
   // Entities: absolute positions; the structure's lowest corner was at structure_world_origin when it was saved.
   if (const Tag *t = structure.find("entities"); t && t->asList()) {
     std::array<double, 3> origin{};

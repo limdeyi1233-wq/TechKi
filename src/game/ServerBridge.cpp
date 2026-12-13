@@ -1,6 +1,7 @@
 #include "game/ServerBridge.h"
 
 #include <algorithm>
+#include <deque>
 #include <array>
 #include <optional>
 #include <atomic>
@@ -360,7 +361,7 @@ std::uint64_t gSaveGen = 0;
 SaveBox gSaveBox;
 bool gSaveCancel = false; // the job gSaveGen is: stop the one before
 SaveStatus gSaveStatus;
-std::shared_ptr<const schematic::StructureOut> gSaved;
+std::deque<SavedPiece> gSaved; // pieces saved, for the worker to write
 std::atomic<std::size_t> gBlockTagOff{SIZE_MAX}; // where a Block keeps its tag (found by the worker's reader)
 // The game's StringByteOutput vtable, its writeBytes put to ours: the game's code writes, we keep the bytes.
 std::array<std::uintptr_t, 2 + kOutSlots> gOutVtable{};
@@ -526,6 +527,8 @@ struct Server {
   std::vector<std::array<int, 2>> saveReady;                  // of them, loaded when looked: saved from the back
   std::size_t saveColumnAt = 0;                               // the next cell of saveReady.back()
   std::size_t saveCells = 0;                                  // cells of the columns done
+  std::vector<SaveBox> savePieces;                            // a box past one file's size: a file per piece
+  std::size_t savePiece = 0, saveCellsBefore = 0;             // the piece being saved, cells of the ones before
   std::uint64_t saveNextLook = 0;                             // when to look for loaded columns again
   SaveStatus save;
   // hopper counters
@@ -2019,24 +2022,59 @@ void endSave(std::string error) {
   S.save.active = false;
   S.save.error = std::move(error);
   S.save.done = S.save.error.empty();
-  std::shared_ptr<const schematic::StructureOut> made;
-  if (S.save.done) {
-    // A column begun again after its chunk went away read some block entities twice: the last one counts.
-    auto &be = S.saving->blockEntities;
-    std::stable_sort(be.begin(), be.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-    const auto last = std::unique(be.rbegin(), be.rend(), [](const auto &a, const auto &b) { return a.first == b.first; });
-    be.erase(be.begin(), last.base());
-    made = std::move(S.saving);
-  }
   S.saving.reset();
   S.saveIndex.clear();
   S.saveAir.clear();
   S.savePending.clear();
   S.savePending.shrink_to_fit();
   S.saveReady.clear();
+  S.savePieces.clear();
   std::lock_guard lock(gMutex);
   gSaveStatus = S.save;
-  if (made) gSaved = std::move(made);
+}
+
+/** Starts piece k of the job: its box, an empty structure, its chunk columns. */
+void beginPiece(std::size_t k) {
+  const auto &b = S.savePieces[k];
+  S.savePiece = k;
+  S.saveX = b.x1, S.saveY = b.y1, S.saveZ = b.z1;
+  const schematic::Size size{b.x2 - b.x1 + 1, b.y2 - b.y1 + 1, b.z2 - b.z1 + 1};
+  S.saveIndex.clear(); // a palette per file
+  S.saveAir.clear();
+  S.saving = std::make_shared<schematic::StructureOut>();
+  S.saving->size = size;
+  S.saving->origin[0] = S.saveX, S.saving->origin[1] = S.saveY, S.saving->origin[2] = S.saveZ;
+  S.saving->blocks.assign(std::size_t(size.volume()), schematic::StructureOut::kNone);
+  S.savePending.clear();
+  for (int cx = floorDiv16(S.saveX); cx <= floorDiv16(S.saveX + size.x - 1); cx++)
+    for (int cz = floorDiv16(S.saveZ); cz <= floorDiv16(S.saveZ + size.z - 1); cz++) S.savePending.push_back({cx, cz});
+  S.saveReady.clear();
+  S.saveColumnAt = 0;
+  S.saveCells = 0;
+  S.saveNextLook = 0;
+  S.save.piece = int(k);
+  S.save.pieceBox = b;
+  S.save.waitingChunks = 0;
+  std::lock_guard lock(gMutex);
+  gSaveStatus = S.save;
+}
+
+/** The piece is saved: to the worker, and the next one begins (or the job ends). */
+void finishPiece() {
+  // A column begun again after its chunk went away read some block entities twice: the last one counts.
+  auto &be = S.saving->blockEntities;
+  std::stable_sort(be.begin(), be.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+  const auto last = std::unique(be.rbegin(), be.rend(), [](const auto &a, const auto &b) { return a.first == b.first; });
+  be.erase(be.begin(), last.base());
+  S.saveCellsBefore += std::size_t(S.saving->size.volume());
+  {
+    std::lock_guard lock(gMutex);
+    gSaved.push_back({int(S.savePiece), int(S.savePieces.size()), std::move(S.saving)});
+  }
+  S.saving.reset();
+  if (S.savePiece + 1 < S.savePieces.size()) return beginPiece(S.savePiece + 1);
+  S.save.cells = S.save.total;
+  endSave("");
 }
 
 /** The palette entry for a Block (its own tag, as the game writes it); -1 when it does not read. */
@@ -2054,7 +2092,8 @@ std::int32_t saveEntry(std::uintptr_t block, const schematic::PaletteIndex &pal)
   return idx;
 }
 
-constexpr std::int64_t kSaveMaxCells = 16'000'000; // two bytes a cell here; the file 4 (8 with water)
+constexpr std::int64_t kSavePieceCells = 256 * 256 * 256; // a file at most: two bytes a cell here, 8 in the file
+constexpr std::size_t kSaveMaxPieces = 64;
 
 void runSave(void *src, const schematic::PaletteIndex *pal) {
   std::uint64_t gen;
@@ -2076,30 +2115,45 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     S.saving.reset();
     if (cancel) return endSave("取消了");
     S.saveSource = src;
-    S.saveX = std::min(box.x1, box.x2), S.saveY = std::min(box.y1, box.y2), S.saveZ = std::min(box.z1, box.z2);
-    const schematic::Size size{std::abs(box.x1 - box.x2) + 1, std::abs(box.y1 - box.y2) + 1, std::abs(box.z1 - box.z2) + 1};
+    const SaveBox all{std::min(box.x1, box.x2), std::min(box.y1, box.y2), std::min(box.z1, box.z2),
+                      std::max(box.x1, box.x2), std::max(box.y1, box.y2), std::max(box.z1, box.z2)};
+    const schematic::Size size{all.x2 - all.x1 + 1, all.y2 - all.y1 + 1, all.z2 - all.z1 + 1};
     S.save.total = std::size_t(size.volume());
     if (!gCode.save || !gCode.chunks) return endSave("这个游戏版本的存档函数没对上，保存不了");
     if (!pal || gBlockTagOff.load() == SIZE_MAX) return endSave("方块表还没读好，稍等再试");
-    if (size.volume() > kSaveMaxCells)
-      return endSave("选区太大：" + std::to_string(size.volume()) + " 格（最多 1600 万格）");
     if (gCode.minHeightOff && gCode.maxHeightOff) {
       const int minY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.minHeightOff);
       const int maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
-      if (S.saveY < minY || S.saveY + size.y > maxY)
+      if (all.y1 < minY || all.y2 >= maxY)
         return endSave("超出世界高度（这个维度 " + std::to_string(minY) + " 到 " + std::to_string(maxY - 1) + "）");
     }
-    S.saving = std::make_shared<schematic::StructureOut>();
-    S.saving->size = size;
-    S.saving->origin[0] = S.saveX, S.saving->origin[1] = S.saveY, S.saving->origin[2] = S.saveZ;
-    S.saving->blocks.assign(S.save.total, schematic::StructureOut::kNone);
-    S.savePending.clear();
-    for (int cx = floorDiv16(S.saveX); cx <= floorDiv16(S.saveX + size.x - 1); cx++)
-      for (int cz = floorDiv16(S.saveZ); cz <= floorDiv16(S.saveZ + size.z - 1); cz++) S.savePending.push_back({cx, cz});
-    S.saveReady.clear();
-    S.saveColumnAt = 0;
-    S.saveCells = 0;
-    S.saveNextLook = 0;
+    // Past one file: pieces of the whole height, square-ish and chunk-aligned where they can be, walked in rows.
+    S.savePieces.clear();
+    std::int64_t px = size.x, pz = size.z;
+    if (size.volume() > kSavePieceCells) {
+      const std::int64_t area = kSavePieceCells / size.y; // columns a piece may have
+      std::int64_t side = std::int64_t(std::sqrt(double(area)));
+      if (side >= 16) side -= side % 16;
+      px = std::min<std::int64_t>(size.x, std::max<std::int64_t>(1, side));
+      pz = std::min<std::int64_t>(size.z, std::max<std::int64_t>(1, area / px));
+      if (pz >= 16 && pz < size.z) pz -= pz % 16;
+    }
+    const std::int64_t nx = (size.x + px - 1) / px, nz = (size.z + pz - 1) / pz;
+    if (std::uint64_t(nx * nz) > kSaveMaxPieces)
+      return endSave("选区太大：" + std::to_string(size.volume()) + " 格，要分成 " + std::to_string(nx * nz) +
+                     " 个文件（最多 64 个，大约 10 亿格；把选区分开存）");
+    for (std::int64_t ix = 0; ix < nx; ix++)
+      for (std::int64_t j = 0; j < nz; j++) {
+        const std::int64_t iz = ix % 2 ? nz - 1 - j : j; // back and forth: the next piece is beside this one
+        SaveBox b;
+        b.x1 = all.x1 + int(ix * px), b.x2 = int(std::min<std::int64_t>(all.x2, b.x1 + px - 1));
+        b.z1 = all.z1 + int(iz * pz), b.z2 = int(std::min<std::int64_t>(all.z2, b.z1 + pz - 1));
+        b.y1 = all.y1, b.y2 = all.y2;
+        S.savePieces.push_back(b);
+      }
+    S.save.pieces = int(S.savePieces.size());
+    S.saveCellsBefore = 0;
+    beginPiece(0);
   }
   if (!S.save.active || !S.saving) return;
   if (src != S.saveSource) return endSave("换了维度，没保存");
@@ -2164,7 +2218,7 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
         if (extra && extra != block) {
           const auto wi = saveEntry(extra, *pal);
           if (wi >= 0 && !S.saveAir[std::size_t(wi)]) {
-            if (out.water.empty()) out.water.assign(S.save.total, schematic::StructureOut::kNone);
+            if (out.water.empty()) out.water.assign(out.blocks.size(), schematic::StructureOut::kNone);
             out.water[i] = std::uint16_t(wi);
           }
         }
@@ -2182,10 +2236,10 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
       columnChecked = false;
     }
   }
-  S.save.cells = S.saveCells + S.saveColumnAt;
+  S.save.cells = S.saveCellsBefore + S.saveCells + S.saveColumnAt;
   S.save.blockEntities = out.blockEntities.size();
   S.save.palette = out.palette.size();
-  if (S.savePending.empty()) return endSave("");
+  if (S.savePending.empty()) return finishPiece();
   if (S.ticks % 10 == 0) {
     std::lock_guard lock(gMutex);
     gSaveStatus = S.save;
@@ -3172,7 +3226,7 @@ void stopSave() {
   std::lock_guard lock(gMutex);
   gSaveCancel = true;
   gSaveGen++;
-  gSaved.reset();
+  gSaved.clear();
 }
 
 std::uint64_t startSave(const SaveBox &box) {
@@ -3183,7 +3237,7 @@ std::uint64_t startSave(const SaveBox &box) {
   gSaveStatus = {};
   gSaveStatus.gen = gSaveGen;
   gSaveStatus.active = true;
-  gSaved.reset();
+  gSaved.clear();
   return gSaveGen;
 }
 
@@ -3192,9 +3246,12 @@ SaveStatus saveStatus() {
   return gSaveStatus;
 }
 
-std::shared_ptr<const schematic::StructureOut> takeSaved() {
+std::optional<SavedPiece> takeSaved() {
   std::lock_guard lock(gMutex);
-  return std::exchange(gSaved, nullptr);
+  if (gSaved.empty()) return std::nullopt;
+  auto piece = std::move(gSaved.front());
+  gSaved.pop_front();
+  return piece;
 }
 
 bool canSave() {

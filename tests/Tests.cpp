@@ -1217,6 +1217,7 @@ static void testWriteStructure() {
   const auto st = schematic::parseMcStructure(
       std::span(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
   CHECK(st.size.x == 2 && st.size.y == 1 && st.size.z == 3);
+  CHECK(st.worldOrigin && (*st.worldOrigin)[0] == 10 && (*st.worldOrigin)[1] == 64 && (*st.worldOrigin)[2] == -5);
   CHECK(st.blocks == std::vector<std::int32_t>({0, 1, 3, 1, 0, 0}));
   CHECK(st.waterLayer == std::vector<std::int32_t>({-1, 2, -1, -1, -1, -1}));
   CHECK(st.palette.size() == 4 && st.palette[1].name == "minecraft:oak_stairs" && st.palette[1].version == 18168865);

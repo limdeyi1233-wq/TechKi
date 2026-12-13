@@ -27,6 +27,7 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
   auto mesh = std::make_shared<game::ghostgl::Mesh>();
   mesh->origin[0] = o.x, mesh->origin[1] = o.y, mesh->origin[2] = o.z;
   mesh->atlas = atlasPtr;
+  mesh->frontFaces = true;
   std::unordered_map<std::uint64_t, int> ghosts;
   for (const auto &c : cells) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
   std::unordered_set<std::uint64_t> built;
@@ -52,7 +53,9 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
             v.edge[0] = v.edge[1] = 0.5f, v.size[0] = v.size[1] = 1;
             mesh->vertices.push_back(v);
           }
-          for (std::uint32_t k : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + k);
+          // u x v is the axis: counter-clockwise from outside on the far side, the other way round on the near one.
+          static constexpr std::uint32_t kOut[2][6] = {{0, 2, 1, 0, 3, 2}, {0, 1, 2, 0, 2, 3}};
+          for (std::uint32_t k : kOut[side]) mesh->indices.push_back(base + k);
         }
     mesh->occluderIndexCount = std::uint32_t(mesh->indices.size());
   }
@@ -79,10 +82,15 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
         const int t1 = (axis + 1) % 3, t2 = (axis + 2) % 3;
         const int front[3] = {c->x + int(std::lround(q.n.x)), c->y + int(std::lround(q.n.y)),
                               c->z + int(std::lround(q.n.z))};
+        signed char seen[3][3] = {{-1, -1, -1}, {-1, -1, -1}, {-1, -1, -1}}; // the 8 cells around, each asked once
         auto full = [&](int d1, int d2) {
-          int at[3] = {front[0], front[1], front[2]};
-          at[t1] += d1, at[t2] += d2;
-          return world->fullAt(at[0], at[1], at[2]);
+          auto &known = seen[d1 + 1][d2 + 1];
+          if (known < 0) {
+            int at[3] = {front[0], front[1], front[2]};
+            at[t1] += d1, at[t2] += d2;
+            known = world->fullAt(at[0], at[1], at[2]);
+          }
+          return known == 1;
         };
         for (int k = 0; k < 4; k++) {
           const double a = k == 1 || k == 2 ? 1 : 0, b = k >= 2 ? 1 : 0;
@@ -120,13 +128,29 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
         mesh->vertices.push_back(v);
       };
       vert(0, 0, ao[0]), vert(1, 0, ao[1]), vert(1, 1, ao[2]), vert(0, 1, ao[3]);
-      // Split along the diagonal whose ends are alike, so a dark corner stays a corner, not a stripe.
-      static constexpr std::uint32_t kSplit[2][6] = {{0, 1, 2, 0, 2, 3}, {0, 1, 3, 1, 2, 3}};
+      // Split along the diagonal whose ends are alike, so a dark corner stays a corner, not a stripe; turned so the
+      // front (n) sees the triangles counter-clockwise, both ways for plants and rails.
+      static constexpr std::uint32_t kSplit[2][2][6] = {{{0, 1, 2, 0, 2, 3}, {0, 1, 3, 1, 2, 3}},
+                                                       {{0, 2, 1, 0, 3, 2}, {0, 3, 1, 1, 3, 2}}};
       const bool other = std::abs(ao[0] - ao[2]) > std::abs(ao[1] - ao[3]) + 1e-4f;
-      for (std::uint32_t k : kSplit[other]) mesh->indices.push_back(base + k);
+      const double facing = (q.u.y * q.v.z - q.u.z * q.v.y) * q.n.x + (q.u.z * q.v.x - q.u.x * q.v.z) * q.n.y +
+                            (q.u.x * q.v.y - q.u.y * q.v.x) * q.n.z;
+      for (int turn = 0; turn < 2; turn++)
+        if ((turn == 0) == (facing >= 0) || q.twoSided)
+          for (std::uint32_t k : kSplit[turn][other]) mesh->indices.push_back(base + k);
     }
   }
   return mesh;
+}
+
+double determinant(const float m[16]) {
+  auto at = [&](int c, int r) { return double(m[c * 4 + r]); };
+  auto det3 = [&](int c0, int c1, int c2) { // rows 0..2 of these columns
+    return at(c0, 0) * (at(c1, 1) * at(c2, 2) - at(c2, 1) * at(c1, 2)) -
+           at(c1, 0) * (at(c0, 1) * at(c2, 2) - at(c2, 1) * at(c0, 2)) +
+           at(c2, 0) * (at(c0, 1) * at(c1, 2) - at(c1, 1) * at(c0, 2));
+  };
+  return -at(0, 3) * det3(1, 2, 3) + at(1, 3) * det3(0, 2, 3) - at(2, 3) * det3(0, 1, 3) + at(3, 3) * det3(0, 1, 2);
 }
 
 } // namespace lamium::render

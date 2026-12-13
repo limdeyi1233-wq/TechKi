@@ -22,7 +22,9 @@ struct Vertex {
 struct Atlas {
   int width = 0, height = 0; // pixels
   int tile = 16;             // tile side in pixels
-  bool mipmaps = false;      // smaller copies for far away, tile by tile (tile a power of two)
+  // Smaller copies for far away, each half the size of the one before (render::atlasMips; made with the atlas, off
+  // the render thread).
+  std::vector<std::vector<std::uint8_t>> mips;
   std::vector<std::uint8_t> rgba;
   std::vector<int> tileOf; // filled by the caller: which tile shows what (for the ghosts: palette * faces + face)
 };
@@ -32,6 +34,7 @@ struct Mesh {
   std::vector<Vertex> vertices;
   std::vector<std::uint32_t> indices;  // two triangles per quad
   std::uint32_t occluderIndexCount = 0; // the first indices: blocks already in the world, drawn into the depth only
+  bool frontFaces = false; // triangles wound counter-clockwise seen from their front: their backs need not be drawn
   std::shared_ptr<const Atlas> atlas;
 };
 

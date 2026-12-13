@@ -29,13 +29,20 @@ struct MeshWorld {
 };
 
 /**
- * The textured ghost blocks of cells as one mesh (faces between two of them left out). With a world: corners
- * shaded as the game's smooth lighting does, and the blocks already built first, as occluders.
+ * The textured ghost blocks of cells as one mesh (faces between two of them left out), every triangle wound
+ * counter-clockwise seen from its front (plants and rails both ways). With a world: corners shaded as the game's
+ * smooth lighting does, and the blocks already built first, as occluders.
  */
 std::shared_ptr<const game::ghostgl::Mesh>
 ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
           const std::shared_ptr<const game::ghostgl::Atlas> &atlasPtr,
           const std::function<const Shape &(int)> &shapeOf,
           const std::function<bool(const MeshCell &, Shape &)> &joined, const MeshWorld *world = nullptr);
+
+/**
+ * Determinant of a 4 x 4 column-major matrix. Below zero for an ordinary camera and projection: then faces wound
+ * counter-clockwise seen from their front are counter-clockwise on the screen too (above zero: mirrored).
+ */
+double determinant(const float m[16]);
 
 } // namespace lamium::render

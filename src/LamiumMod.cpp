@@ -49,6 +49,7 @@
 #include "render/Shapes.h"
 #include "render/Figures.h"
 #include "render/GhostMesh.h"
+#include "render/Mips.h"
 #include "game/GhostGL.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
@@ -72,7 +73,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.75.0";
+constexpr const char *kVersion = "0.75.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -3895,7 +3896,6 @@ private:
     const int cols = std::max(1, int(std::ceil(std::sqrt(double(count)))));
     const int rows = (count + cols - 1) / cols;
     atlas->tile = kTile;
-    atlas->mipmaps = true;
     atlas->width = cols * kTile;
     atlas->height = rows * kTile;
     atlas->rgba.assign(std::size_t(atlas->width) * std::size_t(atlas->height) * 4, 0);
@@ -3905,6 +3905,7 @@ private:
         std::memcpy(&atlas->rgba[(std::size_t(oy + y) * std::size_t(atlas->width) + std::size_t(ox)) * 4],
                     &tiles[i][std::size_t(y) * kTile * 4], std::size_t(kTile) * 4);
     }
+    atlas->mips = render::atlasMips(atlas->rgba, atlas->width, atlas->height, kTile);
     return atlas;
   }
 

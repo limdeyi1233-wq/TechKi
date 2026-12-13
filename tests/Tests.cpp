@@ -2050,6 +2050,50 @@ static void testGhostMesh() {
   CHECK(m->occluderIndexCount == 0 && m->indices.size() == 36);
   for (const auto &[at, l] : top(*m, 0)) CHECK(l == 1);
 
+  // Every triangle counter-clockwise seen from outside (back faces can be skipped), the occluders too.
+  world.built = {{1, 0, 0}};
+  world.fullAt = {};
+  m = render::ghostMesh({0, 0, 0}, cells, atlas, shapeOf, noJoin, &world);
+  CHECK(m->frontFaces);
+  int outward = 0, inward = 0;
+  for (std::size_t i = 0; i + 3 <= m->indices.size(); i += 3) {
+    const float *p[3];
+    for (int k = 0; k < 3; k++) p[k] = m->vertices[m->indices[i + std::size_t(k)]].pos;
+    const float e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
+    const float e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
+    const float n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+    const float centre = i < m->occluderIndexCount ? 1.5f : 0.5f; // the cube's centre along x
+    const float mid[3] = {(p[0][0] + p[1][0] + p[2][0]) / 3 - centre, (p[0][1] + p[1][1] + p[2][1]) / 3 - 0.5f,
+                          (p[0][2] + p[1][2] + p[2][2]) / 3 - 0.5f};
+    (n[0] * mid[0] + n[1] * mid[1] + n[2] * mid[2] > 0 ? outward : inward)++;
+  }
+  CHECK(inward == 0 && outward == int(m->indices.size() / 3));
+  // A plant: seen from both sides, so each of its quads both ways round.
+  const auto grass = render::blockShape({"minecraft:short_grass", {}});
+  auto grassOf = [&](int) -> const render::Shape & { return grass; };
+  m = render::ghostMesh({0, 0, 0}, cells, atlas, grassOf, noJoin);
+  CHECK(!grass.quads.empty() && grass.quads[0].twoSided && m->indices.size() == grass.quads.size() * 12);
+
+  // The camera's matrix: below zero as it is, above zero mirrored.
+  {
+    const float t = 1.0f / std::tan(35.0f * 3.14159265f / 180.0f), n = 0.05f, f = 200;
+    const float proj[16] = {t / 1.5f, 0, 0, 0, 0, t, 0, 0, 0, 0, (f + n) / (n - f), -1, 0, 0, 2 * f * n / (n - f), 0};
+    CHECK(render::determinant(proj) < 0);
+    float mirrored[16];
+    std::copy(proj, proj + 16, mirrored);
+    mirrored[0] = -mirrored[0];
+    CHECK(render::determinant(mirrored) > 0);
+    const float turned[16] = {0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 3, -2, 7, 1}; // a quarter turn and a move
+    float both[16];
+    for (int c = 0; c < 4; c++)
+      for (int r = 0; r < 4; r++) {
+        float sum = 0;
+        for (int k = 0; k < 4; k++) sum += proj[k * 4 + r] * turned[c * 4 + k];
+        both[c * 4 + r] = sum;
+      }
+    CHECK(render::determinant(both) < 0);
+  }
+
   CHECK(render::seeThrough("minecraft:glass") && render::seeThrough("minecraft:oak_leaves") &&
         render::seeThrough("minecraft:ice") && !render::seeThrough("minecraft:packed_ice") &&
         !render::seeThrough("minecraft:stone"));

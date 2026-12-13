@@ -22,7 +22,7 @@
 #include <thread>
 
 #include "game/CameraProbe.h"
-#include "render/Mips.h"
+#include "render/GhostMesh.h"
 
 namespace lamium::game::ghostgl {
 
@@ -417,12 +417,10 @@ int uploadTexture(GLuint tex, const Atlas &a) {
   glBindTexture(GL_TEXTURE_2D, tex);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, a.width, a.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, a.rgba.data());
   int levels = 0;
-  if (a.mipmaps) {
-    int w = a.width, h = a.height;
-    for (const auto &level : render::atlasMips(a.rgba, a.width, a.height, a.tile)) {
-      w /= 2, h /= 2;
-      glTexImage2D(GL_TEXTURE_2D, ++levels, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, level.data());
-    }
+  for (int w = a.width, h = a.height; const auto &level : a.mips) {
+    w = std::max(1, w / 2), h = std::max(1, h / 2);
+    if (level.size() != std::size_t(w) * std::size_t(h) * 4) break;
+    glTexImage2D(GL_TEXTURE_2D, ++levels, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, level.data());
   }
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, levels);
@@ -521,7 +519,7 @@ bool ensureMsTarget(int w, int h) {
 struct SavedState {
   GLint program, vao, arrayBuf, activeTex, tex0, sampler0, drawFbo, readFbo, rbo, viewport[4];
   GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA, depthFunc, unpackAlign, unpackBuf,
-      unpackRow, unpackSkipPx, unpackSkipRows;
+      unpackRow, unpackSkipPx, unpackSkipRows, cullMode, frontFace;
   GLboolean blend, depthTest, cull, scissor, stencil, dither, polyOffset, alphaCoverage, sampleCoverage, rasterDiscard,
       depthMask, colorMask[4];
   GLfloat clearColor[4], clearDepth;
@@ -545,6 +543,8 @@ struct SavedState {
     glGetIntegerv(GL_BLEND_EQUATION_RGB, &blendEqRgb);
     glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
     glGetIntegerv(GL_DEPTH_FUNC, &depthFunc);
+    glGetIntegerv(GL_CULL_FACE_MODE, &cullMode);
+    glGetIntegerv(GL_FRONT_FACE, &frontFace);
     glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlign);
     glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuf);
     glGetIntegerv(GL_UNPACK_ROW_LENGTH, &unpackRow);
@@ -583,6 +583,8 @@ struct SavedState {
     glBlendFuncSeparate(GLenum(blendSrcRgb), GLenum(blendDstRgb), GLenum(blendSrcA), GLenum(blendDstA));
     glBlendEquationSeparate(GLenum(blendEqRgb), GLenum(blendEqA));
     glDepthFunc(GLenum(depthFunc));
+    glCullFace(GLenum(cullMode));
+    glFrontFace(GLenum(frontFace));
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(unpackBuf));
     glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlign);
     glPixelStorei(GL_UNPACK_ROW_LENGTH, unpackRow);
@@ -710,9 +712,17 @@ void compositeHelpers(std::uint8_t kinds, int w, int h) {
   }
 }
 
-bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const View &view, const CameraState &cam,
-            int w, int h) {
-  if (!gGL.prog && !initGL()) return false;
+/** One textured mesh to draw this frame. */
+struct MeshDraw {
+  MeshSlot *slot;
+  std::shared_ptr<const Mesh> mesh;
+  const View *view;
+  CameraState cam;
+  float mvp[16];
+};
+
+/** The mesh's buffers and atlas on the GPU (again only when they changed). */
+void upload(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr) {
   initSlot(slot);
   const Mesh &mesh = *meshPtr;
   if (slot.mesh != &mesh) {
@@ -731,23 +741,30 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
     slot.atlas = mesh.atlas.get();
     slot.atlasKeep = mesh.atlas;
   }
-  float mvp[16];
-  if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
-  if (!ensureTarget(w, h)) return false;
+}
 
-  // The blocks, nearest surface only, into our own buffer (smooth: with several samples a pixel).
-  const bool ms = view.smooth && ensureMsTarget(w, h);
+/**
+ * Meshes seen with the same opacity, all in one pass: the blocks already built of all of them into the depth first,
+ * then their faces (nearest surface only, back faces skipped where the mesh allows), then once over the frame.
+ */
+bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w, int h) {
+  if (!gGL.prog && !initGL()) return false;
+  std::erase_if(draws, [&](MeshDraw &d) { return !cameraMatrix(d.cam, *d.view, d.mesh->origin, w, h, d.mvp); });
+  if (draws.empty() || !ensureTarget(w, h)) return false;
+  for (auto &d : draws) upload(*d.slot, d.mesh);
+
+  const bool ms = smooth && ensureMsTarget(w, h); // several samples a pixel: smooth edges
   glBindFramebuffer(GL_FRAMEBUFFER, ms ? gGL.msFbo : gGL.fbo);
   glViewport(0, 0, w, h);
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_STENCIL_TEST);
   glDisable(GL_BLEND);
-  glDisable(GL_CULL_FACE);
   glDisable(GL_DITHER);
   glDisable(GL_POLYGON_OFFSET_FILL);
   glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
   glDisable(GL_SAMPLE_COVERAGE);
   glDisable(GL_RASTERIZER_DISCARD);
+  glCullFace(GL_BACK);
   glEnable(GL_DEPTH_TEST);
   glDepthFunc(GL_LEQUAL);
   glDepthMask(GL_TRUE);
@@ -756,29 +773,47 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
   glClearDepthf(1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glUseProgram(gGL.prog);
-  glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, mvp);
   glUniform1i(gGL.uTex, 0);
-  const auto &a = *mesh.atlas;
-  glUniform2f(gGL.uTileSize, float(a.tile) / float(a.width), float(a.tile) / float(a.height));
-  glUniform1f(gGL.uOutline, view.outlines ? 1.0f : 0.0f);
-  glUniform1f(gGL.uTint, std::clamp(view.tint, 0.0f, 1.0f));
   glActiveTexture(GL_TEXTURE0);
   glBindSampler(0, 0);
-  glBindTexture(GL_TEXTURE_2D, slot.tex);
-  if (slot.mipLevels)
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, view.smooth ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
-  glBindVertexArray(slot.vao);
-  // The blocks already built: only their depth, so the ghosts behind them are hidden.
-  const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
-  if (occ) {
-    glUniform1f(gGL.uSolid, 1);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glDrawElements(GL_TRIANGLES, GLsizei(occ), GL_UNSIGNED_INT, nullptr);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-  }
+  auto cull = [](const MeshDraw &d) {
+    if (d.mesh->frontFaces) {
+      glEnable(GL_CULL_FACE);
+      glFrontFace(render::determinant(d.mvp) < 0 ? GL_CCW : GL_CW); // a mirroring matrix turns them over
+    } else {
+      glDisable(GL_CULL_FACE);
+    }
+  };
+  // The blocks already built: only their depth, so the ghosts behind them are hidden (of every mesh: the world is
+  // the same).
+  glUniform1f(gGL.uSolid, 1);
+  glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+  for (const auto &d : draws)
+    if (const auto occ = std::min<std::size_t>(d.mesh->occluderIndexCount, d.mesh->indices.size())) {
+      cull(d);
+      glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, d.mvp);
+      glBindVertexArray(d.slot->vao);
+      glDrawElements(GL_TRIANGLES, GLsizei(occ), GL_UNSIGNED_INT, nullptr);
+    }
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glUniform1f(gGL.uSolid, 0);
-  glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size() - occ), GL_UNSIGNED_INT,
-                 reinterpret_cast<const void *>(occ * sizeof(std::uint32_t)));
+  for (const auto &d : draws) {
+    const auto &mesh = *d.mesh;
+    const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
+    cull(d);
+    glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, d.mvp);
+    const auto &a = *mesh.atlas;
+    glUniform2f(gGL.uTileSize, float(a.tile) / float(a.width), float(a.tile) / float(a.height));
+    glUniform1f(gGL.uOutline, d.view->outlines ? 1.0f : 0.0f);
+    glUniform1f(gGL.uTint, std::clamp(d.view->tint, 0.0f, 1.0f));
+    glBindTexture(GL_TEXTURE_2D, d.slot->tex);
+    if (d.slot->mipLevels)
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, smooth ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
+    glBindVertexArray(d.slot->vao);
+    glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size() - occ), GL_UNSIGNED_INT,
+                   reinterpret_cast<const void *>(occ * sizeof(std::uint32_t)));
+  }
+  glDisable(GL_CULL_FACE);
   if (ms && !gGL.msImplicit) { // the samples averaged into colorTex
     glBindFramebuffer(GL_READ_FRAMEBUFFER, gGL.msFbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gGL.fbo);
@@ -789,7 +824,7 @@ bool render(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr, const Vi
   glBindFramebuffer(GL_FRAMEBUFFER, ms ? gGL.msFbo : gGL.fbo);
   glInvalidateFramebuffer(GL_FRAMEBUFFER, ms && !gGL.msImplicit ? 2 : 1, kDone);
 
-  composite(view.alpha, w, h);
+  composite(alpha, w, h);
   return true;
 }
 
@@ -960,34 +995,39 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   }
   SavedState saved;
   saved.save();
-  bool ok = true;
-  if (mesh) {
-    ok = render(gGL.ghosts, mesh, view, cam, w, h);
-    if (!ok && !gGL.prog) gGL.failed = true;
+  // The ghost blocks, the other projections and the entities: one pass for those seen alike (usually all).
+  std::vector<MeshDraw> draws;
+  auto add = [&](MeshSlot &slot, const std::shared_ptr<const Mesh> &m, const View &v) {
+    const auto c = v.lagFrames == view.lagFrames ? cam : cameraFramesAgo(v.lagFrames);
+    if (c.valid) draws.push_back({&slot, m, &v, c, {}});
+  };
+  if (mesh) add(gGL.ghosts, mesh, view);
+  for (std::size_t i = 0; i < extras.size(); i++) add(gGL.extras[i], extras[i], extraView);
+  if (entities) add(gGL.entities, entities, entityView);
+  bool ok = true, meshesOk = false;
+  while (!draws.empty() && !gGL.failed) {
+    const float alpha = std::clamp(draws.front().view->alpha, 0.1f, 1.0f);
+    const bool smooth = draws.front().view->smooth;
+    std::vector<MeshDraw> batch, rest;
+    for (auto &d : draws)
+      (std::clamp(d.view->alpha, 0.1f, 1.0f) == alpha && d.view->smooth == smooth ? batch : rest).push_back(d);
+    draws = std::move(rest);
+    if (renderMeshes(batch, alpha, smooth, w, h)) meshesOk = true;
+    else if (!gGL.prog) gGL.failed = true;
   }
-  for (std::size_t i = 0; i < extras.size() && !gGL.failed; i++) {
-    const auto xcam = extraView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(extraView.lagFrames);
-    const bool xok = xcam.valid && render(gGL.extras[i], extras[i], extraView, xcam, w, h);
-    if (!xok && !gGL.prog) gGL.failed = true;
-    ok = mesh ? ok : xok;
-  }
-  if (entities && !gGL.failed) {
-    const auto ecam = entityView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(entityView.lagFrames);
-    const bool eok = ecam.valid && render(gGL.entities, entities, entityView, ecam, w, h);
-    if (!eok && !gGL.prog) gGL.failed = true;
-    ok = mesh ? ok : eok;
-  }
+  const bool anyMesh = mesh || !extras.empty() || entities;
+  if (anyMesh) ok = meshesOk;
   if (helpers && !gGL.failed) {
     const auto hcam = helperView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(helperView.lagFrames);
     const bool hok = hcam.valid && renderHelpers(*helpers, helpers, helperView, hcam, w, h);
     if (!hok && !gGL.help) gGL.failed = true;
-    ok = mesh || entities ? ok : hok;
+    ok = anyMesh ? ok : hok;
   }
   if (shapes && !gGL.failed) {
     const auto scam = shapeView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(shapeView.lagFrames);
     const bool sok = scam.valid && renderShapes(*shapes, shapes, shapeView, scam, w, h);
     if (!sok && !gGL.shape) gGL.failed = true;
-    ok = mesh || entities || helpers ? ok : sok;
+    ok = anyMesh || helpers ? ok : sok;
   }
   saved.restore();
   if (ok) {

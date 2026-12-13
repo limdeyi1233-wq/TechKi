@@ -113,16 +113,19 @@ McStructure loadMcStructure(const std::filesystem::path &path);
 
 /** A part of the world to save as a .mcstructure, as the game's own structure block writes it. */
 struct StructureOut {
+  static constexpr std::uint16_t kNone = 0xFFFF; // a cell's void (written as -1); also the palette's size limit
   Size size;
   std::int32_t origin[3] = {0, 0, 0}; // its lowest corner in the world
   // The palette's compounds (name, states, version) as entries without the closing End, the game's own bytes.
   std::vector<std::string> palette;
-  std::vector<std::int32_t> blocks; // per cell, index (x * sy + y) * sz + z
-  std::vector<std::int32_t> water;  // the second layer, kVoid where none; empty: none at all
+  std::vector<std::uint16_t> blocks; // per cell, index (x * sy + y) * sz + z; two bytes a cell
+  std::vector<std::uint16_t> water;  // the second layer, kNone where none; empty: none at all
   std::vector<std::pair<std::int64_t, std::string>> blockEntities; // cell, its compound's entries (no End)
 };
 
-/** The .mcstructure file's bytes (little-endian NBT, root compound named ""). */
+/** Writes the .mcstructure (little-endian NBT, root compound named "") as it goes, never all in memory. */
+bool writeMcStructure(const StructureOut &s, std::ostream &out);
+/** The .mcstructure file's bytes. */
 std::string writeMcStructure(const StructureOut &s);
 
 } // namespace lamium::schematic

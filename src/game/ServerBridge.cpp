@@ -358,6 +358,7 @@ std::optional<LookResult> gLookResult;
 // saving a box (gMutex): the job, how it goes, what it made
 std::uint64_t gSaveGen = 0;
 SaveBox gSaveBox;
+bool gSaveCancel = false; // the job gSaveGen is: stop the one before
 SaveStatus gSaveStatus;
 std::shared_ptr<const schematic::StructureOut> gSaved;
 std::atomic<std::size_t> gBlockTagOff{SIZE_MAX}; // where a Block keeps its tag (found by the worker's reader)
@@ -513,15 +514,19 @@ struct Server {
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
-  // saving a box: the job (gSaveGen), its dimension and lowest corner, the next cell, the structure being made
+  // saving a box: the job (gSaveGen), its dimension and lowest corner, the structure being made; chunk column by
+  // column, each once it is loaded (the player can fly around while it saves)
   std::uint64_t saveGen = 0;
   void *saveSource = nullptr;
   int saveX = 0, saveY = 0, saveZ = 0;
-  std::size_t saveCursor = 0;
   std::shared_ptr<schematic::StructureOut> saving;
   std::unordered_map<std::uintptr_t, std::int32_t> saveIndex; // Block -> palette entry
   std::vector<bool> saveAir;                                  // per entry: air
-  std::uint64_t saveNextCheck = 0;
+  std::vector<std::array<int, 2>> savePending;                // chunk columns not saved yet
+  std::vector<std::array<int, 2>> saveReady;                  // of them, loaded when looked: saved from the back
+  std::size_t saveColumnAt = 0;                               // the next cell of saveReady.back()
+  std::size_t saveCells = 0;                                  // cells of the columns done
+  std::uint64_t saveNextLook = 0;                             // when to look for loaded columns again
   SaveStatus save;
   // hopper counters
   struct Hopper {
@@ -2010,26 +2015,25 @@ bool blockEntityEntries(void *src, const BlockPos &pos, std::string &out) {
 
 int floorDiv16(int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); }
 
-/** Chunk columns of the box being saved that are not loaded. */
-std::size_t unloadedChunks(void *src) {
-  const auto &sz = S.saving->size;
-  const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
-  std::size_t n = 0;
-  for (int cx = floorDiv16(S.saveX); cx <= floorDiv16(S.saveX + sz.x - 1); cx++)
-    for (int cz = floorDiv16(S.saveZ); cz <= floorDiv16(S.saveZ + sz.z - 1); cz++)
-      if (!getChunk(src, cx, cz)) n++;
-  return n;
-}
-
 void endSave(std::string error) {
   S.save.active = false;
   S.save.error = std::move(error);
   S.save.done = S.save.error.empty();
   std::shared_ptr<const schematic::StructureOut> made;
-  if (S.save.done) made = std::move(S.saving);
+  if (S.save.done) {
+    // A column begun again after its chunk went away read some block entities twice: the last one counts.
+    auto &be = S.saving->blockEntities;
+    std::stable_sort(be.begin(), be.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    const auto last = std::unique(be.rbegin(), be.rend(), [](const auto &a, const auto &b) { return a.first == b.first; });
+    be.erase(be.begin(), last.base());
+    made = std::move(S.saving);
+  }
   S.saving.reset();
   S.saveIndex.clear();
   S.saveAir.clear();
+  S.savePending.clear();
+  S.savePending.shrink_to_fit();
+  S.saveReady.clear();
   std::lock_guard lock(gMutex);
   gSaveStatus = S.save;
   if (made) gSaved = std::move(made);
@@ -2043,21 +2047,24 @@ std::int32_t saveEntry(std::uintptr_t block, const schematic::PaletteIndex &pal)
   std::string entries;
   if (!tagEntries(reinterpret_cast<const void *>(block + off), entries)) return -1;
   const auto idx = std::int32_t(S.saving->palette.size());
+  if (idx >= schematic::StructureOut::kNone) return -2; // more kinds than a cell's two bytes hold
   S.saving->palette.push_back(std::move(entries));
   S.saveAir.push_back(pal.nameOf(block) == "minecraft:air");
   S.saveIndex.emplace(block, idx);
   return idx;
 }
 
-constexpr std::int64_t kSaveMaxCells = 4'000'000;
+constexpr std::int64_t kSaveMaxCells = 16'000'000; // two bytes a cell here; the file 4 (8 with water)
 
 void runSave(void *src, const schematic::PaletteIndex *pal) {
   std::uint64_t gen;
   SaveBox box;
+  bool cancel;
   {
     std::lock_guard lock(gMutex);
     gen = gSaveGen;
     box = gSaveBox;
+    cancel = gSaveCancel;
   }
   if (gen != S.saveGen) { // a new job
     S.saveGen = gen;
@@ -2066,7 +2073,8 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     S.save.active = true;
     S.saveIndex.clear();
     S.saveAir.clear();
-    S.saveCursor = 0;
+    S.saving.reset();
+    if (cancel) return endSave("取消了");
     S.saveSource = src;
     S.saveX = std::min(box.x1, box.x2), S.saveY = std::min(box.y1, box.y2), S.saveZ = std::min(box.z1, box.z2);
     const schematic::Size size{std::abs(box.x1 - box.x2) + 1, std::abs(box.y1 - box.y2) + 1, std::abs(box.z1 - box.z2) + 1};
@@ -2074,7 +2082,7 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     if (!gCode.save || !gCode.chunks) return endSave("这个游戏版本的存档函数没对上，保存不了");
     if (!pal || gBlockTagOff.load() == SIZE_MAX) return endSave("方块表还没读好，稍等再试");
     if (size.volume() > kSaveMaxCells)
-      return endSave("选区太大：" + std::to_string(size.volume()) + " 格（最多 400 万格）");
+      return endSave("选区太大：" + std::to_string(size.volume()) + " 格（最多 1600 万格）");
     if (gCode.minHeightOff && gCode.maxHeightOff) {
       const int minY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.minHeightOff);
       const int maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
@@ -2084,49 +2092,100 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     S.saving = std::make_shared<schematic::StructureOut>();
     S.saving->size = size;
     S.saving->origin[0] = S.saveX, S.saving->origin[1] = S.saveY, S.saving->origin[2] = S.saveZ;
-    S.saving->blocks.assign(S.save.total, schematic::McStructure::kVoid);
-    if (const auto n = unloadedChunks(src))
-      return endSave("选区里有 " + std::to_string(n) + " 个区块没加载（走近一点，或者把选区分成几块）");
-    S.saveNextCheck = S.ticks + 20;
+    S.saving->blocks.assign(S.save.total, schematic::StructureOut::kNone);
+    S.savePending.clear();
+    for (int cx = floorDiv16(S.saveX); cx <= floorDiv16(S.saveX + size.x - 1); cx++)
+      for (int cz = floorDiv16(S.saveZ); cz <= floorDiv16(S.saveZ + size.z - 1); cz++) S.savePending.push_back({cx, cz});
+    S.saveReady.clear();
+    S.saveColumnAt = 0;
+    S.saveCells = 0;
+    S.saveNextLook = 0;
   }
   if (!S.save.active || !S.saving) return;
   if (src != S.saveSource) return endSave("换了维度，没保存");
   if (!pal) return endSave("方块表没了，没保存");
-  if (S.ticks >= S.saveNextCheck) {
-    S.saveNextCheck = S.ticks + 20;
-    if (unloadedChunks(src)) return endSave("保存的时候有区块被卸载了（走远了？），没保存");
-  }
   auto &out = *S.saving;
-  const std::size_t sy = std::size_t(out.size.y), sz = std::size_t(out.size.z);
+  const int sx = out.size.x, sy = out.size.y, sz = out.size.z;
+  const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
   const auto deadline = Clock::now() + std::chrono::milliseconds(4);
   std::string entries;
-  for (int n = 0; S.saveCursor < S.save.total; n++) {
+  // The cells of a chunk column inside the box: x0..x1, z0..z1 (box coordinates), every y.
+  struct Span {
+    int x0, x1, z0, z1;
+    std::size_t cells;
+  };
+  const auto spanOf = [&](const std::array<int, 2> &c) {
+    Span sp{std::max(0, c[0] * 16 - S.saveX), std::min(sx - 1, c[0] * 16 + 15 - S.saveX),
+            std::max(0, c[1] * 16 - S.saveZ), std::min(sz - 1, c[1] * 16 + 15 - S.saveZ), 0};
+    sp.cells = std::size_t(sp.x1 - sp.x0 + 1) * std::size_t(sy) * std::size_t(sp.z1 - sp.z0 + 1);
+    return sp;
+  };
+  bool looked = false, columnChecked = false;
+  for (int n = 0; !S.savePending.empty(); n++) {
     if ((n & 255) == 255 && Clock::now() > deadline) break;
-    const std::size_t i = S.saveCursor;
-    const BlockPos pos{S.saveX + int(i / (sy * sz)), S.saveY + int(i / sz % sy), S.saveZ + int(i % sz)};
+    if (!S.saveReady.empty() && !columnChecked) { // still loaded? (else begun again once it is)
+      if (!getChunk(src, S.saveReady.back()[0], S.saveReady.back()[1])) {
+        S.saveReady.pop_back();
+        S.saveColumnAt = 0;
+        continue;
+      }
+      columnChecked = true;
+    }
+    if (S.saveReady.empty()) { // which columns are loaded now: at most once a tick, every second while none
+      if (looked || S.ticks < S.saveNextLook) break;
+      looked = true;
+      std::size_t waiting = 0;
+      for (const auto &c : S.savePending) {
+        if (getChunk(src, c[0], c[1]))
+          S.saveReady.push_back(c);
+        else
+          waiting++;
+      }
+      S.save.waitingChunks = waiting;
+      if (S.saveReady.empty()) S.saveNextLook = S.ticks + 20;
+      continue;
+    }
+    const auto sp = spanOf(S.saveReady.back());
+    const int w = sp.z1 - sp.z0 + 1;
+    const std::size_t k = S.saveColumnAt;
+    const int bx = sp.x0 + int(k / (std::size_t(sy) * std::size_t(w))), by = int(k / std::size_t(w) % std::size_t(sy)),
+              bz = sp.z0 + int(k % std::size_t(w));
+    const std::size_t i = (std::size_t(bx) * std::size_t(sy) + std::size_t(by)) * std::size_t(sz) + std::size_t(bz);
+    const BlockPos pos{S.saveX + bx, S.saveY + by, S.saveZ + bz};
     const auto block = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
     const auto idx = saveEntry(block, *pal);
+    if (idx == -2) return endSave("方块种类太多（超过 65535 种），没保存；把选区分成几块");
     if (idx < 0) return endSave("有方块读不出存档数据（" + pal->nameOf(block) + "），没保存");
-    out.blocks[i] = idx;
+    out.blocks[i] = std::uint16_t(idx);
     if (!S.saveAir[std::size_t(idx)]) {
       if (blockEntityEntries(src, pos, entries)) out.blockEntities.emplace_back(std::int64_t(i), std::move(entries));
       if (gCode.extra) {
         const auto extra = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetExtraBlock)(src, &pos));
         if (extra && extra != block) {
-          const auto w = saveEntry(extra, *pal);
-          if (w >= 0 && !S.saveAir[std::size_t(w)]) {
-            if (out.water.empty()) out.water.assign(S.save.total, schematic::McStructure::kVoid);
-            out.water[i] = w;
+          const auto wi = saveEntry(extra, *pal);
+          if (wi >= 0 && !S.saveAir[std::size_t(wi)]) {
+            if (out.water.empty()) out.water.assign(S.save.total, schematic::StructureOut::kNone);
+            out.water[i] = std::uint16_t(wi);
           }
         }
       }
     }
-    S.saveCursor++;
+    if (++S.saveColumnAt >= sp.cells) { // the column is done
+      S.saveCells += sp.cells;
+      const auto done = S.saveReady.back();
+      S.saveReady.pop_back();
+      if (const auto it = std::find(S.savePending.begin(), S.savePending.end(), done); it != S.savePending.end()) {
+        *it = S.savePending.back();
+        S.savePending.pop_back();
+      }
+      S.saveColumnAt = 0;
+      columnChecked = false;
+    }
   }
-  S.save.cells = S.saveCursor;
+  S.save.cells = S.saveCells + S.saveColumnAt;
   S.save.blockEntities = out.blockEntities.size();
   S.save.palette = out.palette.size();
-  if (S.saveCursor >= S.save.total) return endSave("");
+  if (S.savePending.empty()) return endSave("");
   if (S.ticks % 10 == 0) {
     std::lock_guard lock(gMutex);
     gSaveStatus = S.save;
@@ -3109,9 +3168,17 @@ std::optional<LookResult> takeLook() {
   return std::exchange(gLookResult, std::nullopt);
 }
 
+void stopSave() {
+  std::lock_guard lock(gMutex);
+  gSaveCancel = true;
+  gSaveGen++;
+  gSaved.reset();
+}
+
 std::uint64_t startSave(const SaveBox &box) {
   std::lock_guard lock(gMutex);
   gSaveBox = box;
+  gSaveCancel = false;
   gSaveGen++;
   gSaveStatus = {};
   gSaveStatus.gen = gSaveGen;

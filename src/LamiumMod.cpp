@@ -70,7 +70,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.71.0";
+constexpr const char *kVersion = "0.72.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -607,6 +607,7 @@ private:
   std::atomic<long long> mServerWantedUntil{0}; // ms: the server side stays on until then (a look asked for)
   std::atomic_bool mSaveRequest{false};
   std::atomic_bool mSelectProjection{false}; // the selection to the projection's box (the worker has the structure)
+  std::atomic_int mSelHere{0};               // corner 1 or 2 to where the player is
   bool mSaving = false; // worker
   std::uint64_t mSaveGen = 0;
   std::string mSaveFileName;
@@ -1166,6 +1167,9 @@ private:
         // Saving a box of the world.
         {"tools", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内；单人或本机开的世界"},
         {"tools", "选区", "selCorner2", "角 2 设为准星对着的方块", ConfigType::Button, "", "", "", ""},
+        {"tools", "选区", "selHere1", "角 1 设为我站的位置", ConfigType::Button, "", "", "",
+         "你脚所在的那一格，多远都行：飞到选区的一个角按一下，再飞到对角按「角 2」"},
+        {"tools", "选区", "selHere2", "角 2 设为我站的位置", ConfigType::Button, "", "", "", ""},
         {"tools", "选区", "selProjection", "设成投影的范围", ConfigType::Button, "", "", "",
          "框住当前投影占的整块地方：照着投影搭好或改过以后，一下就能存成新的结构文件"},
         {"tools", "选区", "selX1", "角 1 X", ConfigType::Text, std::to_string(s.selX1), "", "", ""},
@@ -1179,8 +1183,8 @@ private:
         {"tools", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
         {"tools", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
          "存成 .mcstructure 放进结构文件夹，可以直接选来投影、粘贴，也能用结构方块加载。存方块、方块里的水、"
-         "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界；选区里的区块都要已加载，"
-         "最多 400 万格。现在：" + selSize},
+         "箱子里的东西和告示牌的字（游戏自己的存档数据），不存生物等实体。单人或本机开的世界；最多 1600 万格。"
+         "没加载的区块先跳过，飞过去加载了就接着存，存完才写文件；存的时候再按一次就停止。现在：" + selSize},
         // Hopper counters.
         {"tools", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
          "屏幕右边列出每个计数器：数了多少、每小时多少（按游戏刻算）、多久了、都有什么"},
@@ -1756,6 +1760,10 @@ private:
     }
     if (key == "selProjection") {
       mSelectProjection = true;
+      return;
+    }
+    if (key == "selHere1" || key == "selHere2") {
+      mSelHere = key == "selHere1" ? 1 : 2;
       return;
     }
     if (key == "hopperReset") {
@@ -2432,6 +2440,7 @@ private:
       if (mPasteStop.exchange(false)) game::server::stopPaste();
       if (mPasteUndo.exchange(false)) game::server::undoPaste();
       if (mMoveHere.exchange(false)) moveToPlayer();
+      if (const int c = mSelHere.exchange(0)) cornerToPlayer(c);
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
       if (hooked) autoDump();
@@ -4700,6 +4709,27 @@ private:
     return out.empty() ? std::string("选区") : out;
   }
 
+  void cornerToPlayer(int corner) {
+    const auto cam = game::latestCamera();
+    if (!cam.valid) {
+      notice("还没拿到你的位置");
+      return;
+    }
+    const auto f = feetBlock(cam);
+    {
+      std::lock_guard lock(mMutex);
+      auto &s = mSettings;
+      (corner == 1 ? s.selX1 : s.selX2) = f.x;
+      (corner == 1 ? s.selY1 : s.selY2) = f.y + 1; // the feet's block
+      (corner == 1 ? s.selZ1 : s.selZ2) = f.z;
+      s.selShow = true;
+      saveSettings(settingsFile(), s);
+    }
+    mMenuDirty = true;
+    notice("角 " + std::to_string(corner) + " 设为 " + std::to_string(f.x) + ", " + std::to_string(f.y + 1) + ", " +
+           std::to_string(f.z));
+  }
+
   void selectProjection(Settings &s, const LoadedFile &lf) {
     if (!lf.structure) {
       notice("还没有投影：先在「投影」页选一个结构文件");
@@ -4722,8 +4752,14 @@ private:
   }
 
   void startSaveSelection(const Settings &s) {
-    if (mSaving) {
-      notice("上一个选区还在保存，等它存完");
+    if (mSaving) { // pressed again: stop
+      game::server::stopSave();
+      mSaving = false;
+      mServerWantedUntil = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count() +
+                           2000; // the server lets go of what it read
+      notice("保存选区：停了，没保存");
       return;
     }
     if (!game::server::inLocalWorld()) {
@@ -4750,8 +4786,11 @@ private:
         notice("保存选区：离开了世界，没保存");
       } else if (now >= mSaveNoteAt) {
         mSaveNoteAt = now + std::chrono::seconds(1);
-        notice("正在保存选区 " + std::to_string(st.total ? st.cells * 100 / st.total : 0) + "%（" +
-               std::to_string(st.cells) + " / " + std::to_string(st.total) + " 格）…");
+        std::string note = "正在保存选区 " + std::to_string(st.total ? st.cells * 100 / st.total : 0) + "%（" +
+                           std::to_string(st.cells) + " / " + std::to_string(st.total) + " 格）";
+        if (st.waitingChunks)
+          note += "，还有 " + std::to_string(st.waitingChunks) + " 个区块没加载：飞过去就接着存";
+        notice(note + "。再按一次「保存」停止");
       }
       return;
     }
@@ -4766,7 +4805,6 @@ private:
       notice("保存选区失败：没拿到结构");
       return;
     }
-    const std::string bytes = schematic::writeMcStructure(*made);
     namespace fs = std::filesystem;
     std::error_code ec;
     fs::create_directories(schematicsDir(), ec);
@@ -4780,8 +4818,9 @@ private:
     bool ok;
     {
       std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-      f.write(bytes.data(), std::streamsize(bytes.size()));
-      ok = bool(f);
+      ok = f && schematic::writeMcStructure(*made, f);
+      f.close();
+      ok = ok && !f.fail();
     }
     if (ok) fs::rename(tmp, path, ec);
     if (!ok || ec) {

@@ -1200,8 +1200,9 @@ static void testWriteStructure() {
   out.origin[0] = 10, out.origin[1] = 64, out.origin[2] = -5;
   out.palette = {entries("minecraft:air", {}), entries("minecraft:oak_stairs", {{"upside_down_bit", 1}}, {{"weirdo_direction", 2}}),
                  entries("minecraft:water", {}, {{"liquid_depth", 0}}), entries("minecraft:chest", {}, {{"facing_direction", 3}})};
+  constexpr auto kN = schematic::StructureOut::kNone;
   out.blocks = {0, 1, 3, 1, 0, 0};
-  out.water = {-1, 2, -1, -1, -1, -1};
+  out.water = {kN, 2, kN, kN, kN, kN};
   nbt::Writer chest;
   chest.stringTag("id", "Chest");
   chest.beginList("Items", nbt::TagType::Compound);
@@ -1216,8 +1217,8 @@ static void testWriteStructure() {
   const auto st = schematic::parseMcStructure(
       std::span(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
   CHECK(st.size.x == 2 && st.size.y == 1 && st.size.z == 3);
-  CHECK(st.blocks == out.blocks);
-  CHECK(st.waterLayer == out.water);
+  CHECK(st.blocks == std::vector<std::int32_t>({0, 1, 3, 1, 0, 0}));
+  CHECK(st.waterLayer == std::vector<std::int32_t>({-1, 2, -1, -1, -1, -1}));
   CHECK(st.palette.size() == 4 && st.palette[1].name == "minecraft:oak_stairs" && st.palette[1].version == 18168865);
   CHECK(st.palette[1].states.count("upside_down_bit") && st.palette[1].states.count("weirdo_direction"));
   CHECK(st.blockExtras.size() == 1 && st.blockExtras.count(2));

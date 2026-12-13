@@ -313,8 +313,11 @@ struct SaveStatus {
   bool active = false, done = false;
   std::string error;     // why it stopped ("" none)
   std::size_t cells = 0, total = 0, blockEntities = 0, palette = 0;
+  std::size_t waitingChunks = 0; // chunk columns of the box not loaded yet: saved once the player comes near
 };
 SaveStatus saveStatus();
+/** Stops the save going on (nothing is written). */
+void stopSave();
 /** The structure of the save that finished, once. */
 std::shared_ptr<const schematic::StructureOut> takeSaved();
 /** Whether this game version's functions for saving checked out. */

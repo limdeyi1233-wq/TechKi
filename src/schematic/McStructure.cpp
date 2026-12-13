@@ -1,7 +1,9 @@
 #include "schematic/McStructure.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <sstream>
 
 #include "nbt/Nbt.h"
 #include "schematic/BlockEntities.h"
@@ -61,27 +63,52 @@ StateMap readStates(const Compound *states) {
 
 } // namespace
 
-std::string writeMcStructure(const StructureOut &s) {
+bool writeMcStructure(const StructureOut &s, std::ostream &out) {
   using nbt::TagType;
-  nbt::Writer w;
-  w.intTag("format_version", 1);
-  w.beginList("size", TagType::Int);
-  w.intTag("", s.size.x);
-  w.intTag("", s.size.y);
-  w.intTag("", s.size.z);
-  w.endList();
-  w.beginCompound("structure");
-  w.beginList("block_indices", TagType::List);
-  w.beginList("", TagType::Int);
-  for (const auto i : s.blocks) w.intTag("", i);
-  w.endList();
-  w.beginList("", TagType::Int);
-  if (s.water.size() == s.blocks.size())
-    for (const auto i : s.water) w.intTag("", i);
-  else
-    for (std::size_t i = 0; i < s.blocks.size(); i++) w.intTag("", McStructure::kVoid);
-  w.endList();
-  w.endList();
+  const auto putInt = [&](std::int32_t v) {
+    const std::uint8_t b[4] = {std::uint8_t(v), std::uint8_t(v >> 8), std::uint8_t(v >> 16), std::uint8_t(v >> 24)};
+    out.write(reinterpret_cast<const char *>(b), 4);
+  };
+  const auto header = [&](TagType type, std::string_view name) {
+    out.put(char(type));
+    out.put(char(name.size() & 0xFF));
+    out.put(char(name.size() >> 8));
+    out.write(name.data(), std::streamsize(name.size()));
+  };
+  // An Int list of one value a cell, in pieces: a layer is millions of cells.
+  const auto layer = [&](const std::vector<std::uint16_t> *cells, std::size_t n) {
+    out.put(char(TagType::Int));
+    putInt(std::int32_t(n));
+    std::vector<std::uint8_t> buf;
+    for (std::size_t at = 0; at < n && out;) {
+      const std::size_t end = std::min(n, at + 65536);
+      buf.clear();
+      for (; at < end; at++) {
+        const std::uint16_t c = cells ? (*cells)[at] : StructureOut::kNone;
+        const std::int32_t v = c == StructureOut::kNone ? McStructure::kVoid : std::int32_t(c);
+        buf.insert(buf.end(), {std::uint8_t(v), std::uint8_t(v >> 8), std::uint8_t(v >> 16), std::uint8_t(v >> 24)});
+      }
+      out.write(reinterpret_cast<const char *>(buf.data()), std::streamsize(buf.size()));
+    }
+  };
+  out.write("\x0a\x00\x00", 3); // the root: a compound with an empty name
+  {
+    nbt::Writer head;
+    head.intTag("format_version", 1);
+    head.beginList("size", TagType::Int);
+    head.intTag("", s.size.x);
+    head.intTag("", s.size.y);
+    head.intTag("", s.size.z);
+    head.endList();
+    out << head.bytes();
+  }
+  header(TagType::Compound, "structure");
+  header(TagType::List, "block_indices");
+  out.put(char(TagType::List));
+  putInt(2);
+  layer(&s.blocks, s.blocks.size());
+  layer(s.water.size() == s.blocks.size() ? &s.water : nullptr, s.blocks.size());
+  nbt::Writer w; // the rest of "structure"
   w.beginList("entities", TagType::Compound);
   w.endList();
   w.beginCompound("palette");
@@ -104,13 +131,20 @@ std::string writeMcStructure(const StructureOut &s) {
   w.endCompound();
   w.endCompound(); // default
   w.endCompound(); // palette
-  w.endCompound(); // structure
-  w.beginList("structure_world_origin", TagType::Int);
-  for (const auto v : s.origin) w.intTag("", v);
-  w.endList();
-  std::string out("\x0a\x00\x00", 3); // the root: a compound with an empty name
-  out += w.finish();
-  return out;
+  out << w.bytes();
+  out.put(0); // structure's End
+  nbt::Writer tail;
+  tail.beginList("structure_world_origin", TagType::Int);
+  for (const auto v : s.origin) tail.intTag("", v);
+  tail.endList();
+  out << tail.finish(); // and the root's End
+  return bool(out);
+}
+
+std::string writeMcStructure(const StructureOut &s) {
+  std::ostringstream out(std::ios::binary);
+  writeMcStructure(s, out);
+  return std::move(out).str();
 }
 
 McStructure parseMcStructure(std::span<const std::uint8_t> data) {

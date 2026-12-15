@@ -641,6 +641,25 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactR
       [&](int x, int y, int z) { return blockName(worldBlock(c, x, y, z)); });
 }
 
+/**
+ * 这格要等旁边那格放好才放得对（楼梯、半砖、活板门、漏斗、火把……）：不干等着、不跳过，改成先放旁边那格
+ * （它放得下、或只是手上不是它要的时）。q、d 换成那格的。
+ */
+void firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
+                  const std::function<bool(int, int, int)> &skip = {}) {
+  if (d.why != se::Why::WaitSupport || !d.hasFirst || (skip && skip(d.first.x, d.first.y, d.first.z))) return;
+  se::Query first = q;
+  first.ray = {d.first};
+  first.hitBlock = false;
+  first.avoid.clear();
+  auto fd = decideFor(c, plan, first, true, skip);
+  if (fd.palette < 0 || fd.item.empty()) return;
+  if (fd.action == se::Action::Redirect || fd.why == se::Why::WrongItem || fd.item != q.held) {
+    q = std::move(first);
+    d = std::move(fd);
+  }
+}
+
 std::string heldName(void *player, std::uint8_t hand) {
   std::lock_guard lock(gReadMutex);
   ensureMap();
@@ -857,7 +876,12 @@ Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::s
   const bool wrongItem = d.action == se::Action::Block && d.why == se::Why::WrongItem;
   if (!wrongItem && !(d.action == se::Action::Vanilla && d.onRay)) return Pick::None;
   if (schematic::isEntityItem(d.item) || d.item.find("bucket") != std::string::npos) return Pick::None;
-  if (!buildingItem(plan, held) || !server::inLocalWorld()) return Pick::None;
+  if (!buildingItem(plan, held)) return Pick::None;
+  if (!server::inLocalWorld()) { // 联机：只能切快捷栏里的
+    if (bringToHand(c, d.item, now)) return Pick::Switched;
+    pickProblem("快捷栏里没有 " + d.item + "（联机时只能用快捷栏里的）");
+    return Pick::None;
+  }
   if (!server::hotbarLayout()) { // 服务器那边还没读到背包：换不了，照以前的拦下提示
     pickProblem("还没读到背包（等一会儿，或打开「自动拿方块」试试）");
     return Pick::None;
@@ -957,6 +981,7 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
     avoidFor(d.target);
     if (!q.avoid.empty()) d = decideFor(c, plan, q, true, skip);
   }
+  firstInstead(c, plan, q, d, skip);
   if (hand == 0) switch (pickFor(c, plan, d, q.held, now)) {
     case Pick::Waiting: waiting = true; return {};
     case Pick::Switched:
@@ -1084,11 +1109,16 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     return r;
   }
   auto d = decideFor(c, *plan, q);
+  bool exact = false;
+  if (d.why == se::Why::WaitSupport && d.hasFirst) {
+    firstInstead(c, *plan, q, d);
+    exact = d.why != se::Why::WaitSupport; // 换成旁边那格了：再看时也照那格（射线只有它）
+  }
   if (hand == 0) switch (pickFor(c, *plan, d, q.held, now)) {
     case Pick::Waiting: return false; // 到手后按一下使用键放
     case Pick::Switched: // 快捷栏里的已经切到手上：照新拿的再看一遍，这一下就放
       q.held = d.item;
-      d = decideFor(c, *plan, q);
+      d = decideFor(c, *plan, q, exact);
       break;
     default: break;
     }

@@ -2556,6 +2556,7 @@ static void testEasyPlace() {
     tq.held = "minecraft:redstone_torch";
     auto td = decide(tq, palT, expT, worldT);
     CHECK((td.action == Action::Block && td.why == Why::WaitSupport && td.target == Vec3i{5, 0, 0}));
+    CHECK((td.hasFirst && td.first == Vec3i{4, 0, 0}));
     tq.attachLast = false;
     td = decide(tq, palT, expT, worldT);
     CHECK((td.action == Action::Redirect));
@@ -2584,6 +2585,7 @@ static void testEasyPlace() {
     cq.canFix = false;
     cd = decide(cq, palC, expC, worldC);
     CHECK((cd.action == Action::Block && cd.why == Why::WaitSupport && cd.target == Vec3i{10, 0, 0}));
+    CHECK((cd.hasFirst && cd.first == Vec3i{9, 0, 0})); // 先放挨着柱子的那节
     cq.canFix = true;
     cq.patient = cq.redirectOnly = true;
     cd = decide(cq, palC, expC, worldC);

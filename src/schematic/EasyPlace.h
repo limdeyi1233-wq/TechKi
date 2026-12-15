@@ -88,6 +88,9 @@ struct Decision {
   std::string item;   // 这格要的物品
   bool onRay = false; // 目标格是准星射线直接穿过的（不是点中那面外面的格子），或「点歪了」找的旁边那格
   bool near = false;  // 射线没穿过要放的格子，放的是射线旁边最近的那格（tolerance）
+  // WaitSupport：先放这一格（它要贴着的、投影里还空着的那格），放好后这格就能一次放对
+  bool hasFirst = false;
+  Vec3i first;
 };
 
 struct Query {

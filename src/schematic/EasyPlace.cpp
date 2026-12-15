@@ -312,6 +312,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   auto noFloor = [&](const BlockSpec &w, const Vec3i &t) { return needsFloor(w) && !hasBlock(t.x, t.y - 1, t.z); };
   // 方向放不对时：放对要贴着的某一格投影里要放方块、现在空着，而且那格自己现在就能按投影放对——先放它，
   // 这格再放就对了（只看一层：两格互相等着时谁也不等）
+  Vec3i pendingCell; // exactSoon / supportPending 找到的那格
   auto exactSoon = [&](const BlockSpec &w, const Vec3i &t) {
     const Rule r = ruleFor(w);
     for (int f = 0; f < 6; f++) {
@@ -323,7 +324,10 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       if (!wantsPlacing(si, palette)) continue;
       const auto &sw = palette[std::size_t(si)];
       if (isInteractive(sw.name) && !(q.sneakClicks && sneakClickable(sw.name))) continue; // 放好了也点不了
-      if (const auto c = chooseClick(sw, s, canClick, -1, false, hasBlock); c && c->exact) return true;
+      if (const auto c = chooseClick(sw, s, canClick, -1, false, hasBlock); c && c->exact) {
+        pendingCell = s;
+        return true;
+      }
     }
     return false;
   };
@@ -336,7 +340,10 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       if (!faceAllowed(r, f)) continue;
       const Vec3i s{t.x - kFaceDir[f][0], t.y - kFaceDir[f][1], t.z - kFaceDir[f][2]};
       const auto *n = world(s.x, s.y, s.z);
-      if (n && isReplaceable(*n) && wantsPlacing(at(s), palette)) return true;
+      if (n && isReplaceable(*n) && wantsPlacing(at(s), palette)) {
+        pendingCell = s;
+        return true;
+      }
     }
     return false;
   };
@@ -367,6 +374,8 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
                              hasBlock)) {
       if (!c->exact && (((q.patient || !q.canFix) && exactSoon(w, d.target)) || supportPending(w, d.target))) {
         d.why = Why::WaitSupport;
+        d.hasFirst = true;
+        d.first = pendingCell;
         if (!q.redirectOnly) d.action = Action::Block;
         return d;
       }

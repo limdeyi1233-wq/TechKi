@@ -1,5 +1,7 @@
 #include "game/Textures.h"
 
+#include "game/Overlay.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -592,7 +594,10 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
     const unsigned a = icon.rgba[i + 3];
     for (int c = 0; c < 3; c++) icon.rgba[i + std::size_t(c)] = std::uint8_t(icon.rgba[i + std::size_t(c)] * a / 255);
   }
-  if (!pl::modmenu::registerImage(id, icon.rgba, icon.width, icon.height)) return fail("登记图片失败");
+  // TechKi's own drawing gets it too; the launcher's overlay only matters when TechKi draws through it.
+  game::overlay::registerImage(id, icon.rgba.data(), icon.width, icon.height);
+  if (!pl::modmenu::registerImage(id, icon.rgba, icon.width, icon.height) && !game::overlay::frames())
+    return fail("登记图片失败");
   gRegistered.insert(id);
   lib.iconsOk++;
   return id;

@@ -115,6 +115,9 @@ void setExtraScenes(std::vector<std::shared_ptr<const Mesh>> meshes, const View 
 /** Whether the frame swap is hooked. */
 bool installed();
 
+/** Whether the game's frame swap goes through the hook (install found the game's import of eglSwapBuffers). */
+bool swapHooked();
+
 /** Whether frames were drawn in the last second (else the overlay draws the blocks). */
 bool active();
 

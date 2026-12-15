@@ -27,6 +27,7 @@
 #include "render/Shapes.h"
 #include "render/Figures.h"
 #include "ui/Panel.h"
+#include "render/Canvas.h"
 #include "render/Mips.h"
 #include "render/GhostMesh.h"
 #include "schematic/Materials.h"
@@ -2824,6 +2825,147 @@ static void testEasyPlace() {
 int testSettingsEntities(); // tests/SettingsTest.cpp: failures
 #endif
 
+static void testFloaters() {
+  using namespace lamium::ui;
+  Floaters f;
+  f.set({{"ball", "", true, false, 0.1f, 0.3f}, {"sw", "投影", false, false, 0.9f, 0.4f}});
+  CHECK(!f.touch(Panel::kDown, 0, 192, 324)); // nothing laid out yet: the game's
+  const auto draws = f.frame(1920, 1080);
+  CHECK(draws.size() > 30); // the ball's block and the switch
+  // A tap on the ball.
+  CHECK(f.touch(Panel::kDown, 0, 192, 324));
+  CHECK(f.touch(Panel::kUp, 0, 193, 325));
+  CHECK(f.takeTaps() == std::vector<std::string>{"ball"});
+  CHECK(f.takeMoved().empty());
+  // Beside every button: the game's.
+  CHECK(!f.touch(Panel::kDown, 0, 960, 540));
+  CHECK(!f.touch(Panel::kUp, 0, 960, 540));
+  // Dragged: moves, no tap; kept on the screen.
+  CHECK(f.touch(Panel::kDown, 0, 1728, 432));
+  CHECK(f.touch(Panel::kMove, 0, 1728 - 400, 432 + 100));
+  f.set({{"ball", "", true, false, 0.1f, 0.3f}, {"sw", "投影", false, false, 0.9f, 0.4f}}); // a refresh mid-drag
+  CHECK(std::abs(f.list()[1].fx - (0.9f - 400.0f / 1920)) < 1e-3f);
+  CHECK(f.touch(Panel::kMove, 0, 1728 + 900, 432));
+  CHECK(f.touch(Panel::kUp, 0, 1728 + 900, 432));
+  CHECK(f.takeTaps().empty());
+  const auto moved = f.takeMoved();
+  CHECK(moved.size() == 1 && moved[0].id == "sw" && moved[0].fx < 1 && moved[0].fx * 1920 + 60 <= 1920);
+  // A second finger on a button while the first holds another.
+  CHECK(f.touch(Panel::kDown, 3, 192, 324));
+  CHECK(f.touch(Panel::kPointerDown, 4, moved[0].fx * 1920, 432));
+  CHECK(f.touch(Panel::kPointerUp, 4, moved[0].fx * 1920, 432));
+  CHECK(f.touch(Panel::kUp, 3, 192, 324));
+  CHECK(f.takeTaps().size() == 2);
+}
+
+static void testCanvas(const std::filesystem::path &) {
+  using namespace lamium::render;
+  std::size_t i = 0;
+  const std::string s = "a中\xF0\x9F\x98\x80\xFF";
+  CHECK(nextChar(s, i) == 'a' && nextChar(s, i) == 0x4E2D && nextChar(s, i) == 0x1F600 && nextChar(s, i) == 0xFFFD &&
+        i == s.size());
+  // Shapes without fonts.
+  Canvas canvas(256);
+  std::vector<Cmd> layer;
+  Cmd r;
+  r.type = CmdType::RectFilled;
+  r.x = 10, r.y = 20, r.w = 100, r.h = 40, r.x3 = 8, r.color = 0x80FF0000u;
+  layer.push_back(r);
+  Cmd l;
+  l.type = CmdType::Line;
+  l.x = 0, l.y = 0, l.w = 30, l.h = 40, l.size = 4, l.color = 0xFFFFFFFFu;
+  layer.push_back(l);
+  Cmd img;
+  img.type = CmdType::Image;
+  img.x = 5, img.y = 5, img.w = 16, img.h = 16, img.color = 0xFFFFFFFFu, img.imageId = "icon";
+  layer.push_back(img);
+  layer.push_back(r);
+  Cmd clear = r;
+  clear.color = 0x00FFFFFFu; // fully clear: left out
+  layer.push_back(clear);
+  std::vector<Vertex> verts;
+  std::vector<Batch> batches;
+  canvas.build({&layer}, [](const std::string &id) { return id == "icon"; }, verts, batches);
+  CHECK(verts.size() == 6 * 4);
+  CHECK(batches.size() == 3 && batches[0].image.empty() && batches[0].count == 12 && batches[1].image == "icon" &&
+        batches[2].count == 6);
+  CHECK(verts[0].mode == 1 && verts[0].half[0] == 50 && verts[0].half[1] == 20 && verts[0].radius == 8);
+  CHECK(verts[0].color == 0x800000FFu); // r first in memory
+  CHECK(std::abs(verts[0].pos[0] - 9) < 1e-4f && std::abs(verts[0].pos[1] - 19) < 1e-4f); // a pixel out for the edge
+  // The line: a capsule along (30, 40), 50 long.
+  CHECK(std::abs(verts[6].half[0] - 27) < 1e-4f && verts[6].half[1] == 2 && verts[6].radius == 2);
+  canvas.build({&layer}, [](const std::string &) { return false; }, verts, batches);
+  CHECK(batches.size() == 1 && verts.size() == 18);
+
+  // Text with a font from this computer, if it has one.
+  const char *latin[] = {"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"};
+  const char *cjk[] = {"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                       "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"};
+  auto load = [](const char *path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::shared_ptr<std::vector<std::uint8_t>>();
+    return std::make_shared<std::vector<std::uint8_t>>(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  };
+  auto fonts = std::make_shared<Fonts>();
+  CHECK(!fonts->add(nullptr, reinterpret_cast<const std::uint8_t *>("not a font at all"), 17));
+  for (const char *p : latin)
+    if (auto d = load(p); d && fonts->add(d, d->data(), d->size())) break;
+  bool chinese = false;
+  for (const char *p : cjk)
+    if (auto d = load(p); d && Fonts::facesIn(d->data(), d->size()) > 0) {
+      CHECK(!Fonts::familyName(d->data(), d->size(), 0).empty());
+      chinese = fonts->add(d, d->data(), d->size());
+      break;
+    }
+  if (fonts->count() == 0) {
+    std::printf("  (no font on this computer: text not tested)\n");
+    return;
+  }
+  CHECK(fonts->find('A').first == 0);
+  CHECK(fonts->advance('A', 20) > 8 && fonts->advance('A', 20) < 18);
+  CHECK(std::abs(fonts->width("AA", 20) - 2 * fonts->advance('A', 20)) < 1e-4f);
+  CHECK(fonts->find(0x10FFFE).first == -1);
+  CHECK(fonts->advance(0x10FFFE, 20) == 10);
+  if (chinese) {
+    CHECK(fonts->find(0x4E2D).first == int(fonts->count()) - 1);
+    CHECK(std::abs(fonts->advance(0x4E2D, 30) - 30) < 3);
+  }
+  Canvas text(256);
+  text.setFonts(fonts);
+  text.takeDirtyRows();
+  std::vector<Cmd> words;
+  Cmd t;
+  t.type = CmdType::Text;
+  t.x = 100, t.y = 50, t.size = 24, t.color = 0xFFFFFFFFu, t.text = chinese ? "Ab 中文" : "Ab c";
+  words.push_back(t);
+  text.build({&words}, {}, verts, batches);
+  CHECK(verts.size() == 6 * 4); // the space has no picture
+  CHECK(text.glyphCount() == 5);
+  const auto rows = text.takeDirtyRows();
+  CHECK(rows.second > rows.first);
+  CHECK(text.takeDirtyRows().second == 0);
+  CHECK(verts[0].mode == 2 && verts[0].pos[1] < 50 && verts[2].pos[1] > 40); // 'A' stands on the baseline
+  CHECK(verts[0].pos[0] >= 100 && verts[0].pos[0] < 104);
+  int lit = 0;
+  for (auto a : text.atlas()) lit += a > 128;
+  CHECK(lit > 40);
+  // Drawn again: nothing new in the atlas.
+  text.build({&words}, {}, verts, batches);
+  CHECK(text.glyphCount() == 5 && text.takeDirtyRows().second == 0);
+  // More sizes than the atlas holds: started again with this frame's glyphs.
+  std::vector<Cmd> many;
+  for (int k = 0; k < 60; k++) {
+    Cmd m = t;
+    m.text = "WMQ";
+    m.size = 20 + float(k);
+    many.push_back(m);
+  }
+  text.build({&many}, {}, verts, batches);
+  CHECK(text.resets() >= 2);
+  CHECK(!verts.empty());
+}
+
 static void testPanel() {
   using namespace lamium::ui;
   CHECK(formatNumber(0.55, 0.01, false) == "0.55");
@@ -2955,6 +3097,8 @@ int main(int argc, char **argv) {
   testWriteSgpk();
   testMips();
   testPanel();
+  testFloaters();
+  testCanvas({});
   testGhostMesh();
   testCameraScan();
   testJavaBlocks();

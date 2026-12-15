@@ -26,6 +26,7 @@ add_library(lamium_core STATIC
     src/render/Mips.cpp
     src/render/GhostMesh.cpp
     src/render/Figures.cpp
+    src/render/Canvas.cpp
     src/ui/Panel.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
@@ -90,6 +91,7 @@ add_library(techki SHARED
     src/game/InputAssist.cpp
     src/game/ShulkerTip.cpp
     src/game/GhostGL.cpp
+    src/game/Overlay.cpp
     src/game/EntityModels.cpp
     src/render/EntityGeo.cpp
     src/game/NightVision.cpp

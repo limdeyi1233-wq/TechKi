@@ -52,6 +52,8 @@
 #include "render/GhostMesh.h"
 #include "render/Mips.h"
 #include "game/GhostGL.h"
+#include "game/Overlay.h"
+#include "render/Canvas.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
 #include "game/ShulkerTip.h"
@@ -72,10 +74,11 @@ namespace {
 
 using namespace lamium;
 using pl::modmenu::ConfigType;
-using pl::modmenu::DrawCommand;
-using pl::modmenu::DrawCommandType;
+// TechKi draws these itself (game/Overlay); they go to the launcher's overlay only when that cannot work.
+using DrawCommand = render::Cmd;
+using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.78.1";
+constexpr const char *kVersion = "0.79.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -532,6 +535,16 @@ public:
         mSelf.getLogger().warn("3D drawing was on when the game stopped last time: switched off");
       }
     }
+    if (std::filesystem::exists(uiMarkerFile(), ec)) { // the game died while TechKi's own drawing was starting
+      std::filesystem::remove(uiMarkerFile(), ec);
+      if (mSettings.ownUi) {
+        mSettings.ownUi = false;
+        saveSettings(settingsFile(), mSettings);
+        mUiCrashed = true;
+        mSelf.getLogger().warn("Own drawing was starting when the game stopped last time: the launcher's overlay is used");
+      }
+    }
+    applyUiSettings(mSettings);
     game::setTextureImportDir(texturesDir());
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
     if (mSettings.soul) { // 和单独的灵魂出窍模组一样在加载时挂好，游戏还没开始跑这些函数
@@ -544,15 +557,15 @@ public:
 
   bool enable() {
     scanFiles();
-    // Without the menu the rest still works (switch buttons, drawing with the saved settings).
-    if (!registerMenu()) mSelf.getLogger().error("Failed to register the Mod Menu module");
-    registerSwitch();
-    registerMaterialsSwitch();
-    registerSweepSwitch();
-    registerBall();
+    // Nothing goes into the launcher's module list here: the worker draws the menu, the floating ball and the
+    // switches itself once the frame swap is hooked, and registers with the launcher only when it cannot.
+    {
+      std::lock_guard lock(mPanelMutex);
+      mPanel.setTitle("TechKi", kVersion);
+    }
     static std::once_flag inputOnce; // the launcher keeps callbacks for good: once, even if enabled again
     std::call_once(inputOnce, [] {
-      pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) { return instance().panelTouch(e); });
+      pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) { return instance().uiTouch(e); });
       pl::input::registerTextInputCallback([](const pl::input::TextInputEvent &e) {
         return instance().panelText(e.text);
       });
@@ -586,6 +599,11 @@ public:
     game::easy::setSweep(false, false);
     pl::modmenu::unregisterModule(kModuleId);
     mMenuPages = false;
+    game::overlay::submit(game::overlay::kLayerHud, {});
+    game::overlay::submit(game::overlay::kLayerUi, {});
+    setUiMarker(false);
+    mUi = Ui::Pending; // enabled again: decided again
+    mUiFontsTried = false;
     mSelf.getLogger().info("Disabled");
     return true;
   }
@@ -687,6 +705,19 @@ private:
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
   std::atomic_bool mSweepModuleOn{true};  // the 扫放 switch is on screen
   std::atomic_bool mBallModuleOn{true};   // the floating ball is on screen
+  // Who draws the menu, the ball, the switches and the HUD: TechKi itself (game/Overlay, nothing in the launcher's
+  // module list) or, when that cannot work, the launcher's overlay with TechKi's modules in its list.
+  enum class Ui { Pending, Own, Launcher };
+  std::atomic<Ui> mUi{Ui::Pending};
+  bool mUiCrashed = false;                  // load(): the last start died while the own drawing began
+  ui::Floaters mFloaters;                   // the ball and the switches (own drawing); mPanelMutex
+  std::atomic<float> mTouchScale{1.0f};     // touch pixels to frame pixels
+  std::atomic<float> mHudScale{1.0f};       // the HUD's units (the launcher overlay's) to frame pixels
+  // Worker only: starting the own drawing.
+  std::chrono::steady_clock::time_point mUiTry{}, mUiSince{};
+  int mUiWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
+  std::uint64_t mUiWatchFrom = 0;
+  bool mUiFontsTried = false;
   std::atomic_bool mSweepOn{false};       // ... and lit
   bool mSweepWas = false;                 // worker: last state, for the notice
   bool mSweepCells = false;               // cells handed to Easy Place
@@ -926,6 +957,19 @@ private:
   [[nodiscard]] std::filesystem::path settingsFile() const { return mHome / "config" / "projection.json"; }
   /** Present while 3D drawing is being set up and for its first frames: found at start = it crashed the game. */
   [[nodiscard]] std::filesystem::path glMarkerFile() const { return mHome / "config" / "gl3d-starting"; }
+  [[nodiscard]] std::filesystem::path uiMarkerFile() const { return mHome / "config" / "ui-starting"; }
+
+  /** On while TechKi's own drawing goes through its first frames: found at the next start, the launcher's overlay
+   *  is used instead (the game died while it started). */
+  void setUiMarker(bool on) {
+    std::error_code ec;
+    if (on) {
+      std::filesystem::create_directories(mHome / "config", ec);
+      std::ofstream(uiMarkerFile()) << "own drawing starting\n";
+    } else {
+      std::filesystem::remove(uiMarkerFile(), ec);
+    }
+  }
 
   void setGlMarker(bool on) {
     std::error_code ec;
@@ -2361,39 +2405,424 @@ private:
       }
       out.push_back(std::move(u));
     }
-    // TechKi's modules in the launcher's list, switched on and off here too.
-    tabs.push_back({"modules", "模块", "启动器模组菜单里 TechKi 的这几项：在这里开关和在启动器里开关一样"});
-    const auto module = [&](const char *key, const char *title, bool on, const char *hint) {
+    bool ownUi;
+    {
+      std::lock_guard lock(mMutex);
+      ownUi = mSettings.ownUi;
+    }
+    const auto entry = [&](const char *key, const char *section, const char *title, ui::Kind kind, std::string value,
+                           const char *hint) {
       ui::Item u;
       u.tab = "modules";
-      u.section = "TechKi";
+      u.section = section;
       u.key = key;
       u.title = title;
-      u.kind = ui::Kind::Toggle;
-      u.value = on ? "true" : "false";
+      u.kind = kind;
+      u.value = std::move(value);
       u.hint = hint;
       out.push_back(std::move(u));
     };
-    module("mod:main", "TechKi", mModuleOn,
-           "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（这个菜单还能用）。它的设置就是前面各页");
-    module("mod:switch", "TechKi · 屏幕开关", mSwitchModuleOn,
-           "屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示");
-    module("mod:ball", "TechKi · 悬浮球", mBallModuleOn,
-           "就是打开这个菜单的悬浮球。关掉后悬浮球不见了，要在启动器的模组菜单里重新打开");
-    module("mod:sweep", "TechKi · 扫放开关", mSweepModuleOn,
-           "屏幕上的「扫放」开关（轻松放置用）：亮着时准星扫到投影里缺的格子就自动放，不用一下一下点。只放投影里的。"
-           "关掉这一项就不显示开关");
-    module("mod:mat", "TechKi · 材料清单开关", mMatModuleOn,
-           "屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定");
+    const auto module = [&](const char *key, const char *section, const char *title, bool on, const char *hint) {
+      entry(key, section, title, ui::Kind::Toggle, on ? "true" : "false", hint);
+    };
+    const char *ownHint = "开着：TechKi 自己画菜单、悬浮球、屏幕开关和屏幕上的信息，启动器的模组列表里没有 TechKi。"
+                          "关掉后重启游戏，改用启动器的悬浮窗和模组菜单（自己画出了问题时用）";
+    if (mUi == Ui::Own) {
+      tabs.push_back({"modules", "界面", game::overlay::status()});
+      module("mod:main", "TechKi", "TechKi 总开关", mModuleOn,
+             "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（悬浮球和这个菜单还能用）");
+      module("mod:switch", "屏幕上的开关", "「投影」开关", mSwitchModuleOn,
+             "亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示");
+      module("mod:sweep", "屏幕上的开关", "「扫放」开关", mSweepModuleOn,
+             "轻松放置用：亮着时准星扫到投影里缺的格子就自动放，不用一下一下点。关掉这一项就不显示开关");
+      module("mod:mat", "屏幕上的开关", "「材料」开关", mMatModuleOn,
+             "亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由「信息 HUD」页的设置决定");
+      entry("ui:reset", "屏幕上的开关", "悬浮球和开关回到原位", ui::Kind::Button, "",
+            "悬浮球和开关按住拖动就能换位置；拖丢了点这里");
+      module("ui:own", "绘制", "TechKi 自己绘制界面", ownUi, ownHint);
+    } else {
+      // TechKi's modules in the launcher's list, switched on and off here too.
+      tabs.push_back({"modules", "模块", "启动器模组菜单里 TechKi 的这几项：在这里开关和在启动器里开关一样"});
+      module("mod:main", "TechKi", "TechKi", mModuleOn,
+             "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（这个菜单还能用）。它的设置就是前面各页");
+      module("mod:switch", "TechKi", "TechKi · 屏幕开关", mSwitchModuleOn,
+             "屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示");
+      module("mod:ball", "TechKi", "TechKi · 悬浮球", mBallModuleOn,
+             "就是打开这个菜单的悬浮球。关掉后悬浮球不见了，要在启动器的模组菜单里重新打开");
+      module("mod:sweep", "TechKi", "TechKi · 扫放开关", mSweepModuleOn,
+             "屏幕上的「扫放」开关（轻松放置用）：亮着时准星扫到投影里缺的格子就自动放，不用一下一下点。只放投影里的。"
+             "关掉这一项就不显示开关");
+      module("mod:mat", "TechKi", "TechKi · 材料清单开关", mMatModuleOn,
+             "屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定");
+      module("ui:own", "绘制", "TechKi 自己绘制界面", ownUi, ownHint);
+    }
     return {std::move(tabs), std::move(out)};
   }
 
-  bool panelTouch(const pl::input::TouchEvent &e) {
-    if (!mPanelOpen.load(std::memory_order_relaxed)) return false; // shut: every touch is the game's
+  bool uiTouch(const pl::input::TouchEvent &e) {
+    const Ui mode = mUi.load(std::memory_order_relaxed);
+    if (mode == Ui::Pending) return false;
+    if (mode == Ui::Launcher) {
+      if (!mPanelOpen.load(std::memory_order_relaxed)) return false; // shut: every touch is the game's
+      std::lock_guard lock(mPanelMutex);
+      const bool taken = mPanel.touch(e.action, e.pointerId, e.x, e.y);
+      mPanelOpen = mPanel.isOpen();
+      return taken;
+    }
+    // Own drawing: the ball and the switches are on top, then the open menu; the game gets the rest.
+    const float k = mTouchScale.load(std::memory_order_relaxed), x = e.x * k, y = e.y * k;
     std::lock_guard lock(mPanelMutex);
-    const bool taken = mPanel.touch(e.action, e.pointerId, e.x, e.y);
-    mPanelOpen = mPanel.isOpen();
+    bool taken = mFloaters.touch(e.action, e.pointerId, x, y);
+    if ((!taken || e.action == ui::Panel::kCancel) && mPanel.isOpen()) {
+      taken = mPanel.touch(e.action, e.pointerId, x, y) || taken;
+      mPanelOpen = mPanel.isOpen();
+    }
     return taken;
+  }
+
+  /** The panel's and the ball's draw commands. */
+  static std::vector<DrawCommand> toCommands(std::vector<ui::Draw> draws) {
+    std::vector<DrawCommand> cmds;
+    cmds.reserve(draws.size());
+    for (auto &d : draws) {
+      DrawCommand c;
+      c.type = d.type == ui::Shape::Text       ? DrawCommandType::Text
+               : d.type == ui::Shape::Line     ? DrawCommandType::Line
+               : d.type == ui::Shape::Triangle ? DrawCommandType::TriangleFilled
+                                               : DrawCommandType::RectFilled;
+      c.x = d.x;
+      c.y = d.y;
+      c.w = d.w;
+      c.h = d.h;
+      c.x3 = d.x3;
+      c.y3 = d.y3;
+      c.color = d.color;
+      c.size = d.size;
+      c.text = std::move(d.text);
+      cmds.push_back(std::move(c));
+    }
+    return cmds;
+  }
+
+  /** The same commands for the launcher's overlay (when TechKi cannot draw itself). */
+  static std::vector<pl::modmenu::DrawCommand> toLauncher(std::vector<DrawCommand> cmds) {
+    std::vector<pl::modmenu::DrawCommand> out;
+    out.reserve(cmds.size());
+    for (auto &c : cmds) {
+      pl::modmenu::DrawCommand d;
+      d.type = static_cast<pl::modmenu::DrawCommandType>(static_cast<int>(c.type)); // the same order
+      d.x = c.x;
+      d.y = c.y;
+      d.w = c.w;
+      d.h = c.h;
+      d.x3 = c.x3;
+      d.y3 = c.y3;
+      d.color = c.color;
+      d.size = c.size;
+      d.text = std::move(c.text);
+      d.imageId = std::move(c.imageId);
+      out.push_back(std::move(d));
+    }
+    return out;
+  }
+
+  /** The HUD's screen in the launcher overlay's units (the own drawing scales them up to the frame's pixels). */
+  [[nodiscard]] std::pair<float, float> hudSize() const {
+    if (mUi == Ui::Own && game::overlay::width() > 0) {
+      const float k = mHudScale.load();
+      return {float(game::overlay::width()) / k, float(game::overlay::height()) / k};
+    }
+    const auto surface = pl::modmenu::getHudSurfaceSize();
+    return {surface.width > 0 ? surface.width : 1920.0f, surface.height > 0 ? surface.height : 1080.0f};
+  }
+
+  void submitHud(std::vector<DrawCommand> cmds) {
+    const Ui mode = mUi.load();
+    if (mode == Ui::Launcher) {
+      pl::modmenu::submitDrawCommands(kModuleId, toLauncher(std::move(cmds)));
+      return;
+    }
+    if (mode != Ui::Own) return;
+    if (const float k = mHudScale.load(); k != 1.0f)
+      for (auto &c : cmds) {
+        c.x *= k;
+        c.y *= k;
+        c.w *= k;
+        c.h *= k;
+        c.x3 *= k;
+        c.y3 *= k;
+        c.size *= k;
+      }
+    game::overlay::submit(game::overlay::kLayerHud, std::move(cmds));
+  }
+
+  /** load(): the own drawing's switches as saved. */
+  void applyUiSettings(const Settings &s) {
+    mModuleOn = s.moduleOn;
+    mSwitchModuleOn = s.showSwitch;
+    mSweepModuleOn = s.showSweep;
+    mMatModuleOn = s.showMat;
+    mSwitchOn = s.switchOn;
+    mSweepOn = s.sweepOn;
+    mMatSwitchOn = s.matOn;
+  }
+
+  /** mMutex held: the switches into the settings, to be saved. */
+  void storeUiSettings(Settings &s) const {
+    s.moduleOn = mModuleOn;
+    s.showSwitch = mSwitchModuleOn;
+    s.showSweep = mSweepModuleOn;
+    s.showMat = mMatModuleOn;
+    s.switchOn = mSwitchOn;
+    s.sweepOn = mSweepOn;
+    s.matOn = mMatSwitchOn;
+  }
+
+  static std::pair<float *, float *> floaterPlace(Settings &s, std::string_view id) {
+    if (id == "ball") return {&s.ballX, &s.ballY};
+    if (id == "switch") return {&s.switchX, &s.switchY};
+    if (id == "sweep") return {&s.sweepX, &s.sweepY};
+    if (id == "mat") return {&s.matX, &s.matY};
+    return {nullptr, nullptr};
+  }
+
+  /** Worker: TechKi draws its menu, ball, switches and HUD itself once the frame swap is hooked; the launcher's
+   *  overlay and module list are used only when that cannot work. */
+  void updateUiMode(std::chrono::steady_clock::time_point start) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    if (mUi == Ui::Pending) {
+      bool own;
+      {
+        std::lock_guard lock(mMutex);
+        own = mSettings.ownUi;
+      }
+      if (!own) {
+        useLauncherUi(mUiCrashed ? "上次 TechKi 自己绘制界面时游戏退出了（可在 TechKi 菜单「模块」页改回）" : "");
+        return;
+      }
+      if (!mUiFontsTried) {
+        mUiFontsTried = true;
+        std::string status;
+        const bool ok = game::overlay::loadFonts(status);
+        mSelf.getLogger().info("{}", status);
+        if (!ok) {
+          useLauncherUi(status);
+          return;
+        }
+      }
+      if (now < mUiTry) return;
+      mUiTry = now + seconds(1);
+      std::string status;
+      if (game::ghostgl::install(status)) {
+        if (!game::ghostgl::swapHooked()) {
+          useLauncherUi("游戏的画面不经过 eglSwapBuffers");
+          return;
+        }
+        ui::setCharMeasure(&game::overlay::charWidth);
+        setUiMarker(true);
+        mUiWatch = 0;
+        mUiSince = now;
+        mUi = Ui::Own;
+        mSelf.getLogger().info("Own drawing: TechKi draws its menu, ball, switches and HUD");
+      } else if (now - start > seconds(20)) {
+        useLauncherUi(status);
+      }
+      return;
+    }
+    if (mUi != Ui::Own) return;
+    const auto frames = game::overlay::frames();
+    if (game::overlay::failed()) {
+      useLauncherUi(game::overlay::status());
+      return;
+    }
+    if (frames == 0 && now - mUiSince > seconds(30)) {
+      useLauncherUi("游戏的画面没有经过 TechKi");
+      return;
+    }
+    if (mUiWatch == 0 && frames > 0) {
+      mUiWatch = 1;
+      mUiWatchFrom = frames;
+    } else if (mUiWatch == 1 && frames >= mUiWatchFrom + 300) {
+      setUiMarker(false);
+      mUiWatch = 2;
+    }
+    // The launcher's overlay units to frame pixels: the HUD keeps the size it had there. Touches come in the view's
+    // pixels: the same as the frame's, unless the game draws a smaller frame than the screen.
+    const float gw = float(game::overlay::width()), gh = float(game::overlay::height());
+    const auto hud = pl::modmenu::getHudSurfaceSize();
+    float k = 1;
+    if (gw > 0 && gh > 0 && hud.width > 0 && hud.height > 0 &&
+        std::abs(hud.width / hud.height - gw / gh) < 0.03f * gw / gh)
+      k = std::clamp(gw / hud.width, 0.25f, 4.0f);
+    mHudScale = k;
+    mTouchScale = k < 0.9f ? k : 1.0f;
+  }
+
+  /** Worker: the own drawing could not start (or was switched off): the launcher's overlay and module list. */
+  void useLauncherUi(const std::string &why) {
+    if (mUi == Ui::Launcher) return;
+    mUi = Ui::Launcher;
+    setUiMarker(false);
+    ui::setCharMeasure(nullptr);
+    game::overlay::submit(game::overlay::kLayerHud, {});
+    game::overlay::submit(game::overlay::kLayerUi, {});
+    {
+      std::lock_guard lock(mPanelMutex);
+      mPanel.setOpen(false);
+      mPanelOpen = false;
+    }
+    // The launcher's modules say what is on from here on.
+    mModuleOn = mSwitchModuleOn = mSweepModuleOn = mMatModuleOn = true;
+    mSwitchOn = mSweepOn = mMatSwitchOn = false;
+    if (!registerMenu()) mSelf.getLogger().error("Failed to register the Mod Menu module");
+    registerSwitch();
+    registerMaterialsSwitch();
+    registerSweepSwitch();
+    registerBall();
+    if (!why.empty()) {
+      mSelf.getLogger().warn("Own drawing not used: {}", why);
+      notice("TechKi 这次用启动器的悬浮窗和模组菜单：" + why);
+    }
+  }
+
+  /** Worker, own drawing: taps and drags on the ball and the switches, changes in the menu, then what to draw. */
+  void updateOwnUi() {
+    using namespace std::chrono;
+    std::vector<ui::Change> changes;
+    std::vector<std::string> taps;
+    std::vector<ui::Floater> moved;
+    bool launcher = false;
+    {
+      std::lock_guard lock(mPanelMutex);
+      changes = mPanel.takeChanges();
+      launcher = mPanel.takeLauncherMenu();
+      taps = mFloaters.takeTaps();
+      moved = mFloaters.takeMoved();
+    }
+    bool save = false;
+    for (const auto &id : taps) {
+      if (id == "ball") {
+        std::lock_guard lock(mPanelMutex);
+        mPanel.toggle();
+        mPanelOpen = mPanel.isOpen();
+        continue;
+      }
+      if (id == "switch") {
+        mSwitchOn = !mSwitchOn;
+        mSwitchChanged = mSwitchOn ? 1 : 0;
+      } else if (id == "sweep") {
+        mSweepOn = !mSweepOn;
+        notice(mSweepOn ? "扫放：开" : "扫放：关");
+      } else if (id == "mat") {
+        mMatSwitchOn = !mMatSwitchOn;
+      }
+      save = true;
+    }
+    if (!moved.empty()) {
+      std::lock_guard lock(mMutex);
+      for (const auto &f : moved)
+        if (auto [x, y] = floaterPlace(mSettings, f.id); x) {
+          *x = f.fx;
+          *y = f.fy;
+        }
+      save = true;
+    }
+    for (const auto &c : changes) {
+      const bool on = c.value == "true";
+      if (c.key == "mod:main") {
+        mModuleOn = on;
+      } else if (c.key == "mod:switch") {
+        mSwitchModuleOn = on;
+        if (!on) mSwitchOn = false;
+      } else if (c.key == "mod:sweep") {
+        mSweepModuleOn = on;
+        if (!on) mSweepOn = false;
+      } else if (c.key == "mod:mat") {
+        mMatModuleOn = on;
+        if (!on) mMatSwitchOn = false;
+      } else if (c.key == "ui:reset") {
+        Settings d;
+        std::lock_guard lock(mMutex);
+        for (const char *id : {"ball", "switch", "sweep", "mat"}) {
+          auto [x, y] = floaterPlace(mSettings, id);
+          auto [dx, dy] = floaterPlace(d, id);
+          *x = *dx;
+          *y = *dy;
+        }
+      } else if (c.key == "ui:own") {
+        setOwnUi(on);
+      } else {
+        onConfig(c.key, c.value);
+        continue;
+      }
+      save = true;
+    }
+    if (save) {
+      std::lock_guard lock(mMutex);
+      storeUiSettings(mSettings);
+      saveSettings(settingsFile(), mSettings);
+    }
+    if (launcher) pl::modmenu::requestOpenMenu();
+
+    const float W = float(game::overlay::width()), H = float(game::overlay::height());
+    if (W <= 0 || H <= 0) return; // no frame yet
+    bool open;
+    {
+      std::lock_guard lock(mPanelMutex);
+      open = mPanel.isOpen();
+    }
+    mPanelOpen = open;
+    const auto now = steady_clock::now();
+    if (open && (!mPanelShown || !changes.empty() || now >= mPanelRefresh)) { // values changed elsewhere show up too
+      auto [tabs, items] = panelContent();
+      std::lock_guard lock(mPanelMutex);
+      mPanel.setContent(std::move(tabs), std::move(items));
+      mPanelRefresh = now + milliseconds(600);
+    }
+    mPanelShown = open;
+    std::vector<ui::Floater> list; // the menu open: none (it has its own ✕), else the switches and the ball on top
+    if (!open) {
+      std::lock_guard lock(mMutex);
+      const auto &st = mSettings;
+      if (mSwitchModuleOn) list.push_back({"switch", "投影", false, mSwitchOn, st.switchX, st.switchY});
+      if (mSweepModuleOn) list.push_back({"sweep", "扫放", false, mSweepOn, st.sweepX, st.sweepY});
+      if (mMatModuleOn) list.push_back({"mat", "材料", false, mMatSwitchOn, st.matX, st.matY});
+      list.push_back({"ball", "", true, false, st.ballX, st.ballY});
+    }
+    std::vector<ui::Draw> draws;
+    bool editing = false;
+    {
+      std::lock_guard lock(mPanelMutex);
+      mFloaters.set(std::move(list));
+      if (open) {
+        draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());
+        editing = mPanel.editing();
+      }
+      auto top = mFloaters.frame(W, H);
+      draws.insert(draws.end(), std::make_move_iterator(top.begin()), std::make_move_iterator(top.end()));
+    }
+    game::overlay::submit(game::overlay::kLayerUi, toCommands(std::move(draws)));
+    if (editing != mPanelKeyboard) { // the keyboard while a value is typed
+      mPanelKeyboard = editing;
+      if (editing)
+        pl::input::showKeyboard();
+      else
+        pl::input::hideKeyboard();
+    }
+  }
+
+  /** 「TechKi 自己绘制界面」: takes effect at the next start. */
+  void setOwnUi(bool on) {
+    {
+      std::lock_guard lock(mMutex);
+      if (mSettings.ownUi == on) return;
+      mSettings.ownUi = on;
+      saveSettings(settingsFile(), mSettings);
+    }
+    const bool now = mUi == Ui::Own;
+    notice(on == now ? "界面：和现在一样" : on ? "重启游戏后 TechKi 自己绘制界面（启动器的模组列表里不再有 TechKi）"
+                                                : "重启游戏后改用启动器的悬浮窗和模组菜单");
   }
 
   bool panelText(const std::string &text) {
@@ -2425,6 +2854,10 @@ private:
           {"mod:main", kModuleId},      {"mod:switch", kSwitchModule}, {"mod:ball", kBallModule},
           {"mod:sweep", kSweepModule}, {"mod:mat", kMatSwitchModule}};
       const auto m = std::find_if(std::begin(kModules), std::end(kModules), [&](const auto &e) { return e.first == c.key; });
+      if (c.key == "ui:own") {
+        setOwnUi(c.value == "true");
+        continue;
+      }
       if (m == std::end(kModules)) {
         onConfig(c.key, c.value);
         continue;
@@ -2453,9 +2886,7 @@ private:
       mPanel.setContent(std::move(tabs), std::move(items));
       mPanelRefresh = now + milliseconds(600);
     }
-    const auto surface = pl::modmenu::getHudSurfaceSize();
-    const float W = surface.width > 0 ? surface.width : 1920.0f;
-    const float H = surface.height > 0 ? surface.height : 1080.0f;
+    const auto [W, H] = hudSize();
     std::vector<ui::Draw> draws;
     bool editing = false;
     {
@@ -2463,25 +2894,7 @@ private:
       draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());
       editing = mPanel.editing();
     }
-    std::vector<DrawCommand> cmds;
-    cmds.reserve(draws.size());
-    for (auto &d : draws) {
-      DrawCommand c;
-      c.type = d.type == ui::Shape::Text       ? DrawCommandType::Text
-               : d.type == ui::Shape::Line     ? DrawCommandType::Line
-               : d.type == ui::Shape::Triangle ? DrawCommandType::TriangleFilled
-                                               : DrawCommandType::RectFilled;
-      c.x = d.x;
-      c.y = d.y;
-      c.w = d.w;
-      c.h = d.h;
-      c.x3 = d.x3;
-      c.y3 = d.y3;
-      c.color = d.color;
-      c.size = d.size;
-      c.text = std::move(d.text);
-      cmds.push_back(std::move(c));
-    }
+    auto cmds = toLauncher(toCommands(std::move(draws)));
     if (cmds.size() > 4000) cmds.resize(4000); // the launcher refuses more than 4096
     pl::modmenu::submitDrawCommands(kBallModule, cmds);
     mPanelShown = true;
@@ -2776,8 +3189,12 @@ private:
         std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
         mMenuDirty = true;
       }
-      if (mMenuDirty.exchange(false)) registerMenu();
-      updatePanel();
+      updateUiMode(start);
+      if (mMenuDirty.exchange(false) && mUi == Ui::Launcher) registerMenu();
+      if (mUi == Ui::Launcher)
+        updatePanel();
+      else if (mUi == Ui::Own)
+        updateOwnUi();
       if (mModuleOn) {
         Settings s;
         {
@@ -2888,9 +3305,9 @@ private:
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
         syncPlacedEntities(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
-        auto cmds = buildFrame(s, *lf, t);
-        pl::modmenu::submitDrawCommands(kModuleId, cmds);
+        submitHud(buildFrame(s, *lf, t));
       } else {
+        if (mUi == Ui::Own) game::overlay::submit(game::overlay::kLayerHud, {});
         if (mScene) {
           game::ghostgl::setScene(nullptr, {});
           mScene.reset();
@@ -2935,7 +3352,7 @@ private:
       }
       std::this_thread::sleep_for(milliseconds(33));
     }
-    pl::modmenu::submitDrawCommands(kModuleId, {});
+    submitHud({});
     game::ghostgl::setScene(nullptr, {});
     game::ghostgl::setHelpers(nullptr, {});
     game::ghostgl::setShapes(nullptr, {});
@@ -2969,9 +3386,7 @@ private:
 
   std::vector<DrawCommand> buildFrame(const Settings &s, const LoadedFile &lf, double t) {
     std::vector<DrawCommand> out;
-    const auto surface = pl::modmenu::getHudSurfaceSize();
-    const float W = surface.width > 0 ? surface.width : 1920.0f;
-    const float H = surface.height > 0 ? surface.height : 1080.0f;
+    const auto [W, H] = hudSize();
 
     // Status panel, top-left.
     float x = 24, y = 90;
@@ -3191,6 +3606,12 @@ private:
       const auto verts = mScene ? mScene->indices.size() / 6 : 0;
       text(out, x, y, game::ghostgl::status() + "  面 " + std::to_string(verts),
            game::ghostgl::active() ? kGrey : kYellow, 18);
+    }
+    if (s.debugText && mUi == Ui::Own) {
+      y += 22;
+      char scales[80];
+      std::snprintf(scales, sizeof(scales), "  缩放 %.2f 触摸 %.2f", double(mHudScale.load()), double(mTouchScale.load()));
+      text(out, x, y, game::overlay::status() + scales, kGrey, 18);
     }
     if (cam.valid && s.debugText) {
       if (auto line = game::cameraProjectionCandidates(); !line.empty()) {
@@ -5762,15 +6183,8 @@ private:
   }
 
   /** Rough width of a line of text: CJK about a square, the rest about half. */
-  static float textWidth(std::string_view text, float size) {
-    float w = 0;
-    for (std::size_t i = 0; i < text.size(); i++) {
-      const auto ch = static_cast<unsigned char>(text[i]);
-      if (ch < 0x80) w += size * 0.55f;
-      else if ((ch & 0xC0) != 0x80) w += size; // first byte of a multi-byte character
-    }
-    return w;
-  }
+  /** Width of HUD text: the real font's while TechKi draws itself, else roughly as the launcher's overlay. */
+  static float textWidth(std::string_view text, float size) { return ui::textWidth(text, size); }
 
   /** 报错模式: the latest mistakes in the middle of the screen, for five seconds. */
   void drawAlerts(std::vector<DrawCommand> &out, float W, float H) {

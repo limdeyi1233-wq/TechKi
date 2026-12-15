@@ -119,6 +119,14 @@ struct Settings {
   bool hopperCounter = false; // 漏斗计数器: the panel
   bool easyNear = true;     // Easy Place: a missing cell next to the crosshair ray counts too (touch aims loosely)     // put the item the cell under the crosshair needs in the hand, then place it
   int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)
+  // TechKi's own screen drawing (menu, floating ball, switches, HUD) instead of the launcher's overlay and module list.
+  bool ownUi = true;
+  bool moduleOn = true;                                 // 总开关
+  bool showSwitch = true, showSweep = true, showMat = true; // the on-screen 投影 / 扫放 / 材料 switches
+  bool switchOn = false, sweepOn = false, matOn = false;    // ... lit
+  // Where the floating buttons are: their centres as fractions of the screen.
+  float ballX = 0.05f, ballY = 0.3f, switchX = 0.94f, switchY = 0.34f, sweepX = 0.94f, sweepY = 0.44f,
+        matX = 0.94f, matY = 0.54f;
 };
 
 Settings loadSettings(const std::filesystem::path &file);

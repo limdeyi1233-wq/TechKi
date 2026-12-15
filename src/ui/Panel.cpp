@@ -1,6 +1,7 @@
 #include "ui/Panel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +25,12 @@ std::size_t charLen(unsigned char c) {
   return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : (c >> 3) == 30 ? 4 : 1;
 }
 
-float charWidth(unsigned char first, float size) { return first < 0x80 ? size * 0.55f : size; }
+std::atomic<CharMeasure> gMeasure{nullptr};
+
+float charWidth(std::string_view ch, float size) {
+  if (const auto fn = gMeasure.load(std::memory_order_relaxed)) return fn(ch, size);
+  return !ch.empty() && static_cast<unsigned char>(ch[0]) < 0x80 ? size * 0.55f : size;
+}
 
 std::optional<double> number(const std::string &s) {
   if (s.empty()) return std::nullopt;
@@ -155,10 +161,15 @@ void checkBox(std::vector<Draw> &out, float x, float y, float s, bool on, float 
 
 } // namespace
 
+void setCharMeasure(CharMeasure fn) { gMeasure.store(fn); }
+
 float textWidth(std::string_view s, float size) {
   float w = 0;
-  for (std::size_t i = 0; i < s.size(); i += charLen(static_cast<unsigned char>(s[i])))
-    w += charWidth(static_cast<unsigned char>(s[i]), size);
+  for (std::size_t i = 0; i < s.size();) {
+    const std::size_t n = std::min(charLen(static_cast<unsigned char>(s[i])), s.size() - i);
+    w += charWidth(s.substr(i, n), size);
+    i += n;
+  }
   return w;
 }
 
@@ -178,7 +189,7 @@ std::vector<std::string> wrapText(std::string_view s, float size, float width, s
       cur.clear();
       w = 0;
     } else {
-      const float cw = charWidth(first, size);
+      const float cw = charWidth(ch, size);
       if (w + cw > width && !cur.empty()) {
         lines.push_back(std::move(cur));
         cur.clear();
@@ -888,6 +899,172 @@ std::vector<HitBox> Panel::hitBoxes() const {
                                            "ok",     "cancel", "del",      "clear"};
   std::vector<HitBox> out;
   for (const auto &a : mAreas) out.push_back({kNames[int(a.hit)], a.key, a.arg, a.x, a.y, a.w, a.h});
+  return out;
+}
+
+// ---- the floating buttons ----
+
+namespace {
+
+/** The ball's grass block, in the ball's own 100×100 picture (the circle: centre 50, 50, radius 46). */
+struct BallPoly {
+  std::uint32_t color;
+  float pts[8];
+};
+constexpr BallPoly kBallPolys[] = {
+    {0xFF79C05Au, {50, 23, 75, 36.5f, 50, 50, 25, 36.5f}},         // top
+    {0xFF8F5F3Fu, {25, 36.5f, 50, 50, 50, 78, 25, 64.5f}},         // left
+    {0xFF6C4630u, {50, 50, 75, 36.5f, 75, 64.5f, 50, 78}},         // right
+    {0xFF5DA03Eu, {25.6f, 37.4f, 50, 50.6f, 50, 58, 25.6f, 44.8f}}, // grass down the sides
+    {0xFF4A8530u, {50, 50.6f, 74.4f, 37.4f, 74.4f, 44.8f, 50, 58}},
+    {0xFF5DA03Eu, {25.6f, 44.8f, 29, 46.6f, 29, 49.5f, 25.6f, 47.7f}},
+    {0xFF5DA03Eu, {36, 50.4f, 39.4f, 52.2f, 39.4f, 55.6f, 36, 53.8f}},
+    {0xFF4A8530u, {58, 53.7f, 61.4f, 51.9f, 61.4f, 55.3f, 58, 57.1f}},
+    {0xFF4A8530u, {68, 48.3f, 71.4f, 46.5f, 71.4f, 49.2f, 68, 51}},
+    {0xFFA8D98Cu, {44, 29, 47.5f, 30.9f, 44, 32.8f, 40.5f, 30.9f}}, // light spots on the top
+    {0xFFA8D98Cu, {58, 34, 61.5f, 35.9f, 58, 37.8f, 54.5f, 35.9f}},
+    {0xFFA8D98Cu, {36, 38, 39.5f, 39.9f, 36, 41.8f, 32.5f, 39.9f}},
+    {0xFFA8D98Cu, {52, 42, 55.5f, 43.9f, 52, 45.8f, 48.5f, 43.9f}},
+    {0xFF7A4F33u, {31, 56, 34, 57.6f, 34, 60.6f, 31, 59}}, // spots in the dirt
+    {0xFF7A4F33u, {41, 63, 44, 64.6f, 44, 67.6f, 41, 66}},
+    {0xFF573826u, {62, 63, 65, 61.4f, 65, 64.4f, 62, 66}},
+    {0xFF573826u, {55, 69, 58, 67.4f, 58, 70.4f, 55, 72}},
+};
+constexpr float kBallEdges[][4] = {{50, 23, 75, 36.5f},   {75, 36.5f, 75, 64.5f}, {75, 64.5f, 50, 78},
+                                   {50, 78, 25, 64.5f},   {25, 64.5f, 25, 36.5f}, {25, 36.5f, 50, 23},
+                                   {25, 36.5f, 50, 50},   {75, 36.5f, 50, 50},    {50, 50, 50, 78}};
+
+void drawBall(std::vector<Draw> &out, float cx, float cy, float d, bool down) {
+  const float r = d / 2;
+  rect(out, cx - r, cy - r + d * 0.03f, d, d, 0x38000000u, r); // shadow
+  rect(out, cx - r, cy - r, d, d, 0xFFD9DEE3u, r);
+  const float b = std::max(1.0f, d * 0.02f);
+  rect(out, cx - r + b, cy - r + b, d - 2 * b, d - 2 * b, down ? 0xFFE9ECEFu : kWhite, r - b);
+  const float k = r / 46;
+  const auto X = [&](float v) { return cx + (v - 50) * k; };
+  const auto Y = [&](float v) { return cy + (v - 50) * k; };
+  for (const auto &p : kBallPolys) {
+    triangle(out, X(p.pts[0]), Y(p.pts[1]), X(p.pts[2]), Y(p.pts[3]), X(p.pts[4]), Y(p.pts[5]), p.color);
+    triangle(out, X(p.pts[0]), Y(p.pts[1]), X(p.pts[4]), Y(p.pts[5]), X(p.pts[6]), Y(p.pts[7]), p.color);
+  }
+  for (const auto &e : kBallEdges) line(out, X(e[0]), Y(e[1]), X(e[2]), Y(e[3]), 0xFF2B2B2Bu, std::max(1.0f, 1.2f * k));
+}
+
+} // namespace
+
+float Floaters::ballSize(float W, float H) { return std::clamp(std::min(W, H) * 0.1f, 56.0f, 180.0f); }
+
+float Floaters::switchHeight(float W, float H) { return std::clamp(std::min(W, H) * 0.075f, 44.0f, 130.0f); }
+
+void Floaters::clampPlace(Floater &f) const {
+  if (!(mW > 0) || !(mH > 0)) return;
+  const float hw = (f.ball ? ballSize(mW, mH) : switchHeight(mW, mH) * 1.75f) / 2;
+  const float hh = (f.ball ? ballSize(mW, mH) : switchHeight(mW, mH)) / 2;
+  f.fx = std::clamp(f.fx, std::min(0.5f, hw / mW), std::max(0.5f, 1 - hw / mW));
+  f.fy = std::clamp(f.fy, std::min(0.5f, hh / mH), std::max(0.5f, 1 - hh / mH));
+}
+
+void Floaters::set(std::vector<Floater> list) {
+  for (auto &f : list)
+    for (const auto &g : mGrabs)
+      if (g.id == f.id && g.dragging)
+        if (auto it = std::find_if(mList.begin(), mList.end(), [&](const Floater &o) { return o.id == f.id; });
+            it != mList.end()) {
+          f.fx = it->fx;
+          f.fy = it->fy;
+        }
+  std::erase_if(mGrabs, [&](const Grab &g) {
+    return std::none_of(list.begin(), list.end(), [&](const Floater &f) { return f.id == g.id; });
+  });
+  mList = std::move(list);
+}
+
+bool Floaters::hit(const Floater &f, float x, float y) const {
+  const float cx = f.fx * mW, cy = f.fy * mH;
+  if (f.ball) return std::hypot(x - cx, y - cy) <= ballSize(mW, mH) * 0.58f;
+  const float h = switchHeight(mW, mH), w = h * 1.75f, slop = h * 0.1f;
+  return std::abs(x - cx) <= w / 2 + slop && std::abs(y - cy) <= h / 2 + slop;
+}
+
+bool Floaters::touch(int action, int pointerId, float x, float y) {
+  const auto grab = std::find_if(mGrabs.begin(), mGrabs.end(), [&](const Grab &g) { return g.pointer == pointerId; });
+  switch (action) {
+  case Panel::kDown:
+  case Panel::kPointerDown: {
+    if (action == Panel::kDown) mGrabs.clear(); // a new gesture: nothing is still held
+    if (!(mW > 0) || !(mH > 0)) return false;
+    for (auto it = mList.rbegin(); it != mList.rend(); ++it)
+      if (hit(*it, x, y)) {
+        mGrabs.push_back({pointerId, it->id, x, y, it->fx, it->fy, false});
+        return true;
+      }
+    return false;
+  }
+  case Panel::kMove: {
+    if (grab == mGrabs.end()) return false;
+    const float slop = std::max(10.0f, std::min(mW, mH) * 0.012f);
+    if (!grab->dragging && std::hypot(x - grab->downX, y - grab->downY) > slop) grab->dragging = true;
+    if (grab->dragging)
+      if (auto it = std::find_if(mList.begin(), mList.end(), [&](const Floater &f) { return f.id == grab->id; });
+          it != mList.end()) {
+        it->fx = grab->fx + (x - grab->downX) / mW;
+        it->fy = grab->fy + (y - grab->downY) / mH;
+        clampPlace(*it);
+      }
+    return true;
+  }
+  case Panel::kUp:
+  case Panel::kPointerUp: {
+    if (grab == mGrabs.end()) return false;
+    auto it = std::find_if(mList.begin(), mList.end(), [&](const Floater &f) { return f.id == grab->id; });
+    if (grab->dragging) {
+      if (it != mList.end()) mMoved.push_back(*it);
+    } else {
+      mTaps.push_back(grab->id);
+    }
+    mGrabs.erase(grab);
+    return true;
+  }
+  case Panel::kCancel: {
+    const bool any = !mGrabs.empty();
+    for (const auto &g : mGrabs)
+      if (g.dragging)
+        if (auto it = std::find_if(mList.begin(), mList.end(), [&](const Floater &f) { return f.id == g.id; });
+            it != mList.end())
+          mMoved.push_back(*it);
+    mGrabs.clear();
+    return any;
+  }
+  default: return grab != mGrabs.end();
+  }
+}
+
+std::vector<std::string> Floaters::takeTaps() { return std::exchange(mTaps, {}); }
+
+std::vector<Floater> Floaters::takeMoved() { return std::exchange(mMoved, {}); }
+
+std::vector<Draw> Floaters::frame(float W, float H) {
+  mW = W;
+  mH = H;
+  std::vector<Draw> out;
+  for (auto &f : mList) {
+    clampPlace(f);
+    const float cx = f.fx * W, cy = f.fy * H;
+    const bool down = std::any_of(mGrabs.begin(), mGrabs.end(), [&](const Grab &g) { return g.id == f.id; });
+    if (f.ball) {
+      drawBall(out, cx, cy, ballSize(W, H), down);
+      continue;
+    }
+    const float h = switchHeight(W, H), w = h * 1.75f, r = h * 0.28f;
+    const float x = cx - w / 2, y = cy - h / 2;
+    rect(out, x, y + h * 0.05f, w, h, 0x30000000u, r); // shadow
+    if (f.lit) {
+      rect(out, x, y, w, h, down ? 0xFF4A9EF5u : kAccent, r);
+    } else {
+      framed(out, x, y, w, h, down ? 0xE0303030u : 0xD01E1E1Eu, 0xE0484848u, r, std::max(1.0f, h * 0.03f));
+    }
+    label(out, x, y, w, h, f.label, f.lit ? kWhite : 0xFFD6D6D6u, h * 0.4f);
+  }
   return out;
 }
 

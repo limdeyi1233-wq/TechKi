@@ -61,7 +61,11 @@ struct HitBox {
   float x = 0, y = 0, w = 0, h = 0;
 };
 
-/** Rough width of text on the overlay: a CJK character is as wide as the size, ASCII a bit over half. */
+/** Width of one character (UTF-8) at a text size, from the font the text is drawn with. */
+using CharMeasure = float (*)(std::string_view ch, float size);
+/** Measures with the real font from now on (null: the rough rule below). */
+void setCharMeasure(CharMeasure fn);
+/** Width of text: the real font's once set, else roughly (a CJK character as wide as the size, ASCII a bit over half). */
 float textWidth(std::string_view text, float size);
 /** Lines no wider than width, broken between characters and at newlines; past maxLines the last ends in "…". */
 std::vector<std::string> wrapText(std::string_view text, float size, float width, std::size_t maxLines);
@@ -168,6 +172,49 @@ private:
   bool mScrolling = false, mSliding = false;
   std::string mSlideKey; // shown at mSlideValue while dragged
   double mSlideValue = 0;
+};
+
+/** A button floating over the game: the round ball that opens the panel, or an on/off switch. */
+struct Floater {
+  std::string id, label;
+  bool ball = false;          // the round ball with the grass block
+  bool lit = false;           // a switch that is on
+  float fx = 0.5f, fy = 0.5f; // its centre, as fractions of the screen
+};
+
+/** The floating buttons: tapped to use, dragged anywhere to move. */
+class Floaters {
+public:
+  /** The buttons to show, in drawing order (the last on top). One being dragged stays where the finger has it. */
+  void set(std::vector<Floater> list);
+  /** A touch in screen pixels (as the last frame was laid out). True when a button takes it. */
+  bool touch(int action, int pointerId, float x, float y);
+  /** Buttons tapped since the last call. */
+  std::vector<std::string> takeTaps();
+  /** Buttons let go after a drag since the last call, at their new places. */
+  std::vector<Floater> takeMoved();
+  /** What to draw on a W×H screen. */
+  std::vector<Draw> frame(float W, float H);
+  [[nodiscard]] const std::vector<Floater> &list() const { return mList; }
+  /** The ball's diameter and a switch's height on a W×H screen (a switch is 1.75 times as wide as high). */
+  static float ballSize(float W, float H);
+  static float switchHeight(float W, float H);
+
+private:
+  struct Grab {
+    int pointer = -1;
+    std::string id;
+    float downX = 0, downY = 0, fx = 0, fy = 0;
+    bool dragging = false;
+  };
+  [[nodiscard]] bool hit(const Floater &f, float x, float y) const;
+  void clampPlace(Floater &f) const;
+
+  std::vector<Floater> mList;
+  std::vector<Grab> mGrabs;
+  std::vector<std::string> mTaps;
+  std::vector<Floater> mMoved;
+  float mW = 0, mH = 0;
 };
 
 } // namespace lamium::ui

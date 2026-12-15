@@ -2849,7 +2849,7 @@ static void testFloaters() {
   CHECK(f.touch(Panel::kUp, 0, 1728 + 900, 432));
   CHECK(f.takeTaps().empty());
   const auto moved = f.takeMoved();
-  CHECK(moved.size() == 1 && moved[0].id == "sw" && moved[0].fx < 1 && moved[0].fx * 1920 + 60 <= 1920);
+  CHECK(moved.size() == 1 && moved[0].id == "sw" && moved[0].fx < 1 && moved[0].fx * 1920 + 40 <= 1920 && moved[0].fx * 1920 + 50 > 1920);
   // A second finger on a button while the first holds another.
   CHECK(f.touch(Panel::kDown, 3, 192, 324));
   CHECK(f.touch(Panel::kPointerDown, 4, moved[0].fx * 1920, 432));

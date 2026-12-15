@@ -773,6 +773,8 @@ void Panel::layoutEditBar(std::vector<Draw> &out, float x, float y, float w, flo
   }
 }
 
+void Panel::setScale(float scale) { mScale = std::isfinite(scale) ? std::clamp(scale, 0.4f, 2.0f) : 1.0f; }
+
 std::vector<Draw> Panel::frame(float W, float H, double now) {
   std::vector<Draw> out;
   mNow = now;
@@ -791,8 +793,9 @@ std::vector<Draw> Panel::frame(float W, float H, double now) {
     if (now >= mNextRepeat) mNextRepeat = now + 0.08;
   }
 
-  const float u = mUnit = std::clamp(std::min(H / 1080.0f, W / 1700.0f), 0.45f, 2.5f);
-  const float pw = std::min(W * 0.93f, 1900 * u), ph = std::min(H * 0.94f, 1100 * u);
+  // A window over the game, not the whole screen: at most 86 % wide and 88 % high, smaller on big screens.
+  const float u = mUnit = std::clamp(std::min(H / 1080.0f, W / 1700.0f) * 0.82f * mScale, 0.4f, 2.5f);
+  const float pw = std::min(W * 0.86f, 1500 * u), ph = std::min(H * 0.88f, 1000 * u);
   const float px = (W - pw) / 2, py = (H - ph) / 2;
   mPanel[0] = px;
   mPanel[1] = py;
@@ -952,9 +955,15 @@ void drawBall(std::vector<Draw> &out, float cx, float cy, float d, bool down) {
 
 } // namespace
 
-float Floaters::ballSize(float W, float H) { return std::clamp(std::min(W, H) * 0.1f, 56.0f, 180.0f); }
+void Floaters::setScale(float scale) { mScale = std::isfinite(scale) ? std::clamp(scale, 0.4f, 2.5f) : 1.0f; }
 
-float Floaters::switchHeight(float W, float H) { return std::clamp(std::min(W, H) * 0.075f, 44.0f, 130.0f); }
+float Floaters::ballSize(float W, float H) const {
+  return std::clamp(std::min(W, H) * 0.058f * mScale, 32.0f, 260.0f);
+}
+
+float Floaters::switchHeight(float W, float H) const {
+  return std::clamp(std::min(W, H) * 0.05f * mScale, 30.0f, 200.0f);
+}
 
 void Floaters::clampPlace(Floater &f) const {
   if (!(mW > 0) || !(mH > 0)) return;

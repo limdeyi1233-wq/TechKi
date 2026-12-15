@@ -78,7 +78,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.0";
+constexpr const char *kVersion = "0.79.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -161,6 +161,14 @@ std::optional<int> parseInt(std::string_view v) {
 }
 
 bool parseBool(std::string_view v) { return v == "true" || v == "1" || v == "on"; }
+
+std::optional<double> parseFloat(std::string_view v) {
+  std::string s(v);
+  char *end = nullptr;
+  const double d = std::strtod(s.c_str(), &end);
+  if (end == s.c_str() || *end != '\0') return std::nullopt;
+  return d;
+}
 
 class LamiumMod {
 public:
@@ -2405,10 +2413,15 @@ private:
       }
       out.push_back(std::move(u));
     }
-    bool ownUi;
+    bool ownUi, materials, buttons;
+    float panelScale, ballScale;
     {
       std::lock_guard lock(mMutex);
       ownUi = mSettings.ownUi;
+      materials = mSettings.materials;
+      buttons = mSettings.screenButtons;
+      panelScale = mSettings.panelScale;
+      ballScale = mSettings.ballScale;
     }
     const auto entry = [&](const char *key, const char *section, const char *title, ui::Kind kind, std::string value,
                            const char *hint) {
@@ -2425,21 +2438,43 @@ private:
     const auto module = [&](const char *key, const char *section, const char *title, bool on, const char *hint) {
       entry(key, section, title, ui::Kind::Toggle, on ? "true" : "false", hint);
     };
+    const auto slider = [&](const char *key, const char *section, const char *title, float v, const char *min,
+                            const char *max, const char *hint) {
+      entry(key, section, title, ui::Kind::SliderFloat, ui::formatNumber(v, 0.05, false), hint);
+      out.back().min = min;
+      out.back().max = max;
+    };
     const char *ownHint = "开着：TechKi 自己画菜单、悬浮球、屏幕开关和屏幕上的信息，启动器的模组列表里没有 TechKi。"
                           "关掉后重启游戏，改用启动器的悬浮窗和模组菜单（自己画出了问题时用）";
     if (mUi == Ui::Own) {
       tabs.push_back({"modules", "界面", game::overlay::status()});
       module("mod:main", "TechKi", "TechKi 总开关", mModuleOn,
              "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（悬浮球和这个菜单还能用）");
-      module("mod:switch", "屏幕上的开关", "「投影」开关", mSwitchModuleOn,
-             "亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示");
-      module("mod:sweep", "屏幕上的开关", "「扫放」开关", mSweepModuleOn,
-             "轻松放置用：亮着时准星扫到投影里缺的格子就自动放，不用一下一下点。关掉这一项就不显示开关");
-      module("mod:mat", "屏幕上的开关", "「材料」开关", mMatModuleOn,
-             "亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由「信息 HUD」页的设置决定");
-      entry("ui:reset", "屏幕上的开关", "悬浮球和开关回到原位", ui::Kind::Button, "",
-            "悬浮球和开关按住拖动就能换位置；拖丢了点这里");
+      slider("ui:panelScale", "大小", "菜单大小", panelScale, "0.5", "1.5", "这个菜单的大小（1 是按屏幕自动选的）");
+      slider("ui:ballScale", "大小", "悬浮球大小", ballScale, "0.5", "2", "悬浮球和屏幕开关按钮的大小");
+      module("ui:buttons", "屏幕按钮", "屏幕上也显示开关按钮", buttons,
+             "「投影」「扫放」「材料」三个按钮也放在屏幕上（平时在「投影」页最上面开关）；按住可以拖动");
+      entry("ui:reset", "屏幕按钮", "悬浮球和按钮回到原位", ui::Kind::Button, "",
+            "悬浮球和按钮按住拖动就能换位置；拖丢了点这里");
       module("ui:own", "绘制", "TechKi 自己绘制界面", ownUi, ownHint);
+      // The switches that were buttons on the screen: at the top of the first page.
+      std::vector<ui::Item> quick;
+      const auto add = [&](const char *key, const char *title, bool on, const char *hint) {
+        ui::Item u;
+        u.tab = "place";
+        u.section = "常用开关";
+        u.key = key;
+        u.title = title;
+        u.kind = ui::Kind::Toggle;
+        u.value = on ? "true" : "false";
+        u.hint = hint;
+        quick.push_back(std::move(u));
+      };
+      add("sw:proj", "显示投影", mSwitchOn, "关掉就把投影藏起来，位置和设置都留着");
+      add("sw:sweep", "扫放", mSweepOn,
+          "轻松放置用（先在「轻松放置」页打开）：准星扫到投影里缺的格子就自动放，不用一下一下点");
+      add("materials", "材料清单", materials, "屏幕上列出还缺哪些材料（和「投影显示」页的同一项）");
+      out.insert(out.begin(), std::make_move_iterator(quick.begin()), std::make_move_iterator(quick.end()));
     } else {
       // TechKi's modules in the launcher's list, switched on and off here too.
       tabs.push_back({"modules", "模块", "启动器模组菜单里 TechKi 的这几项：在这里开关和在启动器里开关一样"});
@@ -2556,14 +2591,16 @@ private:
     game::overlay::submit(game::overlay::kLayerHud, std::move(cmds));
   }
 
-  /** load(): the own drawing's switches as saved. */
+  /** load(): the own drawing's switches as saved. 投影 and 扫放 are switched in the menu (and on the screen buttons,
+   *  if shown); 材料 is the menu's 材料清单 setting itself. Saved by 0.79.0 with the 投影 switch hidden: the
+   *  projection was always shown. */
   void applyUiSettings(const Settings &s) {
     mModuleOn = s.moduleOn;
-    mSwitchModuleOn = s.showSwitch;
-    mSweepModuleOn = s.showSweep;
-    mMatModuleOn = s.showMat;
-    mSwitchOn = s.switchOn;
-    mSweepOn = s.sweepOn;
+    mSwitchModuleOn = true;
+    mSweepModuleOn = true;
+    mMatModuleOn = false;
+    mSwitchOn = s.switchOn || !s.showSwitch;
+    mSweepOn = s.sweepOn && s.showSweep;
     mMatSwitchOn = s.matOn;
   }
 
@@ -2714,8 +2751,14 @@ private:
       } else if (id == "sweep") {
         mSweepOn = !mSweepOn;
         notice(mSweepOn ? "扫放：开" : "扫放：关");
-      } else if (id == "mat") {
-        mMatSwitchOn = !mMatSwitchOn;
+      } else if (id == "mat") { // the menu's 材料清单 setting
+        bool on;
+        {
+          std::lock_guard lock(mMutex);
+          on = !mSettings.materials;
+        }
+        onConfig("materials", on ? "true" : "false");
+        continue;
       }
       save = true;
     }
@@ -2732,6 +2775,19 @@ private:
       const bool on = c.value == "true";
       if (c.key == "mod:main") {
         mModuleOn = on;
+      } else if (c.key == "sw:proj") {
+        mSwitchOn = on;
+        mSwitchChanged = on ? 1 : 0;
+      } else if (c.key == "sw:sweep") {
+        mSweepOn = on;
+      } else if (c.key == "ui:buttons" || c.key == "ui:panelScale" || c.key == "ui:ballScale") {
+        std::lock_guard lock(mMutex);
+        if (c.key == "ui:buttons") {
+          mSettings.screenButtons = on;
+        } else if (const auto v = parseFloat(c.value); v && std::isfinite(*v)) {
+          (c.key == "ui:panelScale" ? mSettings.panelScale : mSettings.ballScale) =
+              std::clamp(float(*v), 0.5f, c.key == "ui:panelScale" ? 1.5f : 2.0f);
+        }
       } else if (c.key == "mod:switch") {
         mSwitchModuleOn = on;
         if (!on) mSwitchOn = false;
@@ -2781,19 +2837,29 @@ private:
       mPanelRefresh = now + milliseconds(600);
     }
     mPanelShown = open;
-    std::vector<ui::Floater> list; // the menu open: none (it has its own ✕), else the switches and the ball on top
-    if (!open) {
+    // The menu open: no floating buttons (it has its own ✕); else the ball on top of the screen buttons, if shown.
+    std::vector<ui::Floater> list;
+    float panelScale, ballScale;
+    {
       std::lock_guard lock(mMutex);
       const auto &st = mSettings;
-      if (mSwitchModuleOn) list.push_back({"switch", "投影", false, mSwitchOn, st.switchX, st.switchY});
-      if (mSweepModuleOn) list.push_back({"sweep", "扫放", false, mSweepOn, st.sweepX, st.sweepY});
-      if (mMatModuleOn) list.push_back({"mat", "材料", false, mMatSwitchOn, st.matX, st.matY});
-      list.push_back({"ball", "", true, false, st.ballX, st.ballY});
+      panelScale = st.panelScale;
+      ballScale = st.ballScale;
+      if (!open) {
+        if (st.screenButtons) {
+          list.push_back({"switch", "投影", false, mSwitchOn, st.switchX, st.switchY});
+          list.push_back({"sweep", "扫放", false, mSweepOn, st.sweepX, st.sweepY});
+          list.push_back({"mat", "材料", false, st.materials, st.matX, st.matY});
+        }
+        list.push_back({"ball", "", true, false, st.ballX, st.ballY});
+      }
     }
     std::vector<ui::Draw> draws;
     bool editing = false;
     {
       std::lock_guard lock(mPanelMutex);
+      mPanel.setScale(panelScale);
+      mFloaters.setScale(ballScale);
       mFloaters.set(std::move(list));
       if (open) {
         draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());

@@ -88,6 +88,8 @@ public:
   }
   [[nodiscard]] bool isOpen() const { return mOpen; }
   void setOpen(bool open);
+  /** Bigger or smaller than the size picked for the screen (1: as picked). */
+  void setScale(float scale);
   void toggle() { setOpen(!mOpen); }
 
   /** A touch in screen pixels. True when the panel takes it; the game gets the rest. */
@@ -160,6 +162,7 @@ private:
   float mPanel[4]{}; // x, y, w, h
   float mView[4]{};  // the page's viewport
   float mUnit = 1;
+  float mScale = 1;
   float mMaxScroll = 0;
   double mNow = 0;
 
@@ -196,9 +199,11 @@ public:
   /** What to draw on a W×H screen. */
   std::vector<Draw> frame(float W, float H);
   [[nodiscard]] const std::vector<Floater> &list() const { return mList; }
+  /** Bigger or smaller than the size picked for the screen (1: as picked). */
+  void setScale(float scale);
   /** The ball's diameter and a switch's height on a W×H screen (a switch is 1.75 times as wide as high). */
-  static float ballSize(float W, float H);
-  static float switchHeight(float W, float H);
+  [[nodiscard]] float ballSize(float W, float H) const;
+  [[nodiscard]] float switchHeight(float W, float H) const;
 
 private:
   struct Grab {
@@ -215,6 +220,7 @@ private:
   std::vector<std::string> mTaps;
   std::vector<Floater> mMoved;
   float mW = 0, mH = 0;
+  float mScale = 1;
 };
 
 } // namespace lamium::ui

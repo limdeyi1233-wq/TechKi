@@ -124,6 +124,8 @@ struct Settings {
   bool moduleOn = true;                                 // 总开关
   bool showSwitch = true, showSweep = true, showMat = true; // the on-screen 投影 / 扫放 / 材料 switches
   bool switchOn = false, sweepOn = false, matOn = false;    // ... lit
+  bool screenButtons = false;            // the 投影 / 扫放 / 材料 buttons on the screen too (else only in the menu)
+  float panelScale = 1, ballScale = 1;   // the menu's and the floating ball's size (1: as picked for the screen)
   // Where the floating buttons are: their centres as fractions of the screen.
   float ballX = 0.05f, ballY = 0.3f, switchX = 0.94f, switchY = 0.34f, sweepX = 0.94f, sweepY = 0.44f,
         matX = 0.94f, matY = 0.54f;

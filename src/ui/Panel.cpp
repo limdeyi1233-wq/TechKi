@@ -1,6 +1,7 @@
 #include "ui/Panel.h"
 
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -242,6 +243,14 @@ std::string formatNumber(double v, double step, bool integer) {
 void Panel::setContent(std::vector<Tab> tabs, std::vector<Item> items) {
   mTabs = std::move(tabs);
   mItems = std::move(items);
+  // 同一页里同一分组的放在一起（按分组第一次出现的先后），一个分组只出一张卡片
+  {
+    std::map<std::pair<std::string, std::string>, std::size_t> first;
+    for (std::size_t i = 0; i < mItems.size(); i++) first.try_emplace({mItems[i].tab, mItems[i].section}, i);
+    std::stable_sort(mItems.begin(), mItems.end(), [&](const Item &a, const Item &b) {
+      return first.at({a.tab, a.section}) < first.at({b.tab, b.section});
+    });
+  }
   if (std::none_of(mTabs.begin(), mTabs.end(), [&](const Tab &t) { return t.id == mTab; }))
     mTab = mTabs.empty() ? std::string() : mTabs.front().id;
   if (editing()) {

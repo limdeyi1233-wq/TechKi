@@ -89,6 +89,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.sweepOn = j.value("sweepOn", s.sweepOn);
   s.matOn = j.value("matOn", s.matOn);
   s.screenButtons = j.value("screenButtons", s.screenButtons);
+  s.hideInMenus = j.value("hideInMenus", s.hideInMenus);
   for (auto [key, v] : {std::pair{"panelScale", &s.panelScale}, {"ballScale", &s.ballScale}}) {
     const float f = j.value(key, *v);
     if (std::isfinite(f)) *v = std::clamp(f, 0.5f, 2.0f);
@@ -241,6 +242,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"sweepOn", s.sweepOn},
       {"matOn", s.matOn},
       {"screenButtons", s.screenButtons},
+      {"hideInMenus", s.hideInMenus},
       {"panelScale", s.panelScale},
       {"ballScale", s.ballScale},
       {"ballX", s.ballX},

@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 
+#include "game/GameScreen.h"
 #include "game/GlState.h"
 
 namespace lamium::game::overlay {
@@ -281,6 +282,7 @@ struct GL {
   GLint uScreen = -1, uTex = -1;
   std::map<std::string, ImageTex> images;
   std::uint64_t builtLayers = 0, builtImages = 0;
+  bool builtHudHidden = false;
   bool atlasAll = true; // the whole atlas to upload
 };
 GL gGL;
@@ -404,6 +406,9 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
     imagesVersion = gImagesVersion;
     if (imagesVersion != gGL.builtImages) gImageSnap = gImages;
   }
+  // A chest, the inventory, the pause menu…: the HUD waits until it is closed.
+  const bool hudHidden = screen::hideHud();
+  if (hudHidden) layers[std::size_t(kLayerHud)].reset();
   if (std::all_of(layers.begin(), layers.end(), [](const auto &l) { return !l || l->empty(); })) return;
   const EGLContext ctx = eglGetCurrentContext();
   if (ctx == EGL_NO_CONTEXT) return;
@@ -428,7 +433,7 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
     gCanvas->setFonts(std::shared_ptr<const render::Fonts>(fonts, [](const render::Fonts *) {}));
     gGL.builtLayers = 0;
   }
-  if (layersVersion != gGL.builtLayers || imagesVersion != gGL.builtImages) {
+  if (layersVersion != gGL.builtLayers || imagesVersion != gGL.builtImages || hudHidden != gGL.builtHudHidden) {
     std::vector<const std::vector<render::Cmd> *> list;
     for (const auto &l : layers) list.push_back(l.get());
     gCanvas->build(list, [](const std::string &id) { return gImageSnap.count(id) > 0; }, gVerts, gBatches);
@@ -436,6 +441,7 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(gVerts.size() * sizeof(render::Vertex)), gVerts.data(), GL_DYNAMIC_DRAW);
     gGL.builtLayers = layersVersion;
     gGL.builtImages = imagesVersion;
+    gGL.builtHudHidden = hudHidden;
   }
   glActiveTexture(GL_TEXTURE0);
   glBindSampler(0, 0);

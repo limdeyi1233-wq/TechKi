@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "game/CameraProbe.h"
+#include "game/GameScreen.h"
 #include "game/GlState.h"
 #include "game/Overlay.h"
 #include "render/GhostMesh.h"
@@ -876,6 +877,7 @@ thread_local bool tInSwap = false;
 
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (tInSwap) return; // one swap calling the other
+  if (screen::hideHud()) return; // a chest, the inventory, the pause menu… is over the world
   std::shared_ptr<const Mesh> mesh;
   std::shared_ptr<const HelperMesh> helpers;
   std::shared_ptr<const ShapeMesh> shapes;

@@ -53,6 +53,7 @@
 #include "render/Mips.h"
 #include "game/GhostGL.h"
 #include "game/Overlay.h"
+#include "game/GameScreen.h"
 #include "render/Canvas.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
@@ -78,7 +79,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.1";
+constexpr const char *kVersion = "0.79.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2413,11 +2414,12 @@ private:
       }
       out.push_back(std::move(u));
     }
-    bool ownUi, materials, buttons;
+    bool ownUi, materials, buttons, hideInMenus;
     float panelScale, ballScale;
     {
       std::lock_guard lock(mMutex);
       ownUi = mSettings.ownUi;
+      hideInMenus = mSettings.hideInMenus;
       materials = mSettings.materials;
       buttons = mSettings.screenButtons;
       panelScale = mSettings.panelScale;
@@ -2452,6 +2454,8 @@ private:
              "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（悬浮球和这个菜单还能用）");
       slider("ui:panelScale", "大小", "菜单大小", panelScale, "0.5", "1.5", "这个菜单的大小（1 是按屏幕自动选的）");
       slider("ui:ballScale", "大小", "悬浮球大小", ballScale, "0.5", "2", "悬浮球和屏幕开关按钮的大小");
+      module("ui:hideInMenus", "显示", "打开游戏界面时隐藏", hideInMenus,
+             "打开箱子、背包、暂停菜单等游戏界面时，TechKi 屏幕上的信息、投影方块、悬浮球和按钮都先藏起来，关掉界面再出来");
       module("ui:buttons", "屏幕按钮", "屏幕上也显示开关按钮", buttons,
              "「投影」「扫放」「材料」三个按钮也放在屏幕上（平时在「投影」页最上面开关）；按住可以拖动");
       entry("ui:reset", "屏幕按钮", "悬浮球和按钮回到原位", ui::Kind::Button, "",
@@ -2595,6 +2599,7 @@ private:
    *  if shown); 材料 is the menu's 材料清单 setting itself. Saved by 0.79.0 with the 投影 switch hidden: the
    *  projection was always shown. */
   void applyUiSettings(const Settings &s) {
+    game::screen::setHideInMenus(s.hideInMenus);
     mModuleOn = s.moduleOn;
     mSwitchModuleOn = true;
     mSweepModuleOn = true;
@@ -2780,9 +2785,13 @@ private:
         mSwitchChanged = on ? 1 : 0;
       } else if (c.key == "sw:sweep") {
         mSweepOn = on;
-      } else if (c.key == "ui:buttons" || c.key == "ui:panelScale" || c.key == "ui:ballScale") {
+      } else if (c.key == "ui:buttons" || c.key == "ui:panelScale" || c.key == "ui:ballScale" ||
+                 c.key == "ui:hideInMenus") {
         std::lock_guard lock(mMutex);
-        if (c.key == "ui:buttons") {
+        if (c.key == "ui:hideInMenus") {
+          mSettings.hideInMenus = on;
+          game::screen::setHideInMenus(on);
+        } else if (c.key == "ui:buttons") {
           mSettings.screenButtons = on;
         } else if (const auto v = parseFloat(c.value); v && std::isfinite(*v)) {
           (c.key == "ui:panelScale" ? mSettings.panelScale : mSettings.ballScale) =
@@ -2845,7 +2854,7 @@ private:
       const auto &st = mSettings;
       panelScale = st.panelScale;
       ballScale = st.ballScale;
-      if (!open) {
+      if (!open && !game::screen::hideButtons()) { // a chest, the inventory… open: back once it is closed
         if (st.screenButtons) {
           list.push_back({"switch", "投影", false, mSwitchOn, st.switchX, st.switchY});
           list.push_back({"sweep", "扫放", false, mSweepOn, st.sweepX, st.sweepY});
@@ -3677,7 +3686,7 @@ private:
       y += 22;
       char scales[80];
       std::snprintf(scales, sizeof(scales), "  缩放 %.2f 触摸 %.2f", double(mHudScale.load()), double(mTouchScale.load()));
-      text(out, x, y, game::overlay::status() + scales, kGrey, 18);
+      text(out, x, y, game::overlay::status() + scales + "  " + game::screen::status(), kGrey, 18);
     }
     if (cam.valid && s.debugText) {
       if (auto line = game::cameraProjectionCandidates(); !line.empty()) {

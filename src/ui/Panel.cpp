@@ -453,7 +453,15 @@ double Panel::sliderValue(const Area &a, float x) const {
   return std::clamp(v, std::min(lo, hi), std::max(lo, hi));
 }
 
+const std::string &Panel::hintOf(const Item &it) const {
+  static const std::string kNone;
+  return mHintsAlways || it.key == mHintKey ? it.hint : kNone;
+}
+
 void Panel::press(const Area &a, float x) {
+  if (a.hit != Hit::Tab && a.hit != Hit::Close && a.hit != Hit::Launcher && a.hit != Hit::EditOk &&
+      a.hit != Hit::EditCancel && a.hit != Hit::EditDel && a.hit != Hit::EditClear)
+    mHintKey = a.key;
   switch (a.hit) {
   case Hit::Tab: setTab(a.key); break;
   case Hit::Close: setOpen(false); break;
@@ -544,7 +552,7 @@ float Panel::layoutRow(std::vector<Draw> &out, std::vector<Area> &areas, const I
   const float left = x + pad, right = x + w - pad, room = right - left;
   if (it.kind == Kind::Button) { // a button with notes under it
     const float bw = std::min(textWidth(it.title, 22 * u) + 48 * u, room);
-    const auto lines = wrapText(it.hint, hs, room, 5);
+    const auto lines = wrapText(hintOf(it), hs, room, 5);
     const float h = vpad + ch + 8 * u + float(lines.size()) * hl + vpad;
     rect(out, left, y + vpad, bw, ch, pressed(Hit::Button, it.key) ? kCtlDown : kCtl, 10 * u);
     label(out, left, y + vpad, bw, ch, it.title, kText, 22 * u);
@@ -581,7 +589,7 @@ float Panel::layoutRow(std::vector<Draw> &out, std::vector<Area> &areas, const I
   default: break;
   }
   const float titleRoom = room - cw - 24 * u;
-  const auto lines = wrapText(it.hint, hs, titleRoom, 5);
+  const auto lines = wrapText(hintOf(it), hs, titleRoom, 5);
   const float block = 30 * u + float(lines.size()) * hl;
   const float extra = isSlider(it.kind) ? 44 * u : 0; // the track under a slider
   const float main = std::max({cht, block, 40 * u}) + 2 * vpad;
@@ -681,7 +689,7 @@ float Panel::layoutContent(std::vector<Draw> &out, std::vector<Area> &areas, flo
     }
   std::vector<const Item *> shownItems;
   for (const auto &it : mItems)
-    if (it.tab == mTab && shown(it)) shownItems.push_back(&it);
+    if (it.tab == mTab && (mShowAll || !it.advanced) && shown(it)) shownItems.push_back(&it);
   if (shownItems.empty()) {
     text(out, x + 4 * u, y + 30 * u, "这一页现在没有要设置的", kDim, 22 * u);
     return y + 50 * u - top;
@@ -699,10 +707,10 @@ float Panel::layoutContent(std::vector<Draw> &out, std::vector<Area> &areas, flo
     for (std::size_t k = i; k < j;) {
       if (k > i) line(rows, x + 24 * u, ry, x + w - 24 * u, ry, kLine, 1.2f * u);
       const Item &it = *shownItems[k];
-      if (it.kind == Kind::Button && it.hint.empty()) { // buttons without notes side by side
+      if (it.kind == Kind::Button && hintOf(it).empty()) { // buttons without notes side by side
         const float bh = 50 * u, left = x + 24 * u, right = x + w - 24 * u;
         float bx = left, by = ry + 14 * u;
-        for (; k < j && shownItems[k]->kind == Kind::Button && shownItems[k]->hint.empty(); k++) {
+        for (; k < j && shownItems[k]->kind == Kind::Button && hintOf(*shownItems[k]).empty(); k++) {
           const Item &b = *shownItems[k];
           const float bw = std::min(textWidth(b.title, 22 * u) + 48 * u, right - left);
           if (bx + bw > right && bx > left) {

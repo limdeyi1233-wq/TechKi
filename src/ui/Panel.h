@@ -30,6 +30,7 @@ struct Item {
   std::string value, min, max;      // min and max: a slider's range
   std::vector<std::string> options; // a choice's labels; its value is the index
   std::vector<Condition> shownWhen;
+  bool advanced = false; // 不常用的：「显示全部设置」开着才出来
 };
 
 struct Tab {
@@ -114,6 +115,11 @@ public:
   [[nodiscard]] const std::string &dropKey() const { return mDropKey; }
   [[nodiscard]] const std::string &tab() const { return mTab; }
   void setTab(std::string id);
+  /** showAll：不常用的（advanced）也列出来；hintsAlways：每项的说明一直显示（不然只显示刚点过的那一项的）。 */
+  void setView(bool showAll, bool hintsAlways) {
+    mShowAll = showAll;
+    mHintsAlways = hintsAlways;
+  }
   [[nodiscard]] const Item *find(std::string_view key) const;
   [[nodiscard]] bool shown(const Item &item) const;
 
@@ -158,6 +164,9 @@ private:
   std::vector<Change> mChanges;
   bool mLauncherMenu = false;
   std::string mEditKey, mEditText;
+  bool mShowAll = true, mHintsAlways = true;
+  std::string mHintKey; // 刚点过的那一项：显示它的说明
+  [[nodiscard]] const std::string &hintOf(const Item &it) const;
   unsigned mKeyboardAsks = 0;
   std::string mDropKey; // the drop-down list open
   float mDropScroll = 0, mDropMaxScroll = 0;

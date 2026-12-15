@@ -80,7 +80,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.80.3";
+constexpr const char *kVersion = "0.80.4";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -649,6 +649,7 @@ private:
   ui::Panel mPanel;                          // TechKi's own menu, opened by the floating ball
   std::atomic_bool mPanelOpen{false};        // mirrors mPanel.isOpen(): touches pass by without the lock while shut
   bool mPanelShown = false;                              // worker only
+  std::atomic_bool mMenuAllNow{false}, mMenuHintsNow{false}; // what panelContent last read: the menu's view
   bool mKeyboardOn = false, mKeyboardOwn = false;        // worker only: the keyboard shown, by the hidden text box
   unsigned mKeyboardAsks = 0;                            // worker only
   std::string mImeText;                                  // worker only: what the hidden text box holds
@@ -2404,13 +2405,35 @@ private:
   std::pair<std::vector<ui::Tab>, std::vector<ui::Item>> panelContent() {
     std::string worldTitle;
     const auto items = menuItems(worldTitle);
-    std::vector<ui::Tab> tabs;
-    for (auto &t : menuTabs(worldTitle)) tabs.push_back({t.id, std::move(t.title), std::move(t.description)});
+    // 菜单只分六页：投影、放置、显示、玩家、工具、设置
+    std::vector<ui::Tab> tabs = {{"place", "投影", ""}, {"easy", "放置", ""},  {"view", "显示", ""},
+                                 {"player", "玩家", ""}, {"tools", "工具", ""}, {"align", "设置", ""}};
+    const auto pageOf = [](std::string_view c) -> std::string {
+      if (c == "build") return "place";
+      if (c == "printer") return "easy";
+      if (c == "hud" || c == "assist") return "view";
+      if (c == "soul") return "player";
+      if (c == "shape" || c == "wp") return "tools";
+      if (c == "modules") return "align";
+      return std::string(c);
+    };
+    // 不常用的：「设置」页打开「显示全部设置」才列出来
+    static const std::unordered_set<std::string_view> kAdvanced = {
+        "hotReload", "moveSaved", "x", "y", "z", "ghostDetail", "ghostAlpha", "ghostBlue", "gl3dSmooth", "gl3dLag",
+        "lineWidth", "signText", "entities", "errorListExtra", "selHere1", "selHere2", "selX1", "selY1", "selZ1",
+        "selX2", "selY2", "selZ2", "hopperReset", "easyLook", "easyNear", "easyAir", "easyAttachLast", "easyFix",
+        "noInteractEasy", "easyRate", "printerSpeed", "reach", "pasteAir", "alignTest", "fovSource", "fov",
+        "fovHorizontal", "flipForward", "dump", "dumpToggle", "hudSize", "hudScaled", "hudChunk", "hudLight",
+        "hudClock", "nightStrength", "redstoneHideZero", "redstoneRadius", "edgeMargin", "attackTicks", "useTicks",
+        "toolGuardLeft", "autoElytraDurability", "soulMaxDistance", "soulRestoreLook", "soulSeeBody", "soulHideHand",
+        "deathTemporary", "shSpacing", "placeRestrict", "ui:panelScale", "ui:ballScale", "ui:hideInMenus",
+        "ui:own", "mod:switch", "mod:ball", "mod:sweep", "mod:mat"};
     std::vector<ui::Item> out;
     out.reserve(items.size());
     for (const auto &it : items) {
       ui::Item u;
-      u.tab = it.category;
+      u.tab = pageOf(it.category);
+      u.advanced = kAdvanced.count(it.key) > 0;
       u.section = it.section;
       u.key = it.key;
       u.title = it.title;
@@ -2445,10 +2468,12 @@ private:
       }
       out.push_back(std::move(u));
     }
-    bool ownUi, materials, buttons, hideInMenus;
+    bool ownUi, materials, buttons, hideInMenus, menuAll, menuHints;
     float panelScale, ballScale;
     {
       std::lock_guard lock(mMutex);
+      menuAll = mSettings.menuAll;
+      menuHints = mSettings.menuHints;
       ownUi = mSettings.ownUi;
       hideInMenus = mSettings.hideInMenus;
       materials = mSettings.materials;
@@ -2459,13 +2484,14 @@ private:
     const auto entry = [&](const char *key, const char *section, const char *title, ui::Kind kind, std::string value,
                            const char *hint) {
       ui::Item u;
-      u.tab = "modules";
+      u.tab = "align";
       u.section = section;
       u.key = key;
       u.title = title;
       u.kind = kind;
       u.value = std::move(value);
       u.hint = hint;
+      u.advanced = kAdvanced.count(u.key) > 0;
       out.push_back(std::move(u));
     };
     const auto module = [&](const char *key, const char *section, const char *title, bool on, const char *hint) {
@@ -2479,8 +2505,14 @@ private:
     };
     const char *ownHint = "开着：TechKi 自己画菜单、悬浮球、屏幕开关和屏幕上的信息，启动器的模组列表里没有 TechKi。"
                           "关掉后重启游戏，改用启动器的悬浮窗和模组菜单（自己画出了问题时用）";
+    mMenuAllNow = menuAll;
+    mMenuHintsNow = menuHints;
+    // 「设置」页最上面：菜单怎么显示
+    module("ui:all", "菜单", "显示全部设置", menuAll,
+           "关着时只列常用的；打开后不常用的（速度、范围、对齐、调试这些细项）也列出来");
+    module("ui:hints", "菜单", "显示每项的说明", menuHints, "关着时只显示刚点过的那一项的说明");
+    std::rotate(out.begin(), out.end() - 2, out.end()); // 排在这一页别的分组前面
     if (mUi == Ui::Own) {
-      tabs.push_back({"modules", "界面", game::overlay::status()});
       module("mod:main", "TechKi", "TechKi 总开关", mModuleOn,
              "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（悬浮球和这个菜单还能用）");
       slider("ui:panelScale", "大小", "菜单大小", panelScale, "0.5", "1.5", "这个菜单的大小（1 是按屏幕自动选的）");
@@ -2512,7 +2544,6 @@ private:
       out.insert(out.begin(), std::make_move_iterator(quick.begin()), std::make_move_iterator(quick.end()));
     } else {
       // TechKi's modules in the launcher's list, switched on and off here too.
-      tabs.push_back({"modules", "模块", "启动器模组菜单里 TechKi 的这几项：在这里开关和在启动器里开关一样"});
       module("mod:main", "TechKi", "TechKi", mModuleOn,
              "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（这个菜单还能用）。它的设置就是前面各页");
       module("mod:switch", "TechKi", "TechKi · 屏幕开关", mSwitchModuleOn,
@@ -2829,6 +2860,9 @@ private:
           (c.key == "ui:panelScale" ? mSettings.panelScale : mSettings.ballScale) =
               std::clamp(float(*v), 0.5f, c.key == "ui:panelScale" ? 1.5f : 2.0f);
         }
+      } else if (c.key == "ui:all" || c.key == "ui:hints") {
+        std::lock_guard lock(mMutex);
+        (c.key == "ui:all" ? mSettings.menuAll : mSettings.menuHints) = on;
       } else if (c.key == "mod:switch") {
         mSwitchModuleOn = on;
         if (!on) mSwitchOn = false;
@@ -2874,6 +2908,7 @@ private:
     if (open && (!mPanelShown || !changes.empty() || now >= mPanelRefresh)) { // values changed elsewhere show up too
       auto [tabs, items] = panelContent();
       std::lock_guard lock(mPanelMutex);
+      mPanel.setView(mMenuAllNow, mMenuHintsNow);
       mPanel.setContent(std::move(tabs), std::move(items));
       mPanelRefresh = now + milliseconds(600);
     }
@@ -3020,6 +3055,7 @@ private:
     if (!mPanelShown || !changes.empty() || now >= mPanelRefresh) { // values changed elsewhere show up too
       auto [tabs, items] = panelContent();
       std::lock_guard lock(mPanelMutex);
+      mPanel.setView(mMenuAllNow, mMenuHintsNow);
       mPanel.setContent(std::move(tabs), std::move(items));
       mPanelRefresh = now + milliseconds(600);
     }

@@ -129,6 +129,8 @@ struct Settings {
   bool switchOn = false, sweepOn = false, matOn = false;    // ... lit
   bool screenButtons = false;            // the 投影 / 扫放 / 材料 buttons on the screen too (else only in the menu)
   float panelScale = 1, ballScale = 1;   // the menu's and the floating ball's size (1: as picked for the screen)
+  bool menuAll = false;   // the menu lists the rarely used settings too
+  bool menuHints = false; // every setting's notes shown (else only the one just touched)
   bool hideInMenus = true;               // a chest, the inventory, the pause menu… open: TechKi's panels hide meanwhile
   // Where the floating buttons are: their centres as fractions of the screen.
   float ballX = 0.05f, ballY = 0.3f, switchX = 0.94f, switchY = 0.34f, sweepX = 0.94f, sweepY = 0.44f,

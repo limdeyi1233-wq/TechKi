@@ -3103,6 +3103,21 @@ static void testPanel() {
   tap(box("button", "go"));
   ch = p.takeChanges();
   CHECK(ch.size() == 1 && ch[0].key == "go" && ch[0].value.empty());
+  { // 简洁菜单：不常用的藏起来，打开「显示全部设置」才有
+    auto few = items;
+    for (auto &it : few)
+      if (it.key == "x") it.advanced = true;
+    p.setView(false, false);
+    p.setContent(tabs, few);
+    p.frame(1920, 1080);
+    CHECK(!box("plus", "x").has_value() && box("toggle", "on").has_value());
+    p.setView(true, false);
+    p.frame(1920, 1080);
+    CHECK(box("plus", "x").has_value());
+    p.setView(true, true);
+    p.setContent(tabs, items);
+    p.frame(1920, 1080);
+  }
   // A long page scrolls with a drag, and a drag presses nothing.
   tap(box("tab", "b"));
   CHECK(p.tab() == "b");

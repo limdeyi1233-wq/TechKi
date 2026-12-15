@@ -164,6 +164,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.easyPick = j.value("easyPick", s.easyPick);
   s.easyNear = j.value("easyNear", s.easyNear);
   s.easyLook = j.value("easyLook", s.easyLook);
+  s.easyAuto = j.value("easyAuto", s.easyAuto);
   s.placeRestrict = std::clamp(j.value("placeRestrict", s.placeRestrict), 0, 4);
   s.selX1 = j.value("selX1", s.selX1);
   s.selY1 = j.value("selY1", s.selY1);
@@ -318,6 +319,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"easyPick", s.easyPick},
       {"easyNear", s.easyNear},
       {"easyLook", s.easyLook},
+      {"easyAuto", s.easyAuto},
       {"placeRestrict", s.placeRestrict},
       {"selX1", s.selX1},
       {"selY1", s.selY1},

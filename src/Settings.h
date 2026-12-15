@@ -117,6 +117,7 @@ struct Settings {
   std::string saveName = "选区";
   int saveFormat = 0; // 0 .sgpk (one file, any size), 1 .mcstructure (a folder of files past 256x256x256)
   bool hopperCounter = false; // 漏斗计数器: the panel
+  bool easyAuto = true;     // Easy Place: a missing cell under the crosshair is placed without a tap
   bool easyLook = true;     // Easy Place: the cell is looked for along the view (the screen's middle), not the tap
   bool easyNear = true;     // Easy Place: a missing cell next to the crosshair ray counts too (touch aims loosely)     // put the item the cell under the crosshair needs in the hand, then place it
   int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)

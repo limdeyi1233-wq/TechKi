@@ -80,7 +80,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.4";
+constexpr const char *kVersion = "0.79.5";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1328,6 +1328,10 @@ private:
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）"},
+        {"easy", "瞄准", "easyAuto", "看着就放（不用点）", ConfigType::Toggle, b(s.easyAuto), "", "",
+         "准星（屏幕中间）对着投影里缺的格子，就自动把那一格放好，不用点屏幕：边走边看着要铺的地方就一路放下去"
+         "（像 Java 版投影按住右键）。只放投影里缺的，方向按投影，手上不是要的自动换；速度看「按住连放速度」。"
+         "关掉就要自己点（屏幕上的「扫放」开关也能临时打开）"},
         {"easy", "瞄准", "easyLook", "看着哪里就放哪里", ConfigType::Toggle, b(s.easyLook), "", "",
          "打开：放进屏幕中间（视线）对着的投影里缺的格子，就是白框框着的那格，手指点在哪里都一样；"
          "关掉：照手指点的位置找"},
@@ -1615,6 +1619,7 @@ private:
         {"easyProtect", "easyPlace", Op::Truthy, ""},
         {"easyFix", "easyPlace", Op::Truthy, ""},         {"noInteractEasy", "easyPlace", Op::Truthy, ""},
         {"easyNear", "easyPlace", Op::Truthy, ""},        {"easyLook", "easyPlace", Op::Truthy, ""},
+        {"easyAuto", "easyPlace", Op::Truthy, ""},
         {"easyAir", "easyPlace", Op::Truthy, ""},
         {"easyPick", "easyPlace", Op::Truthy, ""},        {"easyRate", "easyPlace", Op::Truthy, ""},
         {"printerSpeed", "printer", Op::Truthy, ""},      {"printerHand", "printer", Op::Truthy, ""},
@@ -1979,6 +1984,8 @@ private:
       mSettings.easyNear = parseBool(value);
     } else if (key == "easyLook") {
       mSettings.easyLook = parseBool(value);
+    } else if (key == "easyAuto") {
+      mSettings.easyAuto = parseBool(value);
     } else if (key == "noInteract" || key == "noInteractEasy") {
       mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
@@ -6708,12 +6715,10 @@ private:
   /** The printer taps like the player (Easy Place's hooks are in). */
   static bool handPrinting(const Settings &s) { return s.printer && s.printerHand && game::easy::handReady(); }
 
-  /**
-   * Easy Place's item pick and the hand printer: the items of the missing blocks nearest the crosshair (up to 8) are
-   * kept in the hotbar ahead of time, so switching to them is instant instead of a trip to the server.
-   */
+  /** Placing without a tap: 「看着就放」 or the on-screen 扫放 switch (not while TechKi's menu or a game screen is open). */
   [[nodiscard]] bool sweeping(const Settings &s) const {
-    return mSweepModuleOn && mSweepOn && s.easyPlace && projectionShown();
+    return ((mSweepModuleOn && mSweepOn) || s.easyAuto) && s.easyPlace && projectionShown() &&
+           !mPanelOpen.load(std::memory_order_relaxed) && !game::screen::hideButtons();
   }
 
   /**

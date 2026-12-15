@@ -2564,6 +2564,9 @@ static void testEasyPlace() {
     td = decide(tq, palT, expT, worldT);
     CHECK((td.action == Action::Redirect && td.click.exact && td.click.face == 5 && td.click.support == Vec3i{4, 0, 0}));
     CHECK((attaches(palT[2]) && !attaches(palT[1])));
+    CHECK((rewireOnTurn("minecraft:powered_repeater") && rewireOnTurn("minecraft:unlit_redstone_torch") &&
+           rewireOnTurn("minecraft:stone_button") && rewireOnTurn("minecraft:sticky_piston") &&
+           !rewireOnTurn("minecraft:dispenser") && !rewireOnTurn("minecraft:oak_stairs")));
   }
   { // 东西向的铁链：贴着它的那格（东西方向）还没放、那格现在就放得对时，服务器上和扫放先放那格；单人直接点照放再改
     std::vector<BlockSpec> palC = {spec("minecraft:air"), spec("minecraft:iron_chain", {{"pillar_axis", std::string("x")}})};

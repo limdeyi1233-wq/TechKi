@@ -145,4 +145,10 @@ bool isTurnState(std::string_view key);
  */
 std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want);
 
+/**
+ * 红石元件（中继器、比较器、红石火把、活塞、侦测器、拉杆、按钮、绊线钩、避雷针……）：游戏在放下时按方向把它接进红石电路，
+ * 只改方块状态的话电路里还是原来的方向，激活不了；改方向时要先拿掉再放（像新放下一样）。不含带容器的（发射器等，里面的东西会掉）。
+ */
+bool rewireOnTurn(std::string_view name);
+
 } // namespace lamium::schematic::easy

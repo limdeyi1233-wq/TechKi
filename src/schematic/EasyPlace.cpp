@@ -500,6 +500,15 @@ bool isTurnState(std::string_view key) {
   return false;
 }
 
+bool rewireOnTurn(std::string_view name) {
+  auto n = shortOf(name);
+  for (std::string_view p : {"unpowered_", "powered_", "unlit_"})
+    if (n.starts_with(p)) n.remove_prefix(p.size());
+  return n == "repeater" || n == "comparator" || n == "redstone_torch" || n == "piston" || n == "sticky_piston" ||
+         n == "observer" || n == "lever" || n.ends_with("_button") || n == "tripwire_hook" || n == "lightning_rod" ||
+         n == "calibrated_sculk_sensor";
+}
+
 std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want) {
   if (!sameKind(have.name, want.name)) return std::nullopt;
   BlockSpec out = have;

@@ -2374,7 +2374,21 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
     if (!m || m->handle == have) return false;
     PlaceOp op = f.op;
     op.block = m->handle;
-    if (!setBlock(src, op, kFlagsPrint)) return false;
+    // 红石元件：先拿掉（不通知旁边，不掉东西）再放，游戏才按新方向把它接进红石电路
+    if (!op.extra && schematic::easy::rewireOnTurn(haveSpec->name)) {
+      const auto air = pal.find(schematic::BlockSpec{"minecraft:air", {}});
+      if (air && air->handle) {
+        PlaceOp gone = op;
+        gone.block = air->handle;
+        setBlock(src, gone, kFlagsPaste);
+      }
+    }
+    if (!setBlock(src, op, kFlagsPrint)) {
+      PlaceOp back = op;
+      back.block = have;
+      setBlock(src, back, kFlagsPrint);
+      return false;
+    }
     f.sets++;
     f.seen = m->handle;
     gFixesDone.fetch_add(1, std::memory_order_relaxed);

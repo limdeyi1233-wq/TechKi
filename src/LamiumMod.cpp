@@ -75,7 +75,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.78.0";
+constexpr const char *kVersion = "0.78.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -686,6 +686,7 @@ private:
   std::atomic_bool mDump{false};
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
   std::atomic_bool mSweepModuleOn{true};  // the 扫放 switch is on screen
+  std::atomic_bool mBallModuleOn{true};   // the floating ball is on screen
   std::atomic_bool mSweepOn{false};       // ... and lit
   bool mSweepWas = false;                 // worker: last state, for the notice
   bool mSweepCells = false;               // cells handed to Easy Place
@@ -2360,6 +2361,30 @@ private:
       }
       out.push_back(std::move(u));
     }
+    // TechKi's modules in the launcher's list, switched on and off here too.
+    tabs.push_back({"modules", "模块", "启动器模组菜单里 TechKi 的这几项：在这里开关和在启动器里开关一样"});
+    const auto module = [&](const char *key, const char *title, bool on, const char *hint) {
+      ui::Item u;
+      u.tab = "modules";
+      u.section = "TechKi";
+      u.key = key;
+      u.title = title;
+      u.kind = ui::Kind::Toggle;
+      u.value = on ? "true" : "false";
+      u.hint = hint;
+      out.push_back(std::move(u));
+    };
+    module("mod:main", "TechKi", mModuleOn,
+           "投影和全部功能的总开关：关掉后投影、屏幕上的信息和各种辅助都停下（这个菜单还能用）。它的设置就是前面各页");
+    module("mod:switch", "TechKi · 屏幕开关", mSwitchModuleOn,
+           "屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示");
+    module("mod:ball", "TechKi · 悬浮球", mBallModuleOn,
+           "就是打开这个菜单的悬浮球。关掉后悬浮球不见了，要在启动器的模组菜单里重新打开");
+    module("mod:sweep", "TechKi · 扫放开关", mSweepModuleOn,
+           "屏幕上的「扫放」开关（轻松放置用）：亮着时准星扫到投影里缺的格子就自动放，不用一下一下点。只放投影里的。"
+           "关掉这一项就不显示开关");
+    module("mod:mat", "TechKi · 材料清单开关", mMatModuleOn,
+           "屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定");
     return {std::move(tabs), std::move(out)};
   }
 
@@ -2395,8 +2420,24 @@ private:
       launcher = mPanel.takeLauncherMenu();
       open = mPanel.isOpen();
     }
+    for (const auto &c : changes) {
+      static constexpr std::pair<std::string_view, const char *> kModules[] = {
+          {"mod:main", kModuleId},      {"mod:switch", kSwitchModule}, {"mod:ball", kBallModule},
+          {"mod:sweep", kSweepModule}, {"mod:mat", kMatSwitchModule}};
+      const auto m = std::find_if(std::begin(kModules), std::end(kModules), [&](const auto &e) { return e.first == c.key; });
+      if (m == std::end(kModules)) {
+        onConfig(c.key, c.value);
+        continue;
+      }
+      const bool on = c.value == "true";
+      pl::modmenu::setModuleEnabled(m->second, on); // as from the launcher's list: its own switch-off runs too
+      if (m->second == std::string_view(kBallModule) && !on) { // the panel is drawn under the ball's module
+        std::lock_guard lock(mPanelMutex);
+        mPanel.setOpen(false);
+        open = false;
+      }
+    }
     mPanelOpen = open;
-    for (const auto &c : changes) onConfig(c.key, c.value);
     if (!changes.empty()) mMenuDirty = true; // the launcher's menu shows the new values too
     if (launcher) pl::modmenu::requestOpenMenu();
     if (!open) {
@@ -2462,6 +2503,7 @@ private:
     }
     const bool module = pl::modmenu::ModuleBuilder(kBallModule, "TechKi · 悬浮球")
                             .modId(mSelf.getId())
+                            .onToggle([](std::string_view, bool on) { instance().mBallModuleOn = on; })
                             .description("屏幕上的圆形悬浮球（草方块图标）：点一下打开 TechKi 菜单（全部设置和功能都在里面，"
                                          "分页、勾选框、下拉列表、加减按钮），再点一下关上。和其他按钮一样可以拖到别的位置；"
                                          "关掉这一项就不显示。")

@@ -80,7 +80,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.5";
+constexpr const char *kVersion = "0.79.6";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1335,6 +1335,9 @@ private:
         {"easy", "瞄准", "easyLook", "看着哪里就放哪里", ConfigType::Toggle, b(s.easyLook), "", "",
          "打开：放进屏幕中间（视线）对着的投影里缺的格子，就是白框框着的那格，手指点在哪里都一样；"
          "关掉：照手指点的位置找"},
+        {"easy", "放对", "easyAttachLast", "火把、按钮这些后放", ConfigType::Toggle, b(s.easyAttachLast), "", "",
+         "红石火把、火把、按钮、拉杆、梯子、绊线钩、墙上的告示牌这些贴在方块上的：它要贴着的那个方块（投影里的）还没放时"
+         "先不放，等那个实心方块放好了再贴上去，方向一次放对；关掉就先随便贴一面放上（单人放下后再改方向）"},
         {"easy", "瞄准", "easyNear", "点歪了也能放", ConfigType::Toggle, b(s.easyNear), "", "",
          "手机点不准：准星没正对着投影里缺的格子时，离准星一格以内最近的缺的格子也放（点的是投影里的、或点向空中时）；"
          "按住扫过去时，扫过的旁边的格子也一路放"},
@@ -1619,7 +1622,7 @@ private:
         {"easyProtect", "easyPlace", Op::Truthy, ""},
         {"easyFix", "easyPlace", Op::Truthy, ""},         {"noInteractEasy", "easyPlace", Op::Truthy, ""},
         {"easyNear", "easyPlace", Op::Truthy, ""},        {"easyLook", "easyPlace", Op::Truthy, ""},
-        {"easyAuto", "easyPlace", Op::Truthy, ""},
+        {"easyAuto", "easyPlace", Op::Truthy, ""},        {"easyAttachLast", "easyPlace", Op::Truthy, ""},
         {"easyAir", "easyPlace", Op::Truthy, ""},
         {"easyPick", "easyPlace", Op::Truthy, ""},        {"easyRate", "easyPlace", Op::Truthy, ""},
         {"printerSpeed", "printer", Op::Truthy, ""},      {"printerHand", "printer", Op::Truthy, ""},
@@ -1986,6 +1989,8 @@ private:
       mSettings.easyLook = parseBool(value);
     } else if (key == "easyAuto") {
       mSettings.easyAuto = parseBool(value);
+    } else if (key == "easyAttachLast") {
+      mSettings.easyAttachLast = parseBool(value);
     } else if (key == "noInteract" || key == "noInteractEasy") {
       mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
@@ -3333,7 +3338,8 @@ private:
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
         game::easy::set(
-            {s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear, s.placeRestrict, s.easyLook});
+            {s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear, s.placeRestrict, s.easyLook,
+             s.easyAttachLast});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         game::easy::setNoInteract(s.noInteract);
         if (const bool sweep = mSweepModuleOn && mSweepOn; sweep != mSweepWas) {

@@ -35,6 +35,8 @@ bool isInteractive(std::string_view name);
  * 门、拉杆、按钮、花盆、炼药锅这类不算（照旧互动）。
  */
 bool sneakClickable(std::string_view name);
+/** 贴在别的方块上的（火把、红石火把、按钮、拉杆、梯子、绊线钩、墙上的告示牌和旗帜、紫水晶芽、可可豆……）。 */
+bool attaches(const BlockSpec &want);
 /** 要站在方块上的（铁轨、红石线、中继器、地毯、压力板、花草、门……）：下面没有方块时游戏不让放。 */
 bool needsFloor(const BlockSpec &want);
 
@@ -103,6 +105,10 @@ struct Query {
   float from[3]{}, dir[3]{};
   // 单人「站立不互动」开着、手上是方块：箱子、漏斗这类（sneakClickable）点了当作潜行，也能拿来贴着放
   bool sneakClicks = false;
+  // 不要点的方块（这些格子点过了、游戏说放了却没留下）；里面有目标格本身时也不对着空气放
+  std::vector<Vec3i> avoid;
+  // 火把、按钮这些（attaches）后放：它该贴着的那格投影里有方块、还没放时先不放它（不随便贴一面）
+  bool attachLast = true;
   // 放下后能改成投影的方向（单人的改方向）。false（服务器）时，方向放不对、而先放旁边一格就放得对的格子拦下
   bool canFix = true;
   // 自动放的（扫放）：方向放不对、先放旁边一格就放得对的格子这次不放（单人也是，省得放了再改）

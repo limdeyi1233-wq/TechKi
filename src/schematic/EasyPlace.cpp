@@ -129,6 +129,14 @@ int bedFacing(const BlockSpec &want) {
   return dir && *dir >= 0 && *dir <= 3 ? kFace[*dir] : -1;
 }
 
+bool attaches(const BlockSpec &want) {
+  const auto n = shortOf(want.name);
+  return n.find("torch") != std::string_view::npos || n.ends_with("button") || n == "lever" || n == "ladder" ||
+         n == "tripwire_hook" || n.ends_with("wall_sign") || n == "wall_banner" || n.ends_with("amethyst_bud") ||
+         n == "amethyst_cluster" || n == "cocoa" || n.ends_with("wall_hanging_sign") || n == "end_rod" ||
+         n == "lightning_rod";
+}
+
 bool needsFloor(const BlockSpec &want) {
   const auto n = shortOf(want.name);
   if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
@@ -288,9 +296,13 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     const int i = expected(c.x, c.y, c.z);
     return i >= 0 && std::size_t(i) < palette.size() && !palette[std::size_t(i)].isVoid() ? i : -1;
   };
+  auto avoided = [&](int x, int y, int z) {
+    return std::find(q.avoid.begin(), q.avoid.end(), Vec3i{x, y, z}) != q.avoid.end();
+  };
   auto canClick = [&](int x, int y, int z) {
     const auto *n = world(x, y, z);
-    return n && !isReplaceable(*n) && (!isInteractive(*n) || (q.sneakClicks && sneakClickable(*n)));
+    return n && !isReplaceable(*n) && (!isInteractive(*n) || (q.sneakClicks && sneakClickable(*n))) &&
+           !avoided(x, y, z);
   };
   auto hasBlock = [&](int x, int y, int z) {
     const auto *n = world(x, y, z);
@@ -312,6 +324,19 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       const auto &sw = palette[std::size_t(si)];
       if (isInteractive(sw.name) && !(q.sneakClicks && sneakClickable(sw.name))) continue; // 放好了也点不了
       if (const auto c = chooseClick(sw, s, canClick, -1, false, hasBlock); c && c->exact) return true;
+    }
+    return false;
+  };
+
+  // 火把、按钮这些：放对要贴着的某一格投影里要放方块、现在还空着——先放那格，它再放（不随便贴一面）
+  auto supportPending = [&](const BlockSpec &w, const Vec3i &t) {
+    if (!q.attachLast || !attaches(w)) return false;
+    const Rule r = ruleFor(w);
+    for (int f = 0; f < 6; f++) {
+      if (!faceAllowed(r, f)) continue;
+      const Vec3i s{t.x - kFaceDir[f][0], t.y - kFaceDir[f][1], t.z - kFaceDir[f][2]};
+      const auto *n = world(s.x, s.y, s.z);
+      if (n && isReplaceable(*n) && wantsPlacing(at(s), palette)) return true;
     }
     return false;
   };
@@ -338,8 +363,9 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     if (q.hitBlock)
       for (int f = 0; f < 6; f++)
         if (Vec3i{q.hit.x + kFaceDir[f][0], q.hit.y + kFaceDir[f][1], q.hit.z + kFaceDir[f][2]} == d.target) prefer = f;
-    if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace, hasBlock)) {
-      if (!c->exact && (q.patient || !q.canFix) && exactSoon(w, d.target)) {
+    if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace && !avoided(d.target.x, d.target.y, d.target.z),
+                             hasBlock)) {
+      if (!c->exact && (((q.patient || !q.canFix) && exactSoon(w, d.target)) || supportPending(w, d.target))) {
         d.why = Why::WaitSupport;
         if (!q.redirectOnly) d.action = Action::Block;
         return d;
@@ -374,8 +400,8 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
           n.why = Why::WrongItem;
           return n;
         }
-        if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace, hasBlock)) {
-          if (!c->exact && exactSoon(w, cell)) continue; // 先放它要贴着的那格
+        if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace && !avoided(cell.x, cell.y, cell.z), hasBlock)) {
+          if (!c->exact && (exactSoon(w, cell) || supportPending(w, cell))) continue; // 先放它要贴着的那格
           if (const int need = bedFacing(w); need >= 0 && q.facing >= 0 && q.facing != need) continue;
           Decision n;
           n.action = Action::Redirect;

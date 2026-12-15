@@ -2542,6 +2542,29 @@ static void testEasyPlace() {
     CHECK((sneakClickable("minecraft:hopper") && sneakClickable("minecraft:chest") &&
            !sneakClickable("minecraft:lever") && !sneakClickable("minecraft:oak_door") && !sneakClickable("minecraft:stone")));
   }
+  { // 火把、按钮这些后放：红石火把贴在西边那格，那格（投影里是石头）还没放时先等着；放好后一次贴对
+    std::vector<BlockSpec> palT = {spec("minecraft:air"), spec("minecraft:stone"),
+                                   spec("minecraft:redstone_torch", {{"torch_facing_direction", std::string("west")}})};
+    std::map<std::tuple<int, int, int>, std::string> w5;
+    WorldFn worldT = [&](int x, int y, int z) -> const std::string * {
+      if (auto it = w5.find({x, y, z}); it != w5.end()) return &it->second;
+      return y < 0 ? &stone : &air;
+    };
+    ExpectedFn expT = [](int x, int y, int z) { return y != 0 || z != 0 ? -1 : x == 5 ? 2 : x == 4 ? 1 : -1; };
+    Query tq;
+    tq.ray = {{5, 2, 0}, {5, 1, 0}, {5, 0, 0}};
+    tq.held = "minecraft:redstone_torch";
+    auto td = decide(tq, palT, expT, worldT);
+    CHECK((td.action == Action::Block && td.why == Why::WaitSupport && td.target == Vec3i{5, 0, 0}));
+    tq.attachLast = false;
+    td = decide(tq, palT, expT, worldT);
+    CHECK((td.action == Action::Redirect));
+    tq.attachLast = true;
+    w5[{4, 0, 0}] = "minecraft:stone";
+    td = decide(tq, palT, expT, worldT);
+    CHECK((td.action == Action::Redirect && td.click.exact && td.click.face == 5 && td.click.support == Vec3i{4, 0, 0}));
+    CHECK((attaches(palT[2]) && !attaches(palT[1])));
+  }
   { // 东西向的铁链：贴着它的那格（东西方向）还没放、那格现在就放得对时，服务器上和扫放先放那格；单人直接点照放再改
     std::vector<BlockSpec> palC = {spec("minecraft:air"), spec("minecraft:iron_chain", {{"pillar_axis", std::string("x")}})};
     std::map<std::tuple<int, int, int>, std::string> w4{{{8, 0, 0}, "minecraft:stone"}}; // 西头的柱子

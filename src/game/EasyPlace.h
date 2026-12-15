@@ -48,6 +48,8 @@ struct Options {
   int restrict = 0;
   // 照视线放：目标格沿相机朝向（屏幕中间，和白框一样）找，不照手指点的地方；点哪里都放进看着的那格
   bool look = true;
+  // 火把、按钮、拉杆、梯子这些贴在方块上的后放：它要贴着的方块（投影里的）还没放时先不放它
+  bool attachLast = true;
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

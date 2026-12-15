@@ -79,7 +79,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.2";
+constexpr const char *kVersion = "0.79.3";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -601,8 +601,7 @@ public:
       mPanel.setOpen(false);
       mPanelOpen = false;
     }
-    if (mPanelKeyboard) pl::input::hideKeyboard();
-    mPanelKeyboard = mPanelShown = false;
+    mPanelShown = false;
     pl::modmenu::unregisterButton(kBallId);
     pl::modmenu::unregisterModule(kBallModule);
     game::easy::setSweep(false, false);
@@ -640,7 +639,7 @@ private:
   std::mutex mPanelMutex;                    // guards mPanel: touches and the ball come on the launcher's threads
   ui::Panel mPanel;                          // TechKi's own menu, opened by the floating ball
   std::atomic_bool mPanelOpen{false};        // mirrors mPanel.isOpen(): touches pass by without the lock while shut
-  bool mPanelShown = false, mPanelKeyboard = false;     // worker only
+  bool mPanelShown = false;                              // worker only
   std::chrono::steady_clock::time_point mPanelRefresh{}; // worker only: when to read the settings again
   std::atomic_int mLayerMax{383};           // top layer of the loaded structure, for the slider
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
@@ -2864,27 +2863,16 @@ private:
       }
     }
     std::vector<ui::Draw> draws;
-    bool editing = false;
     {
       std::lock_guard lock(mPanelMutex);
       mPanel.setScale(panelScale);
       mFloaters.setScale(ballScale);
       mFloaters.set(std::move(list));
-      if (open) {
-        draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());
-        editing = mPanel.editing();
-      }
+      if (open) draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());
       auto top = mFloaters.frame(W, H);
       draws.insert(draws.end(), std::make_move_iterator(top.begin()), std::make_move_iterator(top.end()));
     }
     game::overlay::submit(game::overlay::kLayerUi, toCommands(std::move(draws)));
-    if (editing != mPanelKeyboard) { // the keyboard while a value is typed
-      mPanelKeyboard = editing;
-      if (editing)
-        pl::input::showKeyboard();
-      else
-        pl::input::hideKeyboard();
-    }
   }
 
   /** 「TechKi 自己绘制界面」: takes effect at the next start. */
@@ -2950,8 +2938,7 @@ private:
     if (launcher) pl::modmenu::requestOpenMenu();
     if (!open) {
       if (mPanelShown) pl::modmenu::submitDrawCommands(kBallModule, {});
-      if (mPanelKeyboard) pl::input::hideKeyboard();
-      mPanelShown = mPanelKeyboard = false;
+      mPanelShown = false;
       return;
     }
     const auto now = steady_clock::now();
@@ -2963,23 +2950,14 @@ private:
     }
     const auto [W, H] = hudSize();
     std::vector<ui::Draw> draws;
-    bool editing = false;
     {
       std::lock_guard lock(mPanelMutex);
       draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());
-      editing = mPanel.editing();
     }
     auto cmds = toLauncher(toCommands(std::move(draws)));
     if (cmds.size() > 4000) cmds.resize(4000); // the launcher refuses more than 4096
     pl::modmenu::submitDrawCommands(kBallModule, cmds);
     mPanelShown = true;
-    if (editing != mPanelKeyboard) { // the keyboard while a value is typed
-      mPanelKeyboard = editing;
-      if (editing)
-        pl::input::showKeyboard();
-      else
-        pl::input::hideKeyboard();
-    }
   }
 
   /** The floating ball: tapped, opens TechKi's own menu (again: shuts it). Moved like the other buttons (the

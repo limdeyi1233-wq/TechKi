@@ -3053,6 +3053,47 @@ static void testPanel() {
   tap(box("ok", "name"));
   ch = p.takeChanges();
   CHECK(!p.editing() && ch.size() == 1 && ch[0].key == "name" && ch[0].value == "家门");
+  // The panel's own keyboard: letters, capitals, words, erase (held: on and on), two thumbs.
+  tap(box("field", "name"));
+  CHECK(p.editing() && !box("toggle", "on") && box("key", "a").has_value()); // the keyboard in the page's place
+  tap(box("key", "a"));
+  tap(box("key", "shift", 1));
+  CHECK(p.shift());
+  tap(box("key", "b"));
+  tap(box("key", " "));
+  tap(box("key", "7"));
+  tap(box("key", "选区"));
+  CHECK(p.editText() == "家门aB 7选区");
+  tap(box("key", "erase", 2)); // a character at a time
+  CHECK(p.editText() == "家门aB 7选");
+  tap(box("key", "erase", 2));
+  CHECK(p.editText() == "家门aB 7");
+  if (const auto x = box("key", "x"), y = box("key", "y"); x && y) {
+    p.touch(Panel::kDown, 0, x->x + 5, x->y + 5);
+    p.touch(Panel::kPointerDown, 1, y->x + 5, y->y + 5); // x goes in as y comes down
+    CHECK(p.editText() == "家门aB 7X");
+    p.touch(Panel::kPointerUp, 1, y->x + 5, y->y + 5);
+    p.touch(Panel::kUp, 0, x->x + 5, x->y + 5);
+    CHECK(p.editText() == "家门aB 7XY");
+  } else {
+    CHECK(false);
+  }
+  p.frame(1920, 1080, 10);
+  if (const auto e = box("key", "erase", 2)) {
+    p.touch(Panel::kDown, 0, e->x + 5, e->y + 5);
+    p.frame(1920, 1080, 10.3);
+    CHECK(p.editText() == "家门aB 7XY"); // not yet
+    p.frame(1920, 1080, 10.7);
+    p.touch(Panel::kUp, 0, e->x + 5, e->y + 5);
+    CHECK(p.editText().size() < std::string("家门aB 7XY").size() && p.editText().rfind("家门", 0) == 0);
+  } else {
+    CHECK(false);
+  }
+  tap(box("clear", "name"));
+  tap(box("key", "q"));
+  tap(box("ok", "name"));
+  ch = p.takeChanges();
+  CHECK(!p.editing() && !p.shift() && ch.size() == 1 && ch[0].value == "Q");
   CHECK(!p.textInput("x"));
   tap(box("button", "go"));
   ch = p.takeChanges();

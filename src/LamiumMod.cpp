@@ -73,7 +73,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.76.0";
+constexpr const char *kVersion = "0.77.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -83,6 +83,10 @@ constexpr const char *kMatSwitchModule = "techki.projection.matswitch";
 constexpr const char *kMatSwitchId = "techki.projection.matswitch.toggle";
 constexpr const char *kSweepModule = "techki.projection.sweep";
 constexpr const char *kSweepId = "techki.projection.sweep.toggle";
+constexpr const char *kBallModule = "techki.ball";
+constexpr const char *kBallId = "techki.ball.open";
+// The floating ball: a white ball with a grass block on it.
+constexpr const char *kBallSvg = R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="52" r="46" fill="#000" fill-opacity="0.22"/><circle cx="50" cy="50" r="46" fill="#fff" stroke="#d9dee3" stroke-width="2"/><g stroke="#2b2b2b" stroke-width="1.2" stroke-linejoin="round"><polygon points="50,23 75,36.5 50,50 25,36.5" fill="#79c05a"/><polygon points="25,36.5 50,50 50,78 25,64.5" fill="#8f5f3f"/><polygon points="50,50 75,36.5 75,64.5 50,78" fill="#6c4630"/></g><polygon points="25.6,37.4 50,50.6 50,58 25.6,44.8" fill="#5da03e"/><polygon points="50,50.6 74.4,37.4 74.4,44.8 50,58" fill="#4a8530"/><polygon points="25.6,44.8 29,46.6 29,49.5 25.6,47.7" fill="#5da03e"/><polygon points="36,50.4 39.4,52.2 39.4,55.6 36,53.8" fill="#5da03e"/><polygon points="58,53.7 61.4,51.9 61.4,55.3 58,57.1" fill="#4a8530"/><polygon points="68,48.3 71.4,46.5 71.4,49.2 68,51" fill="#4a8530"/><g fill="#a8d98c"><polygon points="44,29 47.5,30.9 44,32.8 40.5,30.9"/><polygon points="58,34 61.5,35.9 58,37.8 54.5,35.9"/><polygon points="36,38 39.5,39.9 36,41.8 32.5,39.9"/><polygon points="52,42 55.5,43.9 52,45.8 48.5,43.9"/></g><g fill="#7a4f33"><polygon points="31,56 34,57.6 34,60.6 31,59"/><polygon points="41,63 44,64.6 44,67.6 41,66"/></g><g fill="#573826"><polygon points="62,63 65,61.4 65,64.4 62,66"/><polygon points="55,69 58,67.4 58,70.4 55,72"/></g></svg>)";
 constexpr const char *kNoFiles = "（没有文件）";
 // A block just placed hides its ghost this long, or until a read shows it (one that never came back: shown again).
 constexpr int kPlacedHideMs = 3000;
@@ -543,6 +547,7 @@ public:
     registerSwitch();
     registerMaterialsSwitch();
     registerSweepSwitch();
+    registerBall();
     mRunning = true;
     mWorker = std::thread([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
@@ -559,6 +564,8 @@ public:
     pl::modmenu::unregisterModule(kMatSwitchModule);
     pl::modmenu::unregisterButton(kSweepId);
     pl::modmenu::unregisterModule(kSweepModule);
+    pl::modmenu::unregisterButton(kBallId);
+    pl::modmenu::unregisterModule(kBallModule);
     game::easy::setSweep(false, false);
     pl::modmenu::unregisterModule(kModuleId);
     mMenuPages = false;
@@ -2264,6 +2271,37 @@ private:
       mSelf.getLogger().warn("Failed to register the sweep switch");
       mSweepModuleOn = false;
     }
+  }
+
+  /** The floating ball: tapped, opens the menu. Moved like the other buttons (the launcher's button layout). */
+  void registerBall() {
+    const bool module = pl::modmenu::ModuleBuilder(kBallModule, "TechKi · 悬浮球")
+                            .modId(mSelf.getId())
+                            .description("屏幕上的圆形悬浮球（草方块图标）：点一下打开菜单。和其他按钮一样可以拖到别的位置；"
+                                         "关掉这一项就不显示。")
+                            .defaultEnabled(true)
+                            .registerModule();
+    const bool button =
+        module && pl::modmenu::ButtonBuilder(kBallId, "TechKi 悬浮球")
+                      .moduleId(kBallModule)
+                      .modId(mSelf.getId())
+                      .label("菜单")
+                      .behavior(pl::modmenu::ButtonBehavior::Click)
+                      .styleColors(0x01FFFFFFu, 0x01FFFFFFu, 0x01FFFFFFu) // almost clear: the round picture is the ball
+                      .sizeScale(0.8f, 1.0f)
+                      .svgIcon(kBallSvg)
+                      .onEvent([](std::string_view, pl::modmenu::ButtonEvent e, float) {
+                        if (e != pl::modmenu::ButtonEvent::Click && e != pl::modmenu::ButtonEvent::Up) return;
+                        // One tap may come as both: open once.
+                        static std::atomic<std::int64_t> last{0};
+                        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count();
+                        if (now - last.exchange(now) < 400) return;
+                        pl::modmenu::requestOpenMenu();
+                      })
+                      .registerButton();
+    if (!button) mSelf.getLogger().warn("Failed to register the floating ball");
   }
 
   [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }

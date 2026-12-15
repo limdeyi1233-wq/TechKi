@@ -337,7 +337,7 @@ bool sneakClicksFor(const std::string &item) {
 
 /** 世界里这格的方块能点着放（实心、不会打开；sneak 时箱子、漏斗这类也行）。 */
 bool clickable(const std::string *n, bool sneak) {
-  return n && !schematic::isReplaceable(*n) && (!se::isInteractive(*n) || (sneak && se::sneakClickable(*n)));
+  return n && se::canSupport(*n) && (!se::isInteractive(*n) || (sneak && se::sneakClickable(*n)));
 }
 
 /** 世界里这格有方块（会打开的也算）：铁轨、红石线这类要站在上面。 */
@@ -1023,10 +1023,9 @@ bool sweepPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, boo
                        (d.click.air ? std::string("这格本身（空中放）")
                                     : what + " 的" + kFace[std::clamp(d.click.face, 0, 5)]);
     }
-    if (t.times >= 4) { // 换了几种点法都没留下：先放别的
+    if (t.times >= 4) { // 换了几种点法都没留下：先放别的（点过的那些方块记着，回来也不再点）
       sweepSkip(d.target, now);
-      t.times = 0;
-      t.supports.clear();
+      t.times = 1;
     }
   } else {
     if (gSweepAimSet) sweepSkip(gSweepAim, now);
@@ -1295,7 +1294,8 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
   const auto choice = se::chooseClick(
       plan.expected[std::size_t(op.palette)], op.cell,
       [&](int x, int y, int z) { return clickable(blockName(worldBlock(c, x, y, z)), sneak); }, -1,
-      gAir.load(std::memory_order_relaxed),
+      gAir.load(std::memory_order_relaxed) && in->find("water") == std::string::npos &&
+          in->find("lava") == std::string::npos && *in != "minecraft:bubble_column",
       [&](int x, int y, int z) { return occupied(blockName(worldBlock(c, x, y, z))); });
   if (!choice) return false;
   // 火把、按钮这些：贴不到该贴的那面就先不放（等那面的方块放好）

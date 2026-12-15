@@ -2565,6 +2565,11 @@ static void testEasyPlace() {
     td = decide(tq, palT, expT, worldT);
     CHECK((td.action == Action::Redirect && td.click.exact && td.click.face == 5 && td.click.support == Vec3i{4, 0, 0}));
     CHECK((attaches(palT[2]) && !attaches(palT[1])));
+    CHECK((!canSupport("minecraft:powered_repeater") && !canSupport("minecraft:unpowered_comparator") &&
+           !canSupport("minecraft:redstone_wire") && !canSupport("minecraft:golden_rail") &&
+           !canSupport("minecraft:stone_button") && !canSupport("minecraft:redstone_torch") &&
+           !canSupport("minecraft:water") && !canSupport("minecraft:iron_trapdoor") && canSupport("minecraft:stone") &&
+           canSupport("minecraft:chest") && canSupport("minecraft:glass") && canSupport("minecraft:hopper")));
     CHECK((rewireOnTurn("minecraft:powered_repeater") && rewireOnTurn("minecraft:unlit_redstone_torch") &&
            rewireOnTurn("minecraft:stone_button") && rewireOnTurn("minecraft:sticky_piston") &&
            rewireOnTurn("minecraft:chest") && rewireOnTurn("minecraft:trapped_chest") && !rewireOnTurn("minecraft:barrel") && !rewireOnTurn("minecraft:dispenser") && !rewireOnTurn("minecraft:oak_stairs")));

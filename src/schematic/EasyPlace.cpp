@@ -137,6 +137,24 @@ bool attaches(const BlockSpec &want) {
          n == "lightning_rod";
 }
 
+bool canSupport(std::string_view name) {
+  if (isReplaceable(name)) return false;
+  const auto n = shortOf(name);
+  BlockSpec b;
+  b.name = std::string(name);
+  if (needsFloor(b) || attaches(b) || n.ends_with("door")) return false;
+  static constexpr std::array<std::string_view, 22> kNot = {
+      "vine",          "web",          "fire",          "soul_fire",    "piston_arm_collision",
+      "sticky_piston_arm_collision", "moving_block", "portal",     "end_portal",   "end_gateway",
+      "glow_lichen",   "sculk_vein",   "frame",         "glow_frame",   "pointed_dripstone",
+      "hanging_roots", "cave_vines",   "cave_vines_body_with_berries", "cave_vines_head_with_berries",
+      "weeping_vines", "twisting_vines", "resin_clump"};
+  for (auto k : kNot)
+    if (n == k) return false;
+  return n.find("skull") == std::string_view::npos && !n.ends_with("_head") && !n.ends_with("_sign") &&
+         !n.ends_with("banner");
+}
+
 bool needsFloor(const BlockSpec &want) {
   const auto n = shortOf(want.name);
   if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
@@ -301,12 +319,21 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   };
   auto canClick = [&](int x, int y, int z) {
     const auto *n = world(x, y, z);
-    return n && !isReplaceable(*n) && (!isInteractive(*n) || (q.sneakClicks && sneakClickable(*n))) &&
+    return n && canSupport(*n) && (!isInteractive(*n) || (q.sneakClicks && sneakClickable(*n))) &&
            !avoided(x, y, z);
   };
   auto hasBlock = [&](int x, int y, int z) {
     const auto *n = world(x, y, z);
     return n && !isReplaceable(*n);
+  };
+  // 对着空气放：这格是水、岩浆时不行（点的是液体，服务器不收）；点过没留下的也不再这样放
+  auto airOk = [&](const Vec3i &t) {
+    if (!q.airPlace || avoided(t.x, t.y, t.z)) return false;
+    const auto *n = world(t.x, t.y, t.z);
+    if (!n) return false;
+    const auto s = shortOf(*n);
+    return s.find("water") == std::string_view::npos && s.find("lava") == std::string_view::npos &&
+           s != "bubble_column";
   };
   // 要站在方块上的、下面还没有方块：拦下时说清楚（不是旁边没有方块）
   auto noFloor = [&](const BlockSpec &w, const Vec3i &t) { return needsFloor(w) && !hasBlock(t.x, t.y - 1, t.z); };
@@ -370,7 +397,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     if (q.hitBlock)
       for (int f = 0; f < 6; f++)
         if (Vec3i{q.hit.x + kFaceDir[f][0], q.hit.y + kFaceDir[f][1], q.hit.z + kFaceDir[f][2]} == d.target) prefer = f;
-    if (auto c = chooseClick(w, d.target, canClick, prefer, q.airPlace && !avoided(d.target.x, d.target.y, d.target.z),
+    if (auto c = chooseClick(w, d.target, canClick, prefer, airOk(d.target),
                              hasBlock)) {
       if (!c->exact && (((q.patient || !q.canFix) && exactSoon(w, d.target)) || supportPending(w, d.target))) {
         d.why = Why::WaitSupport;
@@ -409,7 +436,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
           n.why = Why::WrongItem;
           return n;
         }
-        if (auto c = chooseClick(w, cell, canClick, -1, q.airPlace && !avoided(cell.x, cell.y, cell.z), hasBlock)) {
+        if (auto c = chooseClick(w, cell, canClick, -1, airOk(cell), hasBlock)) {
           if (!c->exact && (exactSoon(w, cell) || supportPending(w, cell))) continue; // 先放它要贴着的那格
           if (const int need = bedFacing(w); need >= 0 && q.facing >= 0 && q.facing != need) continue;
           Decision n;

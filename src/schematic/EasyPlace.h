@@ -40,6 +40,12 @@ bool attaches(const BlockSpec &want);
 /** 要站在方块上的（铁轨、红石线、中继器、地毯、压力板、花草、门……）：下面没有方块时游戏不让放。 */
 bool needsFloor(const BlockSpec &want);
 
+/**
+ * 世界里这个方块能不能当作「点它的一面放方块」的那个方块：中继器、比较器、红石线、铁轨、压力板、地毯、火把、按钮、
+ * 花草、藤蔓这类不行（点了游戏不放，或者服务器不收）。会打开的另外看（isInteractive）。
+ */
+bool canSupport(std::string_view name);
+
 /** 点哪个方块（support）的哪一面：目标格 = support + kFaceDir[face]。hit 是点中的位置（世界坐标）。 */
 struct Click {
   Vec3i support;

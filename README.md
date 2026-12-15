@@ -4,12 +4,12 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.77.0）
+## 功能（0.78.0）
 
 模组菜单分 13 页：投影（结构与位置、分层、多个投影）、投影显示、轻松放置、打印机与粘贴、报错与替换、技术工具（保存选区、漏斗计数器）、形状、路标、信息 HUD、视觉、玩家、灵魂出窍、设置与调试。每页按小标题分组，点小标题可以折叠；一个功能关着时它的细项先藏起来，打开就出来。下面按功能介绍（旧版启动器没有分页，显示成一个按同样顺序排的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
 
-**悬浮球**：屏幕上一个白色圆球（草方块图标），点一下打开模组菜单；和其他屏幕按钮一样可以在启动器的按钮布局里拖到别处，不想要就在模组菜单里关掉「TechKi · 悬浮球」。
+**悬浮球**：屏幕上一个白色圆球（草方块图标），点一下打开 TechKi 自己的菜单，TechKi 的全部设置和功能都在里面：左边是各页（投影、投影显示、轻松放置……），右边按分组排成卡片，开关是勾选框，选项多的是下拉列表、少的并排点选，数字有「－ 数值 ＋」（按住连续加减，滑条可以拖），数值框点一下就能打字（上面出现输入栏和「确定」）。上下拖动翻页，再点一下悬浮球或右上角的 ✕ 关上；左下角「启动器菜单」打开启动器原来的模组菜单。悬浮球和其他屏幕按钮一样可以在启动器的按钮布局里拖到别处，不想要就在模组菜单里关掉「TechKi · 悬浮球」。
 
 ### 投影（照着结构搭建）
 
@@ -165,7 +165,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[techki-0.77.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.77.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.78.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.78.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
 4. 想要假人的话，再导入 **[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)**（模组菜单里叫“TechKi 假人”）。

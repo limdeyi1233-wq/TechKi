@@ -26,6 +26,7 @@
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "render/Figures.h"
+#include "ui/Panel.h"
 #include "render/Mips.h"
 #include "render/GhostMesh.h"
 #include "schematic/Materials.h"
@@ -2823,6 +2824,124 @@ static void testEasyPlace() {
 int testSettingsEntities(); // tests/SettingsTest.cpp: failures
 #endif
 
+static void testPanel() {
+  using namespace lamium::ui;
+  CHECK(formatNumber(0.55, 0.01, false) == "0.55");
+  CHECK(formatNumber(2.0, 0.05, false) == "2");
+  CHECK(formatNumber(12.4, 1, true) == "12");
+  CHECK(niceStep(0.9, 20) == 0.05);
+  CHECK(wrapText("一二三四五六", 10, 30, 1).front() == "一二…");
+  CHECK(wrapText("ab\ncd", 10, 100, 3).size() == 2);
+
+  std::vector<Tab> tabs = {{"a", "第一页", ""}, {"b", "第二页", ""}};
+  std::vector<Item> items;
+  auto add = [&](std::string tab, std::string key, Kind kind, std::string value, std::vector<std::string> options = {},
+                 std::vector<Condition> when = {}) {
+    Item it;
+    it.tab = tab;
+    it.section = "组";
+    it.key = key;
+    it.title = key;
+    it.kind = kind;
+    it.value = value;
+    it.options = options;
+    it.shownWhen = when;
+    if (kind == Kind::SliderInt) {
+      it.min = "0";
+      it.max = "10";
+    }
+    items.push_back(it);
+  };
+  add("a", "on", Kind::Toggle, "false");
+  add("a", "detail", Kind::SliderInt, "5", {}, {{"on", Op::Truthy, ""}});
+  add("a", "rot", Kind::Choice, "0", {"0°", "90°", "180°", "270°"});
+  add("a", "file", Kind::Choice, "0", {"一个很长很长的文件名.mcstructure", "b", "c", "d", "e", "f", "g"});
+  add("a", "x", Kind::Text, "10");
+  add("a", "name", Kind::Text, "家");
+  add("a", "go", Kind::Button, "");
+  for (int i = 0; i < 30; i++) add("b", "t" + std::to_string(i), Kind::Toggle, "false");
+  Panel p;
+  p.setContent(tabs, items);
+  CHECK(!p.touch(Panel::kDown, 0, 500, 500)); // shut: the game's
+  p.setOpen(true);
+  p.frame(1920, 1080);
+  const auto box = [&](const std::string &what, const std::string &key, int arg = 0) -> std::optional<HitBox> {
+    for (const auto &b : p.hitBoxes())
+      if (b.what == what && b.key == key && b.arg == arg) return b;
+    return std::nullopt;
+  };
+  const auto tap = [&](const std::optional<HitBox> &b) {
+    CHECK(b.has_value());
+    if (!b) return;
+    CHECK(p.touch(Panel::kDown, 0, b->x + b->w / 2, b->y + b->h / 2));
+    CHECK(p.touch(Panel::kUp, 0, b->x + b->w / 2, b->y + b->h / 2));
+    p.frame(1920, 1080);
+  };
+  CHECK(!p.touch(Panel::kDown, 0, 2, 2)); // beside the panel: the game's
+  p.touch(Panel::kUp, 0, 2, 2);
+  CHECK(!box("slider", "detail")); // hidden while "on" is off
+  tap(box("toggle", "on"));
+  auto ch = p.takeChanges();
+  CHECK(ch.size() == 1 && ch[0].key == "on" && ch[0].value == "true");
+  CHECK(box("slider", "detail").has_value());
+  tap(box("minus", "detail"));
+  ch = p.takeChanges();
+  CHECK(ch.size() == 1 && ch[0].value == "4");
+  tap(box("option", "rot", 2)); // four short options: side by side
+  ch = p.takeChanges();
+  CHECK(ch.size() == 1 && ch[0].key == "rot" && ch[0].value == "2");
+  tap(box("dropdown", "file")); // seven: a list that drops down
+  CHECK(p.dropKey() == "file");
+  tap(box("popup", "file", 3));
+  ch = p.takeChanges();
+  CHECK(ch.size() == 1 && ch[0].key == "file" && ch[0].value == "3");
+  CHECK(p.dropKey().empty());
+  tap(box("dropdown", "file"));
+  tap(box("toggle", "on")); // beside the open list: only shuts it
+  CHECK(p.dropKey().empty() && p.takeChanges().empty());
+  tap(box("plus", "x"));
+  ch = p.takeChanges();
+  CHECK(ch.size() == 1 && ch[0].key == "x" && ch[0].value == "11");
+  tap(box("field", "name"));
+  CHECK(p.editing() && p.editText() == "家");
+  CHECK(p.textInput("门口"));
+  CHECK(p.key(Panel::kKeyDel, 0, true));
+  CHECK(p.editText() == "家门");
+  p.frame(1920, 1080);
+  tap(box("ok", "name"));
+  ch = p.takeChanges();
+  CHECK(!p.editing() && ch.size() == 1 && ch[0].key == "name" && ch[0].value == "家门");
+  CHECK(!p.textInput("x"));
+  tap(box("button", "go"));
+  ch = p.takeChanges();
+  CHECK(ch.size() == 1 && ch[0].key == "go" && ch[0].value.empty());
+  // A long page scrolls with a drag, and a drag presses nothing.
+  tap(box("tab", "b"));
+  CHECK(p.tab() == "b");
+  const auto before = box("toggle", "t3");
+  CHECK(before.has_value());
+  if (before) {
+    const float x = before->x + 40, y = before->y + 10;
+    p.touch(Panel::kDown, 0, x, y);
+    for (int i = 1; i <= 10; i++) p.touch(Panel::kMove, 0, x, y - 30.0f * float(i));
+    p.touch(Panel::kUp, 0, x, y - 300);
+    p.frame(1920, 1080);
+    const auto after = box("toggle", "t3");
+    CHECK(!after || after->y < before->y - 200);
+    CHECK(p.takeChanges().empty());
+  }
+  // Holding + steps on.
+  tap(box("tab", "a"));
+  if (const auto plus = box("plus", "x")) {
+    p.touch(Panel::kDown, 0, plus->x + 5, plus->y + 5);
+    for (int i = 0; i <= 10; i++) p.frame(1920, 1080, 0.1 * i);
+    p.touch(Panel::kUp, 0, plus->x + 5, plus->y + 5);
+    CHECK(p.takeChanges().size() >= 5);
+  }
+  tap(box("close", ""));
+  CHECK(!p.isOpen());
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -2835,6 +2954,7 @@ int main(int argc, char **argv) {
   testWriteStructure();
   testWriteSgpk();
   testMips();
+  testPanel();
   testGhostMesh();
   testCameraScan();
   testJavaBlocks();

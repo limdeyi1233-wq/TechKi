@@ -32,6 +32,7 @@
 
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
+#include <pl/Input.hpp>
 #include <pl/ModMenuConfig.hpp>
 
 #include "MenuLimits.h"
@@ -65,6 +66,7 @@
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
 #include "schematic/Verify.h"
+#include "ui/Panel.h"
 
 namespace {
 
@@ -73,7 +75,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.77.0";
+constexpr const char *kVersion = "0.78.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -548,6 +550,14 @@ public:
     registerMaterialsSwitch();
     registerSweepSwitch();
     registerBall();
+    static std::once_flag inputOnce; // the launcher keeps callbacks for good: once, even if enabled again
+    std::call_once(inputOnce, [] {
+      pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) { return instance().panelTouch(e); });
+      pl::input::registerTextInputCallback([](const pl::input::TextInputEvent &e) {
+        return instance().panelText(e.text);
+      });
+      pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) { return instance().panelKey(e); });
+    });
     mRunning = true;
     mWorker = std::thread([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
@@ -564,6 +574,13 @@ public:
     pl::modmenu::unregisterModule(kMatSwitchModule);
     pl::modmenu::unregisterButton(kSweepId);
     pl::modmenu::unregisterModule(kSweepModule);
+    {
+      std::lock_guard lock(mPanelMutex);
+      mPanel.setOpen(false);
+      mPanelOpen = false;
+    }
+    if (mPanelKeyboard) pl::input::hideKeyboard();
+    mPanelKeyboard = mPanelShown = false;
     pl::modmenu::unregisterButton(kBallId);
     pl::modmenu::unregisterModule(kBallModule);
     game::easy::setSweep(false, false);
@@ -593,6 +610,11 @@ private:
   std::atomic_bool mRescan{false};
   bool mMenuPages = false; // registered, with its category pages (registerMenu: enable, then the worker only)
   std::atomic_bool mMenuDirty{false};       // re-register the menu (layer changed by a button, new height)
+  std::mutex mPanelMutex;                    // guards mPanel: touches and the ball come on the launcher's threads
+  ui::Panel mPanel;                          // TechKi's own menu, opened by the floating ball
+  std::atomic_bool mPanelOpen{false};        // mirrors mPanel.isOpen(): touches pass by without the lock while shut
+  bool mPanelShown = false, mPanelKeyboard = false;     // worker only
+  std::chrono::steady_clock::time_point mPanelRefresh{}; // worker only: when to read the settings again
   std::atomic_int mLayerMax{383};           // top layer of the loaded structure, for the slider
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
   std::atomic_bool mMatSwitchOn{false};
@@ -1061,7 +1083,23 @@ private:
   }
 
 
-  bool registerMenu() {
+  // One table for both menus: the launcher's category pages (schema v2) and the plain list of older launchers,
+  // which shows the same entries grouped in the same order; TechKi's own panel (the floating ball) shows it too.
+  struct MenuItem {
+    const char *category, *section;
+    std::string key, title;
+    ConfigType type;
+    std::string value, min, max; // a choice's options go in min, comma separated (as the plain list takes them)
+    std::string hint;            // under the title on the category pages, after it in the plain list
+  };
+  struct MenuTab {
+    const char *id;
+    std::string title, description;
+  };
+
+  /** The menu's entries, page by page, with what they are set to now. */
+  std::vector<MenuItem> menuItems(std::string &worldTitle) {
+    using Item = MenuItem;
     Settings s;
     std::vector<std::string> files;
     int extraSel = 0;
@@ -1078,17 +1116,8 @@ private:
     const std::string fileOptions = files.empty() ? kNoFiles : joinOptions(files);
     auto b = [](bool v) { return std::string(v ? "true" : "false"); };
 
-    // One table for both menus: the launcher's category pages (schema v2) and the plain list of older launchers,
-    // which shows the same entries grouped in the same order.
-    struct Item {
-      const char *category, *section;
-      std::string key, title;
-      ConfigType type;
-      std::string value, min, max; // a choice's options go in min, comma separated (as the plain list takes them)
-      std::string hint;            // under the title on the category pages, after it in the plain list
-    };
     const std::string layerMax = std::to_string(mLayerMax.load());
-    std::string wpOptions = "（还没有路标）", wpName, worldTitle;
+    std::string wpOptions = "（还没有路标）", wpName;
     int wpSel = 0, wpColor = 0;
     {
       std::lock_guard lock(mMutex);
@@ -1463,34 +1492,6 @@ private:
       }
     }
 
-    pl::modmenu::ModuleBuilder menu(kModuleId, "TechKi");
-    menu.modId(mSelf.getId())
-        .description(menulimits::fit("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）和 StructGenPack 的 .sgpk。结构文件放在：" +
-                                         schematicsDir().string() + "；材质包（.zip/.mcpack 或 png 图片）放在：" +
-                                         texturesDir().string(),
-                                     menulimits::kMaxDescription))
-        .defaultEnabled(true)
-        .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
-        .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
-          if (id == kModuleId) instance().onConfig(key, value);
-        });
-    using pl::modmenu::ConfigControlTypeV2;
-    pl::modmenu::ConfigSchemaBuilder schema;
-    schema.category("place", "投影", "选结构文件，摆好位置和方向；分层；同时显示好几个投影")
-        .category("view", "投影显示", "缺的方块怎么画，屏幕上显示什么")
-        .category("easy", "轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品")
-        .category("printer", "打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）")
-        .category("build", "报错与替换", "放错了提醒、列出所有错的地方；把投影里的一种方块换成另一种")
-        .category("tools", "技术工具", "把世界里框出的一块存成结构文件、漏斗计数器（单人或本机开的世界）")
-        .category("shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle +
-                                       "，按世界分开保存")
-        .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
-        .category("hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用")
-        .category("assist", "视觉", "夜视、区块边界、红石能量、容器和潜影盒内容")
-        .category("player", "玩家", "移动、自动点击、挖掘、物品、放置：替你按键、换工具、补货、换鞘翅、站着往熔炉上放方块")
-        .category("soul", "灵魂出窍", "/fc 让视角离开身体自由飞（自由视角），身体留在原地")
-        .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
-        .defaultCategory("place");
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
       static constexpr std::string_view kTabs[] = {"place", "view", "easy",   "printer", "build", "tools", "shape",
                                                    "wp",    "hud",  "assist", "player",  "soul",  "align"};
@@ -1508,18 +1509,36 @@ private:
         return firstSeen[std::string(a.category) + "|" + a.section] < firstSeen[std::string(b.category) + "|" + b.section];
       });
     }
-    // Within what the launcher takes (MenuLimits.h): past any limit it refuses the whole module. The plain list
-    // gets the first 128 entries (older launchers show only it); the category pages get them all.
-    namespace ml = menulimits;
-    if (items.size() > ml::kMaxNodes / 2) items.resize(ml::kMaxNodes / 2); // room for a section header each
-    // On the category pages a detail shows only while the setting it belongs to is on, so a page lists what is in
-    // use (the plain list of older launchers shows everything).
-    using Op = pl::modmenu::ConfigConditionOpV2;
-    struct ShownWhen {
-      std::string_view key, on; // key shows while setting on is on (Truthy), or equals / differs from value
-      Op op;
-      std::string_view value;
+    return items;
+  }
+
+  static std::vector<MenuTab> menuTabs(const std::string &worldTitle) {
+    return {
+        {"place", "投影", "选结构文件，摆好位置和方向；分层；同时显示好几个投影"},
+        {"view", "投影显示", "缺的方块怎么画，屏幕上显示什么"},
+        {"easy", "轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品"},
+        {"printer", "打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）"},
+        {"build", "报错与替换", "放错了提醒、列出所有错的地方；把投影里的一种方块换成另一种"},
+        {"tools", "技术工具", "把世界里框出的一块存成结构文件、漏斗计数器（单人或本机开的世界）"},
+        {"shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle + "，按世界分开保存"},
+        {"wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存"},
+        {"hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用"},
+        {"assist", "视觉", "夜视、区块边界、红石能量、容器和潜影盒内容"},
+        {"player", "玩家", "移动、自动点击、挖掘、物品、放置：替你按键、换工具、补货、换鞘翅、站着往熔炉上放方块"},
+        {"soul", "灵魂出窍", "/fc 让视角离开身体自由飞（自由视角），身体留在原地"},
+        {"align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息"},
     };
+  }
+
+  // On the category pages (and in the panel) a detail shows only while the setting it belongs to is on, so a page
+  // lists what is in use (the plain list of older launchers shows everything).
+  struct ShownWhen {
+    std::string_view key, on; // key shows while setting on is on (Truthy), or equals / differs from value
+    pl::modmenu::ConfigConditionOpV2 op;
+    std::string_view value;
+  };
+  static const ShownWhen *shownWhen(std::string_view key) {
+    using Op = pl::modmenu::ConfigConditionOpV2;
     static constexpr ShownWhen kShownWhen[] = {
         {"layerUp", "layerMode", Op::NotEquals, "0"},     {"layerDown", "layerMode", Op::NotEquals, "0"},
         {"layer", "layerMode", Op::NotEquals, "0"},       {"ghostDetail", "ghostStyle", Op::Equals, "1"},
@@ -1548,11 +1567,34 @@ private:
         {"soulHideHand", "soul", Op::Truthy, ""},         {"soulHideHud", "soul", Op::Truthy, ""},
         {"fov", "fovSource", Op::Equals, "1"},
     };
-    const auto shownWhen = [](std::string_view key) -> const ShownWhen * {
-      for (const auto &w : kShownWhen)
-        if (w.key == key) return &w;
-      return nullptr;
-    };
+    for (const auto &w : kShownWhen)
+      if (w.key == key) return &w;
+    return nullptr;
+  }
+
+  bool registerMenu() {
+    using Item = MenuItem;
+    std::string worldTitle;
+    std::vector<Item> items = menuItems(worldTitle);
+    pl::modmenu::ModuleBuilder menu(kModuleId, "TechKi");
+    menu.modId(mSelf.getId())
+        .description(menulimits::fit("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）和 StructGenPack 的 .sgpk。结构文件放在：" +
+                                         schematicsDir().string() + "；材质包（.zip/.mcpack 或 png 图片）放在：" +
+                                         texturesDir().string(),
+                                     menulimits::kMaxDescription))
+        .defaultEnabled(true)
+        .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
+        .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
+          if (id == kModuleId) instance().onConfig(key, value);
+        });
+    using pl::modmenu::ConfigControlTypeV2;
+    pl::modmenu::ConfigSchemaBuilder schema;
+    for (const auto &t : menuTabs(worldTitle)) schema.category(t.id, t.title, t.description);
+    schema.defaultCategory("place");
+    // Within what the launcher takes (MenuLimits.h): past any limit it refuses the whole module. The plain list
+    // gets the first 128 entries (older launchers show only it); the category pages get them all.
+    namespace ml = menulimits;
+    if (items.size() > ml::kMaxNodes / 2) items.resize(ml::kMaxNodes / 2); // room for a section header each
     const auto condition = [](const ShownWhen &w) {
       pl::modmenu::ConfigConditionV2 c;
       c.key = std::string(w.on);
@@ -2273,11 +2315,155 @@ private:
     }
   }
 
-  /** The floating ball: tapped, opens the menu. Moved like the other buttons (the launcher's button layout). */
+  /** The menu's entries as the panel takes them. */
+  std::pair<std::vector<ui::Tab>, std::vector<ui::Item>> panelContent() {
+    std::string worldTitle;
+    const auto items = menuItems(worldTitle);
+    std::vector<ui::Tab> tabs;
+    for (auto &t : menuTabs(worldTitle)) tabs.push_back({t.id, std::move(t.title), std::move(t.description)});
+    std::vector<ui::Item> out;
+    out.reserve(items.size());
+    for (const auto &it : items) {
+      ui::Item u;
+      u.tab = it.category;
+      u.section = it.section;
+      u.key = it.key;
+      u.title = it.title;
+      u.hint = it.hint;
+      u.value = it.value;
+      switch (it.type) {
+      case ConfigType::Toggle: u.kind = ui::Kind::Toggle; break;
+      case ConfigType::SliderInt: u.kind = ui::Kind::SliderInt; break;
+      case ConfigType::SliderFloat: u.kind = ui::Kind::SliderFloat; break;
+      case ConfigType::Text: u.kind = ui::Kind::Text; break;
+      case ConfigType::Radio: u.kind = ui::Kind::Choice; break;
+      default: u.kind = ui::Kind::Button; break;
+      }
+      if (u.kind == ui::Kind::Choice) {
+        std::string_view rest = it.min;
+        while (!rest.empty()) {
+          const auto comma = rest.find(',');
+          u.options.emplace_back(rest.substr(0, comma));
+          rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        }
+      } else if (u.kind == ui::Kind::SliderInt || u.kind == ui::Kind::SliderFloat) {
+        u.min = it.min;
+        u.max = it.max;
+      }
+      if (const auto *w = shownWhen(it.key)) {
+        using Op = pl::modmenu::ConfigConditionOpV2;
+        u.shownWhen.push_back({std::string(w->on),
+                               w->op == Op::Equals      ? ui::Op::Equals
+                               : w->op == Op::NotEquals ? ui::Op::NotEquals
+                                                        : ui::Op::Truthy,
+                               std::string(w->value)});
+      }
+      out.push_back(std::move(u));
+    }
+    return {std::move(tabs), std::move(out)};
+  }
+
+  bool panelTouch(const pl::input::TouchEvent &e) {
+    if (!mPanelOpen.load(std::memory_order_relaxed)) return false; // shut: every touch is the game's
+    std::lock_guard lock(mPanelMutex);
+    const bool taken = mPanel.touch(e.action, e.pointerId, e.x, e.y);
+    mPanelOpen = mPanel.isOpen();
+    return taken;
+  }
+
+  bool panelText(const std::string &text) {
+    if (!mPanelOpen.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lock(mPanelMutex);
+    return mPanel.textInput(text);
+  }
+
+  bool panelKey(const pl::input::KeyEvent &e) {
+    if (!mPanelOpen.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lock(mPanelMutex);
+    return mPanel.key(e.keyCode, e.unicodeChar, e.isKeyDown);
+  }
+
+  /** Worker: what was changed in the panel goes through the same handler as the launcher's menu; then the panel is
+   *  drawn (over everything else TechKi draws: the ball's module comes later). */
+  void updatePanel() {
+    using namespace std::chrono;
+    std::vector<ui::Change> changes;
+    bool open = false, launcher = false;
+    {
+      std::lock_guard lock(mPanelMutex);
+      changes = mPanel.takeChanges();
+      launcher = mPanel.takeLauncherMenu();
+      open = mPanel.isOpen();
+    }
+    mPanelOpen = open;
+    for (const auto &c : changes) onConfig(c.key, c.value);
+    if (!changes.empty()) mMenuDirty = true; // the launcher's menu shows the new values too
+    if (launcher) pl::modmenu::requestOpenMenu();
+    if (!open) {
+      if (mPanelShown) pl::modmenu::submitDrawCommands(kBallModule, {});
+      if (mPanelKeyboard) pl::input::hideKeyboard();
+      mPanelShown = mPanelKeyboard = false;
+      return;
+    }
+    const auto now = steady_clock::now();
+    if (!mPanelShown || !changes.empty() || now >= mPanelRefresh) { // values changed elsewhere show up too
+      auto [tabs, items] = panelContent();
+      std::lock_guard lock(mPanelMutex);
+      mPanel.setContent(std::move(tabs), std::move(items));
+      mPanelRefresh = now + milliseconds(600);
+    }
+    const auto surface = pl::modmenu::getHudSurfaceSize();
+    const float W = surface.width > 0 ? surface.width : 1920.0f;
+    const float H = surface.height > 0 ? surface.height : 1080.0f;
+    std::vector<ui::Draw> draws;
+    bool editing = false;
+    {
+      std::lock_guard lock(mPanelMutex);
+      draws = mPanel.frame(W, H, duration<double>(now.time_since_epoch()).count());
+      editing = mPanel.editing();
+    }
+    std::vector<DrawCommand> cmds;
+    cmds.reserve(draws.size());
+    for (auto &d : draws) {
+      DrawCommand c;
+      c.type = d.type == ui::Shape::Text       ? DrawCommandType::Text
+               : d.type == ui::Shape::Line     ? DrawCommandType::Line
+               : d.type == ui::Shape::Triangle ? DrawCommandType::TriangleFilled
+                                               : DrawCommandType::RectFilled;
+      c.x = d.x;
+      c.y = d.y;
+      c.w = d.w;
+      c.h = d.h;
+      c.x3 = d.x3;
+      c.y3 = d.y3;
+      c.color = d.color;
+      c.size = d.size;
+      c.text = std::move(d.text);
+      cmds.push_back(std::move(c));
+    }
+    if (cmds.size() > 4000) cmds.resize(4000); // the launcher refuses more than 4096
+    pl::modmenu::submitDrawCommands(kBallModule, cmds);
+    mPanelShown = true;
+    if (editing != mPanelKeyboard) { // the keyboard while a value is typed
+      mPanelKeyboard = editing;
+      if (editing)
+        pl::input::showKeyboard();
+      else
+        pl::input::hideKeyboard();
+    }
+  }
+
+  /** The floating ball: tapped, opens TechKi's own menu (again: shuts it). Moved like the other buttons (the
+   *  launcher's button layout). */
   void registerBall() {
+    {
+      std::lock_guard lock(mPanelMutex);
+      mPanel.setTitle("TechKi", kVersion);
+    }
     const bool module = pl::modmenu::ModuleBuilder(kBallModule, "TechKi · 悬浮球")
                             .modId(mSelf.getId())
-                            .description("屏幕上的圆形悬浮球（草方块图标）：点一下打开菜单。和其他按钮一样可以拖到别的位置；"
+                            .description("屏幕上的圆形悬浮球（草方块图标）：点一下打开 TechKi 菜单（全部设置和功能都在里面，"
+                                         "分页、勾选框、下拉列表、加减按钮），再点一下关上。和其他按钮一样可以拖到别的位置；"
                                          "关掉这一项就不显示。")
                             .defaultEnabled(true)
                             .registerModule();
@@ -2298,7 +2484,10 @@ private:
                                              std::chrono::steady_clock::now().time_since_epoch())
                                              .count();
                         if (now - last.exchange(now) < 400) return;
-                        pl::modmenu::requestOpenMenu();
+                        auto &self = instance();
+                        std::lock_guard lock(self.mPanelMutex);
+                        self.mPanel.toggle();
+                        self.mPanelOpen = self.mPanel.isOpen();
                       })
                       .registerButton();
     if (!button) mSelf.getLogger().warn("Failed to register the floating ball");
@@ -2546,6 +2735,7 @@ private:
         mMenuDirty = true;
       }
       if (mMenuDirty.exchange(false)) registerMenu();
+      updatePanel();
       if (mModuleOn) {
         Settings s;
         {

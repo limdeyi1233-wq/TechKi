@@ -26,6 +26,7 @@ add_library(lamium_core STATIC
     src/render/Mips.cpp
     src/render/GhostMesh.cpp
     src/render/Figures.cpp
+    src/ui/Panel.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
     src/game/ItemNbt.cpp

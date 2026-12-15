@@ -1,0 +1,173 @@
+#pragma once
+
+// TechKi's own menu panel, opened by the floating ball: drawn with the launcher's overlay draw commands and driven by
+// raw touches. A dark window with the pages down the left and the settings in grouped cards on the right (check boxes,
+// drop-down lists, − value + steppers). Kept free of the launcher's headers so the layout and the gestures can be
+// tested on a computer.
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace lamium::ui {
+
+enum class Kind { Toggle, SliderInt, SliderFloat, Text, Button, Choice };
+enum class Op { Truthy, Equals, NotEquals };
+
+/** An entry shows only while another setting is on (Truthy), or equals / differs from a value. */
+struct Condition {
+  std::string key;
+  Op op = Op::Truthy;
+  std::string value;
+};
+
+struct Item {
+  std::string tab, section, key, title, hint;
+  Kind kind = Kind::Button;
+  std::string value, min, max;      // min and max: a slider's range
+  std::vector<std::string> options; // a choice's labels; its value is the index
+  std::vector<Condition> shownWhen;
+};
+
+struct Tab {
+  std::string id, title, description;
+};
+
+enum class Shape { Text, RectFilled, Line, Triangle };
+
+/** One overlay draw command: text sits on its baseline at (x, y); a rectangle is x, y, w, h with corner radius x3; a
+ *  line goes from (x, y) by the offset (w, h) at width size; a triangle's corners are (x, y), (w, h), (x3, y3). */
+struct Draw {
+  Shape type = Shape::RectFilled;
+  float x = 0, y = 0, w = 0, h = 0, x3 = 0, y3 = 0;
+  std::uint32_t color = 0;
+  float size = 0;
+  std::string text;
+};
+
+/** A setting changed in the panel (as the launcher's menu sends it); a button pressed has an empty value. */
+struct Change {
+  std::string key, value;
+};
+
+/** Where a touch does something, for tests. */
+struct HitBox {
+  std::string what, key; // what: tab, close, launcher, toggle, button, option, dropdown, popup, slider, minus, plus,
+                         // field, ok, cancel, del, clear
+  int arg = 0;
+  float x = 0, y = 0, w = 0, h = 0;
+};
+
+/** Rough width of text on the overlay: a CJK character is as wide as the size, ASCII a bit over half. */
+float textWidth(std::string_view text, float size);
+/** Lines no wider than width, broken between characters and at newlines; past maxLines the last ends in "…". */
+std::vector<std::string> wrapText(std::string_view text, float size, float width, std::size_t maxLines);
+/** A step of 1, 2 or 5 times a power of ten, near range / parts. */
+double niceStep(double range, double parts);
+/** A slider value as the menu takes it: an integer, or a decimal with no trailing zeros. */
+std::string formatNumber(double v, double step, bool integer);
+
+class Panel {
+public:
+  // Android's MotionEvent actions and key codes, as the launcher passes them on.
+  static constexpr int kDown = 0, kUp = 1, kMove = 2, kCancel = 3, kPointerDown = 5, kPointerUp = 6;
+  static constexpr int kKeyBack = 4, kKeyEnter = 66, kKeyDel = 67, kKeyEscape = 111;
+
+  /** New entries (the page, the scroll positions and an edit in progress stay where they can). */
+  void setContent(std::vector<Tab> tabs, std::vector<Item> items);
+  void setTitle(std::string title, std::string subtitle) {
+    mTitle = std::move(title);
+    mSubtitle = std::move(subtitle);
+  }
+  [[nodiscard]] bool isOpen() const { return mOpen; }
+  void setOpen(bool open);
+  void toggle() { setOpen(!mOpen); }
+
+  /** A touch in screen pixels. True when the panel takes it; the game gets the rest. */
+  bool touch(int action, int pointerId, float x, float y);
+  /** Text from the keyboard while a value is being typed. True when taken. */
+  bool textInput(std::string_view text);
+  /** A key while a value is being typed (delete, enter, back). True when taken. */
+  bool key(int keyCode, unsigned int unicodeChar, bool down);
+
+  std::vector<Change> takeChanges();
+  /** The "启动器菜单" button was pressed (once). */
+  bool takeLauncherMenu();
+  [[nodiscard]] bool editing() const { return !mEditKey.empty(); }
+  [[nodiscard]] const std::string &editKey() const { return mEditKey; }
+  [[nodiscard]] const std::string &editText() const { return mEditText; }
+  [[nodiscard]] const std::string &dropKey() const { return mDropKey; }
+  [[nodiscard]] const std::string &tab() const { return mTab; }
+  void setTab(std::string id);
+  [[nodiscard]] const Item *find(std::string_view key) const;
+  [[nodiscard]] bool shown(const Item &item) const;
+
+  /** Lays the panel out for a W×H overlay at a time in seconds (holding − or + repeats) and returns what to draw;
+   *  touches are matched against this layout. */
+  std::vector<Draw> frame(float W, float H, double now = 0);
+  [[nodiscard]] std::vector<HitBox> hitBoxes() const;
+
+private:
+  enum class Hit { Tab, Close, Launcher, Toggle, Button, Option, Dropdown, Popup, Slider, Minus, Plus, Field, EditOk,
+                   EditCancel, EditDel, EditClear };
+  struct Area {
+    float x, y, w, h;
+    Hit hit;
+    std::string key; // the entry, or the page's id
+    int arg = 0;     // the option
+    float x0 = 0, x1 = 0; // a slider's track
+    [[nodiscard]] bool contains(float px, float py, float slop = 0) const {
+      return px >= x - slop && py >= y - slop && px <= x + w + slop && py <= y + h + slop;
+    }
+  };
+
+  void press(const Area &a, float x);
+  void change(const std::string &key, std::string value);
+  void commitEdit();
+  void stopEdit();
+  double sliderValue(const Area &a, float x) const;
+  double sliderStep(const Item &it, bool fine) const;
+  float layoutContent(std::vector<Draw> &out, std::vector<Area> &areas, float top);
+  float layoutRow(std::vector<Draw> &out, std::vector<Area> &areas, const Item &it, float x, float y, float w);
+  void stepper(std::vector<Draw> &out, std::vector<Area> &areas, const Item &it, float x, float y,
+               const std::string &value);
+  void layoutPopup(std::vector<Draw> &out);
+  void layoutEditBar(std::vector<Draw> &out, float x, float y, float w, float h);
+  [[nodiscard]] bool pressed(Hit hit, const std::string &key, int arg = 0) const;
+
+  std::vector<Tab> mTabs;
+  std::vector<Item> mItems;
+  std::string mTitle = "TechKi", mSubtitle, mTab;
+  bool mOpen = false;
+  std::map<std::string, float> mScroll; // per page
+  std::vector<Change> mChanges;
+  bool mLauncherMenu = false;
+  std::string mEditKey, mEditText;
+  std::string mDropKey; // the drop-down list open
+  float mDropScroll = 0, mDropMaxScroll = 0;
+  float mDropAnchor[4]{};
+  bool mDropAnchorSeen = false;
+
+  // The last layout.
+  std::vector<Area> mAreas;
+  float mPanel[4]{}; // x, y, w, h
+  float mView[4]{};  // the page's viewport
+  float mUnit = 1;
+  float mMaxScroll = 0;
+  double mNow = 0;
+
+  // The finger being followed.
+  int mPointer = -1;
+  float mDownX = 0, mDownY = 0, mLastY = 0;
+  double mDownTime = 0, mNextRepeat = 0;
+  bool mHasDownArea = false, mRepeated = false;
+  Area mDownArea{};
+  bool mScrolling = false, mSliding = false;
+  std::string mSlideKey; // shown at mSlideValue while dragged
+  double mSlideValue = 0;
+};
+
+} // namespace lamium::ui

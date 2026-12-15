@@ -506,7 +506,7 @@ bool rewireOnTurn(std::string_view name) {
     if (n.starts_with(p)) n.remove_prefix(p.size());
   return n == "repeater" || n == "comparator" || n == "redstone_torch" || n == "piston" || n == "sticky_piston" ||
          n == "observer" || n == "lever" || n.ends_with("_button") || n == "tripwire_hook" || n == "lightning_rod" ||
-         n == "calibrated_sculk_sensor";
+         n == "calibrated_sculk_sensor" || n == "chest" || n == "trapped_chest";
 }
 
 std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want) {

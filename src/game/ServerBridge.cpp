@@ -2360,6 +2360,10 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
         const auto h = pal.specOf(have), w = pal.specOf(f.op.block);
         same = h && w && h->name == w->name;
       }
+      if (same && f.turn && f.sets < 3 && have != f.op.block) { // 箱子还要改方向（拿掉再放）：改完再放东西进去
+        const auto h = pal.specOf(have), w = pal.specOf(f.op.block);
+        if (h && w && schematic::easy::rewireOnTurn(h->name) && schematic::easy::turnedLike(*h, *w)) same = false;
+      }
       if (same) f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
     }
     if (!f.turn) return f.filled; // only the contents: done once they are in

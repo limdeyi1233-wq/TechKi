@@ -47,4 +47,6 @@ tools/build.sh /path/to/android-ndk-r27c
 
 ## 说明
 
+作者：[limdeyi1233-wq](https://github.com/limdeyi1233-wq)（和 Claude 一起写的）。
+
 非官方的社区项目，和 Mojang、Microsoft、LeviMC、Lamium、Litematica 都没有关系。思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能，本仓库是独立实现。

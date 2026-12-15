@@ -1,5 +1,6 @@
 # TechKi 工作说明（给 Claude）
 
+- 提交的作者用用户的 GitHub 账号：`git config user.name limdeyi1233-wq`、`git config user.email 364511341+limdeyi1233-wq@users.noreply.github.com`（新环境要重新设），Claude 写在 Co-Authored-By 里。
 - 用中文回复。不要创建 PR；只推送到 `claude/dreamy-ritchie-jig1ds`（默认分支，仓库 `limdeyi1233-wq/TechKi`）。
 - 不能用 gh 创建 GitHub Release（403），用户自己发。不要访问别的 GitHub 仓库。
 - 三个模组：TechKi 本体（`src/`，入口 `src/LamiumMod.cpp`）、假人（`bot/BotMod.cpp`、`src/bot/`）、平躺掉落物（`itemflat/`，文件名 techki-itemflat-<版本>.levipack，版本在 kVersion 和 itemflat/manifest.json；地址只有 1.26.66，没有移植脚本）。

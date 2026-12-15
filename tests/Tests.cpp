@@ -2068,6 +2068,14 @@ static void testGhostMesh() {
     (n[0] * mid[0] + n[1] * mid[1] + n[2] * mid[2] > 0 ? outward : inward)++;
   }
   CHECK(inward == 0 && outward == int(m->indices.size() / 3));
+  // A texture with clear parts (glass): each face once more at the end, to fill.
+  {
+    auto glass = std::make_shared<gl::Atlas>(*atlas);
+    glass->rgba[3] = 0;
+    m = render::ghostMesh({0, 0, 0}, cells, glass, shapeOf, noJoin);
+    CHECK(m->clearIndexCount == 36 && m->indices.size() == 72);
+    CHECK(std::equal(m->indices.begin(), m->indices.begin() + 36, m->indices.begin() + 36));
+  }
   // A plant: seen from both sides, so each of its quads both ways round.
   const auto grass = render::blockShape({"minecraft:short_grass", {}});
   auto grassOf = [&](int) -> const render::Shape & { return grass; };

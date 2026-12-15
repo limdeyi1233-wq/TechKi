@@ -26,6 +26,7 @@ struct Settings {
   bool preview = true;            // rotating preview panel
   int maxBoxes = 1000;            // block outlines near the camera; the overlay also caps lines at 4096
   int radius = 16;
+  bool showAll = true; // 显示范围：完整结构 (read and draw the whole structure; past the read limit the radius)
   float fovY = 70.0f;
   int fovSource = 0; // 0 = automatic (game matrix), 1 = fovY above, 2.. = projection candidate 1..
   float lineWidth = 2.0f;

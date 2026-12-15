@@ -35,6 +35,9 @@ struct Mesh {
   std::vector<std::uint32_t> indices;  // two triangles per quad
   std::uint32_t occluderIndexCount = 0; // the first indices: blocks already in the world, drawn into the depth only
   bool frontFaces = false; // triangles wound counter-clockwise seen from their front: their backs need not be drawn
+  // The last indices: the faces whose texture has clear parts once more, those parts filled with a see-through light
+  // blue when the view is tinted (glass shows as a light blue cube, as in Java's projection mods).
+  std::uint32_t clearIndexCount = 0;
   std::shared_ptr<const Atlas> atlas;
 };
 

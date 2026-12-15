@@ -73,7 +73,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.75.1";
+constexpr const char *kVersion = "0.76.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -98,6 +98,7 @@ constexpr std::uint32_t kWrong = 0xFFFF4040u;   // wrong block
 constexpr std::uint32_t kState = 0xFFFFA020u;   // right block, wrong direction / state
 constexpr std::uint32_t kExtra = 0xFFFF50FFu;   // block where the structure wants air
 constexpr std::uint32_t kGreen = 0xFF60FF80u;
+constexpr float kBlueTint = 0.3f; // how far 染成浅蓝 turns the ghost blocks' colours light blue (GL shader and overlay)
 constexpr std::uint32_t kOtherBox = 0xFF9AA8FFu; // the other projections' outlines and names
 constexpr std::size_t kMaxCommands = 4000; // the overlay accepts 4096 per module
 
@@ -684,6 +685,13 @@ private:
   bool mReplaced = false; // some palette entry is replaced
   std::vector<Check> mChecks;                  // cells near the camera
   std::vector<Check> mCells;                   // the same, not classified yet (rebuilt when the camera moves a block)
+  // 完整结构 and the structure (its shown layers) no bigger than this: all of it read, not only near the camera
+  static constexpr std::int64_t kReadAllCells = 60'000;
+  bool mReadAll = false;
+  // Otherwise the structure's outer blocks, placed (drawn past the cells read), at most this many
+  static constexpr std::size_t kMaxFarCells = 60'000;
+  std::vector<render::MeshCell> mFarCells;
+  std::string mFarKey;
   std::string mCellsKey, mCompareKey;
   bool mClassified = false;
   std::uint64_t mChecksGen = 0; // counts the times mChecks was redone
@@ -1148,7 +1156,7 @@ private:
         {"view", "缺的方块", "ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1",
          "1", ""},
         {"view", "缺的方块", "ghostBlue", "材质方块染成浅蓝", ConfigType::Toggle, b(s.ghostBlue), "", "",
-         "像 Java 版投影那样：浅蓝色、不描边，和放好的真方块一眼分得清；关掉是原色带黑边"},
+         "像 Java 版投影那样：带一点浅蓝、浅蓝描边，玻璃这类透明的地方填一层浅蓝，和放好的真方块一眼分得清；关掉是原色带黑边"},
         {"view", "缺的方块", "showExtra", "标出多余的方块", ConfigType::Toggle, b(s.showExtra), "", "",
          "结构里是空气、世界里有方块的位置（紫框，报错模式打开时画）"},
         {"view", "3D 绘制", "gl3d", "3D 绘制材质方块", ConfigType::Toggle, b(s.gl3d), "", "",
@@ -1157,7 +1165,9 @@ private:
          "方块边缘不起锯齿，远处的材质不闪；卡的话关掉"},
         {"view", "3D 绘制", "gl3dLag", "3D 画面延迟（帧）", ConfigType::SliderInt, std::to_string(s.gl3dLag), "0", "4",
          "转视角时方块超前就调大，落后就调小"},
-        {"view", "范围和线条", "radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48", ""},
+        {"view", "范围和线条", "showAll", "显示范围", ConfigType::Radio, s.showAll ? "1" : "0", "附近（下面的格数）,完整结构",
+         "", "完整结构：整个投影都画出来、都检查（超过 6 万格的大结构：附近照常检查，远处的外层画出来）"},
+        {"view", "范围和线条", "radius", "附近范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48", ""},
         {"view", "范围和线条", "lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6", ""},
         {"view", "屏幕上的信息", "showPanel", "左上角信息面板", ConfigType::Toggle, b(s.showPanel), "", "", ""},
         {"view", "屏幕上的信息", "preview", "右上角结构预览", ConfigType::Toggle, b(s.preview), "", "", ""},
@@ -2056,6 +2066,8 @@ private:
       mSettings.preview = parseBool(value);
     } else if (key == "radius") {
       if (auto v = parseInt(value)) mSettings.radius = std::clamp(*v, 2, 64);
+    } else if (key == "showAll") {
+      if (auto v = parseInt(value)) mSettings.showAll = *v == 1;
     } else if (key == "alignTest") {
       mSettings.alignTest = parseBool(value);
     } else if (key == "fovHorizontal") {
@@ -2857,11 +2869,20 @@ private:
       if (checked == 0) {
         text(out, x, y, game::blockReaderStatus(), kYellow, 18);
       } else {
+        const auto total = mCounts[0] + mCounts[1] + mCounts[2] + mCounts[3] + mCounts[4]; // blocks, read or not
+        const auto range = "附近 " + std::to_string(s.radius) + " 格";
         text(out, x, y,
-             "附近 " + std::to_string(s.radius) + " 格：正确 " + n(CellStatus::Correct) + "  缺 " + n(CellStatus::Missing) +
-                 "  放错 " + n(CellStatus::WrongBlock) + "  方向/状态不对 " + n(CellStatus::WrongState) +
-                 (s.showExtra ? "  多余 " + n(CellStatus::Extra) : std::string()),
-             kGreen, 19);
+             "显示范围：" + (mReadAll ? std::string("完整结构") : s.showAll ? range + "（远处只画外层）" : range), kWhite, 22);
+        y += 28;
+        text(out, x, y, "建造进度：" + n(CellStatus::Correct) + " / " + std::to_string(total), kWhite, 22);
+        y += 28;
+        text(out, x, y, "朝向错误：" + n(CellStatus::WrongState), kState, 22);
+        y += 28;
+        text(out, x, y, "放置错误：" + n(CellStatus::WrongBlock), kWrong, 22);
+        if (s.showExtra) {
+          y += 28;
+          text(out, x, y, "多余方块：" + n(CellStatus::Extra), kExtra, 22);
+        }
         if (s.debugText) {
           y += 22;
           text(out, x, y, game::blockReaderStatus(), kGrey, 16);
@@ -3607,7 +3628,7 @@ private:
       std::vector<std::string> lines;
       for (std::size_t b = 0;;) {
         const auto e = sg.text->find('\n', b);
-        lines.push_back(sg.text->substr(b, e == std::string::npos ? std::string::npos : e - b));
+        lines.push_back(withoutFormatting(sg.text->substr(b, e == std::string::npos ? std::string::npos : e - b)));
         if (e == std::string::npos || lines.size() >= 9) break;
         b = e + 1;
       }
@@ -3866,6 +3887,7 @@ private:
     for (std::size_t p = 0; p < palette.size(); p++) {
       bool used[render::kTexFaces] = {true, true, true}; // up, down, side: fences, panes and the 2D fallback
       for (const auto &q : shapeOf(int(p)).quads) used[int(q.tex)] = true;
+      const auto tint = textureTint(palette[p].name);
       for (int f = 0; f < render::kTexFaces; f++) {
         if (!used[f]) continue;
         const auto img = game::blockFaceImage(palette[p].name, game::BlockFace(f));
@@ -3878,6 +3900,8 @@ private:
               const auto *px = &img->rgba[(std::size_t(y * side / kTile) * std::size_t(img->width) +
                                            std::size_t(x * side / kTile)) * 4];
               std::memcpy(d, px, 4);
+              if (tint)
+                for (int k = 0; k < 3; k++) d[k] = std::uint8_t(d[k] * ((*tint >> (16 - 8 * k)) & 255) / 255);
             } else { // no texture: the ghost colour
               d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
             }
@@ -4141,8 +4165,7 @@ private:
     if (!meshes.empty() || mExtraScenesSet) {
       mExtraScenesSet = !meshes.empty();
       auto view = glView(s, s.ghostAlpha, W, H);
-      view.tint = s.ghostBlue ? 0.4f : 0.0f;
-      view.outlines = !s.ghostBlue;
+      view.tint = s.ghostBlue ? kBlueTint : 0.0f;
       game::ghostgl::setExtraScenes(std::move(meshes), view);
     }
   }
@@ -4206,8 +4229,7 @@ private:
       return;
     }
     auto view = glView(s, s.ghostAlpha, W, H);
-    view.tint = s.ghostBlue ? 0.4f : 0.0f;
-    view.outlines = !s.ghostBlue;
+    view.tint = s.ghostBlue ? kBlueTint : 0.0f;
     // The cells were not classified again (nothing read changed): the same mesh.
     const auto textures = std::uint64_t(mTextureGen.load());
     if (mScene && mSceneChecks == mChecksGen && mSceneTextures == textures) {
@@ -4262,6 +4284,31 @@ private:
       cells.push_back(&c);
       mix(game::packPos(c.x, c.y, c.z) * 31 + std::uint64_t(c.palette));
     }
+    // 完整结构 of a structure too big to read all of: past the cells checked, its outer blocks (not known: drawn).
+    std::vector<MeshCell> far;
+    if (s.showAll && !mReadAll) {
+      const std::string farKey = mExpectedKey + "|" + std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) +
+                                 "," + std::to_string(p.origin.z) + "|" + std::to_string(int(p.layerMode)) + ":" +
+                                 std::to_string(p.layer);
+      if (farKey != mFarKey) {
+        mFarKey = farKey;
+        mFarCells.clear();
+        for (const auto &c : lf.shell) {
+          if (mFarCells.size() >= kMaxFarCells) break;
+          if (!schematic::layerShown(p, c[1])) continue;
+          const auto idx = st.at(c[0], c[1], c[2]);
+          if (idx < 0 || std::size_t(idx) >= mExpected.size()) continue;
+          const auto &b = mExpected[std::size_t(idx)];
+          if (b.isAir() || b.isVoid() || schematic::comesByItself(b.name)) continue;
+          const auto pc = schematic::toPlaced(c[0], c[1], c[2], st.size, p.transform);
+          mFarCells.push_back({p.origin.x + pc.x, p.origin.y + pc.y, p.origin.z + pc.z, int(idx)});
+        }
+      }
+      for (const auto &c : mFarCells)
+        if (!byPos.count(game::packPos(c.x, c.y, c.z))) far.push_back(c);
+      mix(std::hash<std::string>{}(mCellsKey));
+      mix(std::hash<std::string>{}(farKey));
+    }
     if (key == mSceneKey && mScene) {
       game::ghostgl::setScene(mScene, view);
       return;
@@ -4274,6 +4321,7 @@ private:
     std::vector<MeshCell> meshCells;
     meshCells.reserve(cells.size());
     for (const auto *c : cells) meshCells.push_back({c->x, c->y, c->z, c->palette});
+    meshCells.insert(meshCells.end(), far.begin(), far.end());
     world.fullAt = [&](int x, int y, int z) {
       const int i = expectedAt(s, st, x, y, z);
       return i >= 0 && solid(i);
@@ -4315,6 +4363,14 @@ private:
           colors.assign(std::size_t(d * d), dye >= 0 ? 0xE0000000u | dyeShade(dye, -1, 0, 0) : kGhost);
         } else if (dye >= 0) {
           for (auto &c : colors) c = (c & 0xFF000000u) | dyeShade(dye, int(c >> 16) & 255, int(c >> 8) & 255, int(c & 255));
+        } else if (palette >= 0 && std::size_t(palette) < mExpected.size()) {
+          if (const auto tint = textureTint(mExpected[std::size_t(palette)].name))
+            for (auto &c : colors) {
+              std::uint32_t out = c & 0xFF000000u;
+              for (int shift = 0; shift <= 16; shift += 8)
+                out |= (((c >> shift) & 255) * ((*tint >> shift) & 255) / 255) << shift;
+              c = out;
+            }
         }
         if (s.ghostBlue) // light blue, as the 3D renderer draws them
           for (auto &c : colors) c = (c & 0xFF000000u) | blueTint(c);
@@ -5217,9 +5273,20 @@ private:
     ensureExpected(s, lf);
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
-    const int R = s.radius;
-    const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
-              cz = int(std::floor(cam.position[2]));
+    int R = s.radius;
+    int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
+        cz = int(std::floor(cam.position[2]));
+    // 完整结构: small enough for the reader, every cell is checked: a sphere around the middle holding all of it, the
+    // same wherever the camera is.
+    std::int64_t shownCells = 0;
+    if (s.showAll)
+      for (int y = 0; y < fp.y; y++)
+        if (schematic::layerShown(p, y)) shownCells += std::int64_t(fp.x) * fp.z;
+    mReadAll = s.showAll && shownCells <= kReadAllCells;
+    if (mReadAll) {
+      cx = o.x + fp.x / 2, cy = o.y + fp.y / 2, cz = o.z + fp.z / 2;
+      R = int(std::ceil(std::sqrt(double(fp.x) * fp.x + double(fp.y) * fp.y + double(fp.z) * fp.z) / 2)) + 2;
+    }
     // Re-query when the camera has moved a quarter of the radius.
     const int q = std::max(2, R / 4);
     auto div = [q](int v) { return v >= 0 ? v / q : (v - q + 1) / q; };
@@ -5394,11 +5461,34 @@ private:
   /** 0xRRGGBB of a texture pixel (0x..RRGGBB) turned light blue, as the 3D renderer's shader does it. */
   static std::uint32_t blueTint(std::uint32_t c) {
     const double r = ((c >> 16) & 255) / 255.0, g = ((c >> 8) & 255) / 255.0, b = (c & 255) / 255.0;
-    const double k = 0.45 + 0.6 * (0.3 * r + 0.59 * g + 0.11 * b), t = 0.4;
+    const double k = 0.45 + 0.6 * (0.3 * r + 0.59 * g + 0.11 * b), t = kBlueTint;
     auto ch = [&](double v, double blue, int shift) {
       return std::uint32_t(std::clamp(int((v + (blue * k - v) * t) * 255 + 0.5), 0, 255)) << shift;
     };
     return ch(r, 0.55, 16) | ch(g, 0.85, 8) | ch(b, 1.0, 0);
+  }
+
+  /**
+   * 0xRRGGBB the game multiplies a block's grey texture by (redstone dust: red), or none. Grass and leaves need
+   * none: their "carried" textures are coloured already.
+   */
+  static std::optional<std::uint32_t> textureTint(std::string_view name) {
+    if (name == "minecraft:redstone_wire") return 0xFF2A18u;
+    return std::nullopt;
+  }
+
+  /** Text without the game's formatting codes (§ and the letter after it: colours, bold…). */
+  static std::string withoutFormatting(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); i++) {
+      if (in.compare(i, 2, "\xC2\xA7") == 0) { // §
+        i += 2;                              // and the code after it (one byte: a letter or digit)
+        continue;
+      }
+      out += in[i];
+    }
+    return out;
   }
 
   /** Rough width of a line of text: CJK about a square, the rest about half. */

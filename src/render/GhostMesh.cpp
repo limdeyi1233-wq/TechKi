@@ -61,6 +61,24 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
   }
   const bool shadows = world && world->fullAt;
   const auto &atlas = *atlasPtr;
+  // Tiles with clear pixels (glass, leaves, doors' windows): their faces again at the end, to fill.
+  std::vector<signed char> clearTile;
+  auto hasClear = [&](int tile) {
+    if (clearTile.empty()) clearTile.assign(std::size_t(std::max(1, (atlas.width / atlas.tile) * (atlas.height / atlas.tile))), -1);
+    if (tile < 0 || std::size_t(tile) >= clearTile.size()) return false;
+    auto &known = clearTile[std::size_t(tile)];
+    if (known < 0) {
+      known = 0;
+      const int cols = atlas.width / atlas.tile, ox = (tile % cols) * atlas.tile, oy = (tile / cols) * atlas.tile;
+      for (int y = 0; y < atlas.tile && !known; y++)
+        for (int x = 0; x < atlas.tile && !known; x++) {
+          const std::size_t i = (std::size_t(oy + y) * std::size_t(atlas.width) + std::size_t(ox + x)) * 4 + 3;
+          if (i < atlas.rgba.size() && atlas.rgba[i] < 128) known = 1;
+        }
+    }
+    return known == 1;
+  };
+  std::vector<std::uint32_t> clear;
   const int cols = atlas.width / atlas.tile;
   Shape joinedOut;
   for (const auto &cell : cells) {
@@ -138,8 +156,12 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
       for (int turn = 0; turn < 2; turn++)
         if ((turn == 0) == (facing >= 0) || q.twoSided)
           for (std::uint32_t k : kSplit[turn][other]) mesh->indices.push_back(base + k);
+      if (!q.twoSided && hasClear(tile)) // plants and rails: their clear parts are not the block's
+        for (std::uint32_t k : kSplit[facing >= 0 ? 0 : 1][other]) clear.push_back(base + k);
     }
   }
+  mesh->clearIndexCount = std::uint32_t(clear.size());
+  mesh->indices.insert(mesh->indices.end(), clear.begin(), clear.end());
   return mesh;
 }
 

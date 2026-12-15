@@ -91,6 +91,7 @@ uniform vec2 uTileSize;
 uniform float uOutline;
 uniform float uTint;
 uniform float uSolid; // > 0.5: into the depth only, every pixel (the blocks already built)
+uniform float uFill;  // > 0.5: only the clear parts of the texture, a see-through light blue (premultiplied)
 in vec2 vLocal;
 in vec2 vTile;
 in float vShade;
@@ -105,16 +106,21 @@ void main() {
     oColor = vec4(0.0);
     return;
   }
+  if (uFill > 0.5) {
+    if (c.a >= 0.5) discard;
+    oColor = vec4(vec3(0.55, 0.85, 1.0) * vShade, 1.0) * 0.4;
+    return;
+  }
   if (c.a < 0.5) discard;
   vec3 rgb = c.rgb * vShade;
+  rgb = mix(rgb, vec3(0.55, 0.85, 1.0) * (0.45 + 0.6 * dot(rgb, vec3(0.3, 0.59, 0.11))), uTint);
   if (uOutline > 0.5) { // about a pixel wide whatever the distance, soft at its sides; gone when the block is tiny
     vec2 px = min(vEdge, vSize - vEdge) / fw;
     float width = clamp(0.025 / max(fw.x, fw.y), 1.0, 3.0);
     float line = 1.0 - smoothstep(width - 0.5, width + 0.5, min(px.x, px.y));
     line *= 1.0 - smoothstep(0.08, 0.25, max(fw.x, fw.y));
-    rgb *= 1.0 - 0.6 * line;
+    rgb = uTint > 0.0 ? mix(rgb, vec3(0.35, 0.75, 1.0), 0.85 * line) : rgb * (1.0 - 0.6 * line); // light blue / dark
   }
-  rgb = mix(rgb, vec3(0.55, 0.85, 1.0) * (0.45 + 0.6 * dot(rgb, vec3(0.3, 0.59, 0.11))), uTint);
   oColor = vec4(rgb, 1.0);
 }
 )";
@@ -227,7 +233,7 @@ struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
   GLuint prog = 0, comp = 0, emptyVao = 0;
-  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uTint = -1, uSolid = -1, uScene = -1, uAlpha = -1,
+  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uTint = -1, uSolid = -1, uFill = -1, uScene = -1, uAlpha = -1,
         uKey = -1, uOut = -1;
   GLuint fbo = 0, colorTex = 0, depthRb = 0;
   int fbW = 0, fbH = 0;
@@ -327,6 +333,7 @@ bool initGL() {
   gGL.uOutline = glGetUniformLocation(gGL.prog, "uOutline");
   gGL.uTint = glGetUniformLocation(gGL.prog, "uTint");
   gGL.uSolid = glGetUniformLocation(gGL.prog, "uSolid");
+  gGL.uFill = glGetUniformLocation(gGL.prog, "uFill");
   return true;
 }
 
@@ -797,9 +804,14 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     }
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glUniform1f(gGL.uSolid, 0);
-  for (const auto &d : draws) {
+  glUniform1f(gGL.uFill, 0);
+  auto faces = [&](const MeshDraw &d, bool fill) {
     const auto &mesh = *d.mesh;
     const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
+    const auto clear = std::min<std::size_t>(mesh.clearIndexCount, mesh.indices.size() - occ);
+    const auto from = fill ? mesh.indices.size() - clear : occ;
+    const auto count = fill ? clear : mesh.indices.size() - occ - clear;
+    if (!count) return;
     cull(d);
     glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, d.mvp);
     const auto &a = *mesh.atlas;
@@ -810,8 +822,22 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     if (d.slot->mipLevels)
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, smooth ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
     glBindVertexArray(d.slot->vao);
-    glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size() - occ), GL_UNSIGNED_INT,
-                   reinterpret_cast<const void *>(occ * sizeof(std::uint32_t)));
+    glDrawElements(GL_TRIANGLES, GLsizei(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(from * sizeof(std::uint32_t)));
+  };
+  for (const auto &d : draws) faces(d, false);
+  // Tinted views: the clear parts of glass and the like, a see-through light blue over what is behind (the buffer
+  // holds colours times opacity from here on; opaque pixels are the same either way).
+  if (std::any_of(draws.begin(), draws.end(), [](const MeshDraw &d) { return d.view->tint > 0 && d.mesh->clearIndexCount; })) {
+    glEnable(GL_BLEND);
+    glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+    glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);
+    glUniform1f(gGL.uFill, 1);
+    for (const auto &d : draws)
+      if (d.view->tint > 0) faces(d, true);
+    glUniform1f(gGL.uFill, 0);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_BLEND);
   }
   glDisable(GL_CULL_FACE);
   if (ms && !gGL.msImplicit) { // the samples averaged into colorTex

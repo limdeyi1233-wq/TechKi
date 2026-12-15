@@ -80,7 +80,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.80.4";
+constexpr const char *kVersion = "0.80.5";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2405,9 +2405,10 @@ private:
   std::pair<std::vector<ui::Tab>, std::vector<ui::Item>> panelContent() {
     std::string worldTitle;
     const auto items = menuItems(worldTitle);
-    // 菜单只分六页：投影、放置、显示、玩家、工具、设置
-    std::vector<ui::Tab> tabs = {{"place", "投影", ""}, {"easy", "放置", ""},  {"view", "显示", ""},
-                                 {"player", "玩家", ""}, {"tools", "工具", ""}, {"align", "设置", ""}};
+    // 菜单分七页：投影、分层、放置、显示、玩家、工具、设置
+    std::vector<ui::Tab> tabs = {{"place", "投影", ""},  {"layer", "分层", ""}, {"easy", "放置", ""},
+                                 {"view", "显示", ""},   {"player", "玩家", ""}, {"tools", "工具", ""},
+                                 {"align", "设置", ""}};
     const auto pageOf = [](std::string_view c) -> std::string {
       if (c == "build") return "place";
       if (c == "printer") return "easy";
@@ -2432,7 +2433,7 @@ private:
     out.reserve(items.size());
     for (const auto &it : items) {
       ui::Item u;
-      u.tab = pageOf(it.category);
+      u.tab = std::string_view(it.category) == "place" && std::string_view(it.section) == "分层" ? std::string("layer") : pageOf(it.category);
       u.advanced = kAdvanced.count(it.key) > 0;
       u.section = it.section;
       u.key = it.key;

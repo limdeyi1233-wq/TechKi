@@ -645,19 +645,28 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactR
  * 这格要等旁边那格放好才放得对（楼梯、半砖、活板门、漏斗、火把……）：不干等着、不跳过，改成先放旁边那格
  * （它放得下、或只是手上不是它要的时）。q、d 换成那格的。
  */
-void firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
-                  const std::function<bool(int, int, int)> &skip = {}) {
-  if (d.why != se::Why::WaitSupport || !d.hasFirst || (skip && skip(d.first.x, d.first.y, d.first.z))) return;
+int clientHotbarSlot(void *player, const std::string &item);
+
+/** instantOnly（扫放）：那格要的物品得在手上或快捷栏里（马上就能放），要从背包拿的不绕这个弯。true：换成那格了。 */
+bool firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
+                  const std::function<bool(int, int, int)> &skip = {}, bool instantOnly = false) {
+  if (d.why != se::Why::WaitSupport || !d.hasFirst || (skip && skip(d.first.x, d.first.y, d.first.z))) return false;
   se::Query first = q;
   first.ray = {d.first};
   first.hitBlock = false;
   first.avoid.clear();
   auto fd = decideFor(c, plan, first, true, skip);
-  if (fd.palette < 0 || fd.item.empty()) return;
-  if (fd.action == se::Action::Redirect || fd.why == se::Why::WrongItem || fd.item != q.held) {
-    q = std::move(first);
-    d = std::move(fd);
+  if (fd.palette < 0 || fd.item.empty()) return false;
+  if (!(fd.action == se::Action::Redirect || fd.why == se::Why::WrongItem || fd.item != q.held)) return false;
+  if (instantOnly && fd.item != q.held) {
+    if (!gPick.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lock(gReadMutex);
+    ensureMap();
+    if (clientHotbarSlot(c.player, fd.item) < 0) return false;
   }
+  q = std::move(first);
+  d = std::move(fd);
+  return true;
 }
 
 std::string heldName(void *player, std::uint8_t hand) {
@@ -970,7 +979,11 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
   waiting = false;
   se::Query q;
   if (!sweepQuery(c, q, hand)) return {};
-  const auto skip = [now](int x, int y, int z) { return sweepSkipped(x, y, z, now); };
+  std::vector<schematic::Vec3i> passed; // 这一下先不放的（要等旁边那格）：射线接着往后找
+  const auto skip = [&](int x, int y, int z) {
+    return sweepSkipped(x, y, z, now) ||
+           std::find(passed.begin(), passed.end(), schematic::Vec3i{x, y, z}) != passed.end();
+  };
   // 点过却没留下的格子：这次别点上次点的那些方块
   const auto avoidFor = [&](const schematic::Vec3i &t) {
     const auto it = gSweepTried.find(cellKey(t.x, t.y, t.z));
@@ -981,7 +994,13 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
     avoidFor(d.target);
     if (!q.avoid.empty()) d = decideFor(c, plan, q, true, skip);
   }
-  firstInstead(c, plan, q, d, skip);
+  // 要等旁边那格的：旁边那格马上能放（物品在手上或快捷栏里）就先放它；不然这一下不白按，放射线后面的
+  for (int i = 0; i < 4 && d.why == se::Why::WaitSupport; i++) {
+    if (firstInstead(c, plan, q, d, skip, true)) break;
+    passed.push_back(d.target);
+    q.avoid.clear();
+    d = decideFor(c, plan, q, true, skip);
+  }
   if (hand == 0) switch (pickFor(c, plan, d, q.held, now)) {
     case Pick::Waiting: waiting = true; return {};
     case Pick::Switched:
@@ -1023,9 +1042,10 @@ bool sweepPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, boo
                        (d.click.air ? std::string("这格本身（空中放）")
                                     : what + " 的" + kFace[std::clamp(d.click.face, 0, 5)]);
     }
-    if (t.times >= 4) { // 换了几种点法都没留下：先放别的（点过的那些方块记着，回来也不再点）
+    if (t.times >= 4) { // 换了几种点法都没留下：先放别的
       sweepSkip(d.target, now);
-      t.times = 1;
+      t.times = 0;
+      t.supports.clear();
     }
   } else {
     if (gSweepAimSet) sweepSkip(gSweepAim, now);

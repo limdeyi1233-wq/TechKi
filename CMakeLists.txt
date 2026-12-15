@@ -93,6 +93,7 @@ add_library(techki SHARED
     src/game/GhostGL.cpp
     src/game/Overlay.cpp
     src/game/GameScreen.cpp
+    src/game/TextBox.cpp
     src/game/EntityModels.cpp
     src/render/EntityGeo.cpp
     src/game/NightVision.cpp

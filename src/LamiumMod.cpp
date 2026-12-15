@@ -54,6 +54,7 @@
 #include "game/GhostGL.h"
 #include "game/Overlay.h"
 #include "game/GameScreen.h"
+#include "game/TextBox.h"
 #include "render/Canvas.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
@@ -79,7 +80,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.3";
+constexpr const char *kVersion = "0.79.4";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -528,6 +529,7 @@ public:
 
   bool load() {
     std::error_code ec;
+    game::textbox::setJavaVm(mSelf.getJavaVM());
     mHome = findHome();
     std::filesystem::create_directories(schematicsDir(), ec);
     migrateOldFolder();
@@ -590,6 +592,13 @@ public:
     mRunning = false;
     if (mWorker.joinable()) mWorker.join();
     if (mEntityLoader.joinable()) mEntityLoader.join();
+    if (mKeyboardOn) { // the worker is done: its fields are this thread's now
+      if (mKeyboardOwn)
+        game::textbox::hide();
+      else
+        pl::input::hideKeyboard();
+      mKeyboardOn = false;
+    }
     pl::modmenu::unregisterButton(kSwitchId);
     pl::modmenu::unregisterModule(kSwitchModule);
     pl::modmenu::unregisterButton(kMatSwitchId);
@@ -640,6 +649,9 @@ private:
   ui::Panel mPanel;                          // TechKi's own menu, opened by the floating ball
   std::atomic_bool mPanelOpen{false};        // mirrors mPanel.isOpen(): touches pass by without the lock while shut
   bool mPanelShown = false;                              // worker only
+  bool mKeyboardOn = false, mKeyboardOwn = false;        // worker only: the keyboard shown, by the hidden text box
+  unsigned mKeyboardAsks = 0;                            // worker only
+  std::string mImeText;                                  // worker only: what the hidden text box holds
   std::chrono::steady_clock::time_point mPanelRefresh{}; // worker only: when to read the settings again
   std::atomic_int mLayerMax{383};           // top layer of the loaded structure, for the slider
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
@@ -1316,6 +1328,9 @@ private:
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）"},
+        {"easy", "瞄准", "easyLook", "看着哪里就放哪里", ConfigType::Toggle, b(s.easyLook), "", "",
+         "打开：放进屏幕中间（视线）对着的投影里缺的格子，就是白框框着的那格，手指点在哪里都一样；"
+         "关掉：照手指点的位置找"},
         {"easy", "瞄准", "easyNear", "点歪了也能放", ConfigType::Toggle, b(s.easyNear), "", "",
          "手机点不准：准星没正对着投影里缺的格子时，离准星一格以内最近的缺的格子也放（点的是投影里的、或点向空中时）；"
          "按住扫过去时，扫过的旁边的格子也一路放"},
@@ -1599,7 +1614,8 @@ private:
         {"gl3dLag", "gl3d", Op::Truthy, ""},              {"gl3dSmooth", "gl3d", Op::Truthy, ""},
         {"easyProtect", "easyPlace", Op::Truthy, ""},
         {"easyFix", "easyPlace", Op::Truthy, ""},         {"noInteractEasy", "easyPlace", Op::Truthy, ""},
-        {"easyNear", "easyPlace", Op::Truthy, ""},        {"easyAir", "easyPlace", Op::Truthy, ""},
+        {"easyNear", "easyPlace", Op::Truthy, ""},        {"easyLook", "easyPlace", Op::Truthy, ""},
+        {"easyAir", "easyPlace", Op::Truthy, ""},
         {"easyPick", "easyPlace", Op::Truthy, ""},        {"easyRate", "easyPlace", Op::Truthy, ""},
         {"printerSpeed", "printer", Op::Truthy, ""},      {"printerHand", "printer", Op::Truthy, ""},
         {"reach", "printer", Op::Truthy, ""},             {"errorNext", "errorList", Op::Truthy, ""},
@@ -1961,6 +1977,8 @@ private:
       if (auto v = parseInt(value)) mSettings.placeRestrict = std::clamp(*v, 0, 4);
     } else if (key == "easyNear") {
       mSettings.easyNear = parseBool(value);
+    } else if (key == "easyLook") {
+      mSettings.easyLook = parseBool(value);
     } else if (key == "noInteract" || key == "noInteractEasy") {
       mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
@@ -2736,6 +2754,7 @@ private:
     bool launcher = false;
     {
       std::lock_guard lock(mPanelMutex);
+      imeToPanel();
       changes = mPanel.takeChanges();
       launcher = mPanel.takeLauncherMenu();
       taps = mFloaters.takeTaps();
@@ -2873,6 +2892,46 @@ private:
       draws.insert(draws.end(), std::make_move_iterator(top.begin()), std::make_move_iterator(top.end()));
     }
     game::overlay::submit(game::overlay::kLayerUi, toCommands(std::move(draws)));
+    panelKeyboard();
+  }
+
+  /** What the input method typed into the panel, and its enter key (mPanelMutex held). */
+  void imeToPanel() {
+    if (auto text = game::textbox::takeText(); text && mPanel.editing()) {
+      mPanel.setEditText(*text);
+      mImeText = mPanel.editText();
+    }
+    if (game::textbox::takeDone() && mPanel.editing()) mPanel.finishEdit();
+  }
+
+  /** The keyboard while a value is typed: the input method picked in the system's settings on a hidden text box, or
+   *  the launcher's keyboard when that cannot be done. Opened again when the value box is tapped again. Worker. */
+  void panelKeyboard() {
+    bool editing = false;
+    unsigned asks = 0;
+    std::string text;
+    {
+      std::lock_guard lock(mPanelMutex);
+      editing = mPanel.isOpen() && mPanel.editing();
+      asks = mPanel.keyboardAsks();
+      text = mPanel.editText();
+    }
+    if (editing && (!mKeyboardOn || asks != mKeyboardAsks)) {
+      mKeyboardAsks = asks;
+      mKeyboardOn = true;
+      mImeText = text;
+      mKeyboardOwn = game::textbox::show(text);
+      if (!mKeyboardOwn) pl::input::showKeyboard();
+    } else if (!editing && mKeyboardOn) {
+      mKeyboardOn = false;
+      if (mKeyboardOwn)
+        game::textbox::hide();
+      else
+        pl::input::hideKeyboard();
+    } else if (editing && mKeyboardOwn && text != mImeText) { // TechKi's delete or clear button
+      mImeText = text;
+      game::textbox::set(text);
+    }
   }
 
   /** 「TechKi 自己绘制界面」: takes effect at the next start. */
@@ -2908,6 +2967,7 @@ private:
     bool open = false, launcher = false;
     {
       std::lock_guard lock(mPanelMutex);
+      imeToPanel();
       changes = mPanel.takeChanges();
       launcher = mPanel.takeLauncherMenu();
       open = mPanel.isOpen();
@@ -2939,6 +2999,7 @@ private:
     if (!open) {
       if (mPanelShown) pl::modmenu::submitDrawCommands(kBallModule, {});
       mPanelShown = false;
+      panelKeyboard();
       return;
     }
     const auto now = steady_clock::now();
@@ -2958,6 +3019,7 @@ private:
     if (cmds.size() > 4000) cmds.resize(4000); // the launcher refuses more than 4096
     pl::modmenu::submitDrawCommands(kBallModule, cmds);
     mPanelShown = true;
+    panelKeyboard();
   }
 
   /** The floating ball: tapped, opens TechKi's own menu (again: shuts it). Moved like the other buttons (the
@@ -3264,7 +3326,7 @@ private:
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
         game::easy::set(
-            {s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear, s.placeRestrict});
+            {s.easyPlace, s.easyProtect, s.easyFix, s.easyAir, s.easyRate, s.easyPick, s.easyNear, s.placeRestrict, s.easyLook});
         game::easy::setHandPrinter(handPrinting(s), s.printerSpeed);
         game::easy::setNoInteract(s.noInteract);
         if (const bool sweep = mSweepModuleOn && mSweepOn; sweep != mSweepWas) {
@@ -3664,7 +3726,9 @@ private:
       y += 22;
       char scales[80];
       std::snprintf(scales, sizeof(scales), "  缩放 %.2f 触摸 %.2f", double(mHudScale.load()), double(mTouchScale.load()));
-      text(out, x, y, game::overlay::status() + scales + "  " + game::screen::status(), kGrey, 18);
+      text(out, x, y,
+           game::overlay::status() + scales + "  " + game::screen::status() + "  " + game::textbox::status(),
+           kGrey, 18);
     }
     if (cam.valid && s.debugText) {
       if (auto line = game::cameraProjectionCandidates(); !line.empty()) {

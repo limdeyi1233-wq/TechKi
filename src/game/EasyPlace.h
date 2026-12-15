@@ -46,6 +46,8 @@ struct Options {
   // 放置限制（像 Tweakeroo）：按住放置键连着放时，只放在和按下去那一下同一平面 1 / 同一直线 2 / 同一列 3 的格子，
   // 或只点同一面 4；0 关。按下去的那一下不限
   int restrict = 0;
+  // 照视线放：目标格沿相机朝向（屏幕中间，和白框一样）找，不照手指点的地方；点哪里都放进看着的那格
+  bool look = true;
 };
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);

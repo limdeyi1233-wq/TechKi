@@ -56,7 +56,7 @@ struct Change {
 /** Where a touch does something, for tests. */
 struct HitBox {
   std::string what, key; // what: tab, close, launcher, toggle, button, option, dropdown, popup, slider, minus, plus,
-                         // field, ok, cancel, clear, key (the panel's keyboard: key is what it types; arg 1 shift, 2 erase)
+                         // field, ok, cancel, del, clear
   int arg = 0;
   float x = 0, y = 0, w = 0, h = 0;
 };
@@ -94,10 +94,16 @@ public:
 
   /** A touch in screen pixels. True when the panel takes it; the game gets the rest. */
   bool touch(int action, int pointerId, float x, float y);
-  /** Text from a hardware keyboard while a value is being typed (the panel has its own keyboard). True when taken. */
+  /** Text from the keyboard while a value is being typed. True when taken. */
   bool textInput(std::string_view text);
   /** A key while a value is being typed (delete, enter, back). True when taken. */
   bool key(int keyCode, unsigned int unicodeChar, bool down);
+  /** The whole text typed so far, from the system's input method (cut to the longest a value may be). */
+  void setEditText(std::string_view text);
+  /** Enter on the input method: as 「确定」. */
+  void finishEdit() { commitEdit(); }
+  /** Goes up each time a value box is tapped: the input method is (re)opened. */
+  [[nodiscard]] unsigned keyboardAsks() const { return mKeyboardAsks; }
 
   std::vector<Change> takeChanges();
   /** The "启动器菜单" button was pressed (once). */
@@ -105,7 +111,6 @@ public:
   [[nodiscard]] bool editing() const { return !mEditKey.empty(); }
   [[nodiscard]] const std::string &editKey() const { return mEditKey; }
   [[nodiscard]] const std::string &editText() const { return mEditText; }
-  [[nodiscard]] bool shift() const { return mShift; }
   [[nodiscard]] const std::string &dropKey() const { return mDropKey; }
   [[nodiscard]] const std::string &tab() const { return mTab; }
   void setTab(std::string id);
@@ -119,8 +124,7 @@ public:
 
 private:
   enum class Hit { Tab, Close, Launcher, Toggle, Button, Option, Dropdown, Popup, Slider, Minus, Plus, Field, EditOk,
-                   EditCancel, EditClear, Key };
-  static constexpr int kArgText = 0, kArgShift = 1, kArgErase = 2; // a Key's arg
+                   EditCancel, EditDel, EditClear };
   struct Area {
     float x, y, w, h;
     Hit hit;
@@ -144,8 +148,6 @@ private:
                const std::string &value);
   void layoutPopup(std::vector<Draw> &out);
   void layoutEditBar(std::vector<Draw> &out, float x, float y, float w, float h);
-  void layoutKeyboard(std::vector<Draw> &out, float x, float y, float w, float h);
-  void typeKey(const Area &a);
   [[nodiscard]] bool pressed(Hit hit, const std::string &key, int arg = 0) const;
 
   std::vector<Tab> mTabs;
@@ -156,7 +158,7 @@ private:
   std::vector<Change> mChanges;
   bool mLauncherMenu = false;
   std::string mEditKey, mEditText;
-  bool mShift = false; // the keyboard's capitals
+  unsigned mKeyboardAsks = 0;
   std::string mDropKey; // the drop-down list open
   float mDropScroll = 0, mDropMaxScroll = 0;
   float mDropAnchor[4]{};

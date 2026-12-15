@@ -106,7 +106,7 @@ void *gUseItemOnOrig = nullptr, *gSneakInputOrig = nullptr;
 std::atomic_bool gHooked{false};
 std::string gInstallNote = "轻松放置：还没装";
 
-std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true}, gPick{true}, gNearby{true};
+std::atomic_bool gOn{false}, gProtect{true}, gFix{true}, gAir{true}, gPick{true}, gNearby{true}, gLook{true};
 constexpr float kNearTolerance = 1.0f; // 点歪了：格子中心离射线这么远以内都算
 std::atomic_bool gNoInteract{false};    // 站立时不和熔炉这类方块互动
 std::atomic<std::uint64_t> gSneakAs{0}; // 当作潜行处理的次数（客户端那边的）
@@ -343,11 +343,22 @@ bool clickable(const std::string *n, bool sneak) {
 /** 世界里这格有方块（会打开的也算）：铁轨、红石线这类要站在上面。 */
 bool occupied(const std::string *n) { return n && !schematic::isReplaceable(*n); }
 
+bool sweepCamera(float pos[3], float dir[3]);
+
 /**
- * 点击的射线：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
+ * 点击的射线。「照视线放」开着时：相机的位置和朝向（屏幕中间，和白框一样），手指点在哪里都一样。
+ * 关着时：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
  * 否则用 HitResult 里的射线（不像样就用相机朝向）。
  */
 bool rayLine(const Ctx &c, double fallbackReach, float start[3], float dir[3], double &reach) {
+  if (gLook.load(std::memory_order_relaxed) && sweepCamera(start, dir)) {
+    const double l = std::sqrt(double(dir[0]) * dir[0] + double(dir[1]) * dir[1] + double(dir[2]) * dir[2]);
+    if (l > 0.5 && l < 2.0) {
+      for (int k = 0; k < 3; k++) dir[k] = float(dir[k] / l);
+      reach = std::max(fallbackReach, server::creativeMode() ? 12.0 : 6.0); // 和白框一样远
+      return true;
+    }
+  }
   float hit[3];
   std::int32_t type;
   std::memcpy(start, c.hr + kHrStart, 3 * sizeof(float));
@@ -1594,6 +1605,7 @@ void set(const Options &o) {
   gAir = o.air;
   gPick = o.pick;
   gNearby = o.nearby;
+  gLook = o.look;
   gHoldMs = o.perSecond > 5 ? 1000 / std::min(o.perSecond, 40) : 0;
 }
 

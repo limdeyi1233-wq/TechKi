@@ -9,6 +9,7 @@
 
 - NDK r27c（r30 不行）：没有的话下载 `https://dl.google.com/android/repository/android-ndk-r27c-linux.zip` 解压到草稿目录。
 - `tools/build.sh <ndk>` → `dist/techki.levipack`、`dist/techki-bot.levipack`、`dist/techki-itemflat.levipack`
+- 改了 `java/techki/*.java`（隐藏输入框，用系统输入法打字）要重新生成 `src/game/TextBoxDex.h`：`tools/build_dex.sh <android.jar> <r8.jar>`（android.jar 用 repo1.maven.org 的 com/google/android/android/4.1.1.4，r8 用 maven.google.com 的 com/android/tools/r8/8.5.35）
 - 电脑上的测试：`cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/lamium_tests tests/data`
 
 ## 发布流程（本体；假人同理，文件名 techki-bot-<版本>.levipack，版本在 bot/BotMod.cpp 的 kVersion 和 bot/manifest.json）

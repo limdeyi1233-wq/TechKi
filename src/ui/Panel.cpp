@@ -299,12 +299,7 @@ bool Panel::touch(int action, int pointerId, float x, float y) {
   const bool inside =
       x >= mPanel[0] && y >= mPanel[1] && x <= mPanel[0] + mPanel[2] && y <= mPanel[1] + mPanel[3];
   if (a == kDown || a == kPointerDown) {
-    if (a == kPointerDown && mPointer >= 0) {
-      // A second finger counts only when typing with two thumbs: the key held goes in now, the new one is followed.
-      if (!mHasDownArea || mDownArea.hit != Hit::Key || mRepeated || mScrolling) return inside;
-      const Area held = mDownArea;
-      press(held, x);
-    }
+    if (a == kPointerDown && mPointer >= 0) return inside; // a second finger: only the first one counts
     mPointer = -1;
     const Area *hit = nullptr;
     for (auto it = mAreas.rbegin(); it != mAreas.rend(); ++it)
@@ -336,7 +331,7 @@ bool Panel::touch(int action, int pointerId, float x, float y) {
       if (mHasDownArea && mDownArea.hit == Hit::Slider && std::abs(dx) > slop && std::abs(dx) > std::abs(dy)) {
         mSliding = true;
         mSlideKey = mDownArea.key;
-      } else if (((inView && !editing()) || inPopup) && std::abs(dy) > slop) { // the keyboard does not scroll
+      } else if ((inView || inPopup) && std::abs(dy) > slop) {
         mScrolling = true;
         mLastY = mDownY + (dy > 0 ? slop : -slop); // what is past the slop scrolls
       }
@@ -403,6 +398,18 @@ bool Panel::key(int keyCode, unsigned int unicodeChar, bool down) {
   return true;
 }
 
+void Panel::setEditText(std::string_view text) {
+  if (!editing()) return;
+  mEditText.clear();
+  for (std::size_t i = 0; i < text.size();) {
+    const auto first = static_cast<unsigned char>(text[i]);
+    const std::size_t n = std::min(charLen(first), text.size() - i);
+    if (mEditText.size() + n > kMaxEdit) break;
+    if (first >= 0x20) mEditText.append(text.substr(i, n));
+    i += n;
+  }
+}
+
 void Panel::change(const std::string &key, std::string value) {
   for (auto &it : mItems)
     if (it.key == key) it.value = value; // shown at once; the next content confirms it
@@ -419,22 +426,6 @@ void Panel::commitEdit() {
 void Panel::stopEdit() {
   mEditKey.clear();
   mEditText.clear();
-  mShift = false;
-}
-
-void Panel::typeKey(const Area &a) {
-  if (!editing()) return;
-  if (a.arg == kArgShift) {
-    mShift = !mShift;
-  } else if (a.arg == kArgErase) {
-    popChar(mEditText);
-  } else {
-    std::string s = a.key;
-    if (mShift)
-      for (char &c : s)
-        if (c >= 'a' && c <= 'z') c = char(c - 'a' + 'A');
-    if (mEditText.size() + s.size() <= kMaxEdit) mEditText += s;
-  }
 }
 
 double Panel::sliderStep(const Item &it, bool fine) const {
@@ -500,6 +491,7 @@ void Panel::press(const Area &a, float x) {
     break;
   }
   case Hit::Field:
+    mKeyboardAsks++;
     if (mEditKey != a.key) {
       const Item *it = find(a.key);
       mEditKey = a.key;
@@ -508,8 +500,8 @@ void Panel::press(const Area &a, float x) {
     break;
   case Hit::EditOk: commitEdit(); break;
   case Hit::EditCancel: stopEdit(); break;
+  case Hit::EditDel: popChar(mEditText); break;
   case Hit::EditClear: mEditText.clear(); break;
-  case Hit::Key: typeKey(a); break;
   }
 }
 
@@ -771,7 +763,7 @@ void Panel::layoutPopup(std::vector<Draw> &out) {
   }
 }
 
-/** While a value is typed: what is typed and its buttons at the top, over the keyboard. */
+/** While a value is typed: what is typed and its buttons at the top, clear of the keyboard. */
 void Panel::layoutEditBar(std::vector<Draw> &out, float x, float y, float w, float h) {
   const Item *it = find(mEditKey);
   if (!it) return;
@@ -780,82 +772,18 @@ void Panel::layoutEditBar(std::vector<Draw> &out, float x, float y, float w, flo
   const float fs = 22 * u;
   const float titleW = std::min(textWidth(it->title, fs), 240 * u);
   text(out, x + 18 * u, by + bh / 2 + fs * 0.36f, firstLine(it->title, fs, titleW), kDim, fs);
-  const float bx0 = x + w - 12 * u - 3 * bw - 2 * g;
+  const float bx0 = x + w - 12 * u - 4 * bw - 3 * g;
   const float fx = x + 18 * u + titleW + 16 * u, fw = std::max(60 * u, bx0 - g - fx);
   framed(out, fx, by, fw, bh, kBox, kBoxBorder, 10 * u, 1.2f * u);
   text(out, fx + 14 * u, by + bh / 2 + fs * 0.36f, tail(mEditText + "|", fs, fw - 28 * u), kWhite, fs);
-  static constexpr const char *kLabels[] = {"清空", "取消", "确定"};
-  static constexpr Hit kHits[] = {Hit::EditClear, Hit::EditCancel, Hit::EditOk};
-  for (int i = 0; i < 3; i++) {
+  static constexpr const char *kLabels[] = {"删一个字", "清空", "取消", "确定"};
+  static constexpr Hit kHits[] = {Hit::EditDel, Hit::EditClear, Hit::EditCancel, Hit::EditOk};
+  for (int i = 0; i < 4; i++) {
     const float bx = bx0 + float(i) * (bw + g);
-    rect(out, bx, by, bw, bh, i == 2 ? kAccent : pressed(kHits[i], mEditKey) ? kCtlDown : kCtl, 10 * u);
+    rect(out, bx, by, bw, bh, i == 3 ? kAccent : pressed(kHits[i], mEditKey) ? kCtlDown : kCtl, 10 * u);
     label(out, bx, by, bw, bh, kLabels[i], kText, 21 * u);
     mAreas.push_back({bx, by, bw, bh, kHits[i], mEditKey});
   }
-}
-
-/** The panel's own keyboard: common words (there is no Chinese input of its own), digits, letters, a few signs. */
-void Panel::layoutKeyboard(std::vector<Draw> &out, float x, float y, float w, float h) {
-  const float u = mUnit, g = 10 * u, kw = (w - 9 * g) / 10;
-  const float kh = std::max(24 * u, std::min(kw * 0.78f, (h - 4 * u - 5 * g) / 6));
-  const float fs = std::min(kh * 0.42f, 30 * u);
-  const auto keyBox = [&](float kx, float ky, float kwid, const std::string &type, int arg, bool lit) {
-    rect(out, kx, ky, kwid, kh, lit ? kAccent : pressed(Hit::Key, type, arg) ? kCtlDown : kCtl, 10 * u);
-    mAreas.push_back({kx, ky, kwid, kh, Hit::Key, type, arg});
-  };
-  float ky = y + 4 * u;
-  // Words, as wide as they need, while they fit.
-  static constexpr const char *kWords[] = {"选区", "结构", "建筑", "房子", "机器", "农场", "刷怪塔",
-                                           "仓库", "红石", "自动", "备份",  "新"};
-  float kx = x;
-  for (const char *word : kWords) {
-    const float cw = std::max(kw, textWidth(word, fs) + 44 * u);
-    if (kx + cw > x + w + 0.5f) break;
-    framed(out, kx, ky, cw, kh, pressed(Hit::Key, word) ? kCtlDown : kBox, kBoxBorder, 10 * u, 1.2f * u);
-    label(out, kx, ky, cw, kh, word, kText, fs);
-    mAreas.push_back({kx, ky, cw, kh, Hit::Key, word, kArgText});
-    kx += cw + g;
-  }
-  const auto row = [&](std::string_view keys, float from) {
-    ky += kh + g;
-    for (std::size_t i = 0; i < keys.size(); i++) {
-      const float kx2 = from + float(i) * (kw + g);
-      std::string s(1, keys[i]);
-      keyBox(kx2, ky, kw, s, kArgText, false);
-      if (mShift && s[0] >= 'a' && s[0] <= 'z') s[0] = char(s[0] - 'a' + 'A');
-      label(out, kx2, ky, kw, kh, s, kText, fs);
-    }
-  };
-  row("1234567890", x);
-  row("qwertyuiop", x);
-  row("asdfghjkl", x + (kw + g) / 2);
-  // Capitals, z…m, erase.
-  const float wide = kw * 1.5f + g / 2, s = std::min(kh, wide) * 0.2f;
-  row("zxcvbnm", x + wide + g);
-  keyBox(x, ky, wide, "shift", kArgShift, mShift);
-  float cx = x + wide / 2, cy = ky + kh / 2;
-  line(out, cx, cy - s * 1.2f, cx - s * 1.1f, cy, kText, 2.4f * u);
-  line(out, cx, cy - s * 1.2f, cx + s * 1.1f, cy, kText, 2.4f * u);
-  line(out, cx, cy - s * 1.2f, cx, cy + s * 1.2f, kText, 2.4f * u);
-  const float ex = x + w - wide;
-  keyBox(ex, ky, wide, "erase", kArgErase, false);
-  cx = ex + wide / 2;
-  const float l = cx - s * 1.6f, m = cx - s * 0.7f, r = cx + s * 1.5f, t = cy - s, b = cy + s;
-  line(out, l, cy, m, t, kText, 2.2f * u);
-  line(out, m, t, r, t, kText, 2.2f * u);
-  line(out, r, t, r, b, kText, 2.2f * u);
-  line(out, r, b, m, b, kText, 2.2f * u);
-  line(out, m, b, l, cy, kText, 2.2f * u);
-  const float xc = (m + r) / 2 + s * 0.1f, xs = s * 0.42f;
-  line(out, xc - xs, cy - xs, xc + xs, cy + xs, kText, 2.2f * u);
-  line(out, xc - xs, cy + xs, xc + xs, cy - xs, kText, 2.2f * u);
-  // Signs and the space bar.
-  row("-_.", x);
-  const float sx = x + 3 * (kw + g), spw = 4 * kw + 3 * g;
-  keyBox(sx, ky, spw, " ", kArgText, false);
-  label(out, sx, ky, spw, kh, "空格", kDim, fs * 0.9f);
-  ky -= kh + g;
-  row("()#", sx + spw + g);
 }
 
 void Panel::setScale(float scale) { mScale = std::isfinite(scale) ? std::clamp(scale, 0.4f, 2.0f) : 1.0f; }
@@ -865,11 +793,9 @@ std::vector<Draw> Panel::frame(float W, float H, double now) {
   mNow = now;
   mAreas.clear();
   if (!mOpen || W <= 0 || H <= 0) return out;
-  // Holding − or + steps on, and holding the keyboard's erase key erases on.
+  // Holding − or + steps on.
   if (mPointer >= 0 && mHasDownArea && !mScrolling && !mSliding &&
-      (mDownArea.hit == Hit::Minus || mDownArea.hit == Hit::Plus ||
-       (mDownArea.hit == Hit::Key && mDownArea.arg == kArgErase)) &&
-      now - mDownTime > 0.45) {
+      (mDownArea.hit == Hit::Minus || mDownArea.hit == Hit::Plus) && now - mDownTime > 0.45) {
     if (!mRepeated) mNextRepeat = now;
     for (int n = 0; now >= mNextRepeat && n < 4; n++) {
       const Area area = mDownArea;
@@ -929,19 +855,12 @@ std::vector<Draw> Panel::frame(float W, float H, double now) {
   mAreas.push_back({cx, cy, cs, cs, Hit::Close, ""});
   line(out, px + sw, py + hh, px + pw, py + hh, kLine, 1.5f * u);
 
-  // The page, scrolled; whatever leaves the viewport is not drawn. Typing puts its bar on top and the panel's
-  // keyboard in the page's place (no system keyboard over the game).
+  // The page, scrolled; whatever leaves the viewport is not drawn. Typing puts its bar on top.
   const float barH = editing() ? 76 * u : 0;
   mView[0] = px + sw + 40 * u;
   mView[1] = py + hh + 16 * u + (barH > 0 ? barH + 12 * u : 0);
   mView[2] = pw - sw - 80 * u;
   mView[3] = py + ph - 16 * u - mView[1];
-  if (editing()) {
-    layoutEditBar(out, mView[0], py + hh + 14 * u, mView[2], barH);
-    layoutKeyboard(out, mView[0], mView[1], mView[2], mView[3]);
-    layoutPopup(out);
-    return out;
-  }
   float &scroll = mScroll[mTab];
   std::vector<Draw> body;
   std::vector<Area> areas;
@@ -985,6 +904,7 @@ std::vector<Draw> Panel::frame(float W, float H, double now) {
     const float vh = mView[3], thumb = std::max(40 * u, vh * vh / (vh + mMaxScroll));
     rect(out, px + pw - 18 * u, top + (vh - thumb) * scroll / mMaxScroll, 5 * u, thumb, kBar, 2.5f * u);
   }
+  if (barH > 0) layoutEditBar(out, mView[0], py + hh + 14 * u, mView[2], barH);
   layoutPopup(out);
   return out;
 }
@@ -992,7 +912,7 @@ std::vector<Draw> Panel::frame(float W, float H, double now) {
 std::vector<HitBox> Panel::hitBoxes() const {
   static constexpr const char *kNames[] = {"tab",    "close",  "launcher", "toggle", "button", "option",
                                            "dropdown", "popup", "slider",  "minus",  "plus",   "field",
-                                           "ok",     "cancel", "clear",    "key"};
+                                           "ok",     "cancel", "del",      "clear"};
   std::vector<HitBox> out;
   for (const auto &a : mAreas) out.push_back({kNames[int(a.hit)], a.key, a.arg, a.x, a.y, a.w, a.h});
   return out;

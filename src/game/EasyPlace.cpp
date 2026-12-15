@@ -784,6 +784,7 @@ std::uintptr_t clientInventory(void *player, const server::HotbarLayout &layout)
 
 /** 客户端玩家的快捷栏里放着 item 的格子（0-8）；没有 -1，读不了 -2。拿着 gReadMutex。 */
 int clientHotbarSlot(void *player, const std::string &item) {
+  if (!server::inLocalWorld()) server::learnHotbarLayout(player); // 联机：布局从客户端玩家读
   const auto layout = server::hotbarLayout();
   if (!layout) return -2;
   const auto rd = [](std::uintptr_t a) { return *reinterpret_cast<const std::uintptr_t *>(a); };
@@ -802,8 +803,8 @@ int clientHotbarSlot(void *player, const std::string &item) {
 }
 
 /**
- * 单人：快捷栏第 slot 格，客户端和服务器那边一起切（客户端接着发的点击就用它）。切完手上不是 item 就切回去，
- * 以后不再这样切。
+ * 单人：快捷栏第 slot 格，客户端和服务器那边一起切（客户端接着发的点击就用它）。联机只切客户端：点击里带着
+ * 选的格子和手上的物品，服务器照它换。切完手上不是 item 就切回去，以后不再这样切。
  */
 bool switchHotbar(const Ctx &c, int slot, const std::string &item) {
   const auto layout = server::hotbarLayout();
@@ -814,15 +815,16 @@ bool switchHotbar(const Ctx &c, int slot, const std::string &item) {
   const std::int32_t before = *selected;
   if (before < 0 || before >= 9) return false;
   // 服务器那边刚换过这一格（提前放进快捷栏、拿过来的），客户端看到的还是旧的：这时切过去，放下的是服务器那格的东西
-  if (!server::hotbarSlotAgrees(slot, item)) return false;
-  if (!server::setServerSelected(slot)) return false;
+  const bool local = server::inLocalWorld();
+  if (local && !server::hotbarSlotAgrees(slot, item)) return false;
+  if (local && !server::setServerSelected(slot)) return false;
   *selected = slot;
   if (heldName(c.player, 0) == item) {
     gSwitches++;
     return true;
   }
   *selected = before;
-  server::setServerSelected(before);
+  if (local) server::setServerSelected(before);
   gClientSwitchBroken = true;
   pickProblem("快捷栏直接切没用（改了选的格子手上没变），改用服务器换");
   return false;
@@ -1241,6 +1243,7 @@ std::string gHandWant;      // 叫服务器那边拿到手上的
 std::int64_t gHandWantAt = 0;
 std::unordered_map<std::string, std::int64_t> gHandSkip; // 拿不到手上的物品：到这个时间前先放别的
 std::unordered_map<std::uint64_t, std::int64_t> gHandTried; // 刚点过的格子：等世界里那格变过来
+std::unordered_map<std::uint64_t, int> gHandVanished;       // gMutex：点了游戏也放了、过后又缺的次数（服务器没收下）
 
 std::uint64_t handKey(const HandOp &op) {
   return (std::uint64_t(std::uint32_t(op.cell.x) & 0x3FFFFFF) << 38) ^
@@ -1265,6 +1268,9 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
       gAir.load(std::memory_order_relaxed),
       [&](int x, int y, int z) { return occupied(blockName(worldBlock(c, x, y, z))); });
   if (!choice) return false;
+  // 火把、按钮这些：贴不到该贴的那面就先不放（等那面的方块放好）
+  if (!choice->exact && gAttachLast.load(std::memory_order_relaxed) && se::attaches(plan.expected[std::size_t(op.palette)]))
+    return false;
   click = *choice;
   return true;
 }
@@ -1306,6 +1312,11 @@ HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bo
       pickClick = nextClick;
       held = next->item;
       gHandWant.clear();
+    } else if (!server::inLocalWorld()) { // 联机：背包里的拿不过来，只用快捷栏里的
+      gHandSkip[next->item] = now + 3000000000;
+      gHandWant.clear();
+      note = "快捷栏里没有 " + next->item + "（联机时只能用快捷栏里的，先放进快捷栏）";
+      return HandStep::Waiting;
     } else {
       if (gHandWant != next->item) {
         gHandWant = next->item;
@@ -1337,9 +1348,11 @@ HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bo
     r = redirect(gm, c, plan, d, hand, sim, true);
   }
   gHandTried[handKey(*pick)] = now;
+  // 放下了又出现在缺的里：服务器没收下（反作弊、没权限），四次以后不再点
   std::lock_guard lock(gMutex);
+  const bool vanished = r && pick->palette >= 0 && ++gHandVanished[handKey(*pick)] >= 4;
   (r ? gHandPlaced : gHandFailed)++;
-  if (!r && ++gHandFails[handKey(*pick)] >= 2 && gHandGaveUp.size() < 4096) {
+  if (((!r && ++gHandFails[handKey(*pick)] >= 2) || vanished) && gHandGaveUp.size() < 4096) {
     gHandGaveUp.insert(handKey(*pick));
     if (pick->palette >= 0) gHandGaveUpCells.insert({pick->cell.x, pick->cell.y, pick->cell.z});
   }
@@ -1662,7 +1675,7 @@ void setPlan(std::shared_ptr<const Plan> plan) {
                   p.origin.y, p.origin.z, p.transform.rot, int(p.transform.mirrorX), int(p.transform.mirrorZ));
     if (gDoneFor != key) {
       gDone.clear(), gDoneFor = key;
-      gHandFails.clear(), gHandGaveUp.clear(), gHandGaveUpCells.clear();
+      gHandFails.clear(), gHandGaveUp.clear(), gHandGaveUpCells.clear(), gHandVanished.clear();
     }
   }
   gPlan = std::move(plan);

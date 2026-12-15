@@ -3052,6 +3052,47 @@ std::optional<HotbarLayout> hotbarLayout() {
   return gLayout;
 }
 
+bool learnHotbarLayout(void *clientPlayer) {
+  {
+    std::lock_guard lock(gMutex);
+    if (gLayout) return true;
+  }
+  if (!clientPlayer || !gCode.stacks || !gCode.suppliesOff || !gCode.invVt || !gCode.stackVt) return false;
+  static Clock::time_point lastTry{}; // 只在客户端线程
+  const auto now = Clock::now();
+  if (lastTry != Clock::time_point{} && now - lastTry < std::chrono::seconds(5)) return false;
+  lastTry = now;
+  ReadableMap map; // 自己的：S.map 是服务器线程的
+  map.load();
+  const auto vt = [&](std::uintptr_t o) -> std::uintptr_t {
+    auto v = map.read<std::uintptr_t>(o);
+    return v ? *v : 0;
+  };
+  const auto inv = map.read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(clientPlayer) + gCode.suppliesOff);
+  if (!inv || !heapPtr(*inv) || vt(*inv) != gCode.invVt) return false;
+  for (std::size_t o = 8; o < 0x300; o += 8) {
+    auto q = map.read<std::uintptr_t>(*inv + o);
+    if (!q || !heapPtr(*q) || typeNameOf(map, *q) != "9Inventory") continue;
+    for (std::size_t v = 8; v < 0x400; v += 8) {
+      auto b = map.read<std::uintptr_t>(*q + v), e = map.read<std::uintptr_t>(*q + v + 8);
+      if (!b || !e || !heapPtr(*b) || *e <= *b || vt(*b) != gCode.stackVt) continue;
+      std::size_t stride = 0;
+      for (std::size_t k = 8; k < 0x400; k += 8)
+        if (vt(*b + k) == gCode.stackVt) {
+          stride = k;
+          break;
+        }
+      if (!stride || (*e - *b) % stride || (*e - *b) / stride < kInventorySlots || (*e - *b) / stride > 64) continue;
+      std::lock_guard lock(gMutex);
+      if (!gLayout)
+        gLayout = HotbarLayout{gCode.suppliesOff, gCode.selectedOff, gCode.containerOff, o, v, stride, gCode.invVt,
+                               gCode.stackVt};
+      return true;
+    }
+  }
+  return false;
+}
+
 bool setServerSelected(int slot) {
   const auto layout = hotbarLayout();
   void *player = gServerPlayer.load();

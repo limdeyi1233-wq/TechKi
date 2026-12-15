@@ -80,7 +80,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.79.7";
+constexpr const char *kVersion = "0.79.8";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1356,12 +1356,14 @@ private:
         {"easy", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"printer", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
-         "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
+         "自动放好身边缺的方块（用背包里的材料，方向按投影）。联机服务器上要打开「像手放一样」"},
         {"printer", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
          "1", "60", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
         {"printer", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
          "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
-         "方向不对的放下后改；水、双层台阶、床还是直接放。关：直接把方块放进世界（没有声音，更快）"},
+         "方向不对的放下后改；水、双层台阶、床还是直接放。联机服务器也能用：只用快捷栏里的方块，水、双层台阶、床不放，"
+         "方向点不对的放下后改不了，服务器没收下的同一格点四次就不再点；太快可能被反作弊拦，调低速度。"
+         "关：直接把方块放进世界（没有声音，更快，只能单人或本机开的世界）"},
         {"printer", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
          "从眼睛算"},
         {"printer", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
@@ -1592,7 +1594,7 @@ private:
         {"place", "投影", "选结构文件，摆好位置和方向；分层；同时显示好几个投影"},
         {"view", "投影显示", "缺的方块怎么画，屏幕上显示什么"},
         {"easy", "轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品"},
-        {"printer", "打印机与粘贴", "自动放好身边缺的方块、一键粘贴整个投影（单人或本机开的世界）"},
+        {"printer", "打印机与粘贴", "自动放好身边缺的方块（联机用「像手放一样」）、一键粘贴整个投影（单人或本机开的世界）"},
         {"build", "报错与替换", "放错了提醒、列出所有错的地方；把投影里的一种方块换成另一种"},
         {"tools", "技术工具", "把世界里框出的一块存成结构文件、漏斗计数器（单人或本机开的世界）"},
         {"shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle + "，按世界分开保存"},
@@ -6487,12 +6489,15 @@ private:
     mNextPlan = now + std::chrono::milliseconds(100);
     mPlanned = true;
     ensureHandles();
-    if (mHandles.size() != mExpected.size()) return;
+    const bool hand = handPrinting(s);
+    // 联机没有本机的方块表：只有「像手放一样」能用（点出去的就是手放，不用游戏的方块对象）
+    const bool handles = mHandles.size() == mExpected.size();
+    if (!handles && !hand) return;
+    const auto handleOf = [&](int i) -> std::uintptr_t { return handles && i >= 0 ? mHandles[std::size_t(i)] : 0; };
     const auto &st = *lf.structure;
     const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
     const auto snap = game::blockSnapshot();
 
-    const bool hand = handPrinting(s);
     if (s.autoSelect && !(s.printer && hand)) { // the hand printer picks the items itself
       std::string wanted;
       const double flip = s.flipForward ? -1.0 : 1.0;
@@ -6543,18 +6548,18 @@ private:
             const auto need = want.states.find("rail_direction");
             fix = need != want.states.end() && (have == it->second->states.end() || have->second != need->second);
           }
-        if (c.needWater && mHandles[std::size_t(c.water)]) { // pour the water into the block
+        if (c.needWater && handleOf(c.water)) { // pour the water into the block
           const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
           const double d2 = dx * dx + dy * dy + dz * dz;
           if (d2 > r2) continue;
           game::server::PrintOp op;
-          op.place = {c.x, c.y, c.z, mHandles[std::size_t(c.water)], true};
+          op.place = {c.x, c.y, c.z, handleOf(c.water), true};
           op.item = schematic::heldItemFor(mExpected[std::size_t(c.water)]).first;
           cands.push_back({std::move(op), c.y, d2, true});
           continue;
         }
         if (!fix && c.status != schematic::CellStatus::Missing && c.status != schematic::CellStatus::Unknown) continue;
-        if (want.isAir() || want.isVoid() || !mHandles[std::size_t(c.palette)]) continue;
+        if (want.isAir() || want.isVoid() || (handles && !handleOf(c.palette))) continue;
         const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
         const double d2 = dx * dx + dy * dy + dz * dz;
         if (d2 > r2) continue;
@@ -6565,7 +6570,7 @@ private:
           continue;
         auto [item, n] = schematic::heldItemFor(want);
         if (item.empty()) continue; // upper halves come with their lower half
-        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix, false, {}}, c.y, d2,
+        Cand cand{{{c.x, c.y, c.z, handleOf(c.palette)}, item, n, false, {}, fix, false, {}}, c.y, d2,
                   schematic::isLiquidSource(want)};
         cand.op.keep = schematic::keptItem(item);
         if (isBubbleColumn(want)) { // the game refuses the column itself: pour still water, it makes the column
@@ -6580,17 +6585,18 @@ private:
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
           const int j = expectedAt(s, st, x, y, z);
-          if (j < 0 || !mHandles[std::size_t(j)]) return false;
+          if (j < 0 || !handleOf(j)) return false;
           const auto &other = mExpected[std::size_t(j)];
           if (other.name != want.name || !stateIs(other, bit, 1)) return false;
           cand.op.hasCompanion = true;
-          cand.op.companion = {x, y, z, mHandles[std::size_t(j)]};
+          cand.op.companion = {x, y, z, handleOf(j)};
           return true;
         };
         if (stateIs(want, "upper_block_bit", 0)) pair(c.x, c.y + 1, c.z, "upper_block_bit");
         if (stateIs(want, "head_piece_bit", 0))
           pair(c.x + 1, c.y, c.z, "head_piece_bit") || pair(c.x - 1, c.y, c.z, "head_piece_bit") ||
               pair(c.x, c.y, c.z + 1, "head_piece_bit") || pair(c.x, c.y, c.z - 1, "head_piece_bit");
+        if (!handles && !cand.hand) continue; // 联机：直接放的（水、双层台阶、床……）做不了
         cands.push_back(std::move(cand));
       }
       std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {

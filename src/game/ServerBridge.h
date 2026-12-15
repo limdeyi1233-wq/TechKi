@@ -139,6 +139,11 @@ struct HotbarLayout {
 };
 std::optional<HotbarLayout> hotbarLayout();
 /**
+ * 联机（没有本机的服务器玩家）：从客户端玩家读出快捷栏的布局（同一个类），客户端线程调；已经有了直接 true。
+ * 读不出时 5 秒内不再试。
+ */
+bool learnHotbarLayout(void *clientPlayer);
+/**
  * Single player, from the client thread: the server player's selected hotbar slot, set at once so the click the
  * client sends next uses the same slot (the client player's was set by the caller).
  */

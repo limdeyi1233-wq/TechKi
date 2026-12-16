@@ -17,7 +17,7 @@ for i in range(int(DUR/bar)+1):
         if bs>=n: break
         tb=np.arange(be-bs)/SR; out[bs:be]+=0.10*np.exp(-tb*3)*np.sin(2*np.pi*f*tb)
     # arpeggio (eighths) after intro
-    if i*bar>5:
+    if i*bar>3:
         for k in range(8):
             m=chords[i%4][(k*3)%4]+12; asx=s+int(k*beat/2*SR); ae=min(n,asx+int(beat*SR))
             if asx>=n: break
@@ -27,7 +27,7 @@ rng=np.random.default_rng(1)
 k=0
 while k*beat<DUR:
     st=k*beat
-    if 5.5<=st<DUR-6:
+    if 3.2<=st<DUR-4:
         s=int(st*SR); L=int(0.25*SR); tk=np.arange(min(L,n-s))/SR
         f=50+80*np.exp(-tk*30); out[s:s+len(tk)]+=0.32*np.exp(-tk*9)*np.sin(2*np.pi*np.cumsum(f)/SR)
         h=int((st+beat/2)*SR); L=int(0.05*SR)

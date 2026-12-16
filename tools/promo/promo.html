@@ -563,7 +563,7 @@ scene(7.5, t => {
   grassIcon(W / 2 - 260, 260, 70);
   text('TechKi', W / 2 + 40, 265, 150, '#fff', 'center', 'bold');
   g.restore();
-  const rows = [['下载', 'github.com/limdeyi1233-wq/TechKi'], ['也可以', 'LeviLauncher → LeviMC Mods 搜索 TechKi'], ['支持', 'Minecraft 基岩版 1.26.66 · 安卓 64 位']];
+  const rows = [['下载', 'github.com/limdeyi1233-wq/TechKi'], ['安装', '下载 .levipack，在 LeviLauncher 里导入'], ['支持', 'Minecraft 基岩版 1.26.66 · 安卓 64 位']];
   rows.forEach(([k, v], i) => {
     const b = easeOut(seg(t, 1.0 + i * .35, 1.6 + i * .35)); if (b <= 0) return;
     g.save(); g.globalAlpha = b;

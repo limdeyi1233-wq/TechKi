@@ -1,0 +1,20 @@
+format = 4
+id = "github.com/limdeyi1233-wq/TechKi"
+version = "0.80.5"
+
+[info]
+name = "TechKi"
+description = "基岩版安卓的投影、轻松放置、打印机和生电工具（LeviLauncher，Minecraft 1.26.66 arm64）。"
+tags = ["utility", "technology"]
+logo = "https://avatars.githubusercontent.com/u/364511341"
+
+[[variants.""]]
+side = "client"
+platform = "android-arm64"
+
+[[variants."".assets]]
+type = "mcmod"
+urls = [
+  "https://github.com/limdeyi1233-wq/TechKi/releases/download/v{{version}}/techki-{{version}}.levipack",
+  "https://github.com/limdeyi1233-wq/TechKi/raw/v{{version}}/download/techki-{{version}}.levipack",
+]

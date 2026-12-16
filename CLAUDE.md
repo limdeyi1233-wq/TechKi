@@ -15,7 +15,7 @@
 
 ## 发布流程（本体；假人同理，文件名 techki-bot-<版本>.levipack，版本在 bot/BotMod.cpp 的 kVersion 和 bot/manifest.json）
 
-1. 改 `src/LamiumMod.cpp` 的 `kVersion` 和 `manifest.json`；README 的「## 功能（x）」和下载链接（README 保持简短：只放下载、7 页功能表、放文件、编译；每个功能的详细说明写在 `docs/功能详解.md`，代码结构在 `docs/开发.md`）
+1. 改 `src/LamiumMod.cpp` 的 `kVersion`、`manifest.json` 和 `lip.toml` 的 version（LeviMC 收录用，用户发 Release 时 tag 写 `v<版本>`）；README 的「## 功能（x）」和下载链接（README 保持简短：只放下载、7 页功能表、放文件、编译；每个功能的详细说明写在 `docs/功能详解.md`，代码结构在 `docs/开发.md`）
 2. 编译，测试；`git rm` 旧的 `download/techki-<旧>.levipack`，`mkdir -p download` 后复制新的
 3. 提交、推送；`sha256sum` 后用 Google Drive `create_file` 上传（base64Content 写 `sha256:<sum>:<绝对路径>`，application/zip，不转换）
 4. 回复下载链接：`https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/<文件名>` 和 Drive 链接

@@ -2,6 +2,7 @@ import json, subprocess, sys, os
 d = sys.argv[1]; rec = sys.argv[2]
 spec = json.load(open(os.path.join(d, 'spec.json')))
 for i, c in enumerate(spec):
+    if 'anim' in c: continue
     dur = (c['to'] - c['ss']) / c['speed']
     card = c['kind'] == 'card'
     w = c.get('w', 900)

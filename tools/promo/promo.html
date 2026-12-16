@@ -251,6 +251,7 @@ function heading(num, title, sub, t) {
   g.restore();
 }
 function caption(s, t, t0, t1) {
+  if (window.CLEAN) return;
   const a = Math.min(easeOut(seg(t, t0, t0 + .4)), 1 - seg(t, t1 - .3, t1));
   if (a <= 0) return;
   g.save(); g.globalAlpha = a; g.font = `40px ${FONT}`;
@@ -708,6 +709,7 @@ window.render = function (t) {
   bg(t);
   g.save(); scenes[i].fn(lt); g.restore();
   vignette();
+  if (window.CLEAN) return;
   nav(i, lt);
   const d = scenes[i].dur;
   if (i > 0 && lt < .45) wipe(easeOut(lt / .45), 'out');

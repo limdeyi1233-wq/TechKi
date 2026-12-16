@@ -3,7 +3,7 @@ d = sys.argv[1]; out = sys.argv[2]; music_py = sys.argv[3]
 spec = json.load(open(f'{d}/spec.json'))
 n = len(spec); T = 0.45
 durs = [float(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', f'{d}/c{i}.mp4'])) for i in range(n)]
-trans = ['fadeblack'] + ['smoothleft'] * (n - 3) + ['fade']
+trans = ['smoothleft'] * (n - 2) + ['fade']
 fc = []; prev = '[0:v]'; acc = durs[0]
 for i in range(1, n):
     off = acc - T

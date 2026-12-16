@@ -18,3 +18,13 @@ node tools/promo/overlays.js $PWD/tools/promo/promo.html <工作目录>/spec.jso
 python3 tools/promo/cut.py <工作目录> <录屏目录>                                           # 裁成 16:9、遮住调试文字、叠字幕
 python3 tools/promo/join.py <工作目录> <输出.mp4> tools/promo/music.py                     # 转场 + 配乐
 ```
+
+## 合并版（动画 + 实录 + 配音 + 字幕）
+
+`spec.json` 里 `{"anim":场景号,"a":起,"b":止}` 是动画片段，其余是录屏片段；`voice.json` 是每段的旁白（也是字幕）。
+配音用 Google 翻译的中文朗读（translate.googleapis.com/translate_tts），每句存成 `v<段>_<句>.wav`（去掉首尾静音、1.28 倍速）。
+
+```bash
+node tools/promo/anim.js $PWD/tools/promo/promo.html <场景号> <起> <止> <工作目录>/c<段>.mp4   # 每个动画片段
+python3 tools/promo/final.py <工作目录> <配音目录> <输出.mp4> tools/promo/music.py         # 转场、配乐、配音、字幕
+```

@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>html,body{margin:0;background:#0b0f1a;overflow:hidden}canvas{display:block}</style>
+</head><body><canvas id="c" width="1920" height="1080"></canvas>
+<script>
+const W = 1920, H = 1080;
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+const FONT = '"WenQuanYi Zen Hei", "Noto Sans CJK SC", sans-serif';
+const EMOJI = '"Noto Color Emoji"';
+
+// ---------- helpers ----------
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = t => { t = clamp(t); return t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; };
+const easeOut = t => { t = clamp(t); return 1 - Math.pow(1 - t, 3); };
+const back = t => { t = clamp(t); const c = 1.70158; return 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2); };
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+function rand(i) { const x = Math.sin(i * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+
+function shade(hex, f) {
+  const n = parseInt(hex.slice(1), 16);
+  let r = (n >> 16) & 255, gg = (n >> 8) & 255, b = n & 255;
+  r = Math.round(clamp(r * f, 0, 255)); gg = Math.round(clamp(gg * f, 0, 255)); b = Math.round(clamp(b * f, 0, 255));
+  return `rgb(${r},${gg},${b})`;
+}
+function rgba(hex, a) {
+  const n = parseInt(hex.slice(1), 16);
+  return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`;
+}
+
+function rr(x, y, w, h, r) {
+  g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+function text(s, x, y, size, color = '#fff', align = 'left', weight = '', alpha = 1, font = FONT) {
+  g.save(); g.globalAlpha *= alpha; g.fillStyle = color; g.textAlign = align; g.textBaseline = 'middle';
+  g.font = `${weight} ${size}px ${font}`; g.fillText(s, x, y); g.restore();
+}
+function chip(s, x, y, on, size = 34) {
+  g.save(); g.font = `${size}px ${FONT}`;
+  const w = g.measureText(s).width + size * 1.2, h = size * 1.7;
+  const a = on; // 0..1
+  rr(x, y - h / 2, w, h, h / 2);
+  g.fillStyle = `rgba(90,209,122,${0.12 + 0.75 * a})`; g.fill();
+  g.lineWidth = 2; g.strokeStyle = `rgba(90,209,122,${0.5 + 0.5 * a})`; g.stroke();
+  g.fillStyle = a > .5 ? '#0b1a10' : '#cfe9d6'; g.textBaseline = 'middle'; g.fillText(s, x + size * .6, y + 1);
+  g.restore();
+  return w;
+}
+function card(x, y, w, h, alpha = 1) {
+  g.save(); g.globalAlpha *= alpha;
+  g.shadowColor = 'rgba(0,0,0,.45)'; g.shadowBlur = 40; g.shadowOffsetY = 12;
+  rr(x, y, w, h, 28); g.fillStyle = 'rgba(22,30,50,.92)'; g.fill();
+  g.shadowColor = 'transparent'; g.lineWidth = 2; g.strokeStyle = 'rgba(255,255,255,.08)'; g.stroke();
+  g.restore();
+}
+
+// ---------- isometric ----------
+let ISO = { cx: W / 2, cy: H / 2, s: 40 };
+const C30 = Math.cos(Math.PI / 6);
+function P(x, y, z) { return [ISO.cx + (x - z) * ISO.s * C30, ISO.cy + (x + z) * ISO.s * 0.5 - y * ISO.s]; }
+function poly(pts) { g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (let i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]); g.closePath(); }
+
+// draw cube; mode: 'solid' | 'ghost' | 'error'; k: scale 0..1 (pop) ; alpha
+function cube(x, y, z, color, mode = 'solid', k = 1, alpha = 1) {
+  if (k <= 0.001 || alpha <= 0.001) return;
+  const h = (1 - k) / 2;
+  const x0 = x + h, x1 = x + 1 - h, y0 = y + h, y1 = y + 1 - h, z0 = z + h, z1 = z + 1 - h;
+  const top = [P(x0, y1, z0), P(x1, y1, z0), P(x1, y1, z1), P(x0, y1, z1)];
+  const fx = [P(x1, y0, z0), P(x1, y0, z1), P(x1, y1, z1), P(x1, y1, z0)];
+  const fz = [P(x0, y0, z1), P(x1, y0, z1), P(x1, y1, z1), P(x0, y1, z1)];
+  g.save(); g.globalAlpha *= alpha;
+  if (mode === 'solid') {
+    g.lineWidth = 1; g.lineJoin = 'round';
+    poly(fz); g.fillStyle = shade(color, .78); g.fill(); g.strokeStyle = shade(color, .55); g.stroke();
+    poly(fx); g.fillStyle = shade(color, .62); g.fill(); g.stroke();
+    poly(top); g.fillStyle = shade(color, 1.05); g.fill(); g.strokeStyle = shade(color, .7); g.stroke();
+  } else {
+    const c = mode === 'error' ? '#ff4d5e' : '#5cc8ff';
+    const a = mode === 'error' ? .45 : .16;
+    poly(fz); g.fillStyle = rgba(c, a * .9); g.fill();
+    poly(fx); g.fillStyle = rgba(c, a * .7); g.fill();
+    poly(top); g.fillStyle = rgba(c, a * 1.3); g.fill();
+    g.lineWidth = mode === 'error' ? 3 : 1.6; g.strokeStyle = rgba(c, mode === 'error' ? 1 : .75);
+    poly(top); g.stroke(); poly(fx); g.stroke(); poly(fz); g.stroke();
+  }
+  g.restore();
+}
+function ground(n, color = '#3f7d3a', y = -1, x0 = 0, z0 = 0) {
+  for (let x = x0; x < x0 + n; x++) for (let z = z0; z < z0 + n; z++) {
+    const top = [P(x, y + 1, z), P(x + 1, y + 1, z), P(x + 1, y + 1, z + 1), P(x, y + 1, z + 1)];
+    poly(top); g.fillStyle = shade(color, .92 + .12 * rand(x * 31 + z)); g.fill();
+    g.strokeStyle = 'rgba(0,0,0,.12)'; g.lineWidth = 1; g.stroke();
+  }
+}
+function sortBlocks(list) { return list.slice().sort((a, b) => (a.x + a.z + a.y * 0.001) - (b.x + b.z + b.y * 0.001) || a.y - b.y); }
+
+// ---------- palette & structure ----------
+const COL = { stone: '#8d939c', plank: '#b98a52', log: '#6e4c2e', glass: '#a9dcef', roof: '#9c4a32', brick: '#a5553f', red: '#c62828', hopper: '#5d6168', gold: '#e2b23c', leaf: '#3e8e41' };
+const NAME = { stone: '圆石', plank: '橡木木板', log: '橡木原木', glass: '玻璃', roof: '砖块' };
+function house() {
+  const b = [];
+  const N = 7;
+  for (let x = 0; x < N; x++) for (let z = 0; z < N; z++) b.push({ x, y: 0, z, t: 'stone' });
+  for (let y = 1; y <= 4; y++) for (let x = 0; x < N; x++) for (let z = 0; z < N; z++) {
+    const edge = x === 0 || z === 0 || x === N - 1 || z === N - 1;
+    if (!edge) continue;
+    const corner = (x === 0 || x === N - 1) && (z === 0 || z === N - 1);
+    if (!corner && y === 1 && ((x === 3 && z === N - 1))) continue; // door
+    if (!corner && y === 2 && ((x === 3 && z === N - 1))) continue;
+    let t = corner ? 'log' : 'plank';
+    if (!corner && (y === 2 || y === 3) && ((z === N - 1 && (x === 1 || x === 5)) || (x === N - 1 && (z === 2 || z === 4)))) t = 'glass';
+    b.push({ x, y, z, t });
+  }
+  for (let l = 0; l < 3; l++) for (let x = l; x < N - l; x++) for (let z = l; z < N - l; z++) {
+    if (l < 2 && !(x === l || z === l || x === N - 1 - l || z === N - 1 - l)) continue;
+    b.push({ x, y: 5 + l, z, t: 'roof' });
+  }
+  return b;
+}
+const HOUSE = house();
+function tower() {
+  const b = [];
+  for (let y = 0; y < 7; y++) for (let x = 0; x < 3; x++) for (let z = 0; z < 3; z++) {
+    if (x === 1 && z === 1 && y > 0 && y < 6) continue;
+    b.push({ x, y, z, t: y === 6 ? 'roof' : (x !== 1 && z !== 1 ? 'log' : 'stone') });
+  }
+  return b;
+}
+const TOWER = tower();
+
+// ---------- background ----------
+function bg(t) {
+  const gr = g.createLinearGradient(0, 0, W, H);
+  gr.addColorStop(0, '#0c1222'); gr.addColorStop(1, '#16213d');
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  // soft glow
+  const rg = g.createRadialGradient(W * .7, H * .35, 50, W * .7, H * .35, 900);
+  rg.addColorStop(0, 'rgba(92,200,255,.10)'); rg.addColorStop(1, 'rgba(92,200,255,0)');
+  g.fillStyle = rg; g.fillRect(0, 0, W, H);
+  // floating particles
+  for (let i = 0; i < 40; i++) {
+    const x = (rand(i) * W + t * 12 * (0.3 + rand(i + 9))) % W;
+    const y = (rand(i + 50) * H - t * 8 * (0.3 + rand(i + 3)) % H + H) % H;
+    g.fillStyle = `rgba(255,255,255,${0.04 + 0.06 * rand(i + 7)})`;
+    g.fillRect(x, y, 4, 4);
+  }
+}
+function heading(num, title, sub, t) {
+  const a = easeOut(seg(t, 0, .6));
+  const dx = (1 - a) * -40;
+  g.save(); g.globalAlpha = a;
+  if (num) {
+    rr(110 + dx, 86, 86, 52, 14); g.fillStyle = '#5ad17a'; g.fill();
+    text(num, 153 + dx, 113, 30, '#0b1a10', 'center', 'bold');
+  }
+  text(title, (num ? 220 : 110) + dx, 112, 64, '#fff', 'left', 'bold');
+  if (sub) text(sub, 112 + dx, 186, 34, '#9fb3d1');
+  g.restore();
+}
+function caption(s, t, t0, t1) {
+  const a = Math.min(easeOut(seg(t, t0, t0 + .4)), 1 - seg(t, t1 - .3, t1));
+  if (a <= 0) return;
+  g.save(); g.globalAlpha = a; g.font = `40px ${FONT}`;
+  const w = g.measureText(s).width + 80;
+  rr(W / 2 - w / 2, H - 150 + (1 - a) * 20, w, 76, 38); g.fillStyle = 'rgba(0,0,0,.55)'; g.fill();
+  text(s, W / 2, H - 112 + (1 - a) * 20, 40, '#fff', 'center');
+  g.restore();
+}
+function grassIcon(cx, cy, s) {
+  const save = ISO; ISO = { cx, cy: cy + s * .25, s };
+  cube(-.5, -.5, -.5, '#7b5634');
+  const top = [P(-.5, .5, -.5), P(.5, .5, -.5), P(.5, .5, .5), P(-.5, .5, .5)];
+  poly(top); g.fillStyle = '#5fbf4a'; g.fill(); g.strokeStyle = '#3f8a30'; g.lineWidth = 1; g.stroke();
+  // grass fringe on sides
+  const fz = [P(-.5, .3, .5), P(.5, .3, .5), P(.5, .5, .5), P(-.5, .5, .5)];
+  const fx = [P(.5, .3, -.5), P(.5, .3, .5), P(.5, .5, .5), P(.5, .5, -.5)];
+  poly(fz); g.fillStyle = '#4ea33c'; g.fill(); poly(fx); g.fillStyle = '#3f8a30'; g.fill();
+  ISO = save;
+}
+
+// ---------- scenes ----------
+const scenes = [];
+function scene(dur, fn) { scenes.push({ dur, fn }); }
+
+// 1. intro
+scene(5.5, t => {
+  // voxel island assembling
+  ISO = { cx: W / 2, cy: 820, s: 40 };
+  const list = [];
+  for (let x = 0; x < 6; x++) for (let z = 0; z < 6; z++) list.push({ x: x - 3, y: -1, z: z - 3, t: 'grass', d: (x + z) * .05 });
+  sortBlocks(list).forEach(b => {
+    const k = back(seg(t, b.d, b.d + .5));
+    const yoff = (1 - easeOut(seg(t, b.d, b.d + .5))) * 6;
+    if (k <= 0) return;
+    cube(b.x, b.y + yoff, b.z, '#7b5634', 'solid', 1, clamp(k));
+    const top = [P(b.x, b.y + yoff + 1, b.z), P(b.x + 1, b.y + yoff + 1, b.z), P(b.x + 1, b.y + yoff + 1, b.z + 1), P(b.x, b.y + yoff + 1, b.z + 1)];
+    g.save(); g.globalAlpha = clamp(k); poly(top); g.fillStyle = shade('#5fbf4a', .92 + .14 * rand(b.x * 7 + b.z)); g.fill(); g.strokeStyle = '#3f8a30'; g.stroke(); g.restore();
+  });
+  // ghost tower appearing on the island
+  const gt = TOWER.map(b => ({ ...b, x: b.x - 1, z: b.z - 1 }));
+  sortBlocks(gt).forEach((b, i) => cube(b.x, b.y, b.z, COL[b.t], 'ghost', back(seg(t, 1.2 + b.y * .12, 1.6 + b.y * .12)), 1));
+  // title
+  const a = easeOut(seg(t, 2.0, 2.8));
+  g.save(); g.globalAlpha = a;
+  grassIcon(W / 2 - 260, 210 + (1 - a) * 30, 70);
+  text('TechKi', W / 2 + 40, 215 + (1 - a) * 30, 150, '#fff', 'center', 'bold');
+  g.restore();
+  text('Minecraft 基岩版 · 安卓 结构投影与技术辅助模组', W / 2, 345, 44, '#9fd8ff', 'center', '', easeOut(seg(t, 2.7, 3.4)));
+  text('LeviLauncher 加载 · 基岩版 1.26.66 · 安卓 64 位', W / 2, 410, 32, '#8a9bb8', 'center', '', easeOut(seg(t, 3.2, 3.9)));
+});
+
+// 2. menu
+const TABS = [['投影', '选结构文件、摆位置和方向、多个投影、报错与替换'], ['分层', '一层一层显示投影，上一层、下一层'], ['放置', '轻松放置、打印机、一键粘贴'], ['显示', '材料清单、信息 HUD、夜视、区块边界、红石能量'], ['玩家', '自动疾跑、防掉边、自动换工具、补货、灵魂出窍'], ['工具', '保存选区、漏斗计数器、形状、路标'], ['设置', '菜单显示、方块名称语言、对齐调整']];
+scene(7, t => {
+  heading('', '一个悬浮球，打开全部功能', '菜单按用途分成 7 页，常用的放前面', t);
+  // ball
+  const bx = 150, by = 560;
+  const pulse = 1 + .06 * Math.sin(t * 6);
+  g.save(); g.beginPath(); g.arc(bx, by, 62 * pulse, 0, Math.PI * 2); g.fillStyle = 'rgba(255,255,255,.12)'; g.fill(); g.restore();
+  grassIcon(bx, by - 8, 40);
+  // tap ripple
+  const tp = seg(t, .8, 1.4);
+  if (tp > 0 && tp < 1) { g.save(); g.strokeStyle = `rgba(255,255,255,${1 - tp})`; g.lineWidth = 4; g.beginPath(); g.arc(bx, by, 40 + tp * 70, 0, Math.PI * 2); g.stroke(); g.restore(); }
+  // panel
+  const pa = easeOut(seg(t, 1.1, 1.8));
+  if (pa > 0) {
+    const px = 300 + (1 - pa) * -80, py = 290, pw = 1440, ph = 640;
+    card(px, py, pw, ph, pa);
+    g.save(); g.globalAlpha = pa;
+    const sel = Math.min(6, Math.floor(Math.max(0, t - 1.9) / .7));
+    const tw = (pw - 60) / 7;
+    for (let i = 0; i < 7; i++) {
+      const x = px + 30 + i * tw;
+      const on = i === sel;
+      rr(x + 6, py + 30, tw - 12, 84, 20);
+      g.fillStyle = on ? '#5ad17a' : 'rgba(255,255,255,.06)'; g.fill();
+      text(TABS[i][0], x + tw / 2, py + 73, 40, on ? '#0b1a10' : '#cdd8ea', 'center', on ? 'bold' : '');
+    }
+    // content
+    const ca = easeOut(seg((t - 1.9) % .7 + (t < 1.9 ? -1 : 0), 0, .25));
+    text(TABS[sel][0], px + 70, py + 200, 56, '#fff', 'left', 'bold', ca);
+    text(TABS[sel][1], px + 70, py + 280, 38, '#b8c7de', 'left', '', ca);
+    // fake rows (switches)
+    for (let r = 0; r < 3; r++) {
+      const y = py + 370 + r * 82;
+      rr(px + 60, y, pw - 120, 66, 16); g.fillStyle = 'rgba(255,255,255,.05)'; g.fill();
+      g.fillStyle = 'rgba(255,255,255,.18)'; rr(px + 90, y + 24, 220 + 90 * rand(sel * 5 + r), 18, 9); g.fill();
+      const on = rand(sel * 3 + r) > .35;
+      rr(px + pw - 190, y + 13, 92, 40, 20); g.fillStyle = on ? '#5ad17a' : 'rgba(255,255,255,.2)'; g.fill();
+      g.beginPath(); g.arc(px + pw - 190 + (on ? 72 : 20), y + 33, 15, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
+    }
+    g.restore();
+  }
+});
+
+// 3. projection
+scene(11, t => {
+  heading('1', '投影', '把结构文件变成半透明的“虚影”，照着建', t);
+  ISO = { cx: 1120, cy: 520, s: 38 };
+  ground(14, '#3f7d3a', -1, -3, -3);
+  // move + rotate
+  const mv = ease(seg(t, 3.2, 4.2)), rot = ease(seg(t, 4.6, 5.8)) * Math.PI / 2;
+  const ox = lerp(-1, 1, mv), oz = lerp(-1, 0, mv);
+  const cxr = 3.5, czr = 3.5;
+  const ghosts = HOUSE.map((b, i) => {
+    const dx = b.x + .5 - cxr, dz = b.z + .5 - czr;
+    const rx = dx * Math.cos(rot) - dz * Math.sin(rot), rz = dx * Math.sin(rot) + dz * Math.cos(rot);
+    return { ...b, x: rx + cxr - .5 + ox, z: rz + czr - .5 + oz, i };
+  });
+  // placed blocks (some of floor) with one wrong
+  const placedPhase = seg(t, 7.0, 8.4);
+  const items = [];
+  let eb = null;
+  ghosts.forEach(b => { if (b.y === 1 && b.t === 'plank' && (!eb || b.x + b.z > eb.x + eb.z + .01 || (Math.abs(b.x + b.z - eb.x - eb.z) < .01 && b.x > eb.x))) eb = b; });
+  ghosts.forEach(b => {
+    const app = back(seg(t, .6 + b.y * .22, 1.0 + b.y * .22));
+    let mode = 'ghost', col = COL[b.t];
+    const isFloor = b.y === 0 && b.z >= 3 + oz - .01 + 2 && t > 7;
+    if (b.y === 0 && t > 7 && rand(b.i) < placedPhase) mode = 'solid';
+    if (b === eb && t > 8.6) mode = 'error';
+    items.push({ x: b.x, y: b.y, z: b.z, col, mode, k: app });
+  });
+  // second projection (tower)
+  const ta = seg(t, 6.0, 6.8);
+  if (ta > 0) TOWER.forEach(b => items.push({ x: b.x + 8.5, y: b.y, z: b.z - 2, col: COL[b.t], mode: 'ghost', k: back(seg(t, 6.0 + b.y * .08, 6.4 + b.y * .08)) }));
+  sortBlocks(items).forEach(b => {
+    if (b.mode === 'error') { cube(b.x, b.y, b.z, COL.stone, 'solid', 1); cube(b.x, b.y, b.z, b.col, 'error', 1); }
+    else cube(b.x, b.y, b.z, b.col, b.mode, b.k);
+  });
+  // error tag
+  const ea = easeOut(seg(t, 8.8, 9.3));
+  if (ea > 0) {
+    const e = eb;
+    if (e) {
+      const [sx, sy] = P(e.x + .5, e.y + 1, e.z + .5);
+      g.save(); g.globalAlpha = ea;
+      g.strokeStyle = '#ff4d5e'; g.lineWidth = 3; g.beginPath(); g.moveTo(sx, sy); g.lineTo(sx + 160, sy + 120); g.stroke();
+      card(sx + 160, sy + 80, 450, 120, 1);
+      text('放错了', sx + 190, sy + 115, 34, '#ff6b78', 'left', 'bold');
+      text('应为 橡木木板，现在是 圆石', sx + 190, sy + 160, 28, '#d7e0ef');
+      g.restore();
+    }
+  }
+  // left chips
+  const L = [['读 .mcstructure .litematic .schem .nbt .sgpk', .4], ['移动、旋转、镜像', 3.0], ['同时显示多个投影', 5.9], ['放错的方块标红，列出报错', 8.6]];
+  L.forEach(([s, t0], i) => { const a = easeOut(seg(t, t0, t0 + .5)); if (a > 0) { g.save(); g.globalAlpha = a; chip(s, 110 + (1 - a) * -30, 300 + i * 92, seg(t, t0, t0 + .3) * (i === L.filter(l => t >= l[1]).length - 1 ? 1 : .2), 30); g.restore(); } });
+});
+
+// 4. layers
+scene(6.5, t => {
+  heading('2', '分层', '一层一层看，复杂结构也不乱', t);
+  ISO = { cx: 1100, cy: 560, s: 40 };
+  ground(11, '#3f7d3a', -1, -2, -2);
+  const layer = Math.min(7, Math.floor(seg(t, .8, 5.6) * 8));
+  const items = HOUSE.map(b => ({ ...b }));
+  sortBlocks(items).forEach(b => {
+    if (b.y > layer) return;
+    if (b.y === layer) cube(b.x, b.y, b.z, COL[b.t], 'ghost', 1, 1);
+    else cube(b.x, b.y, b.z, COL[b.t], 'solid', 1, .9);
+  });
+  // layer UI
+  card(130, 330, 400, 360);
+  text('只显示这一层', 170, 390, 34, '#fff', 'left', 'bold');
+  text(`第 ${layer + 1} 层 / 共 8 层`, 170, 460, 40, '#5ad17a', 'left', 'bold');
+  const press = (t * 1.43) % 1 < .25 && t > .8 && t < 5.6;
+  [['▲ 上一层', 540], ['▼ 下一层', 620]].forEach(([s, y], i) => {
+    rr(170, y - 34, 320, 66, 18); g.fillStyle = i === 0 && press ? '#5ad17a' : 'rgba(255,255,255,.08)'; g.fill();
+    text(s, 330, y, 32, i === 0 && press ? '#0b1a10' : '#dbe5f3', 'center');
+  });
+  caption('下面的层当成已建好，只看正在建的这一层', t, 1.2, 6.3);
+});
+
+// 5. easy place
+const HOT = ['stone', 'plank', 'log', 'glass', 'roof', 'hopper', 'red', 'gold', 'leaf'];
+scene(12.5, t => {
+  heading('3', '轻松放置', '准星扫到哪，就把投影里该放的方块放上', t);
+  ISO = { cx: 1060, cy: 590, s: 46 };
+  ground(11, '#3f7d3a', -1, -2, -2);
+  // a wall + floor subset of the house (first 3 layers)
+  const blocks = HOUSE.filter(b => b.y <= 3);
+  // crosshair path over screen
+  const path = t2 => {
+    const u = clamp(t2);
+    const pts = [[700, 760], [1400, 760], [1400, 600], [700, 600], [700, 470], [1400, 470], [1300, 380], [800, 380]];
+    const f = u * (pts.length - 1), i = Math.min(pts.length - 2, Math.floor(f)), r = f - i;
+    return [lerp(pts[i][0], pts[i + 1][0], ease(r)), lerp(pts[i][1], pts[i + 1][1], ease(r))];
+  };
+  const T0 = 1.2, T1 = 10.8;
+  // precompute placement time per block: first time crosshair passes near its screen center
+  if (!scene.cache5) {
+    const pt = [];
+    blocks.forEach(b => {
+      const [sx, sy] = P(b.x + .5, b.y + .5, b.z + .5);
+      let tt = Infinity;
+      for (let k = 0; k <= 600; k++) {
+        const tk = T0 + (T1 - T0) * k / 600; const [cx, cy] = path((tk - T0) / (T1 - T0));
+        if (Math.hypot(cx - sx, cy - sy) < 58) { tt = tk; break; }
+      }
+      pt.push(tt === Infinity ? T1 + .3 + rand(b.x * 9 + b.y * 3 + b.z) * .6 : tt);
+    });
+    scene.cache5 = pt;
+  }
+  const pt = scene.cache5;
+  let last = 'stone', placed = 0;
+  const items = blocks.map((b, i) => ({ ...b, p: pt[i] }));
+  items.forEach(b => { if (t >= b.p) { placed++; if (!last.p || b.p > last.p) last = b; } });
+  sortBlocks(items).forEach(b => {
+    if (t >= b.p) cube(b.x, b.y, b.z, COL[b.t], 'solid', back(seg(t, b.p, b.p + .18)));
+    else cube(b.x, b.y, b.z, COL[b.t], 'ghost', 1);
+  });
+  // crosshair
+  const [cx, cy] = path((t - T0) / (T1 - T0));
+  if (t > T0 - .3 && t < T1 + .4) {
+    g.save(); g.strokeStyle = '#fff'; g.lineWidth = 5; g.shadowColor = 'rgba(0,0,0,.6)'; g.shadowBlur = 8;
+    g.beginPath(); g.moveTo(cx - 22, cy); g.lineTo(cx + 22, cy); g.moveTo(cx, cy - 22); g.lineTo(cx, cy + 22); g.stroke(); g.restore();
+  }
+  // hotbar
+  const cur = typeof last === 'string' ? last : last.t;
+  const sel = Math.max(0, HOT.indexOf(cur));
+  const hx = W / 2 - 9 * 92 / 2, hy = H - 120;
+  rr(hx - 10, hy - 10, 9 * 92 + 20, 104, 16); g.fillStyle = 'rgba(0,0,0,.55)'; g.fill();
+  HOT.forEach((h, i) => {
+    const x = hx + i * 92;
+    rr(x + 4, hy + 4, 80, 76, 10); g.fillStyle = 'rgba(255,255,255,.06)'; g.fill();
+    const save = ISO; ISO = { cx: x + 44, cy: hy + 48, s: 26 }; cube(-.5, -.5, -.5, COL[h]); ISO = save;
+    if (i === sel) { g.save(); rr(x, hy, 88, 84, 12); g.lineWidth = 6; g.strokeStyle = '#fff'; g.stroke(); g.restore(); }
+  });
+  // right chips
+  const L = [['看着就放', 1.2], ['自动换成需要的物品', 3.4], ['方向自动放对（楼梯、漏斗、活塞…）', 5.6], ['先放支撑，火把按钮后放', 7.8]];
+  L.forEach(([s, t0], i) => { const a = easeOut(seg(t, t0, t0 + .5)); if (a > 0) { g.save(); g.globalAlpha = a; chip(s, 110, 300 + i * 90, i === L.filter(l => t >= l[1]).length - 1 ? 1 : .15, 30); g.restore(); } });
+  text(`已放 ${placed} / ${blocks.length}`, W - 120, 260, 36, '#5ad17a', 'right', 'bold', easeOut(seg(t, 1, 1.5)));
+});
+
+// 6. printer
+scene(8, t => {
+  heading('3', '打印机', '站在附近，自动把投影一块块放出来', t);
+  ISO = { cx: 1060, cy: 380, s: 30 };
+  ground(20, '#3f7d3a', -1, -2, -2);
+  const blocks = [];
+  for (let x = 0; x < 16; x++) for (let z = 0; z < 16; z++) {
+    const ring = Math.max(Math.abs(x - 7.5), Math.abs(z - 7.5));
+    const t2 = ((x * 3 + z * 5) % 7 === 0) ? 'gold' : (ring > 6 ? 'stone' : (ring > 3 ? 'plank' : 'glass'));
+    blocks.push({ x, y: 0, z, t: t2 });
+    if (ring > 6.9 && (x + z) % 3 !== 0) blocks.push({ x, y: 1, z, t: 'brick' in COL ? 'roof' : 'stone' });
+  }
+  // player walks
+  const u = ease(seg(t, .5, 7.2));
+  const px = lerp(1, 14, u), pz = lerp(2, 13, Math.sin(u * Math.PI * .9) * .5 + u * .5);
+  const R = 4.5;
+  if (!scene.p6) scene.p6 = blocks.map(() => Infinity);
+  // compute placement time: first time within radius (simulate)
+  if (!scene.p6done) {
+    for (let k = 0; k <= 800; k++) {
+      const tk = 8 * k / 800; const uk = ease(seg(tk, .5, 7.2));
+      const qx = lerp(1, 14, uk), qz = lerp(2, 13, Math.sin(uk * Math.PI * .9) * .5 + uk * .5);
+      blocks.forEach((b, i) => { if (scene.p6[i] === Infinity && Math.hypot(b.x + .5 - qx, b.z + .5 - qz) < R) scene.p6[i] = tk + .15 + rand(i) * .5; });
+    }
+    scene.p6done = true;
+  }
+  const items = blocks.map((b, i) => ({ ...b, p: scene.p6[i] }));
+  const pl = { x: px - .5, y: 0, z: pz - .5, player: true };
+  sortBlocks(items.concat([pl])).forEach(b => {
+    if (b.player) {
+      const [sx, sy] = P(px, 0, pz);
+      // radius ring
+      g.save(); g.beginPath();
+      for (let a = 0; a <= 64; a++) { const an = a / 64 * Math.PI * 2; const [rx, ry] = P(px + Math.cos(an) * R, 1.02, pz + Math.sin(an) * R); a ? g.lineTo(rx, ry) : g.moveTo(rx, ry); }
+      g.strokeStyle = 'rgba(90,209,122,.8)'; g.lineWidth = 3; g.setLineDash([10, 8]); g.stroke(); g.restore();
+      const [hx, hy] = P(px, 1, pz);
+      g.save(); g.fillStyle = '#3b6fd6'; rr(hx - 12, hy - 70, 24, 56, 8); g.fill(); g.fillStyle = '#f1c27d'; rr(hx - 13, hy - 96, 26, 26, 6); g.fill(); g.restore();
+      return;
+    }
+    if (t >= b.p) cube(b.x, b.y, b.z, COL[b.t] || COL.stone, 'solid', back(seg(t, b.p, b.p + .2)));
+    else cube(b.x, b.y, b.z, COL[b.t] || COL.stone, 'ghost', 1);
+  });
+  const L = [['手持模式：联机服务器也能用', 1.5], ['单人还能一键粘贴整个结构', 4.0]];
+  L.forEach(([s, t0], i) => { const a = easeOut(seg(t, t0, t0 + .5)); if (a > 0) { g.save(); g.globalAlpha = a; chip(s, 110, 300 + i * 90, 1, 30); g.restore(); } });
+});
+
+// 7. display
+scene(7.5, t => {
+  heading('4', '显示', '建的时候需要的信息都在屏幕上', t);
+  // material list
+  const a1 = easeOut(seg(t, .4, 1.0));
+  card(110, 270, 760, 560, a1);
+  g.save(); g.globalAlpha = a1;
+  text('材料清单', 160, 330, 40, '#fff', 'left', 'bold');
+  text('先列还缺的', 840, 330, 28, '#8fa3c2', 'right');
+  const mats = [['stone', '圆石', 320], ['plank', '橡木木板', 196], ['log', '橡木原木', 48], ['glass', '玻璃', 36], ['roof', '砖块', 84]];
+  mats.forEach(([k, n, total], i) => {
+    const y = 410 + i * 86;
+    const save = ISO; ISO = { cx: 190, cy: y + 4, s: 26 }; cube(-.5, -.5, -.5, COL[k]); ISO = save;
+    text(n, 240, y, 32, '#e3eaf5');
+    const have = Math.round(total * clamp(seg(t, 1.0 + i * .2, 5.5 + i * .2)) * (0.45 + .5 * rand(i + 3)));
+    text(`${have} / ${total}`, 830, y, 30, '#5ad17a', 'right');
+    rr(240, y + 26, 590, 12, 6); g.fillStyle = 'rgba(255,255,255,.1)'; g.fill();
+    rr(240, y + 26, 590 * have / total, 12, 6); g.fillStyle = '#5ad17a'; g.fill();
+  });
+  g.restore();
+  // HUD
+  const a2 = easeOut(seg(t, 1.2, 1.8));
+  card(960, 270, 850, 230, a2);
+  g.save(); g.globalAlpha = a2;
+  const tps = (20 - .2 * Math.abs(Math.sin(t * 1.3))).toFixed(1), mspt = (11.5 + 3 * Math.abs(Math.sin(t * 2.1))).toFixed(1);
+  text('信息 HUD', 1010, 330, 36, '#fff', 'left', 'bold');
+  text(`TPS ${tps}`, 1010, 420, 52, '#5ad17a', 'left', 'bold');
+  text(`MSPT ${mspt}`, 1300, 420, 52, '#9fd8ff', 'left', 'bold');
+  text('坐标 · 朝向 · 区块', 1640, 420, 28, '#8fa3c2', 'left');
+  g.restore();
+  // redstone power line
+  const a3 = easeOut(seg(t, 2.0, 2.6));
+  card(960, 540, 850, 290, a3);
+  g.save(); g.globalAlpha = a3;
+  text('红石能量 · 区块边界 · 容器预览', 1010, 600, 34, '#fff', 'left', 'bold');
+  const sig = Math.min(15, Math.floor(seg(t, 2.4, 5.0) * 16));
+  for (let i = 0; i < 12; i++) {
+    const pw = Math.max(0, sig - i);
+    const x = 1010 + i * 64, y = 670;
+    rr(x, y, 56, 56, 8); g.fillStyle = pw > 0 ? `rgb(${110 + pw * 9},${20 + pw * 2},20)` : '#3a1c1c'; g.fill();
+    text(String(pw), x + 28, y + 29, 26, pw ? '#fff0f0' : '#8a6b6b', 'center', 'bold');
+  }
+  text('红石线上直接显示能量等级', 1010, 775, 26, '#8fa3c2');
+  g.restore();
+});
+
+// 8. player + tools
+scene(7, t => {
+  heading('5', '玩家 & 工具', '生存里常用的小帮手', t);
+  const P1 = [['🏃', '自动疾跑'], ['🧗', '防掉边'], ['🖱️', '自动点击'], ['⛏️', '自动换工具'], ['📦', '自动补货'], ['🪂', '换鞘翅'], ['👻', '灵魂出窍 /fc']];
+  const P2 = [['💾', '保存选区为结构'], ['🔢', '漏斗计数器'], ['🔷', '形状'], ['📍', '路标']];
+  text('玩家', 120, 300, 40, '#5ad17a', 'left', 'bold', easeOut(seg(t, .3, .8)));
+  P1.forEach(([e, n], i) => {
+    const a = back(seg(t, .5 + i * .18, 1.0 + i * .18)); if (a <= 0) return;
+    const x = 120 + (i % 4) * 430, y = 350 + Math.floor(i / 4) * 170;
+    g.save(); g.globalAlpha = clamp(a); g.translate(x + 200, y + 70); g.scale(a, a); g.translate(-(x + 200), -(y + 70));
+    card(x, y, 400, 140, 1);
+    text(e, x + 70, y + 72, 56, '#fff', 'center', '', 1, EMOJI);
+    text(n, x + 130, y + 72, 36, '#e8eef8');
+    g.restore();
+  });
+  text('工具', 120, 730, 40, '#9fd8ff', 'left', 'bold', easeOut(seg(t, 2.0, 2.5)));
+  P2.forEach(([e, n], i) => {
+    const a = back(seg(t, 2.2 + i * .18, 2.7 + i * .18)); if (a <= 0) return;
+    const x = 120 + i * 430, y = 780;
+    g.save(); g.globalAlpha = clamp(a); g.translate(x + 200, y + 70); g.scale(a, a); g.translate(-(x + 200), -(y + 70));
+    card(x, y, 400, 140, 1);
+    text(e, x + 70, y + 72, 56, '#fff', 'center', '', 1, EMOJI);
+    text(n, x + 130, y + 72, 34, '#e8eef8');
+    if (i === 1) text(String(Math.floor(seg(t, 3, 6.8) * 1280)) + ' 个/时', x + 380, y + 30, 22, '#5ad17a', 'right', 'bold');
+    g.restore();
+  });
+});
+
+// 9. extra mods
+scene(6, t => {
+  heading('+', '另外两个小模组', '和 TechKi 分开装，想用再装', t);
+  const a1 = easeOut(seg(t, .4, 1.0)), a2 = easeOut(seg(t, .9, 1.5));
+  card(150, 300, 760, 560, a1); card(1010, 300, 760, 560, a2);
+  g.save(); g.globalAlpha = a1;
+  text('假人', 210, 370, 48, '#fff', 'left', 'bold');
+  text('聊天输入 /bot 打开面板', 210, 440, 32, '#b8c7de');
+  text('生成、移动、攻击、使用', 210, 490, 32, '#b8c7de');
+  // bot figures
+  for (let i = 0; i < 3; i++) {
+    const x = 330 + i * 200, y = 720 + Math.sin(t * 3 + i) * 6;
+    const k = back(seg(t, 1.2 + i * .3, 1.7 + i * .3)); if (k <= 0) continue;
+    g.save(); g.translate(x, y); g.scale(k, k);
+    g.fillStyle = '#3b6fd6'; rr(-30, -60, 60, 90, 10); g.fill(); g.fillStyle = '#f1c27d'; rr(-28, -120, 56, 56, 10); g.fill();
+    g.fillStyle = '#222'; g.fillRect(-14, -98, 8, 8); g.fillRect(6, -98, 8, 8);
+    g.fillStyle = '#2d4f9a'; g.fillRect(-28, 30, 24, 40); g.fillRect(4, 30, 24, 40);
+    g.restore();
+  }
+  text('单人或自己开的局域网', 210, 820, 26, '#7f91ad');
+  g.restore();
+  g.save(); g.globalAlpha = a2;
+  text('平躺掉落物', 1070, 370, 48, '#fff', 'left', 'bold');
+  text('掉在地上的物品平躺', 1070, 440, 32, '#b8c7de');
+  text('不转、不浮，看着更真实', 1070, 490, 32, '#b8c7de');
+  ISO = { cx: 1390, cy: 640, s: 46 };
+  ground(5, '#3f7d3a', -1, -2, -2);
+  const f = ease(seg(t, 1.8, 3.0));
+  const cols = ['#e2b23c', '#c62828', '#4fc3f7'];
+  cols.forEach((c, i) => {
+    const x = -1.4 + i * 1.3, z = -.6 + i * .5;
+    const bob = (1 - f) * (.35 + .1 * Math.sin(t * 4 + i));
+    if (f < 1) {
+      // upright spinning sprite
+      const [sx, sy] = P(x + .5, .6 + bob, z + .5); const w = 46 * Math.abs(Math.cos(t * 3 + i));
+      g.save(); g.globalAlpha *= 1 - f; g.fillStyle = c; g.fillRect(sx - w / 2, sy - 46, w, 46); g.restore();
+    }
+    const top = [P(x + .1, .02, z + .1), P(x + .9, .02, z + .1), P(x + .9, .02, z + .9), P(x + .1, .02, z + .9)];
+    g.save(); g.globalAlpha *= f; poly(top); g.fillStyle = c; g.fill(); g.strokeStyle = 'rgba(0,0,0,.35)'; g.stroke(); g.restore();
+  });
+  g.restore();
+});
+
+// 10. outro
+scene(7.5, t => {
+  const a = easeOut(seg(t, .2, 1.0));
+  g.save(); g.globalAlpha = a;
+  grassIcon(W / 2 - 260, 260, 70);
+  text('TechKi', W / 2 + 40, 265, 150, '#fff', 'center', 'bold');
+  g.restore();
+  const rows = [['下载', 'github.com/limdeyi1233-wq/TechKi'], ['也可以', 'LeviLauncher → LeviMC Mods 搜索 TechKi'], ['支持', 'Minecraft 基岩版 1.26.66 · 安卓 64 位']];
+  rows.forEach(([k, v], i) => {
+    const b = easeOut(seg(t, 1.0 + i * .35, 1.6 + i * .35)); if (b <= 0) return;
+    g.save(); g.globalAlpha = b;
+    const y = 470 + i * 110;
+    rr(W / 2 - 600, y - 42, 1200, 84, 22); g.fillStyle = 'rgba(255,255,255,.06)'; g.fill();
+    text(k, W / 2 - 560, y, 34, '#5ad17a', 'left', 'bold');
+    text(v, W / 2 - 400, y, 36, '#e8eef8');
+    g.restore();
+  });
+  text('非官方社区项目，与 Mojang、Microsoft、LeviMC 无关', W / 2, 920, 26, '#6f809c', 'center', '', easeOut(seg(t, 2.4, 3.0)));
+  // fade to black at end
+  const f = seg(t, 6.6, 7.5);
+  if (f > 0) { g.fillStyle = `rgba(0,0,0,${f})`; g.fillRect(0, 0, W, H); }
+});
+
+const STARTS = []; { let s = 0; for (const sc of scenes) { STARTS.push(s); s += sc.dur; } }
+const TOTAL = scenes.reduce((a, s) => a + s.dur, 0);
+window.TOTAL = TOTAL;
+
+window.render = function (t) {
+  let i = scenes.length - 1;
+  for (let k = 0; k < scenes.length; k++) if (t < STARTS[k] + scenes[k].dur) { i = k; break; }
+  const lt = t - STARTS[i];
+  g.setLineDash([]); g.globalAlpha = 1;
+  bg(t);
+  g.save(); scenes[i].fn(lt); g.restore();
+  // transition: fade through dark
+  const d = scenes[i].dur;
+  let fade = 0;
+  if (i > 0) fade = Math.max(fade, 1 - seg(lt, 0, .35));
+  if (i < scenes.length - 1) fade = Math.max(fade, seg(lt, d - .3, d));
+  if (fade > 0) { g.fillStyle = `rgba(11,15,26,${fade})`; g.fillRect(0, 0, W, H); }
+};
+if (location.hash === '#play') { const t0 = performance.now(); (function loop() { render(((performance.now() - t0) / 1000) % TOTAL); requestAnimationFrame(loop); })(); }
+</script></body></html>

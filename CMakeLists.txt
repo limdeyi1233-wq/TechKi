@@ -34,6 +34,8 @@ add_library(lamium_core STATIC
     src/game/BlockTag.cpp
     src/game/Helpers.cpp
     src/game/LibFile.cpp
+    src/game/GameModule.cpp
+    src/game/KnownVtables.cpp
     src/bot/BotCommand.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp
@@ -85,7 +87,6 @@ add_library(techki SHARED
     src/Settings.cpp
     src/Waypoints.cpp
     src/FigureStore.cpp
-    src/game/GameModule.cpp
     src/game/CameraProbe.cpp
     src/game/BlockReader.cpp
     src/game/ServerBridge.cpp

@@ -1,5 +1,8 @@
 #include "game/GameModule.h"
 
+#include "game/KnownVtables.h"
+
+#include <algorithm>
 #include <cstring>
 #include <link.h>
 
@@ -56,23 +59,21 @@ bool GameModule::isCode(std::uintptr_t addr) const {
   return false;
 }
 
-std::uintptr_t GameModule::findString(std::string_view bytes) const {
-  // RTTI names live in the first, read-only + executable segment (.rodata).
+std::vector<std::uintptr_t> GameModule::findStrings(std::string_view bytes) const {
+  // RTTI names live in the read-only segments (.rodata). Whole matches only, NUL included.
+  std::vector<std::uintptr_t> out;
   for (const auto &s : mSegments) {
     if (s.write) continue;
-    const char *begin = reinterpret_cast<const char *>(s.start);
-    const char *end = begin + s.size;
-    const char *p = begin;
+    const char *p = reinterpret_cast<const char *>(s.start);
+    const char *end = p + s.size;
     while (p < end) {
-      p = static_cast<const char *>(std::memchr(p, bytes[0], std::size_t(end - p)));
-      if (!p || std::size_t(end - p) < bytes.size()) break;
-      // Must start a string (previous byte is NUL) and match including the trailing NUL.
-      if ((p == begin || p[-1] == '\0') && std::memcmp(p, bytes.data(), bytes.size()) == 0)
-        return reinterpret_cast<std::uintptr_t>(p);
-      p++;
+      p = static_cast<const char *>(memmem(p, std::size_t(end - p), bytes.data(), bytes.size()));
+      if (!p) break;
+      out.push_back(reinterpret_cast<std::uintptr_t>(p));
+      p += bytes.size();
     }
   }
-  return 0;
+  return out;
 }
 
 std::vector<std::uintptr_t> GameModule::findPointers(std::uintptr_t value) const {
@@ -93,22 +94,30 @@ std::uintptr_t GameModule::findVtable(std::string_view className) const {
 }
 
 std::vector<std::uintptr_t> GameModule::findVtables(std::string_view className) const {
+  // A build without RTTI names (1.26.71): the table of known ones (the name scan would find nothing).
+  if (const auto vt = knownVtable(className); vt && isCode(*reinterpret_cast<const std::uintptr_t *>(vt))) return {vt};
+  return findVtablesByRtti(className);
+}
+
+std::vector<std::uintptr_t> GameModule::findVtablesByRtti(std::string_view className) const {
   std::vector<std::uintptr_t> out;
-  // Itanium mangled RTTI name: "<len><name>\0".
+  // Itanium mangled RTTI name: "<len><name>\0". Usually it starts a string, but the linker may share it with the
+  // tail of another one ("…\x01" + "9Container\0" in 1.26.52): every place it occurs, kept if a typeinfo points there.
   std::string mangled = std::to_string(className.size()) + std::string(className);
   mangled.push_back('\0');
-  const std::uintptr_t name = findString(mangled);
-  if (!name) return out;
-  for (std::uintptr_t nameSlot : findPointers(name)) {
-    const std::uintptr_t typeinfo = nameSlot - sizeof(void *); // {vptr, name, ...}
-    for (std::uintptr_t tiSlot : findPointers(typeinfo)) {
-      // Vtable: {offset_to_top, typeinfo, functions...}; the primary one has offset_to_top == 0.
-      const auto offsetToTop = *reinterpret_cast<const std::intptr_t *>(tiSlot - sizeof(void *));
-      if (offsetToTop != 0) continue;
-      const std::uintptr_t first = tiSlot + sizeof(void *);
-      if (isCode(*reinterpret_cast<const std::uintptr_t *>(first))) out.push_back(first);
+  for (const std::uintptr_t name : findStrings(mangled))
+    for (std::uintptr_t nameSlot : findPointers(name)) {
+      const std::uintptr_t typeinfo = nameSlot - sizeof(void *); // {vptr, name, ...}
+      for (std::uintptr_t tiSlot : findPointers(typeinfo)) {
+        // Vtable: {offset_to_top, typeinfo, functions...}; the primary one has offset_to_top == 0.
+        const auto offsetToTop = *reinterpret_cast<const std::intptr_t *>(tiSlot - sizeof(void *));
+        if (offsetToTop != 0) continue;
+        const std::uintptr_t first = tiSlot + sizeof(void *);
+        if (isCode(*reinterpret_cast<const std::uintptr_t *>(first))) out.push_back(first);
+      }
     }
-  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
   return out;
 }
 

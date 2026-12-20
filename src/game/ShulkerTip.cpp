@@ -14,6 +14,7 @@
 
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
+#include "game/LibFile.h"
 #include "game/Memory.h"
 #include "schematic/Names.h"
 
@@ -21,11 +22,14 @@ namespace lamium::game::shulkertip {
 
 namespace {
 
-constexpr std::size_t kSlotHovertext = 55; // Item::appendFormattedHovertext(stack, level, text, showCategory)
+// Item::appendFormattedHovertext(stack, level, text, showCategory); 1.26.71 dropped a slot before it.
+std::size_t hovertextSlot() { return gameBuild() == GameBuild::V1_26_71 ? 54 : 55; }
 constexpr std::uint32_t kRet = 0xD65F03C0;
 constexpr std::uint32_t kLdrX0X0_10 = 0xF9400800; // ldr x0, [x0, #0x10]: the stack's user data
 constexpr std::uint32_t kStpZeroX0 = 0xA9007C1F;  // stp xzr, xzr, [x0]: the output string cleared
 constexpr std::uint32_t kMovW2_5 = 0x528000A2;    // mov w2, #5: strlen("Items")
+constexpr std::uint32_t kMovW8_5 = 0x528000A8;    // mov w8, #5 (1.21.130: a string_view on the stack)
+constexpr std::uint32_t kLdrX1Off10 = 0xF9400801; // ldr x1, [xN, #0x10] (masked): the user data, read inline
 
 using ListFn = void (*)(void *out, const void *tag);
 using NewFn = void *(*)(std::size_t);
@@ -135,16 +139,24 @@ bool install(std::string &status) {
   if (!gNew || !gDelete) return fail("找不到游戏的内存分配函数");
   const auto vt = mod->findVtable("ShulkerBoxBlockItem");
   if (!vt) return fail("找不到潜影盒物品");
-  const auto fn = *reinterpret_cast<const std::uintptr_t *>(vt + kSlotHovertext * 8);
+  const auto fn = *reinterpret_cast<const std::uintptr_t *>(vt + hovertextSlot() * 8);
   if (!mod->isCode(fn)) return fail("提示函数地址无效");
-  // Its calls: the base hover text, the user data getter, then the list.
-  std::vector<std::uintptr_t> calls;
+  // Its calls: the base hover text, the user data getter (1.21.130 reads it inline: ldr x1, [xN, #0x10]), then the
+  // list, which clears its output string and looks up "Items" (length 5 in w2, or in w8 for a string_view).
+  std::vector<std::pair<std::uintptr_t, std::size_t>> calls; // target, instruction index
   for (std::size_t i = 0; i < 24 && calls.size() < 3; i++)
-    if (auto t = blTarget(fn + i * 4); t && mod->isCode(*t)) calls.push_back(*t);
-  if (calls.size() < 3 || word(calls[1]) != kLdrX0X0_10 || word(calls[1] + 4) != kRet ||
-      !hasWord(calls[2], 16, kStpZeroX0) || !hasWord(calls[2], 24, kMovW2_5))
-    return fail("提示函数和预期不一致");
-  if (pl::memory::hook(reinterpret_cast<void *>(calls[2]), reinterpret_cast<void *>(&listDetour), &gOriginal) != 0)
+    if (auto t = blTarget(fn + i * 4); t && mod->isCode(*t)) calls.emplace_back(*t, i);
+  std::uintptr_t list = 0;
+  for (std::size_t k = 1; k < calls.size() && !list; k++) {
+    const auto [t, at] = calls[k];
+    if (!hasWord(t, 16, kStpZeroX0) || !(hasWord(t, 24, kMovW2_5) || hasWord(t, 24, kMovW8_5))) continue;
+    bool userData = word(calls[k - 1].first) == kLdrX0X0_10 && word(calls[k - 1].first + 4) == kRet;
+    for (std::size_t j = at >= 3 ? at - 3 : 0; j < at; j++)
+      userData |= (word(fn + j * 4) & 0xFFFFFC1Fu) == kLdrX1Off10;
+    if (userData) list = t;
+  }
+  if (!list) return fail("提示函数和预期不一致");
+  if (pl::memory::hook(reinterpret_cast<void *>(list), reinterpret_cast<void *>(&listDetour), &gOriginal) != 0)
     return fail("挂钩失败");
   status = gStatus = "潜影盒内容：已挂钩";
   return true;

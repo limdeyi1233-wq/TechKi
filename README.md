@@ -1,18 +1,18 @@
 # TechKi（安卓版）
 
-Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载。只支持 **基岩版 1.26.66、安卓 64 位**。
+Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载。支持 **基岩版 1.21.130、1.26.21、1.26.33、1.26.45、1.26.52、1.26.66、1.26.71，安卓 64 位**（主要在 1.26.66 上测试；有几个功能只支持部分版本，见[功能详解 · 游戏版本](docs/功能详解.md#游戏版本)）。
 
 ## 下载安装
 
 1. 装好 LeviLauncher，用它装基岩版（需要 Google Play 正版）。
-2. 下载 **[techki-0.81.2.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.81.2.levipack)**，在 LeviLauncher 里导入。
+2. 下载 **[techki-0.82.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.82.0.levipack)**，在 LeviLauncher 里导入。
 3. 进游戏，点屏幕左边的草方块悬浮球打开菜单。
 
 可选的两个模组（和 TechKi 分开装）：
-- 假人：[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)
+- 假人：[techki-bot-1.2.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.2.0.levipack)
 - 平躺掉落物：[techki-itemflat-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.1.0.levipack)
 
-## 功能（0.81.2）
+## 功能（0.82.0）
 
 菜单共 7 页：
 

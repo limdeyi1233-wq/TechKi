@@ -25,8 +25,8 @@ namespace lamium::game {
 namespace {
 
 // LevelRendererPlayer primary vtable slots (Itanium ABI: two destructor slots first).
-constexpr std::size_t kSlotGetCameraType = 2; // returns a constant
 constexpr std::size_t kSlotFrameUpdate = 8;
+constexpr std::uint32_t kStpD11D10 = 0x6DB82BEB, kStpD9D8 = 0x6D0123E9; // stp d11, d10, [sp, #-0x80]!; stp d9, d8, [sp, #0x10]
 constexpr std::size_t kScanBytes = 0x8000;      // of the renderer object itself
 constexpr std::size_t kPointeeBytes = 0x1000;   // of each object it points to
 constexpr std::size_t kMaxPointees = 1024;
@@ -339,15 +339,20 @@ bool installCameraProbe(std::string &status) {
     return false;
   }
   const auto slot = [&](std::size_t i) { return *reinterpret_cast<const std::uintptr_t *>(gVtable + i * 8); };
-  // Sanity check: getCameraType is `mov w0, #imm; ret`.
-  const auto *ct = reinterpret_cast<const std::uint32_t *>(slot(kSlotGetCameraType));
-  if (!mod->isCode(slot(kSlotGetCameraType)) || (ct[0] & 0xFFE0001Fu) != 0x52800000u || ct[1] != 0xD65F03C0u) {
-    status = gStatus = "虚函数表和预期不一致（游戏版本不支持？）";
-    return false;
+  // frameUpdate starts by saving d8-d11 in an 0x80-byte frame. It is slot 8 in every known build except 1.26.45
+  // (slot 9; slot 8 there is another function), so take the nearest slot with that prologue.
+  gTarget = 0;
+  for (const std::size_t i : {kSlotFrameUpdate, kSlotFrameUpdate + 1}) {
+    const std::uintptr_t fn = slot(i);
+    if (!mod->isCode(fn)) continue;
+    const auto *fu = reinterpret_cast<const std::uint32_t *>(fn);
+    if (fu[0] == kStpD11D10 && fu[1] == kStpD9D8) {
+      gTarget = fn;
+      break;
+    }
   }
-  gTarget = slot(kSlotFrameUpdate);
-  if (!mod->isCode(gTarget)) {
-    status = gStatus = "frameUpdate 地址无效";
+  if (!gTarget) {
+    status = gStatus = "虚函数表和预期不一致（游戏版本不支持？）";
     return false;
   }
   void *orig = nullptr;

@@ -2,7 +2,7 @@
 //
 // 只在单人 / 自己开的局域网世界里能用（服务器在自己手机上，才挂得到服务器那边的函数）。
 // 地址按版本放在 kBuilds 里（按 build-id 选），对不上的版本一个 hook 都不装。
-// 新版本用 tools/port_bot.py 找地址；下面列的是 1.26.66 的。
+// 新版本用 tools/port_bot.py 找地址；已适配 1.26.45 / 1.26.52 / 1.26.66 / 1.26.71，下面列的是 1.26.66 的。
 //
 // 用到的接口（libminecraftpe.so 1.26.66 文件 VA）：
 //   * ServerNetworkHandler::handle(NetworkIdentifier const&, CommandRequestPacket const&)  0xcbda854
@@ -20,6 +20,7 @@
 //   * Actor+0x1f0 → Level*；*(Actor+0x228) → 位置（玩家是眼睛高度）；*(Actor+0x238) → (pitch, yaw)
 //   * Actor::getDimensionId 0xfd8344c；Actor 虚函数槽 22 = teleportTo（SimulatedPlayer 改写成先停导航）
 #include <dlfcn.h>
+#include <link.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -41,30 +42,22 @@
 #include <pl/Input.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
-#include <pl/memory/Patch.hpp>
-#include <pl/memory/Vtable.hpp>
 
 #include "bot/BotCommand.h"
 
 namespace {
 
-constexpr const char *kVersion = "1.1.0";
+constexpr const char *kVersion = "1.2.0";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.bot";
 
 // ---- 每个版本的地址表 ----
 // 新版本：tools/port_bot.py libminecraftpe.so 会找出全部地址并打印一条 kBuilds 记录，核对后加进来。
 // 加载时按 build-id 选一条；一条都对不上就一个 hook 都不装。
-struct Anchor {
-    std::string_view rtti;  // RTTI 名（带长度前缀），版本里随便哪个稳定的虚函数都行，只用来算基址
-    std::size_t slot;
-    std::uintptr_t va;
-};
 struct Build {
     const char *version;
     const char *buildId;  // 40 个十六进制字符
     std::uintptr_t noteVa;  // NT_GNU_BUILD_ID 那条 note 的文件 VA
-    Anchor anchors[3];
     std::uintptr_t handle, getServerPlayer, onTick, create, simDtor, simVt, setSelectedSlot, getDim;
     std::uintptr_t jump, localMove, stopMoving, attack, useItemInSlot, interact, stopDestroying, stopInteracting,
         stopUsingItem, dropSelected, disconnect, respawn, lookAt, playerDtor;
@@ -73,12 +66,33 @@ struct Build {
 
 constexpr Build kBuilds[] = {
     {
+        "1.26.45",
+        "868e275cb295e9a275bb29d2258edc2f7dc48761",
+        0x1281c098,
+        0xc1c0fb8, 0xc1e3b84, 0xc1d27fc, 0xe582434, 0xe588654, 0x121dcf68, 0xf0c73f0, 0xec79c90, 0xe583290, 0xe583914, 0xe5842b4, 0xe58436c, 0xe5849f4, 0xe584edc, 0xe58315c, 0xe58538c, 0xe584be4, 0xe584da8, 0xe5858f4, 0xe585a9c, 0xe585398, 0xe5758b4,
+        0x90, 0xa50, 0x10, 0x10, 0x30, 0x208, 0x218, 22,
+    },
+    {
+        "1.26.52",
+        "56de9eed077631e03a31f4f58eb2f0e00071d335",
+        0x135f4098,
+        0xc55e4c4, 0xc58198c, 0xc57061c, 0xec51630, 0xec5d758, 0x12f66780, 0xf9f87e8, 0xf560678, 0xec526c8, 0xec52d4c, 0xec5254c, 0xec536ec, 0xec53d80, 0xec54284, 0xec523e0, 0xec54738, 0xec53f78, 0xec5413c, 0xec54ca0, 0xec54e44, 0xec54744, 0xec44ba0,
+        0x98, 0xa50, 0x10, 0x10, 0x30, 0x208, 0x218, 22,
+    },
+    {
         "1.26.66",
         "e96ddd68541814923c35460f8b99f27a66c51232",
         0x14320098,
-        {{"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4}, {"20LoopbackPacketSender", 3, 0xcc89f38}, {"14ClientInstance", 24, 0x9b7b418}},
         0xcbda854, 0xcbfb8e0, 0xcbec170, 0xf428c84, 0xf477070, 0x13c78548, 0x102039d4, 0xfd8344c, 0xf429c00, 0xf42a284, 0xf429a84, 0xf42ac24, 0xf42b1e8, 0xf42b77c, 0xf429918, 0xf42bc38, 0xf42b464, 0xf42b630, 0xf42c1a0, 0xf42c344, 0xf42bc44, 0xf4a1660,
         0x98, 0xa50, 0x10, 0x10, 0x30, 0x228, 0x238, 22,
+    },
+    {
+        // 游戏类没有 RTTI 名：tools/port_bot.py 用 --vt 给出几张虚表（见 docs/开发.md「游戏版本」）
+        "1.26.71",
+        "fe42af0577971740c92ff18cd32978ef4287d824",
+        0x14468098,
+        0xc5ca3b8, 0xc5ea578, 0xc5da8c4, 0xec87294, 0xecd6084, 0x13db6d08, 0xfc381a0, 0xf585d74, 0xec8828c, 0xec88910, 0xec8810c, 0xec892b0, 0xec898dc, 0xec89e70, 0xec87fa0, 0xec8a32c, 0xec89b58, 0xec89d24, 0xec8a8d0, 0xec8aa74, 0xec8a374, 0xed00a64,
+        0x98, 0xa50, 0x10, 0x10, 0x30, 0x230, 0x240, 22,
     },
 };
 
@@ -95,19 +109,51 @@ R call(std::uintptr_t va, A... a) {
 
 int hexNibble(char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
 
-bool matches(const Build &b) {
-    std::uintptr_t base = 0;
-    for (const auto &a : b.anchors) {
-        const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
-        if (!fn || fn < a.va) return false;
-        if (base && fn - a.va != base) return false;
-        base = fn - a.va;
-    }
+/** 已加载的游戏库：装载偏移（文件 VA + 它 = 运行地址）和 build-id 那条 note 的文件 VA、内容（从程序头读，不碰别的内存）。 */
+struct Loaded {
+    std::uintptr_t bias = 0;
+    std::uintptr_t noteVa = 0;
+    std::uint8_t note[36]{};
+};
+Loaded loadedGame() {
+    Loaded out;
+    dl_iterate_phdr(
+        [](dl_phdr_info *info, size_t, void *data) -> int {
+            const std::string_view name = info->dlpi_name ? info->dlpi_name : "";
+            if (name.size() < kLib.size() || name.substr(name.size() - kLib.size()) != kLib) return 0;
+            auto &o = *static_cast<Loaded *>(data);
+            o.bias = info->dlpi_addr;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto &ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_NOTE) continue;
+                const auto *p = reinterpret_cast<const std::uint8_t *>(info->dlpi_addr + ph.p_vaddr);
+                const auto *end = p + ph.p_memsz;
+                while (p + 12 <= end) {
+                    std::uint32_t namesz, descsz, type;
+                    std::memcpy(&namesz, p, 4);
+                    std::memcpy(&descsz, p + 4, 4);
+                    std::memcpy(&type, p + 8, 4);
+                    const std::size_t size = 12 + ((namesz + 3) & ~3u) + ((descsz + 3) & ~3u);
+                    if (p + size > end) break;
+                    if (type == 3 && namesz == 4 && descsz == 20 && std::memcmp(p + 12, "GNU", 4) == 0) {
+                        o.noteVa = reinterpret_cast<std::uintptr_t>(p) - info->dlpi_addr;
+                        std::memcpy(o.note, p, sizeof o.note);
+                    }
+                    p += size;
+                }
+            }
+            return 1;
+        },
+        &out);
+    return out;
+}
+
+bool matches(const Build &b, const Loaded &g) {
+    if (!g.bias || g.noteVa != b.noteVa) return false;
     std::uint8_t want[36] = {0x04, 0, 0, 0, 0x14, 0, 0, 0, 0x03, 0, 0, 0, 'G', 'N', 'U', 0};
     for (int i = 0; i < 20; ++i) want[16 + i] = std::uint8_t(hexNibble(b.buildId[2 * i]) << 4 | hexNibble(b.buildId[2 * i + 1]));
-    const auto note = pl::memory::readBytes(base + b.noteVa, sizeof want);
-    if (note.size() != sizeof want || std::memcmp(note.data(), want, sizeof want) != 0) return false;
-    gBase = base;
+    if (std::memcmp(g.note, want, sizeof want) != 0) return false;
+    gBase = g.bias;
     return true;
 }
 
@@ -118,8 +164,9 @@ std::string supportedList() {
 }
 
 const char *checkGameVersion() {
+    const Loaded g = loadedGame();
     for (const auto &b : kBuilds) {
-        if (matches(b)) {
+        if (matches(b, g)) {
             gB = &b;
             return nullptr;
         }

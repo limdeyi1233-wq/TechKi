@@ -1,6 +1,7 @@
 #include "game/LibFile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <elf.h>
@@ -194,6 +195,66 @@ std::optional<LoadedLib> findLoadedLib(std::string_view name, std::string &why) 
   }
   why = "读不了 " + (lib.path.empty() ? std::string("（不是从文件加载的）") : lib.path);
   return std::nullopt;
+}
+
+std::string loadedBuildId(std::string_view name) {
+  FindCtx ctx;
+  ctx.name = name;
+  dl_iterate_phdr(
+      [](dl_phdr_info *info, size_t, void *data) -> int {
+        auto &c = *static_cast<FindCtx *>(data);
+        if (!info->dlpi_name || !endsWith(info->dlpi_name, c.name)) return 0;
+        for (int i = 0; i < info->dlpi_phnum && c.buildId.empty(); i++) {
+          const auto &ph = info->dlpi_phdr[i];
+          if (ph.p_type == PT_NOTE)
+            c.buildId = buildIdIn(reinterpret_cast<const unsigned char *>(info->dlpi_addr + ph.p_vaddr), ph.p_memsz);
+        }
+        c.found = true;
+        return 1;
+      },
+      &ctx);
+  return ctx.buildId;
+}
+
+namespace {
+struct KnownBuild {
+  std::string_view id;
+  GameBuild build;
+  std::string_view name;
+};
+constexpr KnownBuild kBuilds[] = {
+    {"a1d9a1bc8bbbef3a96cb9f28fb050ebc2e137433", GameBuild::V1_21_130, "1.21.130"},
+    {"f63cd9d5270c274bb9422f050a3677ccdeb8b8b5", GameBuild::V1_26_21, "1.26.21"},
+    {"2e318db12824cadb2618754ab7c82fa96fb30659", GameBuild::V1_26_33, "1.26.33"},
+    {"868e275cb295e9a275bb29d2258edc2f7dc48761", GameBuild::V1_26_45, "1.26.45"},
+    {"56de9eed077631e03a31f4f58eb2f0e00071d335", GameBuild::V1_26_52, "1.26.52"},
+    {"e96ddd68541814923c35460f8b99f27a66c51232", GameBuild::V1_26_66, "1.26.66"},
+    {"fe42af0577971740c92ff18cd32978ef4287d824", GameBuild::V1_26_71, "1.26.71"},
+};
+} // namespace
+
+GameBuild buildFromId(std::string_view id) {
+  const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
+  for (const auto &b : kBuilds)
+    if (b.id.size() == id.size() && std::equal(id.begin(), id.end(), b.id.begin(), [&](char x, char y) { return lower(x) == y; }))
+      return b.build;
+  return GameBuild::Unknown;
+}
+
+GameBuild gameBuild() {
+  static std::atomic<int> cached{-1};
+  if (const int c = cached.load(std::memory_order_relaxed); c >= 0) return GameBuild(c);
+  const auto id = loadedBuildId("libminecraftpe.so");
+  if (id.empty()) return GameBuild::Unknown; // 还没加载：下次再看
+  const auto b = buildFromId(id);
+  cached.store(int(b), std::memory_order_relaxed);
+  return b;
+}
+
+std::string_view gameBuildName(GameBuild b) {
+  for (const auto &k : kBuilds)
+    if (k.build == b) return k.name;
+  return "未知版本";
 }
 
 bool copyLoadedLib(const LoadedLib &lib, const std::filesystem::path &to, std::string &why) {

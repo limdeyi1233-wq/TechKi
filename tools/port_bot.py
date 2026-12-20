@@ -86,8 +86,12 @@ class Lib:
 
     # ---- RTTI ----
     def vtables(self, name, raw=False):
-        """Address points of the vtables of class `name` (lowest first); raw = already mangled."""
-        mangled = (name if raw else f'{len(name)}{name}').encode() + b'\0'
+        """Address points of the vtables of class `name` (lowest first); raw = already mangled.
+        A build without RTTI class names (1.26.71) gives them on the command line: --vt Name=0xA,0xB."""
+        key = name if raw else f'{len(name)}{name}'
+        if key in VT_OVERRIDE:
+            return VT_OVERRIDE[key]
+        mangled = key.encode() + b'\0'
         out = []
         for m in re.finditer(re.escape(mangled), self.data):
             if m.start() > 0 and self.data[m.start() - 1] != 0:
@@ -177,8 +181,17 @@ def imm(op):
     return int(op.split('#')[-1].rstrip(']!'), 16)
 
 
+VT_OVERRIDE = {}
+
+
 def main():
-    lib = Lib(sys.argv[1])
+    args = sys.argv[1:]
+    while '--vt' in args:  # --vt 12ServerPlayer=0x13dba9a8[,0x...]: vtables of a build without RTTI names
+        i = args.index('--vt')
+        k, v = args[i + 1].split('=')
+        VT_OVERRIDE[k] = [int(x, 16) for x in v.split(',')]
+        del args[i:i + 2]
+    lib = Lib(args[0])
     r = {}
     notes = []
 
@@ -200,15 +213,6 @@ def main():
             p += size
     need('note' in r, 'no build-id note')
     print('build-id', r['note'][16:].hex(), 'note at', hex(r['note_va']))
-
-    # version anchors (same RTTI slots as the soul module; only need to be stable within one build)
-    anchors = [('31ClientInputUpdateSystemInternal', 6), ('20LoopbackPacketSender', 3), ('14ClientInstance', 24)]
-    r['anchors'] = []
-    for name, s in anchors:
-        aps = lib.vtables(name.lstrip('0123456789'))
-        need(aps, f'anchor {name}')
-        r['anchors'].append((name, s, lib.slot(aps[0], s)))
-    print('anchors', [(n, s, hex(v)) for n, s, v in r['anchors']])
 
     # NetEventCallback::handle(CommandRequestPacket): offset taken from the packet's dispatcher thunk
     disp = lib.vtables('31PacketHandlerDispatcherInstanceI20CommandRequestPacketLb0EE', raw=True)
@@ -269,8 +273,12 @@ def main():
     gsp_off, n = cnt.most_common(1)[0]
     r['get_server_player'] = lib.slot(snh[0], gsp_off // 8)
     print('SNH::_getServerPlayer at primary vtable +%#x (%d handlers) =' % (gsp_off, n), hex(r['get_server_player']))
-    for ins in lib.dis(r['get_server_player'], 20):
-        if ins.mnemonic == 'ldr' and ins.op_str.startswith('x0, [x0, #'):
+    # this (x0) may be copied first (1.26.45/52: mov x21, x0, then an assert block before the load)
+    this = {'x0'}
+    for ins in lib.dis(r['get_server_player'], 60):
+        if ins.mnemonic == 'mov' and ins.op_str.endswith(', x0'):
+            this.add(ins.op_str.split(',')[0])
+        if ins.mnemonic == 'ldr' and ins.op_str.startswith('x0, [') and ins.op_str[5:].split(',')[0] in this and '#' in ins.op_str:
             r['snh_level'] = imm(ins.op_str)
             break
     need('snh_level' in r, 'SNH level member')
@@ -303,6 +311,10 @@ def main():
             if any(x.mnemonic == 'movk' and x.op_str.endswith('#0xdead, lsl #16') for x in body):
                 c9.add(s)
     c9 = [s for s in c9 if lib.callers(s)]
+    if len(c9) > 1:  # 1.26.21/33: another function has both too; the real one builds a SimulatedPlayer
+        # the one among SimulatedPlayer's own functions (next to its destructor)
+        c9 = [min(c9, key=lambda s: abs(s - r['sim_dtor']))]
+        notes.append('check: create (inner) had more than one candidate; took the one nearest SimulatedPlayer\'s destructor')
     need(len(c9) == 1, f'create (inner) candidates {[hex(x) for x in c9]}')
     create9 = c9[0]
     c6 = lib.callers(create9)
@@ -314,8 +326,10 @@ def main():
         if x.mnemonic == 'bl' and ins[k + 1].mnemonic == 'cmp' and re.fullmatch(r'w0, w\d+', ins[k + 1].op_str):
             r['get_dim'] = int(x.op_str[1:], 16)
             break
-    need('get_dim' in r, 'getDimensionId')
-    print('Actor::getDimensionId', hex(r['get_dim']))
+    if 'get_dim' not in r:  # 1.26.21/33 inline it here; the out-of-line one comes from another build's function map
+        r['get_dim'] = 0
+        notes.append('check: getDimensionId is inlined in create; fill it in by hand (1.26.66: 0xfd8344c)')
+    print('Actor::getDimensionId', hex(r['get_dim']) if r['get_dim'] else 'inlined')
 
     # Level::getNetEventCallback: what GameTest's spawnSimulatedPlayer calls right before create
     for site in lib.callers(r['create']):
@@ -393,6 +407,14 @@ def main():
                     r['set_selected_slot'] = int(y.op_str[1:], 16)
                     break
             break
+    if 'set_selected_slot' not in r:  # 1.26.45/52: (this, item, bool select, slot): tbz w<select>, then bl
+        for k, x in enumerate(ins):
+            if x.mnemonic == 'tbz' and x.op_str.split(',')[1].strip() == '#0':
+                for y in ins[k + 1:k + 5]:
+                    if y.mnemonic == 'bl':
+                        r['set_selected_slot'] = int(y.op_str[1:], 16)
+                        break
+                break
     need('set_selected_slot' in r, 'setSelectedSlot')
     print('Player::setSelectedSlot', hex(r['set_selected_slot']))
 
@@ -406,7 +428,9 @@ def main():
         if ins[0].mnemonic == 'ldr' and ins[0].op_str.startswith('x0, [x0, #') and ins[1].mnemonic == 'ret':
             pos = imm(ins[0].op_str)
             break
-    need(pos is not None, 'getPosition next to getRotation')
+    if pos is None:  # 1.26.45: no getter there; the position sits 0x10 before the rotation in every known build
+        pos = r['rot'] - 0x10
+        notes.append('check: no getPosition next to getRotation; took rotation - 0x10')
     r['pos'] = pos
     print('Actor: position at *(+%#x), rotation at *(+%#x)' % (r['pos'], r['rot']))
     notes.append('check: position member is a guess from the getter next to getRotation (1.26.66: +0x228 / +0x238)')
@@ -417,7 +441,6 @@ def main():
     print('        "<版本号>",')
     print('        "%s",' % r['note'][16:].hex())
     print('        %#x,' % r['note_va'])
-    print('        {%s},' % ', '.join('{"%s", %d, %#x}' % a for a in r['anchors']))
     fields = ['handle', 'get_server_player', 'on_tick', 'create', 'sim_dtor', 'sim_vt', 'set_selected_slot', 'get_dim',
               'jump', 'local_move', 'stop_moving', 'attack', 'use_item_in_slot', 'interact', 'stop_destroying',
               'stop_interacting', 'stop_using_item', 'drop_selected', 'disconnect', 'respawn', 'look_at', 'player_dtor']

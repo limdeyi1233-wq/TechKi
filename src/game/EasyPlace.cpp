@@ -17,10 +17,12 @@
 
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
-#include <pl/memory/Vtable.hpp>
 
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
+#include "game/GameModule.h"
+#include "game/KnownVtables.h"
+#include "game/LibFile.h"
 #include "game/InputAssist.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
@@ -37,47 +39,36 @@ namespace {
 using Clock = std::chrono::steady_clock;
 namespace se = schematic::easy;
 
-constexpr std::string_view kLib = "libminecraftpe.so";
-
-// ---- 1.26.66 ----
-// 基址用三个互不相关的 RTTI 接口反推（同灵魂出窍），再核对 build-id 那段 NOTE。
-constexpr std::uintptr_t kBuildNoteVa = 0x14320098;
-constexpr std::uint8_t kBuildNote[36] = {
-    0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'G',  'N',  'U',  0x00, 0xe9, 0x6d,
-    0xdd, 0x68, 0x54, 0x18, 0x14, 0x92, 0x3c, 0x35, 0x46, 0x0f, 0x8b, 0x99, 0xf2, 0x7a, 0x66, 0xc5, 0x12, 0x32};
-struct Anchor {
-  std::string_view rtti;
-  std::size_t slot;
-  std::uintptr_t va;
+// ---- 按版本的地址 ----
+// GameMode 的四个函数从 GameMode 虚表里取（槽 7 buildBlock、8 continueBuildBlock、12 useItem、14 useItemOn），
+// 其余是 Actor / ItemStack 的小函数，按 build-id 选（1.26.52 / 1.26.71 和 1.26.66 逐条核对过机器码）。
+struct EpBuild {
+  GameBuild build;
+  std::size_t levelOff; // Actor → Level*
+  std::uintptr_t isClientSide, region, carried, stackItem, sneakInput;
 };
-constexpr Anchor kAnchors[] = {
-    {"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4},
-    {"20LoopbackPacketSender", 3, 0xcc89f38},
-    {"14ClientInstance", 24, 0x9b7b418},
+constexpr EpBuild kEpBuilds[] = {
+    {GameBuild::V1_26_52, 0x1d0, 0xf56af74, 0xf560600, 0xf57a04c, 0xff7ff3c, 0xf9bd8b8},
+    {GameBuild::V1_26_66, 0x1f0, 0xfd8e5d8, 0xfd833d4, 0xfd9d254, 0x1076eb10, 0x10194854},
+    {GameBuild::V1_26_71, 0x1f0, 0xf590280, 0xf585cfc, 0xf59ebb8, 0xffedba0, 0xfad32b4},
 };
+constexpr std::size_t kSlotBuildBlock = 7, kSlotContinueBuild = 8, kSlotUseItem = 12, kSlotUseItemOn = 14;
+constexpr std::uint32_t kBuildBlockCode[] = {0xD104C3FF, 0xA90D7BFD, 0xF90073FC, 0xA90F67FA};
+constexpr std::uint32_t kUseItemCode[] = {0xA9BC7BFD, 0xA9015FFC, 0xA90257F6, 0xA9034FF4};
 // GameMode::buildBlock(BlockPos const&, FacingID, hand, bool)：SurvivalMode 的 vtable 第 7 格跳到这里，
 // 创造模式直接用它。点击位置 = Level 的 HitResult 的命中点 - pos，填进 ItemUseInventoryTransaction。
-constexpr std::uintptr_t kBuildBlock = 0x1009eed4;
 // GameMode::useItem(ItemStack&, …)：第 12 格（对着空中用东西）。
-constexpr std::uintptr_t kUseItem = 0x100a0c94;
 // GameMode::continueBuildBlock(BlockPos const&, FacingID, HandSlot, float buildDelayScale)：按住放置键时一直调，
 // 离上次放（mLastBuildTime，+0x88，steady_clock 纳秒）过了 200 毫秒（潜行 300、走动最多 180）才调 buildBlock。
-constexpr std::uintptr_t kContinueBuild = 0x1009f440;
 // GameMode::useItemOn(ItemStack&, BlockPos const&, FacingID, Vec3 const&, Block const*, bool)：客户端点方块
 // （buildBlock 里）和服务器收到点方块时都走这里。开头问一次玩家是不是按着潜行（移动输入第 0、18 位，两个小函数），
 // 按着就不和方块互动（Block::use），直接用手上的东西。第一个小函数（第 0 位）：
-constexpr std::uintptr_t kUseItemOn = 0x1009fe48, kSneakInput = 0x10194854;
 constexpr std::uint32_t kUseItemOnCode[] = {0xA9BA7BFD, 0xA9016FFC, 0xA90267FA, 0xA9035FF8, 0xA90457F6, 0xA9054FF4};
 constexpr std::uint32_t kSneakInputCode[] = {0xF9400409, 0x528310EA, 0x72A0316A, 0xB9404128, 0xF9401D2B, 0x4B0B0108};
 constexpr std::size_t kLastBuildTimeOff = 0x88;
 // Actor：Level 在 +0x1f0；isClientSide 包装（Level 的 vtable +0x9f0）；
 // getDimensionBlockSourceConst；拿手上的 ItemStack（hand 1 = 副手）。
-constexpr std::size_t kLevelOff = 0x1f0;
-constexpr std::uintptr_t kIsClientSide = 0xfd8e5d8;
-constexpr std::uintptr_t kRegion = 0xfd833d4;
-constexpr std::uintptr_t kCarried = 0xfd9d254;
 // ItemStackBase::getItem。
-constexpr std::uintptr_t kStackItem = 0x1076eb10;
 // Level 的 vtable：getHitResult。
 constexpr std::size_t kHitResultSlot = 0xa80 / 8;
 // HitResult：起点、射线、类型（0 方块）、面、方块坐标、命中点。
@@ -101,6 +92,8 @@ using CarriedFn = void *(*)(void *, std::uint32_t);
 using GetBlockFn = const void *(*)(const void *, const BlockPos *);
 
 std::uintptr_t gBase = 0;
+const EpBuild *gB = nullptr;
+std::uintptr_t gBuildBlock = 0, gUseItem = 0, gContinueBuild = 0, gUseItemOn = 0; // 运行地址
 void *gBuildOrig = nullptr, *gUseOrig = nullptr, *gContinueOrig = nullptr;
 void *gUseItemOnOrig = nullptr, *gSneakInputOrig = nullptr;
 std::atomic_bool gHooked{false};
@@ -222,25 +215,35 @@ std::unordered_map<std::uintptr_t, std::string> gItemNames;  // Item* -> 名字
 std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
 
 bool checkVersion(std::string &why) {
-  std::uintptr_t base = 0;
-  for (const auto &a : kAnchors) {
-    const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
-    if (!fn) {
-      why = "找不到游戏接口";
-      return false;
-    }
-    if (base && fn - a.va != base) {
-      why = "游戏版本不是 1.26.66";
-      return false;
-    }
-    base = fn - a.va;
-  }
-  const auto note = pl::memory::readBytes(base + kBuildNoteVa, sizeof(kBuildNote));
-  if (note.size() != sizeof(kBuildNote) || std::memcmp(note.data(), kBuildNote, sizeof(kBuildNote)) != 0) {
-    why = "游戏版本不是 1.26.66";
+  const GameBuild build = gameBuild();
+  for (const auto &b : kEpBuilds)
+    if (b.build == build) gB = &b;
+  if (!gB) {
+    why = "还没适配这个游戏版本（" + std::string(gameBuildName(build)) + "）";
     return false;
   }
-  gBase = base;
+  const auto mod = GameModule::find();
+  const std::uintptr_t vt = mod ? mod->findVtable("GameMode") : 0;
+  if (!vt) {
+    why = "找不到 GameMode";
+    return false;
+  }
+  const auto slot = [&](std::size_t i) { return *reinterpret_cast<const std::uintptr_t *>(vt + i * 8); };
+  gBuildBlock = slot(kSlotBuildBlock);
+  gContinueBuild = slot(kSlotContinueBuild);
+  gUseItem = slot(kSlotUseItem);
+  gUseItemOn = slot(kSlotUseItemOn);
+  for (const auto fn : {gBuildBlock, gContinueBuild, gUseItem, gUseItemOn})
+    if (!mod->isCode(fn)) {
+      why = "GameMode 的虚表不对";
+      return false;
+    }
+  gBase = mod->base();
+  if (std::memcmp(reinterpret_cast<const void *>(gBuildBlock), kBuildBlockCode, sizeof kBuildBlockCode) != 0 ||
+      std::memcmp(reinterpret_cast<const void *>(gUseItem), kUseItemCode, sizeof kUseItemCode) != 0) {
+    why = "放方块的函数对不上";
+    return false;
+  }
   return true;
 }
 
@@ -263,7 +266,7 @@ const std::string *blockName(const void *block) {
 
 std::string itemName(const void *stack) {
   if (!stack) return {};
-  const auto item = reinterpret_cast<std::uintptr_t>(reinterpret_cast<PtrFn>(at(kStackItem))(const_cast<void *>(stack)));
+  const auto item = reinterpret_cast<std::uintptr_t>(reinterpret_cast<PtrFn>(at(gB->stackItem))(const_cast<void *>(stack)));
   if (!item) return {};
   if (auto it = gItemNames.find(item); it != gItemNames.end()) return it->second;
   // Item 里第一个 "minecraft:…" 字符串就是它的名字（同 ServerBridge）。
@@ -310,13 +313,13 @@ bool context(void *gm, Ctx &c) {
   if (!gm) return false;
   c.player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
   if (!c.player) return false;
-  if (!reinterpret_cast<BoolFn>(at(kIsClientSide))(c.player)) return false; // 服务器那边的 GameMode：不管
-  void *level = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(c.player) + kLevelOff);
+  if (!reinterpret_cast<BoolFn>(at(gB->isClientSide))(c.player)) return false; // 服务器那边的 GameMode：不管
+  void *level = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(c.player) + gB->levelOff);
   if (!level) return false;
   const auto vt = *reinterpret_cast<const std::uintptr_t *>(level);
   c.hr = reinterpret_cast<std::uint8_t *>(reinterpret_cast<PtrFn>(*reinterpret_cast<const std::uintptr_t *>(
       vt + kHitResultSlot * 8))(level));
-  c.region = reinterpret_cast<PtrFn>(at(kRegion))(c.player);
+  c.region = reinterpret_cast<PtrFn>(at(gB->region))(c.player);
   return c.hr && c.region;
 }
 
@@ -672,7 +675,7 @@ bool firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
 std::string heldName(void *player, std::uint8_t hand) {
   std::lock_guard lock(gReadMutex);
   ensureMap();
-  return itemName(reinterpret_cast<CarriedFn>(at(kCarried))(player, hand));
+  return itemName(reinterpret_cast<CarriedFn>(at(gB->carried))(player, hand));
 }
 
 // ---- 自动换物品：准星对着的格子要的不在手上时换上它 ----
@@ -1260,7 +1263,7 @@ void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8
     planned = gPlan && gPlan->structure;
   }
   void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
-  if (!planned || !player || !reinterpret_cast<BoolFn>(at(kIsClientSide))(player))
+  if (!planned || !player || !reinterpret_cast<BoolFn>(at(gB->isClientSide))(player))
     return orig(gm, pos, face, hand, scale);
   const std::int64_t now =
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -1634,7 +1637,7 @@ std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::u
     return orig(gm, stack, pos, face, hit, hand, expected, firstEvent);
   bool as = false, client = false;
   if (void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8))
-    if (void *region = reinterpret_cast<PtrFn>(at(kRegion))(player)) {
+    if (void *region = reinterpret_cast<PtrFn>(at(gB->region))(player)) {
       std::lock_guard lock(gReadMutex);
       ensureMap();
       const auto item = itemName(stack);
@@ -1644,7 +1647,7 @@ std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::u
         const auto *name = blockName(block);
         as = name && noInteractBlock(*name);
       }
-      client = as && reinterpret_cast<BoolFn>(at(kIsClientSide))(player);
+      client = as && reinterpret_cast<BoolFn>(at(gB->isClientSide))(player);
     }
   if (!as) return orig(gm, stack, pos, face, hit, hand, expected, firstEvent);
   if (client) gSneakAs++;
@@ -1654,8 +1657,8 @@ std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::u
   return r;
 }
 
-bool codeIs(std::uintptr_t va, const std::uint32_t *words, std::size_t n) {
-  return std::memcmp(reinterpret_cast<const void *>(at(va)), words, n * 4) == 0;
+bool codeIs(std::uintptr_t addr, const std::uint32_t *words, std::size_t n) {
+  return std::memcmp(reinterpret_cast<const void *>(addr), words, n * 4) == 0;
 }
 
 bool install(std::string &status) {
@@ -1669,29 +1672,29 @@ bool install(std::string &status) {
     status = gInstallNote;
     return true;
   }
-  if (pl::memory::hook(reinterpret_cast<void *>(at(kBuildBlock)), reinterpret_cast<void *>(&buildDetour),
+  if (pl::memory::hook(reinterpret_cast<void *>(gBuildBlock), reinterpret_cast<void *>(&buildDetour),
                        &gBuildOrig) != 0 ||
       !gBuildOrig) {
     gInstallNote = "轻松放置用不了：放方块的函数挂不上";
     status = gInstallNote;
     return true;
   }
-  if (pl::memory::hook(reinterpret_cast<void *>(at(kUseItem)), reinterpret_cast<void *>(&useItemDetour),
+  if (pl::memory::hook(reinterpret_cast<void *>(gUseItem), reinterpret_cast<void *>(&useItemDetour),
                        &gUseOrig) != 0 ||
       !gUseOrig)
     gUseOrig = nullptr;
-  if (pl::memory::hook(reinterpret_cast<void *>(at(kContinueBuild)), reinterpret_cast<void *>(&continueDetour),
+  if (pl::memory::hook(reinterpret_cast<void *>(gContinueBuild), reinterpret_cast<void *>(&continueDetour),
                        &gContinueOrig) != 0 ||
       !gContinueOrig)
     gContinueOrig = nullptr;
   input::setTapPoll(&tapPoll); // 打印机手放、换上物品后放：按使用键
   // 站立不互动：两处都对得上才挂
-  if (codeIs(kUseItemOn, kUseItemOnCode, std::size(kUseItemOnCode)) &&
-      codeIs(kSneakInput, kSneakInputCode, std::size(kSneakInputCode)) &&
-      pl::memory::hook(reinterpret_cast<void *>(at(kSneakInput)), reinterpret_cast<void *>(&sneakInputDetour),
+  if (codeIs(gUseItemOn, kUseItemOnCode, std::size(kUseItemOnCode)) &&
+      codeIs(at(gB->sneakInput), kSneakInputCode, std::size(kSneakInputCode)) &&
+      pl::memory::hook(reinterpret_cast<void *>(at(gB->sneakInput)), reinterpret_cast<void *>(&sneakInputDetour),
                        &gSneakInputOrig) == 0 &&
       gSneakInputOrig) {
-    if (pl::memory::hook(reinterpret_cast<void *>(at(kUseItemOn)), reinterpret_cast<void *>(&useItemOnDetour),
+    if (pl::memory::hook(reinterpret_cast<void *>(gUseItemOn), reinterpret_cast<void *>(&useItemOnDetour),
                          &gUseItemOnOrig) != 0 ||
         !gUseItemOnOrig)
       gUseItemOnOrig = nullptr;

@@ -186,7 +186,10 @@ std::string gLightProblem; // under gMutex
 
 // BlockSource::_getRawBrightness(pos, skyDarken, accountForNight): the brightest of the block light and the sky
 // light minus skyDarken. Found inside getBrightness (a virtual function), which calls it.
-using RawBrightnessFn = std::uint8_t (*)(const void *self, const BlockPos *pos, std::uint8_t skyDarken, bool night);
+// getRawBrightness(pos, skyDarken, bool, bool): 1.26 has three arguments after pos (the fourth register is not read
+// there), 1.21.130 four; getBrightness passes true for the flags in both.
+using RawBrightnessFn = std::uint8_t (*)(const void *self, const BlockPos *pos, std::uint8_t skyDarken, bool night,
+                                         bool flag);
 RawBrightnessFn gRawBrightness = nullptr;
 bool gRawSearched = false;
 
@@ -215,23 +218,27 @@ struct PowerState {
 
 constexpr std::uint32_t kMovW3_1 = 0x52800023;   // mov w3, #1
 constexpr std::uint32_t kAndX2X0_FF = 0x92401C02; // and x2, x0, #0xff
+constexpr std::uint32_t kLdrbW2 = 0x39400002;     // ldrb w2, [xN, #imm] (masked)
 
 RawBrightnessFn findRawBrightness(std::uintptr_t lo, std::uintptr_t hi, std::string &why) {
   const auto vptr = *reinterpret_cast<const std::uintptr_t *>(gSource);
-  // getBrightness is slot 25 on 1.26; look around it should another version move it.
+  // getBrightness is slot 25 on 1.26, 24 on 1.21.130; look around it (nearest first) should another version move it.
   std::vector<int> order{25};
-  for (int i = 2; i < 70; i++)
-    if (i != 25) order.push_back(i);
+  for (int d = 1; d < 45; d++)
+    for (int i : {25 - d, 25 + d})
+      if (i >= 2 && i < 70) order.push_back(i);
   for (int slot : order) {
     const auto fn = *reinterpret_cast<const std::uintptr_t *>(vptr + std::size_t(slot) * 8);
     if (!inModule(fn, lo, hi) || (fn & 3)) continue;
     const auto *w = reinterpret_cast<const std::uint32_t *>(fn);
     for (int i = 1; i < 24; i++) {
       if (w[i] != kMovW3_1) continue;
+      // the sky darkening goes in w2 as a byte: and x2, x0, #0xff before (1.26) or ldrb w2, [..] after (1.21.130)
       bool masked = false;
       for (int j = std::max(0, i - 3); j < i; j++) masked |= w[j] == kAndX2X0_FF;
+      for (int j = i + 1; j <= i + 3; j++) masked |= (w[j] & 0xFFC0001Fu) == kLdrbW2;
       if (!masked) continue;
-      for (int j = i + 1; j <= i + 3; j++) {
+      for (int j = i + 1; j <= i + 4; j++) {
         if ((w[j] & 0xFC000000u) != 0x94000000u) continue; // bl
         std::int64_t imm = std::int64_t(w[j] & 0x03FFFFFFu);
         if (imm & 0x02000000) imm -= 0x04000000;
@@ -320,8 +327,8 @@ void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::u
   ensureRawBrightness(lo, hi);
   if (gRawBrightness) {
     const BlockPos feet{int(std::floor(pos[0])), int(std::floor(pos[1] - 1.62f + 0.01f)), int(std::floor(pos[2]))};
-    const auto block = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 15, true);
-    const auto both = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 0, true);
+    const auto block = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 15, true, true);
+    const auto both = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 0, true, true);
     if (block <= 15 && both <= 15) {
       r.lightOk = true;
       r.blockLight = block;

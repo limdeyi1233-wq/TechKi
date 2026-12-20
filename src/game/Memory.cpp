@@ -1,5 +1,7 @@
 #include "game/Memory.h"
 
+#include "game/KnownVtables.h"
+
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
@@ -39,6 +41,7 @@ std::string typeNameOf(const ReadableMap &map, std::uintptr_t object) {
   auto vptr = map.read<std::uintptr_t>(object);
   if (!vptr || (*vptr & 7)) return {};
   auto typeinfo = map.read<std::uintptr_t>(*vptr - 8);
+  if (typeinfo && !*typeinfo) return std::string(knownTypeName(*vptr)); // no RTTI in this build: the known tables
   if (!typeinfo || (*typeinfo & 7)) return {};
   auto name = map.read<std::uintptr_t>(*typeinfo + 8);
   if (!name) return {};

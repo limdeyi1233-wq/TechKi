@@ -52,6 +52,7 @@
 #include <pl/memory/Vtable.hpp>
 
 #include "game/SoulFreecam.h"
+#include "game/LibFile.h"
 #include "game/SoulLogic.h"
 
 namespace lamium::game::soulcam {
@@ -1063,6 +1064,11 @@ bool install(std::string &status) {
         return true;
     }
     // 版本保护：不是 1.26.66 就一个 hook 都不装（地址全是按这一版逆向的）
+    if (const GameBuild build = gameBuild(); build != GameBuild::V1_26_66) {
+        gInstallStatus = std::string("灵魂出窍：只支持 1.26.66，当前是 ") + std::string(gameBuildName(build)) + "，没有启用";
+        status = gInstallStatus;
+        return true;
+    }
     gVersionOk = checkGameVersion();
     if (!gVersionOk) {
         gInstallStatus = std::string("灵魂出窍：只支持 1.26.66，当前游戏版本对不上（") + gVersionWhy + "），没有启用";

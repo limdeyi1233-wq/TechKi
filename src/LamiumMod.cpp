@@ -83,7 +83,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.81.2";
+constexpr const char *kVersion = "0.82.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -3626,7 +3626,7 @@ private:
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
-    text(out, x, y, std::string("TechKi ") + kVersion, kCyan, 28);
+    text(out, x, y, std::string("TechKi ") + kVersion + "  游戏 " + std::string(game::gameBuildName(game::gameBuild())), kCyan, 28);
     y += 32;
     if (lf.structure) {
       const auto &st = *lf.structure;

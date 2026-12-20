@@ -32,8 +32,12 @@ public:
    */
   [[nodiscard]] std::uintptr_t findVtable(std::string_view className) const;
 
-  /** Every table that looks like a primary virtual table of the class (first function slots). */
+  /**
+   * Every table that looks like a primary virtual table of the class (first function slots). Builds without RTTI
+   * names (1.26.71) give the one listed in KnownVtables.h.
+   */
   [[nodiscard]] std::vector<std::uintptr_t> findVtables(std::string_view className) const;
+  [[nodiscard]] std::vector<std::uintptr_t> findVtablesByRtti(std::string_view className) const;
 
   [[nodiscard]] bool contains(std::uintptr_t addr) const;
   [[nodiscard]] bool isCode(std::uintptr_t addr) const;
@@ -42,7 +46,7 @@ private:
   std::uintptr_t mBase = 0;
   std::vector<Segment> mSegments;
 
-  [[nodiscard]] std::uintptr_t findString(std::string_view bytes) const;
+  [[nodiscard]] std::vector<std::uintptr_t> findStrings(std::string_view bytes) const;
   [[nodiscard]] std::vector<std::uintptr_t> findPointers(std::uintptr_t value) const;
 };
 

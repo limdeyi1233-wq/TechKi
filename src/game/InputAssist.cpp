@@ -26,11 +26,21 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// InputHandler::tick(this, ClientInstance&, client, context, bool): its first 22 instructions in 1.26.
-constexpr std::uint32_t kTickCode[] = {
-    0x6DB923E9, 0xA9017BFD, 0xA9026FFC, 0xA90367FA, 0xA9045FF8, 0xA90557F6, 0xA9064FF4, 0x910043FD,
-    0xD10703FF, 0xB90097E4, 0xAA0203F6, 0xD10283B8, 0xF90053E3, 0x2A1F03F4, 0xF90047E1, 0xD53BD048,
-    0xF9003BE8, 0xF9401508, 0xF81D83A8, 0xF9413C13, 0xF9414015, 0xF90057E0};
+// InputHandler::tick(this, ClientInstance&, client, context, bool): its first 9 instructions (saving registers)
+// are the same in 1.26.45 / 1.26.52 / 1.26.66; the next ones only differ in register allocation, but among them
+// are always `mrs x8, tpidr_el0` and `ldr x19, [x0, #0x278]`. Exactly one function may match.
+constexpr std::uint32_t kTickHead[] = {0x6DB923E9, 0xA9017BFD, 0xA9026FFC, 0xA90367FA, 0xA9045FF8,
+                                       0xA90557F6, 0xA9064FF4, 0x910043FD, 0xD10703FF};
+constexpr std::uint32_t kTickMarks[] = {0xD53BD048, 0xF9413C13};
+constexpr std::size_t kTickWindow = 15; // words after the head where the marks must be
+bool isTick(const std::uint32_t *w) {
+  if (std::memcmp(w, kTickHead, sizeof kTickHead) != 0) return false;
+  for (const auto m : kTickMarks)
+    if (std::find(w + std::size(kTickHead), w + std::size(kTickHead) + kTickWindow, m) ==
+        w + std::size(kTickHead) + kTickWindow)
+      return false;
+  return true;
+}
 
 // InputHandler: std::multimap<std::uint32_t, ButtonHandler> of the "down" handlers at +0x18 and of the "up" ones at
 // +0x30, keyed by the FNV-1a hash of the button name. A libc++ tree: begin node, then the end node (its left child
@@ -398,13 +408,13 @@ bool install(std::string &status) {
   }
   std::vector<std::uintptr_t> hits, moveHits;
   for (const auto &seg : mod->segments()) {
-    if (!seg.exec || seg.size < sizeof(kTickCode)) continue;
+    if (!seg.exec || seg.size < (std::size(kTickHead) + kTickWindow) * 4) continue;
     gCodeLo = gCodeLo ? std::min(gCodeLo, seg.start) : seg.start;
     gCodeHi = std::max(gCodeHi, seg.start + seg.size);
     const auto *w = reinterpret_cast<const std::uint32_t *>(seg.start);
-    const std::size_t n = seg.size / 4 - std::size(kTickCode);
+    const std::size_t n = seg.size / 4 - std::size(kTickHead) - kTickWindow;
     for (std::size_t i = 0; i < n; i++) {
-      if (w[i] == kTickCode[0] && hits.size() < 2 && std::memcmp(w + i, kTickCode, sizeof(kTickCode)) == 0)
+      if (w[i] == kTickHead[0] && hits.size() < 2 && isTick(w + i))
         hits.push_back(seg.start + i * 4);
       if (w[i] == kMoveCode[0] && moveHits.size() < 2 && std::memcmp(w + i, kMoveCode, sizeof(kMoveCode)) == 0)
         moveHits.push_back(seg.start + i * 4);

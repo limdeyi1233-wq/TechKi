@@ -24,6 +24,7 @@
 #include "game/CameraProbe.h"
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
+#include "game/LibFile.h"
 #include "game/Memory.h"
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
@@ -36,25 +37,70 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+/**
+ * Virtual slots that moved between the game versions TechKi knows: ServerPlayer::sendInventory(bool),
+ * the hand slot sender, BlockSource::setBlock (pos, block, flags, syncMsg, changeContext) / setExtraBlock /
+ * removeBlock (setBlock(pos, air, 3, null, ctx)) / min and max height / getChunk(x, z), the last-death getters,
+ * Actor::setArmor, Mob::getAllHandEquipment / getAllEquipment / sendArmor, ItemStack::operator bool (reads mValid
+ * and mItem; 1.21.130 inlines it everywhere, so the offsets come from here). 1.26.66 unless gameBuild() says
+ * otherwise; chosen at install, and the code at each slot is still checked there.
+ */
+struct Slots {
+  std::size_t sendInventory = 164, sendSelected = 226;
+  std::size_t setBlock = 31, setExtraBlock = 32, removeBlock = 33, minHeight = 34, maxHeight = 35, getChunkXZ = 40;
+  std::size_t lastDeathPos = 126, lastDeathDim = 127, hasDiedBefore = 128;
+  std::size_t setArmor = 72, handEquipment = 159, allEquipment = 160, sendArmor = 158;
+  int isValid = 6;                       // -1: not virtual
+  std::size_t validOff = 0, itemOff = 0; // ItemStack::mValid / mItem when isValid is -1
+  // Item: canDestroySpecial(Block const&), getMaxDamage(), getDestroySpeed(ItemStackBase const&, Block const&).
+  std::size_t canDestroySpecial = 34, maxDamage = 37, destroySpeed = 89;
+};
+
+Slots slotsFor(GameBuild b) {
+  // Vtables aligned against 1.26.66 function by function; each build then checked with the install code below.
+  Slots s;
+  switch (b) {
+  case GameBuild::V1_21_130:
+    s.sendInventory = 166, s.sendSelected = 227;
+    s.setBlock = 30, s.setExtraBlock = 31, s.removeBlock = 32, s.minHeight = 33, s.maxHeight = 34, s.getChunkXZ = 39;
+    s.lastDeathPos = 128, s.lastDeathDim = 129, s.hasDiedBefore = 130;
+    s.setArmor = 73, s.handEquipment = 161, s.allEquipment = 162, s.sendArmor = 160;
+    s.isValid = -1, s.validOff = 0x23, s.itemOff = 8;
+    break;
+  case GameBuild::V1_26_21:
+    s.setBlock = 30, s.setExtraBlock = 31, s.removeBlock = 32, s.minHeight = 33, s.maxHeight = 34, s.getChunkXZ = 39;
+    [[fallthrough]];
+  case GameBuild::V1_26_33:
+  case GameBuild::V1_26_45:
+    s.sendInventory = 165;
+    s.lastDeathPos = 127, s.lastDeathDim = 128, s.hasDiedBefore = 129;
+    s.handEquipment = 160, s.allEquipment = 161, s.sendArmor = 159;
+    [[fallthrough]];
+  case GameBuild::V1_26_52:
+    s.isValid = -1, s.validOff = 0x23, s.itemOff = 8;
+    break;
+  case GameBuild::V1_26_71:
+    s.sendInventory = 166;
+    s.setBlock = 32, s.setExtraBlock = 33, s.removeBlock = 34, s.minHeight = 35, s.maxHeight = 36, s.getChunkXZ = 41;
+    s.handEquipment = 161, s.allEquipment = 162, s.sendArmor = 160;
+    s.canDestroySpecial = 33, s.maxDamage = 36, s.destroySpeed = 88;
+    break;
+  default: break;
+  }
+  return s;
+}
+
+Slots gSlots; // set at install, before the hook goes in
+
 // Virtual slots (Itanium ABI: the two destructors come first). Each one used is checked against its code.
 constexpr std::size_t kSlotNormalTick = 25;     // ServerPlayer::normalTick(): hooked
-constexpr std::size_t kSlotSendInventory = 164; // ServerPlayer::sendInventory(bool shouldSelectSlot)
-constexpr std::size_t kSlotSendSelected = 226;  // sends the selected hotbar slot to the client
 constexpr std::size_t kSlotGetBlock = 2;        // BlockSource::getBlock(BlockPos const&) const
 constexpr std::size_t kSlotGetExtraBlock = 5;   // getExtraBlock(BlockPos const&) const: the second layer
-constexpr std::size_t kSlotSetBlock = 31;       // setBlock(pos, block, flags, syncMsg, changeContext)
-constexpr std::size_t kSlotSetExtraBlock = 32;  // setExtraBlock(pos, block, flags)
-constexpr std::size_t kSlotRemoveBlock = 33;    // removeBlock(pos, ctx): setBlock(pos, air, 3, null, ctx)
-constexpr std::size_t kSlotMinHeight = 34, kSlotMaxHeight = 35;
 constexpr std::size_t kSlotSetNull = 5; // ItemStack::setNull(std::optional<std::string>)
-constexpr std::size_t kSlotIsValid = 6; // ItemStack::operator bool: reads mValid and mItem
 constexpr std::size_t kSlotReinitName = 4; // ItemStack::reinit(std::string_view name, int count, int aux)
 // Player: what the recovery compass uses, as Player::addAdditionalSaveData calls them for DeathPositionX/Y/Z and
 // DeathDimension (vtable +0x3f0, +0x3f8, +0x400).
-constexpr std::size_t kSlotLastDeathPos = 126, kSlotLastDeathDim = 127, kSlotHasDiedBefore = 128;
 
-// Item: canDestroySpecial(Block const&), getMaxDamage(), getDestroySpeed(ItemStackBase const&, Block const&).
-constexpr std::size_t kSlotCanDestroySpecial = 34, kSlotMaxDamage = 37, kSlotDestroySpeed = 89;
 // BlockSource: getBlockEntity(BlockPos const&). Container: getItem(int), getContainerSize(), init() (not overridden).
 constexpr std::size_t kSlotGetBlockEntity = 4, kSlotContainerItem = 8, kSlotContainerSize = 21, kSlotContainerInit = 2;
 constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(BlockPos const&, uchar face, bool&)
@@ -64,13 +110,17 @@ constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(Bloc
 // event on the stack first thing (str w7, [sp, #0x28]; str x6, [sp, #0x18]; str w5, [sp, #0x14]).
 constexpr std::size_t kSlotUseItemOn = 14;
 constexpr std::uint32_t kStrW7Sp28 = 0xB9002BE7, kStrX6Sp18 = 0xF9000FE6, kStrW5Sp14 = 0xB90017E5;
+// 1.21.130: useItemOn(ItemStack&, BlockPos const&, uchar face, Vec3 const& hit, Block const* expected, bool firstEvent)
+// keeps the first event and the expected block (str w6, [sp, #0x34]; str x5, [sp, #0x10]).
+constexpr std::uint32_t kStrW6Sp34 = 0xB90037E6, kStrX5Sp10 = 0xF9000BE5;
+constexpr std::uint32_t kAndW6W6One = 0x120000C6, kAndW7W7One = 0x120000E7; // and wN, wN, #1
+using UseItemOnNoHandFn = std::uint32_t (*)(void *gameMode, void *stack, const void *pos, std::uint8_t face,
+                                            const float *hit, const void *expected, bool firstEvent);
 // GameMode::continueDestroyBlock(BlockPos const&, uchar face, Vec3 const& playerPos, bool&): not overridden.
 constexpr std::size_t kSlotContinueDestroy = 4;
 // Actor::setArmor(ArmorSlot, ItemStack const&); Mob::getAllHandEquipment() / getAllEquipment(): the non-empty
 // stacks (hands first, then armor) as std::vector<ItemStack const*>.
-constexpr std::size_t kSlotSetArmor = 72, kSlotHandEquipment = 159, kSlotAllEquipment = 160;
 // Mob::sendArmor(std::bitset<5>): tells everyone (this player's client too) the armor in those slots changed.
-constexpr std::size_t kSlotSendArmor = 158;
 using SendArmorFn = void (*)(void *mob, std::uint64_t slots);
 // ItemStack(ItemStack const&) and ~ItemStack(): found as the calls setArmor makes in pairs (it copies the old and
 // the new item for its event, and destroys both copies at the end).
@@ -95,7 +145,9 @@ constexpr std::uint32_t kLdr64 = 0xF9400000, kLdr32 = 0xB9400000, kLdrh = 0x7940
 constexpr std::uint32_t kMovX6X5 = 0xAA0503E6;       // mov x6, x5
 constexpr std::uint32_t kMovW3_1 = 0x52800023;       // mov w3, #1
 constexpr std::uint32_t kMovW3_3 = 0x52800063;       // mov w3, #3
-constexpr std::uint32_t kLdrX6SetBlock = 0xF9407D06; // ldr x6, [x8, #0xf8]: slot 31
+constexpr std::uint32_t kLdrX6 = 0xF9400006;         // ldr x6, [xN, #imm] (imm in bits 10-21)
+constexpr std::uint32_t kLdrX8X8 = 0xF9400108;       // ldr x8, [x8, #imm]
+constexpr std::uint32_t kMovW0Zero = 0x2A1F03E0, kMovW0_0x78 = 0x52800F00; // mov w0, wzr; mov w0, #0x78
 constexpr std::uint32_t kLdrbW8X1_18 = 0x39406028;   // ldrb w8, [x1, #0x18]: optional<string> engaged flag
 constexpr std::uint32_t kMovX5Zero = 0xAA1F03E5;     // mov x5, xzr: no user data for the new stack
 // Block entities: CompoundTag::load(IDataInput&) returns Bedrock::Result<void> in memory and starts with
@@ -189,6 +241,7 @@ struct Code {
   bool cooldown = false; // GameMode keeps the break cooldown where expected (mNoDestroyUntil +0x90, delay +0xa0)
   std::uintptr_t continueDestroy = 0; // GameMode::continueDestroyBlock (hooked when its cooldown check is found)
   std::uintptr_t useItemOn = 0;       // GameMode::useItemOn (the printer's minecarts, armour stands)
+  bool useItemOnHand = true;          // it takes the hand (1.26); 1.21.130's has no such argument
   bool equipment = false; // the equipment list functions checked out
   bool sendArmor = false;
   std::uintptr_t stackCopy = 0, stackDtor = 0; // 0: put armor on by swapping bytes (the game misses the change)
@@ -338,8 +391,9 @@ const ErrorScan *gErrorWatchFor = nullptr;            // worker -> server: cells
 std::vector<ErrorCell> gErrorWatch;
 std::shared_ptr<const ErrorLive> gErrorLive;          // server -> worker
 // BlockSource::getChunk(int x, int z) -> LevelChunk* (null: not loaded); checked in its code at install
-constexpr std::size_t kSlotGetChunkXZ = 40;
-constexpr std::uint32_t kStpW1W2Sp = 0x29000BE1, kLdrX8X8_148 = 0xF940A508; // stp w1, w2, [sp]; ldr x8, [x8, #0x148]
+// getChunk(x, z) builds a ChunkPos on the stack and calls getChunk(ChunkPos const&), the next slot:
+// stp w1, w2, [sp]; ldr x8, [x8, #(slot + 1) * 8]
+constexpr std::uint32_t kStpW1W2Sp = 0x29000BE1;
 using GetChunkFn = void *(*)(const void *source, int x, int z);
 std::vector<ComparatorReading> gComparatorsWanted; // worker -> server
 std::shared_ptr<const std::vector<ComparatorReading>> gComparators; // server -> worker
@@ -396,6 +450,12 @@ std::uint32_t word(std::uintptr_t a) { return *reinterpret_cast<const std::uint3
 bool hasWord(const GameModule &mod, std::uintptr_t fn, std::size_t n, std::uint32_t w) {
   for (std::size_t i = 0; i < n && mod.isCode(fn + i * 4); i++)
     if (word(fn + i * 4) == w) return true;
+  return false;
+}
+
+bool hasMasked(const GameModule &mod, std::uintptr_t fn, std::size_t n, std::uint32_t mask, std::uint32_t w) {
+  for (std::size_t i = 0; i < n && mod.isCode(fn + i * 4); i++)
+    if ((word(fn + i * 4) & mask) == w) return true;
   return false;
 }
 
@@ -814,13 +874,13 @@ bool setBlock(void *src, const PlaceOp &op, int flags) {
   const BlockPos pos{op.x, op.y, op.z};
   if (op.extra) {
     if (!gCode.extra) return false;
-    return virtualFn<SetExtraBlockFn>(src, kSlotSetExtraBlock)(src, &pos, reinterpret_cast<const void *>(op.block),
+    return virtualFn<SetExtraBlockFn>(src, gSlots.setExtraBlock)(src, &pos, reinterpret_cast<const void *>(op.block),
                                                                flags);
   }
   // BlockChangeContext: variant (monostate), command version, tick scheduling on, no neighbour history.
   alignas(16) std::uint8_t context[128] = {};
   context[28] = 1;
-  return virtualFn<SetBlockFn>(src, kSlotSetBlock)(src, &pos, reinterpret_cast<const void *>(op.block), flags,
+  return virtualFn<SetBlockFn>(src, gSlots.setBlock)(src, &pos, reinterpret_cast<const void *>(op.block), flags,
                                                    nullptr, context);
 }
 
@@ -1166,7 +1226,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       if (replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
     }
   }
-  if (changed) virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, false);
+  if (changed) virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, false);
 }
 
 /**
@@ -1215,9 +1275,12 @@ void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityP
     const int before = *count;
     const BlockPos pos{op.x, op.y, op.z};
     const float hit[3] = {0.5f, op.onRail ? 0.125f : 1.0f, 0.5f};
-    const auto r = reinterpret_cast<UseItemOnFn>(gCode.useItemOn)(reinterpret_cast<void *>(g),
-                                                                  reinterpret_cast<void *>(used.stack), &pos, 1, hit,
-                                                                  0, nullptr, true);
+    const auto r = gCode.useItemOnHand
+                       ? reinterpret_cast<UseItemOnFn>(gCode.useItemOn)(reinterpret_cast<void *>(g),
+                                                                        reinterpret_cast<void *>(used.stack), &pos, 1,
+                                                                        hit, 0, nullptr, true)
+                       : reinterpret_cast<UseItemOnNoHandFn>(gCode.useItemOn)(
+                             reinterpret_cast<void *>(g), reinterpret_cast<void *>(used.stack), &pos, 1, hit, nullptr, true);
     tries++;
     S.entityNext = S.ticks + 4;
     if (!(r & 1)) break;
@@ -1230,7 +1293,7 @@ void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityP
     if (!free) {
       if (*count >= before) consume(used, 1); // the game did not take it from this stack: take it here
       else if (*count == 0) consume(used, 1); // used up: an empty slot, as the game leaves it
-      virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, false);
+      virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, false);
     }
     break;
   }
@@ -1272,8 +1335,8 @@ void selectSlot(int slot, int selected) {
   const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
   *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
   S.slotUsed[std::size_t(slot)] = S.ticks;
-  virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
-  if (slot != selected) virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+  virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
+  if (slot != selected) virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
 }
 
 /** setHotbarStock: the wanted items not in the hotbar yet go into slots the hand is not on (see the header). */
@@ -1329,7 +1392,7 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
     for (int i = 0; i < kHotbarSlots; i++) gHotbarNames[std::size_t(i)] = inv[std::size_t(i)].item;
     gHotbarNamesAt = Clock::now();
   }
-  if (changed) virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+  if (changed) virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
 }
 
 void runSelect(const std::string &wanted, std::string &note) {
@@ -1344,7 +1407,7 @@ void runSelect(const std::string &wanted, std::string &note) {
     if (inv[std::size_t(i)].item == wanted) {
       const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
       *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = i;
-      virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+      virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
       note = "切到第 " + std::to_string(i + 1) + " 格";
       return;
     }
@@ -1401,7 +1464,7 @@ void runRestock(std::optional<Restocked> &note) {
       std::memcpy(tmp.data(), a, S.stride);
       std::memcpy(a, h, S.stride);
       std::memcpy(h, tmp.data(), S.stride);
-      virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+      virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
       note = Restocked{S.handItem, inv[std::size_t(from)].count, from};
       S.handSlot = sel;
       S.handCount = inv[std::size_t(from)].count;
@@ -1444,9 +1507,9 @@ void readPlayerInfo(void *self) {
   }
   if (gCode.death) {
     const auto vt = vptrOf(p);
-    if (vt == gCode.playerVt && reinterpret_cast<HasDiedFn>(slotOf(vt, kSlotHasDiedBefore))(self)) {
-      const auto pos = reinterpret_cast<LastDeathPosFn>(slotOf(vt, kSlotLastDeathPos))(self);
-      const auto dim = reinterpret_cast<LastDeathDimFn>(slotOf(vt, kSlotLastDeathDim))(self);
+    if (vt == gCode.playerVt && reinterpret_cast<HasDiedFn>(slotOf(vt, gSlots.hasDiedBefore))(self)) {
+      const auto pos = reinterpret_cast<LastDeathPosFn>(slotOf(vt, gSlots.lastDeathPos))(self);
+      const auto dim = reinterpret_cast<LastDeathDimFn>(slotOf(vt, gSlots.lastDeathDim))(self);
       if (pos.engaged && std::abs(pos.x) < 30'000'000 && std::abs(pos.z) < 30'000'000 && pos.y > -1000 &&
           pos.y < 1000) {
         info.died = true;
@@ -1597,7 +1660,7 @@ const void *itemOf(std::uintptr_t stack) {
 int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
   const auto *item = itemOf(stack);
   if (!item || !gCode.items) return -1;
-  const int max = virtualFn<MaxDamageFn>(item, kSlotMaxDamage)(item);
+  const int max = virtualFn<MaxDamageFn>(item, gSlots.maxDamage)(item);
   if (maxOut) *maxOut = max;
   if (max <= 0) return -1;
   int damage = 0;
@@ -1627,8 +1690,8 @@ ToolEval evalTool(const InvSlot &slot, const void *block) {
   if (slot.item.empty()) return e;
   const auto *item = itemOf(slot.stack);
   if (!item) return e;
-  e.speed = virtualFn<DestroySpeedFn>(item, kSlotDestroySpeed)(item, reinterpret_cast<const void *>(slot.stack), block);
-  e.special = virtualFn<CanDestroySpecialFn>(item, kSlotCanDestroySpecial)(item, block);
+  e.speed = virtualFn<DestroySpeedFn>(item, gSlots.destroySpeed)(item, reinterpret_cast<const void *>(slot.stack), block);
+  e.special = virtualFn<CanDestroySpecialFn>(item, gSlots.canDestroySpecial)(item, block);
   e.left = durabilityLeft(slot.stack);
   return e;
 }
@@ -1636,7 +1699,7 @@ ToolEval evalTool(const InvSlot &slot, const void *block) {
 void selectHotbar(int slot) {
   const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
   *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
-  virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+  virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
 }
 
 bool protectedTool(int left, bool guard, int guardLeft) { return guard && left >= 0 && left <= guardLeft; }
@@ -1726,7 +1789,7 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
         std::memcpy(tmp.data(), a, S.stride);
         std::memcpy(a, b, S.stride);
         std::memcpy(b, tmp.data(), S.stride);
-        virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+        virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
         note = "工具快坏了（剩 " + std::to_string(left) + "），放回背包";
         break;
       }
@@ -1761,8 +1824,8 @@ std::vector<std::uintptr_t> equipment(std::size_t slot) {
 
 /** The chest armor stack: from a worn piece and the armor slots' order (they lie side by side); 0 if none worn. */
 std::uintptr_t chestStack(std::string &chestItem, std::string &seen) {
-  const auto hands = equipment(kSlotHandEquipment);
-  const auto all = equipment(kSlotAllEquipment);
+  const auto hands = equipment(gSlots.handEquipment);
+  const auto all = equipment(gSlots.allEquipment);
   seen = "装备 " + std::to_string(all.size()) + " 件（手上 " + std::to_string(hands.size()) + "）";
   for (const auto p : all) {
     if (std::find(hands.begin(), hands.end(), p) != hands.end() || rd(p) != gCode.stackVt) continue;
@@ -1795,7 +1858,7 @@ void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
     std::memcpy(swap.data(), a, S.stride);
     std::memcpy(a, b, S.stride);
     std::memcpy(b, swap.data(), S.stride);
-    virtualFn<SetArmorFn>(S.player, kSlotSetArmor)(S.player, 1, tmp.data());
+    virtualFn<SetArmorFn>(S.player, gSlots.setArmor)(S.player, 1, tmp.data());
     reinterpret_cast<StackDtorFn>(gCode.stackDtor)(tmp.data());
   } else if (chest) { // trade places
     auto *a = reinterpret_cast<std::uint8_t *>(slot.stack);
@@ -1804,12 +1867,12 @@ void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
     std::memcpy(a, b, S.stride);
     std::memcpy(b, tmp.data(), S.stride);
   } else { // nothing worn at all: the game puts a copy on, the inventory one goes
-    virtualFn<SetArmorFn>(S.player, kSlotSetArmor)(S.player, 1, reinterpret_cast<const void *>(slot.stack));
+    virtualFn<SetArmorFn>(S.player, gSlots.setArmor)(S.player, 1, reinterpret_cast<const void *>(slot.stack));
     consume(slot, slot.count);
   }
-  virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true); // inventory and armor
+  virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true); // inventory and armor
   if (gCode.sendArmor && !(gCode.stackCopy && gCode.stackDtor))
-    virtualFn<SendArmorFn>(S.player, kSlotSendArmor)(S.player, 1u << 1); // as setArmor does
+    virtualFn<SendArmorFn>(S.player, gSlots.sendArmor)(S.player, 1u << 1); // as setArmor does
 }
 
 /** Server thread, every half second: a fresh elytra on when the worn one is worn out (or, at 0, when none is on). */
@@ -1985,7 +2048,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     S.errorPass->startTick = S.ticks;
   }
   auto &r = *S.errorPass;
-  const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
+  const auto getChunk = virtualFn<GetChunkFn>(src, gSlots.getChunkXZ);
   // The first pass fast; later ones (the list's own cells are read every tick) lighter on the game's tick.
   const auto deadline = Clock::now() + std::chrono::microseconds(S.errorFirstDone ? 1000 : 2500);
   const auto floorDiv = [](int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); };
@@ -2297,7 +2360,7 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
   if (!pal) return endSave("方块表没了，没保存");
   auto &out = *S.saving;
   const int sx = out.size.x, sy = out.size.y, sz = out.size.z;
-  const auto getChunk = virtualFn<GetChunkFn>(src, kSlotGetChunkXZ);
+  const auto getChunk = virtualFn<GetChunkFn>(src, gSlots.getChunkXZ);
   const auto deadline = Clock::now() + std::chrono::milliseconds(4);
   std::string entries;
   // The cells of a chunk column inside the box: x0..x1, z0..z1 (box coordinates), every y.
@@ -2802,6 +2865,7 @@ bool install(std::string &status) {
     status = gInstallStatus = "自动放置不可用：" + why + "（游戏版本不支持？）";
     return true;
   };
+  gSlots = slotsFor(gameBuild());
   Code c;
   c.playerVt = mod->findVtable("ServerPlayer");
   c.sourceVt = mod->findVtable("BlockSource");
@@ -2817,22 +2881,24 @@ bool install(std::string &status) {
   }
   const auto base = mod->base();
 
-  // BlockSource: removeBlock calls slot 31 with flags 3 — that is setBlock.
-  const auto setFn = slotOf(c.sourceVt, kSlotSetBlock), removeFn = slotOf(c.sourceVt, kSlotRemoveBlock);
+  // BlockSource: removeBlock calls the setBlock slot (ldr x6, [xN, #slot * 8]) with flags 3. 1.21.130 checks an
+  // assertion first, so look further.
+  const auto setFn = slotOf(c.sourceVt, gSlots.setBlock), removeFn = slotOf(c.sourceVt, gSlots.removeBlock);
   c.place = mod->isCode(setFn) && mod->isCode(removeFn) && hasWord(*mod, setFn, 12, kMovX6X5) &&
-            hasWord(*mod, removeFn, 32, kMovW3_3) && hasWord(*mod, removeFn, 32, kLdrX6SetBlock);
-  c.extra = c.place && mod->isCode(slotOf(c.sourceVt, kSlotSetExtraBlock)) &&
+            hasWord(*mod, removeFn, 64, kMovW3_3) &&
+            hasMasked(*mod, removeFn, 64, 0xFFFFFC1Fu, kLdrX6 | std::uint32_t(gSlots.setBlock) << 10);
+  c.extra = c.place && mod->isCode(slotOf(c.sourceVt, gSlots.setExtraBlock)) &&
             mod->isCode(slotOf(c.sourceVt, kSlotGetExtraBlock));
-  if (const auto fn = slotOf(c.sourceVt, kSlotGetChunkXZ); mod->isCode(fn) && mod->isCode(fn + 0x2c))
-    c.chunks = word(fn + 0x20) == kStpW1W2Sp && word(fn + 0x28) == kLdrX8X8_148;
-  for (auto [slotIndex, out] : {std::pair{kSlotMinHeight, &c.minHeightOff}, std::pair{kSlotMaxHeight, &c.maxHeightOff}}) {
+  if (const auto fn = slotOf(c.sourceVt, gSlots.getChunkXZ); mod->isCode(fn) && mod->isCode(fn + 0x2c))
+    c.chunks = word(fn + 0x20) == kStpW1W2Sp && word(fn + 0x28) == (kLdrX8X8 | std::uint32_t(gSlots.getChunkXZ + 1) << 10);
+  for (auto [slotIndex, out] : {std::pair{gSlots.minHeight, &c.minHeightOff}, std::pair{gSlots.maxHeight, &c.maxHeightOff}}) {
     const auto fn = slotOf(c.sourceVt, slotIndex);
     if (!mod->isCode(fn) || word(fn + 4) != kRet) continue;
     if (auto off = ldrImm(word(fn), kLdrh, 2, 0, 0)) *out = *off;
   }
 
   // ServerPlayer slot 226 sends the hand slot: its first calls are getSupplies() and getSelectedSlot().
-  const auto selFn = slotOf(c.playerVt, kSlotSendSelected);
+  const auto selFn = slotOf(c.playerVt, gSlots.sendSelected);
   if (mod->isCode(selFn) && hasWord(*mod, selFn, 32, kMovW3_1)) {
     std::vector<std::uintptr_t> calls;
     for (std::size_t i = 0; i < 24 && calls.size() < 3; i++)
@@ -2846,20 +2912,45 @@ bool install(std::string &status) {
         c.selectedOff = *sel;
       }
       // sendInventory(bool) also starts from getSupplies().
-      const auto invFn = slotOf(c.playerVt, kSlotSendInventory);
+      const auto invFn = slotOf(c.playerVt, gSlots.sendInventory);
       if (mod->isCode(invFn) && c.suppliesOff)
         for (std::size_t i = 0; i < 120 && !c.sendInventory; i++)
           if (auto t = blTarget(invFn + i * 4, word(invFn + i * 4)); t && *t == calls[0]) c.sendInventory = true;
     }
+  } else if (mod->isCode(selFn)) {
+    // 1.21.130: both getters inlined: ldr xS, [x0, #supplies]; then ldr wN, [xS, #selected] and
+    // ldrb wM, [xS, #container]; the packet goes out through the player's vtable.
+    for (std::size_t i = 0; i < 16 && !c.suppliesOff; i++) {
+      const auto w = word(selFn + i * 4);
+      if ((w & 0xFFC003E0u) != kLdr64 || (w & 31u) == 0) continue; // ldr xS, [x0, #imm]
+      const unsigned rs = w & 31u;
+      std::size_t sel = 0, cont = 0;
+      for (std::size_t j = i + 1; j < i + 8; j++) {
+        const auto v = word(selFn + j * 4);
+        if (((v >> 5) & 31u) != rs) continue;
+        if ((v & 0xFFC00000u) == kLdr32 && !sel) sel = ((v >> 10) & 0xFFFu) * 4;
+        if ((v & 0xFFC00000u) == kLdrb && !cont) cont = (v >> 10) & 0xFFFu;
+      }
+      if (sel && cont) {
+        c.suppliesOff = ((w >> 10) & 0xFFFu) * 8;
+        c.selectedOff = sel;
+        c.containerOff = cont;
+      }
+    }
+    // sendInventory(bool): the whole inventory (container 0), then the armor (0x78), …
+    const auto invFn = slotOf(c.playerVt, gSlots.sendInventory);
+    c.sendInventory = c.suppliesOff && mod->isCode(invFn) && hasWord(*mod, invFn, 16, kMovW0Zero) &&
+                      hasWord(*mod, invFn, 40, kMovW0_0x78);
   }
   c.select = c.suppliesOff && c.selectedOff && c.containerOff && c.invVt;
 
   // ItemStack: setNull takes std::optional<std::string>; operator bool reads mValid, then the item pointer.
   if (c.stackVt) {
-    const auto nullFn = slotOf(c.stackVt, kSlotSetNull), validFn = slotOf(c.stackVt, kSlotIsValid);
-    if (mod->isCode(nullFn) && mod->isCode(validFn) && hasWord(*mod, nullFn, 12, kLdrbW8X1_18)) {
-      auto valid = ldrImm(word(validFn), kLdrb, 1, 8, 0);
-      auto item = ldrImm(word(validFn + 8), kLdr64, 8, 8, 0);
+    const auto nullFn = slotOf(c.stackVt, kSlotSetNull);
+    const auto validFn = gSlots.isValid >= 0 ? slotOf(c.stackVt, std::size_t(gSlots.isValid)) : 0;
+    if (mod->isCode(nullFn) && hasWord(*mod, nullFn, 12, kLdrbW8X1_18) && (validFn ? mod->isCode(validFn) : gSlots.validOff)) {
+      auto valid = validFn ? ldrImm(word(validFn), kLdrb, 1, 8, 0) : std::optional<std::size_t>(gSlots.validOff);
+      auto item = validFn ? ldrImm(word(validFn + 8), kLdr64, 8, 8, 0) : std::optional<std::size_t>(gSlots.itemOff);
       if (valid && item && *valid > 16 && *valid < 0x60) {
         c.stackValidOff = *valid;
         c.stackItemOff = *item;
@@ -2870,27 +2961,32 @@ bool install(std::string &status) {
     }
   }
 
-  c.death = mod->isCode(slotOf(c.playerVt, kSlotLastDeathPos)) && mod->isCode(slotOf(c.playerVt, kSlotLastDeathDim)) &&
-            mod->isCode(slotOf(c.playerVt, kSlotHasDiedBefore));
+  c.death = mod->isCode(slotOf(c.playerVt, gSlots.lastDeathPos)) && mod->isCode(slotOf(c.playerVt, gSlots.lastDeathDim)) &&
+            mod->isCode(slotOf(c.playerVt, gSlots.hasDiedBefore));
 
   // Item: getMaxDamage reads a short, canDestroySpecial is false and getDestroySpeed 1.0 for a plain item.
   if (const auto itemVt = mod->findVtable("Item")) {
-    const auto maxFn = slotOf(itemVt, kSlotMaxDamage), specialFn = slotOf(itemVt, kSlotCanDestroySpecial),
-               speedFn = slotOf(itemVt, kSlotDestroySpeed);
+    const auto maxFn = slotOf(itemVt, gSlots.maxDamage), specialFn = slotOf(itemVt, gSlots.canDestroySpecial),
+               speedFn = slotOf(itemVt, gSlots.destroySpeed);
     c.items = mod->isCode(maxFn) && mod->isCode(specialFn) && mod->isCode(speedFn) &&
               (word(maxFn) & 0xFFC003FFu) == kLdrh && word(maxFn + 4) == kRet && word(specialFn) == 0x2A1F03E0u &&
-              word(specialFn + 4) == kRet && word(speedFn) == 0x52800028u && word(speedFn + 4) == 0x1E220100u;
+              word(specialFn + 4) == kRet &&
+              ((word(speedFn) == 0x52800028u && word(speedFn + 4) == 0x1E220100u) || // mov w8, #1; scvtf s0, w8
+               (word(speedFn) == 0x1E2E1000u && word(speedFn + 4) == kRet));        // fmov s0, #1.0; ret
   }
   // Mob::getAllHandEquipment / getAllEquipment: allocate room for 2 / 14 pointers, then ask for the carried item.
   {
-    const auto hand = slotOf(c.playerVt, kSlotHandEquipment), all = slotOf(c.playerVt, kSlotAllEquipment);
-    c.equipment = mod->isCode(hand) && mod->isCode(all) && hasWord(*mod, hand, 12, 0x52800200u) &&
-                  hasWord(*mod, all, 16, 0x52800E00u) && mod->isCode(slotOf(c.playerVt, kSlotSetArmor));
+    const auto hand = slotOf(c.playerVt, gSlots.handEquipment), all = slotOf(c.playerVt, gSlots.allEquipment);
+    // (1.21.130 asks its allocator object: the size goes in w1)
+    c.equipment = mod->isCode(hand) && mod->isCode(all) &&
+                  (hasWord(*mod, hand, 12, 0x52800200u) || hasWord(*mod, hand, 24, 0x52800201u)) &&
+                  (hasWord(*mod, all, 16, 0x52800E00u) || hasWord(*mod, all, 24, 0x52800E01u)) &&
+                  mod->isCode(slotOf(c.playerVt, gSlots.setArmor));
     if (void *lib = dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW))
       gGameDelete = reinterpret_cast<GameDeleteFn>(dlsym(lib, "_ZdlPv"));
     c.equipment = c.equipment && gGameDelete;
     { // the first two pairs of calls to one function in setArmor: the copy constructor, then the destructor
-      const auto fn = slotOf(c.playerVt, kSlotSetArmor);
+      const auto fn = slotOf(c.playerVt, gSlots.setArmor);
       std::vector<std::uintptr_t> calls;
       for (std::size_t i = 0; i < 200 && mod->isCode(fn + i * 4) && calls.size() < 24; i++)
         if (auto t = blTarget(fn + i * 4, word(fn + i * 4)); t && mod->isCode(*t)) calls.push_back(*t);
@@ -2905,7 +3001,7 @@ bool install(std::string &status) {
         c.stackDtor = pairs[1];
       }
     }
-    const auto send = slotOf(c.playerVt, kSlotSendArmor);
+    const auto send = slotOf(c.playerVt, gSlots.sendArmor);
     c.sendArmor = mod->isCode(send) && hasWord(*mod, send, 12, 0xF240103Fu); // tst x1, #0x1f
   }
   if (const auto contVt = mod->findVtable("Container"); contVt && mod->isCode(slotOf(contVt, kSlotContainerInit)))
@@ -2920,11 +3016,11 @@ bool install(std::string &status) {
       if ((w & 0xFC000000u) != 0x14000000u) continue;
       const auto target = fn + i * 4 + std::uintptr_t(std::int64_t(std::int32_t(w << 6) >> 6) * 4);
       hookNote = "目标不符 +" + hex(target - mod->base());
-      if (mod->isCode(target) && hasWord(*mod, target, 24, 0xF9400400u)) {
+      if (mod->isCode(target) && hasMasked(*mod, target, 24, 0xFFFFFFE0u, 0xF9400400u)) { // ldr xN, [x0, #8]
         hookNote = "找到 +" + hex(target - mod->base());
         c.startDestroy = target;
         // ldr x8, [x20, #0xa0] / str x8, [x20, #0x90]: mNoDestroyUntil = now + delay, after an instant break.
-        c.cooldown = hasWord(*mod, target, 200, 0xF9405288u) && hasWord(*mod, target, 200, 0xF9004A88u);
+        c.cooldown = hasWord(*mod, target, 400, 0xF9405288u) && hasWord(*mod, target, 400, 0xF9004A88u);
       }
       break;
     }
@@ -2936,7 +3032,7 @@ bool install(std::string &status) {
   if (!c.startDestroy) { // the vtable did not lead there: by its code
     if (const auto target = findCode(*mod, kStartDestroyCode)) {
       c.startDestroy = target;
-      c.cooldown = hasWord(*mod, target, 200, 0xF9405288u) && hasWord(*mod, target, 200, 0xF9004A88u);
+      c.cooldown = hasWord(*mod, target, 400, 0xF9405288u) && hasWord(*mod, target, 400, 0xF9004A88u);
       hookNote += "，按代码找到 +" + hex(target - mod->base());
     } else {
       hookNote += "，按代码也没找到";
@@ -2953,9 +3049,22 @@ bool install(std::string &status) {
       const auto w = word(fn + i * 4);
       if ((w & 0xFC000000u) != 0x14000000u) continue;
       const auto target = fn + i * 4 + std::uintptr_t(std::int64_t(std::int32_t(w << 6) >> 6) * 4);
+      // The tail call keeps the last argument (first event) as a bool: and w7 = with the hand, and w6 = without.
+      const auto prev = i ? word(fn + (i - 1) * 4) : 0u;
+      const bool frame = mod->isCode(target) && (word(target) & 0xFFC07FFFu) == 0xA9807BFDu; // stp x29, x30, [sp, #-n]!
       if (mod->isCode(target) && hasWord(*mod, target, 16, kStrW7Sp28) && hasWord(*mod, target, 16, kStrX6Sp18) &&
-          hasWord(*mod, target, 16, kStrW5Sp14))
+          hasWord(*mod, target, 16, kStrW5Sp14)) {
         c.useItemOn = target;
+        c.useItemOnHand = true;
+      } else if (mod->isCode(target) &&
+                 ((hasWord(*mod, target, 16, kStrW6Sp34) && hasWord(*mod, target, 16, kStrX5Sp10)) ||
+                  (frame && prev == kAndW6W6One))) {
+        c.useItemOn = target; // 1.21.130 to 1.26.33: no hand argument (expected block in x5, first event in w6)
+        c.useItemOnHand = false;
+      } else if (frame && prev == kAndW7W7One) {
+        c.useItemOn = target;
+        c.useItemOnHand = true;
+      }
       break;
     }
   }
@@ -3000,7 +3109,7 @@ bool install(std::string &status) {
   }
   if (const auto contVt = mod->findVtable("Container")) {
     const auto fn = slotOf(contVt, kSlotRemoveItem);
-    if (mod->isCode(fn) && hasWord(*mod, fn, 16, kLdrX8X8_40) && hasWord(*mod, fn, 40, kLdrX8X8_68)) c.removeItem = fn;
+    if (mod->isCode(fn) && hasWord(*mod, fn, 24, kLdrX8X8_40) && hasWord(*mod, fn, 160, kLdrX8X8_68)) c.removeItem = fn;
   }
 
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);

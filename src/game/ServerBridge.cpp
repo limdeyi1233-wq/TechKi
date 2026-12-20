@@ -1462,17 +1462,11 @@ void readPlayerInfo(void *self) {
 }
 
 // ---- 村庄 ------------------------------------------------------------------------------------------------------
-// 1.26.66 的布局（逆向见 docs/开发.md「村庄」）：
-//   Dimension 里有 VillageManager*（虚表 VA 0x13cb30a8，+0x18 指回 Dimension）；
-//   VillageManager +0x68 unordered_map<mce::UUID, shared_ptr<Village>>：第一个节点 +0x78，节点 +0x20 是 Village*；
-//   Village +0x18/+0x30/+0x48 三种 POI 没人认领的 vector<weak_ptr<POIInstance>>（床、聚集点、工作方块）；
-//           +0x60 unordered_map<ActorUniqueID, array<weak_ptr<POIInstance>,3>>：第一个节点 +0x70，节点 +0x10 村民 ID，
-//                 +0x18/+0x28/+0x38 三个 weak_ptr；
-//           +0x88 四个 unordered_map<ActorUniqueID, 住户>（村民、铁傀儡、袭击者、猫，各 0x28）：第一个节点 +0x10，
-//                 节点 +0x10 ID，+0x20 三个 int 位置；
-//           +0x128 六个 float 村庄范围；
-//   POIInstance +0x80 三个 int 位置，+0x90 认领数，+0x98 容量，+0xac 类型。
-// 每个偏移都按游戏代码里用到它的那条指令核对（kVillageCode），对不上就不读。
+// 读法和检查在 VillageLogic.h（布局按 1.26.66 逆向，推导见 docs/开发.md「村庄」）。这里找到玩家维度的
+// VillageManager（按 RTTI 名，+0x18 指回 Dimension），它 +0x68 是 unordered_map<mce::UUID, shared_ptr<Village>>，
+// 节点 +0x20 是 Village*。全部用安全读：偏移不对也不会崩，数据不像就不显示，所以不核对游戏版本。
+// kVillageCode 只用来认出逆向过的那一版（别的版本面板上写「没测过」）：按 VillageManager 虚表算出库的基址，
+// 核对用到每个偏移的那条指令。
 constexpr std::uintptr_t kVillageManagerVt = 0x13cb30a8;
 struct CodeWord {
   std::uintptr_t va;
@@ -1481,7 +1475,7 @@ struct CodeWord {
 constexpr CodeWord kVillageCode[] = {
     {0xf99657c, 0xf9403c15}, // ldr x21, [x0, #0x78]      VillageManager 村庄表第一个节点
     {0xf996588, 0xf94012b4}, // ldr x20, [x21, #0x20]     节点里的 Village*
-    {0xf9915dc, 0xf9403a73}, // ldr x19, [x19, #0x70]     POI 表第一个节点
+    {0xf9915dc, 0xf9403a73}, // ldr x19, [x19, #0x70]     认领表第一个节点
     {0xf991638, 0xf9400a62}, // ldr x2, [x19, #0x10]      村民 ID
     {0xf991678, 0xf9401260}, // ldr x0, [x19, #0x20]      weak_ptr 的控制块
     {0xf990f1c, 0x910222e8}, // add x8, x23, #0x88        住户表
@@ -1508,96 +1502,13 @@ bool villageCodeOk(std::uintptr_t vt) {
   return ok;
 }
 
-std::int32_t rd32(std::uintptr_t a) { return *reinterpret_cast<const std::int32_t *>(a); }
-
-/** weak_ptr（指针，控制块）指着的对象还活着就返回它，否则 0。 */
-std::uintptr_t liveWeak(std::uintptr_t wp) {
-  const auto obj = rd(wp), ctrl = rd(wp + 8);
-  if (!heapPtr(obj) || !heapPtr(ctrl)) return 0;
-  const auto owners = static_cast<std::intptr_t>(rd(ctrl + 8)); // libc++：共享计数减一
-  return owners >= 0 ? obj : 0;
-}
-
-VillagePoi readPoi(std::uintptr_t poi, bool claimed) {
-  VillagePoi p;
-  p.x = rd32(poi + 0x80);
-  p.y = rd32(poi + 0x84);
-  p.z = rd32(poi + 0x88);
-  p.owners = int(rd(poi + 0x90));
-  p.capacity = int(rd(poi + 0x98));
-  p.type = rd32(poi + 0xac);
-  p.claimed = claimed;
-  return p;
-}
-
-bool sanePos(int x, int y, int z) {
-  return std::abs(x) < 30'000'000 && std::abs(z) < 30'000'000 && y > -2048 && y < 2048;
-}
-
-/** 一个村庄：POI、村民和他们认领的 POI、住户数。 */
-VillageData readVillage(std::uintptr_t v) {
-  constexpr int kMaxNodes = 4096;
-  VillageData d;
-  for (int i = 0; i < 6; i++) std::memcpy(&d.bounds[i], reinterpret_cast<const void *>(v + 0x128 + 4 * i), 4);
-  std::unordered_map<std::uintptr_t, int> poiIndex; // POIInstance* -> pois 里的序号
-  auto addPoi = [&](std::uintptr_t poi, bool claimed) -> int {
-    if (auto it = poiIndex.find(poi); it != poiIndex.end()) return it->second;
-    const auto p = readPoi(poi, claimed);
-    if (!sanePos(p.x, p.y, p.z) || p.type < 0 || p.type > 2) return -1;
-    poiIndex[poi] = int(d.pois.size());
-    d.pois.push_back(p);
-    return int(d.pois.size()) - 1;
-  };
-  // 住户：村民（位置）、铁傀儡、袭击者、猫
-  std::unordered_map<std::int64_t, std::size_t> byId;
-  for (int role = 0; role < 4; role++) {
-    const auto map = v + 0x88 + std::uintptr_t(role) * 0x28;
-    int n = 0;
-    for (auto node = rd(map + 0x10); heapPtr(node) && n < kMaxNodes; node = rd(node), n++) {
-      if (role != 0) continue;
-      VillageDweller w;
-      w.id = static_cast<std::int64_t>(rd(node + 0x10));
-      w.x = rd32(node + 0x20);
-      w.y = rd32(node + 0x24);
-      w.z = rd32(node + 0x28);
-      w.hasPos = sanePos(w.x, w.y, w.z) && !(w.x == 0 && w.y == 0 && w.z == 0);
-      byId[w.id] = d.villagers.size();
-      d.villagers.push_back(w);
-    }
-    if (role == 1) d.golems = n;
-    if (role == 2) d.raiders = n;
-    if (role == 3) d.cats = n;
-  }
-  // 认领表：村民 ID -> 床、钟、工作方块
-  int n = 0;
-  for (auto node = rd(v + 0x70); heapPtr(node) && n < kMaxNodes; node = rd(node), n++) {
-    const auto id = static_cast<std::int64_t>(rd(node + 0x10));
-    std::array<int, 3> got{-1, -1, -1};
-    for (int t = 0; t < 3; t++)
-      if (const auto poi = liveWeak(node + 0x18 + std::uintptr_t(t) * 0x10)) {
-        got[std::size_t(t)] = addPoi(poi, true);
-        if (got[std::size_t(t)] >= 0 && t == 0) d.beds++;
-      }
-    auto it = byId.find(id);
-    if (it == byId.end()) {
-      VillageDweller w;
-      w.id = id;
-      byId[id] = d.villagers.size();
-      d.villagers.push_back(w);
-      it = byId.find(id);
-    }
-    d.villagers[it->second].poi = got;
-  }
-  // 这个村庄没人认领的 POI
-  for (int t = 0; t < 3; t++) {
-    const auto vec = v + 0x18 + std::uintptr_t(t) * 0x18;
-    const auto b = rd(vec), e = rd(vec + 8);
-    if (!heapPtr(b) || e < b || (e - b) % 16 != 0 || (e - b) / 16 > kMaxNodes) continue;
-    for (auto p = b; p < e; p += 16)
-      if (const auto poi = liveWeak(p))
-        if (addPoi(poi, false) >= 0 && t == 0) d.beds++;
-  }
-  return d;
+/** 内存表旧了（后来分配的对象读不到）时重读，最多 5 秒一次；重读了返回 true。 */
+bool reloadVillageMap() {
+  static std::uint64_t next = 0;
+  if (S.ticks < next) return false;
+  S.map.load();
+  next = S.ticks + 100;
+  return true;
 }
 
 /** 开着时每秒一次（服务端线程）：玩家所在维度的所有村庄。 */
@@ -1628,11 +1539,7 @@ void readVillages(void *self) {
   std::uintptr_t vm = S.villageOff ? vmAt(S.villageOff) : 0;
   if (!vm) {
     S.villageOff = 0;
-    static std::uint64_t reloadAt = 0; // 内存表旧了（后来分配的对象读不到）：最多 10 秒重读一次
-    if (S.ticks >= reloadAt) {
-      S.map.load();
-      reloadAt = S.ticks + 200;
-    }
+    reloadVillageMap();
     for (std::size_t o = 8; o < kObjectScan * 2 && !vm; o += 8)
       if ((vm = vmAt(o))) S.villageOff = o;
   }
@@ -1640,14 +1547,39 @@ void readVillages(void *self) {
     scan->error = "这个维度没有村庄管理器（下界、末地没有村庄）";
     return done();
   }
-  if (!villageCodeOk(rd(vm))) {
-    scan->error = "游戏版本不是 1.26.66，读不了村庄";
-    return done();
-  }
-  int n = 0;
-  for (auto node = rd(vm + 0x78); heapPtr(node) && n < 256; node = rd(node), n++) {
-    const auto v = rd(node + 0x20);
-    if (heapPtr(v)) scan->villages.push_back(readVillage(v));
+  const auto vt = S.map.read<std::uintptr_t>(vm);
+  scan->confirmed = vt && villageCodeOk(*vt);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    village::Reader<ReadableMap> r(S.map);
+    std::vector<VillageData> list;
+    int bad = 0;
+    for (const auto node : r.nodes(vm + 0x68, 4096)) {
+      const auto v = r.ptr(node + 0x20);
+      if (r.failed()) break;
+      if (!heapPtr(v)) {
+        bad++;
+        continue;
+      }
+      village::Reader<ReadableMap> one(S.map);
+      auto d = village::readVillage(one, v);
+      if (one.readFail) {
+        r.readFail = true;
+        break;
+      }
+      if (one.checkFail) bad++;
+      else list.push_back(std::move(d));
+    }
+    if (r.readFail && attempt == 0) {
+      if (reloadVillageMap()) continue; // 内存表旧了：重读后再试一次
+      return;                           // 刚重读过：这次不换，留着上次读到的
+    }
+    if (r.failed() || (bad > 0 && list.empty())) {
+      scan->error = "村庄数据对不上（这个游戏版本没适配），没有读";
+    } else {
+      scan->villages = std::move(list);
+      scan->skipped = bad;
+    }
+    break;
   }
   done();
 }

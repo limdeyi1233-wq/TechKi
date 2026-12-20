@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <tuple>
 #include <string>
 #include <vector>
@@ -3164,6 +3165,143 @@ static void testVillage() {
   CHECK(std::string(poiName(0)) == "床" && std::string(poiName(1)) == "钟" && std::string(poiName(2)) == "工作方块");
 }
 
+/** 假内存：只有登记过的块能读（像游戏里的 ReadableMap）。 */
+struct FakeVillageMem {
+  std::vector<std::pair<std::uintptr_t, std::size_t>> ranges;
+  template <class T> std::optional<T> read(std::uintptr_t a) const {
+    for (const auto &[b, n] : ranges)
+      if (a >= b && a + sizeof(T) <= b + n) {
+        T v;
+        std::memcpy(&v, reinterpret_cast<const void *>(a), sizeof(T));
+        return v;
+      }
+    return std::nullopt;
+  }
+};
+
+/** 一块 8 字节对齐的内存，按偏移写。 */
+struct FakeBlock {
+  std::vector<std::uint64_t> w;
+  explicit FakeBlock(std::size_t bytes, FakeVillageMem &mem) : w(bytes / 8 + 1, 0) { mem.ranges.emplace_back(addr(), bytes); }
+  std::uintptr_t addr() const { return reinterpret_cast<std::uintptr_t>(w.data()); }
+  void put64(std::size_t off, std::uint64_t v) { std::memcpy(reinterpret_cast<char *>(w.data()) + off, &v, 8); }
+  void put32(std::size_t off, std::int32_t v) { std::memcpy(reinterpret_cast<char *>(w.data()) + off, &v, 4); }
+  void putf(std::size_t off, float v) { std::memcpy(reinterpret_cast<char *>(w.data()) + off, &v, 4); }
+};
+
+static void testVillageRead() {
+  namespace v = lamium::game::village;
+  FakeVillageMem mem;
+  FakeBlock village(0x180, mem), buckets(0x40, mem), poiNode(0x60, mem), dwNode(0x40, mem), bed(0xc0, mem),
+      bell(0xc0, mem), bed2(0xc0, mem), ctrlBed(0x20, mem), ctrlBell(0x20, mem), ctrlBed2(0x20, mem), vec(0x40, mem);
+  const float b[6] = {-40.0f, 50.0f, 10.0f, 25.0f, 90.0f, 75.0f};
+  for (int i = 0; i < 6; i++) village.putf(0x128 + 4 * std::size_t(i), b[i]);
+  // 认领表 +0x60：一个村民（ID 42）认领了床和钟
+  village.put64(0x60, buckets.addr());
+  village.put64(0x68, 1);
+  village.put64(0x70, poiNode.addr());
+  village.put64(0x78, 1);
+  village.putf(0x80, 1.0f);
+  poiNode.put64(0x10, 42);
+  poiNode.put64(0x18, bed.addr());
+  poiNode.put64(0x20, ctrlBed.addr());
+  poiNode.put64(0x28, bell.addr());
+  poiNode.put64(0x30, ctrlBell.addr());
+  auto poi = [](FakeBlock &o, int x, int y, int z, int type) {
+    o.put32(0x80, x);
+    o.put32(0x84, y);
+    o.put32(0x88, z);
+    o.put64(0x90, 1);
+    o.put64(0x98, 1);
+    o.put32(0xac, type);
+  };
+  poi(bed, 1, 64, 2, 0);
+  poi(bell, 5, 64, 5, 1);
+  poi(bed2, 2, 64, 2, 0);
+  // 住户表 +0x88：村民一个，铁傀儡、袭击者、猫没有
+  village.put64(0x88, buckets.addr());
+  village.put64(0x90, 1);
+  village.put64(0x98, dwNode.addr());
+  village.put64(0xa0, 1);
+  for (int role = 0; role < 4; role++) village.putf(0x88 + 0x28 * std::size_t(role) + 0x20, 1.0f);
+  dwNode.put64(0x10, 42);
+  dwNode.put32(0x20, 3);
+  dwNode.put32(0x24, 64);
+  dwNode.put32(0x28, 3);
+  // 没人认领的床 +0x18
+  village.put64(0x18, vec.addr());
+  village.put64(0x20, vec.addr() + 16);
+  village.put64(0x28, vec.addr() + 32);
+  vec.put64(0, bed2.addr());
+  vec.put64(8, ctrlBed2.addr());
+
+  {
+    v::Reader<FakeVillageMem> r(mem);
+    const auto d = v::readVillage(r, village.addr());
+    CHECK(!r.failed());
+    CHECK(d.villagers.size() == 1 && d.villagers[0].id == 42 && d.villagers[0].hasPos && d.villagers[0].x == 3);
+    CHECK(d.pois.size() == 3 && d.beds == 2 && d.golems == 0 && d.cats == 0);
+    const auto &got = d.villagers[0].poi;
+    CHECK(got[0] >= 0 && d.pois[std::size_t(got[0])].type == 0 && d.pois[std::size_t(got[0])].claimed &&
+          d.pois[std::size_t(got[0])].x == 1);
+    CHECK(got[1] >= 0 && d.pois[std::size_t(got[1])].type == 1 && d.pois[std::size_t(got[1])].z == 5);
+    CHECK(got[2] == -1);
+    CHECK(std::count_if(d.pois.begin(), d.pois.end(), [](const v::VillagePoi &p) { return !p.claimed; }) == 1);
+  }
+  { // 钟已经没了（共享计数 -1）：跳过，不算错
+    ctrlBell.put64(8, std::uint64_t(-1));
+    v::Reader<FakeVillageMem> r(mem);
+    const auto d = v::readVillage(r, village.addr());
+    CHECK(!r.failed() && d.pois.size() == 2 && d.villagers[0].poi[1] == -1);
+    ctrlBell.put64(8, 0);
+  }
+  { // 钟放在类型 2 的格子里不对：数据不像
+    bell.put32(0xac, 2);
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr());
+    CHECK(r.checkFail);
+    bell.put32(0xac, 1);
+  }
+  { // 记的个数比链表长：不像
+    village.put64(0x78, 2);
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr());
+    CHECK(r.checkFail);
+    village.put64(0x78, 1);
+  }
+  { // 链表绕回自己：不像
+    poiNode.put64(0, poiNode.addr());
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr());
+    CHECK(r.checkFail);
+    poiNode.put64(0, 0);
+  }
+  { // vector 结尾在开头前面：不像
+    village.put64(0x20, vec.addr() - 16);
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr());
+    CHECK(r.checkFail);
+    village.put64(0x20, vec.addr() + 16);
+  }
+  { // 指到读不了的地方：读不到，不是不像
+    poiNode.put64(0x18, 0x100000);
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr());
+    CHECK(r.readFail && !r.checkFail);
+    poiNode.put64(0x18, bed.addr());
+  }
+  { // 偏移错了 8 字节（别的版本多了个字段）：读出来不像
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr() + 8);
+    CHECK(r.failed());
+  }
+  { // 恢复后又能读
+    v::Reader<FakeVillageMem> r(mem);
+    const auto d = v::readVillage(r, village.addr());
+    CHECK(!r.failed() && d.pois.size() == 3);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -3175,6 +3313,7 @@ int main(int argc, char **argv) {
   }
   testWriteStructure();
   testVillage();
+  testVillageRead();
   testWriteSgpk();
   testMips();
   testPanel();

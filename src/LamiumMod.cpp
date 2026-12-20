@@ -81,7 +81,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.81.0";
+constexpr const char *kVersion = "0.81.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1427,7 +1427,8 @@ private:
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "村庄", "villages", "显示村庄", ConfigType::Toggle, b(s.villages), "", "",
          "画出附近村庄的范围（绿框）和中心，右边列出村民、床、铁傀儡、猫的数量。读的是游戏自己的村庄数据，"
-         "只在单人或本机开的世界、游戏 1.26.66；每秒更新一次"},
+         "只在单人或本机开的世界，每秒更新一次。按 1.26.66 做的；别的版本数据结构没变也能用（右边写「没测过」），"
+         "对不上就只提示、不显示"},
         {"assist", "村庄", "villageLinks", "村民绑定连线", ConfigType::Toggle, b(s.villageLinks), "", "",
          "每个村民连到他认领的床（红）、钟（黄）、工作方块（青）；没人认领的床、钟、工作方块画灰框。"
          "村民的位置是村庄记下的位置，村民走动时隔一会儿才更新"},
@@ -5980,8 +5981,11 @@ private:
     if (scan && scan->error.empty() && cam.valid) {
       const auto list = nearVillages(*scan, cam, 3);
       char buf[200];
-      std::snprintf(buf, sizeof(buf), "村庄 %zu 个%s", scan->villages.size(), list.size() < scan->villages.size() ? "（列出最近 3 个）" : "");
+      std::snprintf(buf, sizeof(buf), "村庄 %zu 个%s%s", scan->villages.size(),
+                    list.size() < scan->villages.size() ? "（列出最近 3 个）" : "",
+                    scan->confirmed ? "" : "（这个游戏版本没测过）");
       if (!list.empty()) lines.emplace_back(buf, kGreen);
+      if (scan->skipped > 0) lines.emplace_back("另有 " + std::to_string(scan->skipped) + " 个村庄数据不对，没显示", kGrey);
       for (std::size_t i = 0; i < list.size(); i++) {
         const auto &d = *list[i];
         const auto c = game::village::centerOf(d.bounds);

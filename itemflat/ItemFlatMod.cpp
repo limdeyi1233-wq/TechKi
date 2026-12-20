@@ -5,7 +5,8 @@
 //   sin(2t + 浮动偏移) * 0.1 + 0.1 (+ 刚掉出来时的弹跳)，t = (存活刻数 + 插值) * 0.05，
 // 然后 glm::rotate(矩阵, t 弧度, (0,1,0)) 转圈，最后按物品种类画（堆叠多的画几份）。
 // 这里：
-//   1. 那两处 sin 调用改成固定的 -1：物品停在浮动的最低点（原版保证这时不陷进地面）；
+//   1. 那两处 sin 改成固定的 -1：物品停在浮动的最低点（原版保证这时不陷进地面）。1.26.66 是两条 bl sinf；
+//      1.21.130 是查 sin 表（浮动高度在 render 调的一个小函数里，只有 render 调它），改那两条 ldr；
 //   2. 挂 glm::rotate：渲染入口做标记，标记后的第一次旋转（就是转圈那次）换成
 //      绕竖轴转一个每个物品固定的角度（用它的浮动偏移，原版本来就是随机的），再绕 X 轴放倒 90 度
 //      （正面朝上）。空中的物品（看它位置的竖直变化）再绕 X 轴翻滚，落地后转回最近的平躺角度。
@@ -22,40 +23,39 @@
 #include <string_view>
 #include <unordered_map>
 
+#include <link.h>
+
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
-#include <pl/memory/Vtable.hpp>
 
 namespace {
 
-constexpr const char *kVersion = "1.1.0";
+constexpr const char *kVersion = "1.2.0";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.itemflat";
+constexpr std::uint32_t kFmovS0 = 0x1E3E1000, kFmovS1 = 0x1E3E1001;  // fmov s0 / s1, #-1.0
+constexpr std::size_t kItemBlockSlot = 7;  // Item 虚表：对应方块（1.21.130 返回 WeakPtr<BlockLegacy> const&）
 
-struct Anchor {
-    std::string_view rtti;  // 带长度前缀的 RTTI 名，只用来算基址
-    std::size_t slot;
-    std::uintptr_t va;
-};
 struct Build {
     const char *version;
     const char *buildId;
-    std::uintptr_t noteVa;
-    Anchor anchors[3];
+    std::uintptr_t noteVa;       // GNU build-id 那条 note 的地址
     std::uintptr_t render;       // ItemRenderer::render
     std::uintptr_t rotate;       // glm::rotate(mat4 const&, float, vec3 const&)
-    std::uintptr_t sinCalls[2];  // render 里算浮动的两处 bl sinf
-    std::uint32_t sinInsn;       // 那两条 bl 原来的编码（核对用）
+    std::uintptr_t sinCalls[2];  // 算浮动的两处 sin
+    std::uint32_t sinInsn;       // 那两条原来的编码（核对用）
     std::uint32_t sinInsn2;
+    std::uint32_t sinPatch[2];   // 换成的指令（fmov sN, #-1.0）
     std::size_t skipFlag;        // ItemActor 上这个字节为真时原版不浮动不转圈（也就不会走到那次旋转）
     std::size_t bobOffset;       // ItemActor 的浮动偏移（float，随机）
     std::size_t posPtr;          // Actor：指向位置（Vec3）的指针
     std::size_t stack;           // ItemActor 里的 ItemStack
-    std::uintptr_t stackBlock;   // ItemStack → 对应的方块（BlockLegacy*，普通物品为空）
-    std::uintptr_t stackItem;    // ItemStack → Item*
+    std::uintptr_t stackBlock;   // ItemStack → 对应的方块（BlockLegacy*，普通物品为空）；0：Item 虚表 0x38 给的 WeakPtr
+    std::uintptr_t stackItem;    // ItemStack → Item*；0：ItemStack +8 的 WeakPtr
     std::uintptr_t blockGraphics;  // BlockLegacy → 渲染信息（+shapeOff 是渲染形状）
+    std::size_t graphicsArg;     // 非 0：blockGraphics 传的是 BlockLegacy 这个偏移上的指针
     std::size_t shapeOff;
     std::size_t itemShapeSlot;   // Item 虚函数：渲染形状
     std::uintptr_t shapeIs3D;    // 渲染形状 → 是否画成立体
@@ -68,13 +68,17 @@ constexpr Build kBuilds[] = {
         "1.26.66",
         "e96ddd68541814923c35460f8b99f27a66c51232",
         0x14320098,
-        {{"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4}, {"20LoopbackPacketSender", 3, 0xcc89f38}, {"14ClientInstance", 24, 0x9b7b418}},
-        0xab71ed8, 0x9096b58, {0xab721ac, 0xab721e0}, 0x94f2f946, 0x94f2f939, 0x458, 0x44c,
-        0x228, 0x3a8, 0x10777f6c, 0x1076eb10, 0xab04c88, 0x10, 0x100, 0xaab453c, 0x10771888, 0x141eb220,
+        0xab71ed8, 0x9096b58, {0xab721ac, 0xab721e0}, 0x94f2f946, 0x94f2f939, {kFmovS0, kFmovS0}, 0x458, 0x44c,
+        0x228, 0x3a8, 0x10777f6c, 0x1076eb10, 0xab04c88, 0, 0x10, 0x100, 0xaab453c, 0x10771888, 0x141eb220,
+    },
+    {
+        "1.21.130",
+        "a1d9a1bc8bbbef3a96cb9f28fb050ebc2e137433",
+        0x11cd4098,
+        0xa0e4e88, 0x8f62540, {0xa0e4130, 0xa0e4184}, 0xbc685921, 0xbc685920, {kFmovS1, kFmovS0}, 0x440, 0x434,
+        0x208, 0x390, 0, 0, 0xa02a800, 0x288, 0x10, 0x100, 0xa0b5f64, 0xf144f0c, 0x11bc4420,
     },
 };
-
-constexpr std::uint32_t kFmovMinusOne = 0x1E3E1000;  // fmov s0, #-1.0
 
 const Build *gB = nullptr;
 std::uintptr_t gBase = 0;
@@ -87,19 +91,52 @@ R call(std::uintptr_t va, A... a) {
 
 int hexNibble(char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
 
-bool matches(const Build &b) {
-    std::uintptr_t base = 0;
-    for (const auto &a : b.anchors) {
-        const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
-        if (!fn || fn < a.va) return false;
-        if (base && fn - a.va != base) return false;
-        base = fn - a.va;
-    }
+struct Loaded {
+    std::uintptr_t bias = 0;
+    std::uintptr_t noteVa = 0;
+    std::uint8_t note[36]{};
+};
+
+/** 游戏库的加载基址和它的 GNU build-id note（同假人）。 */
+Loaded loadedGame() {
+    Loaded out;
+    dl_iterate_phdr(
+        [](dl_phdr_info *info, size_t, void *data) -> int {
+            const std::string_view name = info->dlpi_name ? info->dlpi_name : "";
+            if (name.size() < kLib.size() || name.substr(name.size() - kLib.size()) != kLib) return 0;
+            auto &o = *static_cast<Loaded *>(data);
+            o.bias = info->dlpi_addr;
+            for (int i = 0; i < info->dlpi_phnum; ++i) {
+                const auto &ph = info->dlpi_phdr[i];
+                if (ph.p_type != PT_NOTE) continue;
+                const auto *p = reinterpret_cast<const std::uint8_t *>(info->dlpi_addr + ph.p_vaddr);
+                const auto *end = p + ph.p_memsz;
+                while (p + 12 <= end) {
+                    std::uint32_t namesz, descsz, type;
+                    std::memcpy(&namesz, p, 4);
+                    std::memcpy(&descsz, p + 4, 4);
+                    std::memcpy(&type, p + 8, 4);
+                    const std::size_t size = 12 + ((namesz + 3) & ~3u) + ((descsz + 3) & ~3u);
+                    if (p + size > end) break;
+                    if (type == 3 && namesz == 4 && descsz == 20 && std::memcmp(p + 12, "GNU", 4) == 0) {
+                        o.noteVa = reinterpret_cast<std::uintptr_t>(p) - info->dlpi_addr;
+                        std::memcpy(o.note, p, sizeof o.note);
+                    }
+                    p += size;
+                }
+            }
+            return 1;
+        },
+        &out);
+    return out;
+}
+
+bool matches(const Build &b, const Loaded &g) {
+    if (!g.bias || g.noteVa != b.noteVa) return false;
     std::uint8_t want[36] = {0x04, 0, 0, 0, 0x14, 0, 0, 0, 0x03, 0, 0, 0, 'G', 'N', 'U', 0};
     for (int i = 0; i < 20; ++i) want[16 + i] = std::uint8_t(hexNibble(b.buildId[2 * i]) << 4 | hexNibble(b.buildId[2 * i + 1]));
-    const auto note = pl::memory::readBytes(base + b.noteVa, sizeof want);
-    if (note.size() != sizeof want || std::memcmp(note.data(), want, sizeof want) != 0) return false;
-    gBase = base;
+    if (std::memcmp(g.note, want, sizeof want) != 0) return false;
+    gBase = g.bias;
     return true;
 }
 
@@ -152,15 +189,36 @@ double nowSeconds() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+/** WeakPtr<T>（指向 {T*, 计数}）里的 T*。 */
+void *weakGet(const void *weak) {
+    const auto *counter = *static_cast<void *const *>(weak);
+    return counter ? *static_cast<void *const *>(counter) : nullptr;
+}
+
+void *stackItem(std::uint8_t *stack) {
+    if (gB->stackItem) return call<void *>(gB->stackItem, stack);
+    return weakGet(stack + 8);
+}
+
+void *stackBlock(std::uint8_t *stack) {
+    if (gB->stackBlock) return call<void *>(gB->stackBlock, stack);
+    void *item = weakGet(stack + 8);
+    if (!item) return nullptr;
+    auto *vt = *reinterpret_cast<std::uintptr_t *const *>(item);
+    return weakGet(reinterpret_cast<const void *(*)(void *)>(vt[kItemBlockSlot])(item));
+}
+
 /** 和原版 render 一样判断：画成立体方块，还是平面贴图。 */
 bool rendersSolid(const std::uint8_t *actor) {
     auto *stack = const_cast<std::uint8_t *>(actor + gB->stack);
     int shape = 0;
-    if (void *legacy = call<void *>(gB->stackBlock, stack)) {
-        auto *info = call<const std::uint8_t *>(gB->blockGraphics, legacy);
+    if (void *legacy = stackBlock(stack)) {
+        auto *info = call<const std::uint8_t *>(
+            gB->blockGraphics, gB->graphicsArg ? *reinterpret_cast<void **>(static_cast<std::uint8_t *>(legacy) + gB->graphicsArg)
+                                               : legacy);
         if (!info) return false;
         std::memcpy(&shape, info + gB->shapeOff, sizeof shape);
-    } else if (void *item = call<void *>(gB->stackItem, stack)) {
+    } else if (void *item = stackItem(stack)) {
         auto *vt = *reinterpret_cast<std::uintptr_t *const *>(item);
         shape = reinterpret_cast<int (*)(void *)>(vt[gB->itemShapeSlot / 8])(item);
     } else {
@@ -256,7 +314,7 @@ void setBobPatch(bool on) {
     for (int i = 0; i < 2; ++i) {
         const std::string name = "techki.itemflat.sin" + std::to_string(i);
         if (on) {
-            const std::uint8_t *p = reinterpret_cast<const std::uint8_t *>(&kFmovMinusOne);
+            const std::uint8_t *p = reinterpret_cast<const std::uint8_t *>(&gB->sinPatch[i]);
             pl::memory::writeBytes(at(gB->sinCalls[i]), std::span<const std::uint8_t>(p, 4), name);
         } else {
             pl::memory::revertPatch(name);
@@ -275,8 +333,9 @@ public:
 
     bool load() {
         bool found = false;
+        const Loaded game = loadedGame();
         for (const auto &b : kBuilds)
-            if (matches(b)) {
+            if (matches(b, game)) {
                 gB = &b;
                 found = true;
                 break;

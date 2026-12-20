@@ -47,13 +47,43 @@
 
 namespace {
 
-constexpr const char *kVersion = "1.2.0";
+constexpr const char *kVersion = "1.3.0";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.bot";
 
 // ---- 每个版本的地址表 ----
 // 新版本：tools/port_bot.py libminecraftpe.so 会找出全部地址并打印一条 kBuilds 记录，核对后加进来。
 // 加载时按 build-id 选一条；一条都对不上就一个 hook 都不装。
+// 1.21.130 把下面这些内联进了脚本绑定（没有单独的函数）：照那段机器码自己做，偏移和虚表槽都是从那里读的。
+struct Inlined {
+    std::size_t move, moveIndex;            // SimulatedPlayer 的移动意图（std::variant：0 停，1 本地方向）和下标
+    std::uintptr_t moveVisit, moveDestroy;  // 换之前先过一遍的访问表、旧的析构表
+    std::size_t aliveSlot;                  // Actor 虚表：isAlive
+    std::size_t gameMode, releaseSlot;      // Player → GameMode*；GameMode 虚表：releaseUsingItem
+    std::size_t usingItem;                  // Player：正在用的 ItemStack
+    std::size_t stopInteractSlot;           // Player 虚表（stopInteracting 调的那个）
+    std::size_t inventory, noSelection, container, selected;  // Player → PlayerInventory → …
+    std::size_t getItemSlot, setItemSlot, dropSlot;            // Container::getItem / setItem，Player::drop
+    std::uintptr_t emptyStack;              // ItemStack::EMPTY_ITEM
+    std::size_t respawnSlot, respawnFlag, respawnFlag2, spawnPos, respawnPos;
+    bool dimRef;  // getDim 返回 DimensionType 组件的地址（1.21.130），否则直接返回维度号
+};
+constexpr Inlined kInlined130 = {
+    0xd20, 0xd48, 0x11758c58, 0x11758c08, 0x180 / 8, 0x9c0, 0x88 / 8, 0x6b0, 0x6f8 / 8,
+    0x570, 0xb0, 0xb8, 0x10, 0x40 / 8, 0x68 / 8, 0x3b0 / 8, 0x11bc92d0,
+    0x5f0 / 8, 0x688, 0x68a, 0xa0c, 0xa78, true,
+};
+constexpr Inlined kInlined12621 = {
+    0xdd0, 0xdf8, 0x1383e1d8, 0x1383e188, 0x178 / 8, 0x9e8, 0x88 / 8, 0x6d8, 0x6f0 / 8,
+    0x570, 0xb0, 0xb8, 0x10, 0x40 / 8, 0x68 / 8, 0x3a8 / 8, 0x13cecfb0,
+    0x5e8 / 8, 0x6b0, 0x6b2, 0xa34, 0xaa0, false,
+};
+constexpr Inlined kInlined12633 = {
+    0xde8, 0xe10, 0x143d7a78, 0x143d7a28, 0x178 / 8, 0x9e8, 0x88 / 8, 0x6d8, 0x6f0 / 8,
+    0x570, 0xb0, 0xb8, 0x10, 0x40 / 8, 0x68 / 8, 0x3a8 / 8, 0x148c4768,
+    0x5e8 / 8, 0x6b0, 0x6b2, 0xa34, 0xaa0, false,
+};
+
 struct Build {
     const char *version;
     const char *buildId;  // 40 个十六进制字符
@@ -62,29 +92,52 @@ struct Build {
     std::uintptr_t jump, localMove, stopMoving, attack, useItemInSlot, interact, stopDestroying, stopInteracting,
         stopUsingItem, dropSelected, disconnect, respawn, lookAt, playerDtor;
     std::size_t snhLevel, levelGetNec, necOff, subOff, cmdOff, pos, rot, teleportSlot;
+    const Inlined *in;  // 非空：stopMoving 等为 0 的那些按它自己做；getDim 返回 DimensionType 的地址
 };
 
 constexpr Build kBuilds[] = {
+    {
+        // 好几个模拟玩家的函数内联了：见上面的 Inlined；tools/port_bot.py 把它们打成 0
+        "1.21.130",
+        "a1d9a1bc8bbbef3a96cb9f28fb050ebc2e137433",
+        0x11cd4098,
+        0xbb10770, 0xbb357d4, 0xbb23d20, 0xddd9720, 0xddf351c, 0x11756fe0, 0xeb63280, 0xe5d7640, 0xdddaa64, 0, 0, 0xdddba60, 0xdddc0e4, 0xdddc5b0, 0, 0, 0, 0, 0xddd1878, 0, 0xdddcc4c, 0xddc9a20,
+        0x90, 0xa08, 0x10, 0x10, 0x30, 0x208, 0x218, 22, &kInlined130,
+    },
+    {
+        "1.26.21",
+        "f63cd9d5270c274bb9422f050a3677ccdeb8b8b5",
+        0x13dfc098,
+        0xcef97e0, 0xcf25710, 0xcf0ea50, 0xf6c39d0, 0xf6cb5d8, 0x1383d1a0, 0x1048356c, 0xfe21b1c, 0xf6c4d18, 0, 0, 0xf6c5e38, 0xf6c65d8, 0xf6c6aa4, 0, 0, 0, 0, 0xf6bc008, 0, 0xf6c715c, 0xf6b3180,
+        0x90, 0xa40, 0x10, 0x10, 0x30, 0x208, 0x218, 22, &kInlined12621,
+    },
+    {
+        "1.26.33",
+        "2e318db12824cadb2618754ab7c82fa96fb30659",
+        0x149e0098,
+        0xd5998c8, 0xd5c6c40, 0xd5af66c, 0xfde7278, 0xfdf5194, 0x143d6a68, 0x10bbd930, 0x1057f3c8, 0xfde85c0, 0, 0, 0xfde96e0, 0xfde9e80, 0xfdea34c, 0, 0, 0, 0, 0xfddf300, 0, 0xfdeaa04, 0xfdd61ec,
+        0x90, 0xa40, 0x10, 0x10, 0x30, 0x208, 0x218, 22, &kInlined12633,
+    },
     {
         "1.26.45",
         "868e275cb295e9a275bb29d2258edc2f7dc48761",
         0x1281c098,
         0xc1c0fb8, 0xc1e3b84, 0xc1d27fc, 0xe582434, 0xe588654, 0x121dcf68, 0xf0c73f0, 0xec79c90, 0xe583290, 0xe583914, 0xe5842b4, 0xe58436c, 0xe5849f4, 0xe584edc, 0xe58315c, 0xe58538c, 0xe584be4, 0xe584da8, 0xe5858f4, 0xe585a9c, 0xe585398, 0xe5758b4,
-        0x90, 0xa50, 0x10, 0x10, 0x30, 0x208, 0x218, 22,
+        0x90, 0xa50, 0x10, 0x10, 0x30, 0x208, 0x218, 22, nullptr,
     },
     {
         "1.26.52",
         "56de9eed077631e03a31f4f58eb2f0e00071d335",
         0x135f4098,
         0xc55e4c4, 0xc58198c, 0xc57061c, 0xec51630, 0xec5d758, 0x12f66780, 0xf9f87e8, 0xf560678, 0xec526c8, 0xec52d4c, 0xec5254c, 0xec536ec, 0xec53d80, 0xec54284, 0xec523e0, 0xec54738, 0xec53f78, 0xec5413c, 0xec54ca0, 0xec54e44, 0xec54744, 0xec44ba0,
-        0x98, 0xa50, 0x10, 0x10, 0x30, 0x208, 0x218, 22,
+        0x98, 0xa50, 0x10, 0x10, 0x30, 0x208, 0x218, 22, nullptr,
     },
     {
         "1.26.66",
         "e96ddd68541814923c35460f8b99f27a66c51232",
         0x14320098,
         0xcbda854, 0xcbfb8e0, 0xcbec170, 0xf428c84, 0xf477070, 0x13c78548, 0x102039d4, 0xfd8344c, 0xf429c00, 0xf42a284, 0xf429a84, 0xf42ac24, 0xf42b1e8, 0xf42b77c, 0xf429918, 0xf42bc38, 0xf42b464, 0xf42b630, 0xf42c1a0, 0xf42c344, 0xf42bc44, 0xf4a1660,
-        0x98, 0xa50, 0x10, 0x10, 0x30, 0x228, 0x238, 22,
+        0x98, 0xa50, 0x10, 0x10, 0x30, 0x228, 0x238, 22, nullptr,
     },
     {
         // 游戏类没有 RTTI 名：tools/port_bot.py 用 --vt 给出几张虚表（见 docs/开发.md「游戏版本」）
@@ -92,7 +145,7 @@ constexpr Build kBuilds[] = {
         "fe42af0577971740c92ff18cd32978ef4287d824",
         0x14468098,
         0xc5ca3b8, 0xc5ea578, 0xc5da8c4, 0xec87294, 0xecd6084, 0x13db6d08, 0xfc381a0, 0xf585d74, 0xec8828c, 0xec88910, 0xec8810c, 0xec892b0, 0xec898dc, 0xec89e70, 0xec87fa0, 0xec8a32c, 0xec89b58, 0xec89d24, 0xec8a8d0, 0xec8aa74, 0xec8a374, 0xed00a64,
-        0x98, 0xa50, 0x10, 0x10, 0x30, 0x230, 0x240, 22,
+        0x98, 0xa50, 0x10, 0x10, 0x30, 0x230, 0x240, 22, nullptr,
     },
 };
 
@@ -210,6 +263,106 @@ Vec3 viewDir(float pitchDeg, float yawDeg) {
     return {-std::sin(yr) * std::cos(pr), -std::sin(pr), std::cos(yr) * std::cos(pr)};
 }
 
+// ---- 内联掉的那些（1.21.130）和各版本都有的包装 ----
+template <class T>
+T &field(void *p, std::size_t off) {
+    return *reinterpret_cast<T *>(static_cast<char *>(p) + off);
+}
+void *vfn(void *obj, std::size_t slot) { return (*reinterpret_cast<void ***>(obj))[slot]; }
+bool isAlive(void *p) { return reinterpret_cast<bool (*)(void *)>(vfn(p, gB->in->aliveSlot))(p); }
+
+/** 移动意图换成第 alt 个（0 停下，1 本地方向 x、z），同游戏：先过访问表，不是同一个就析构旧的。 */
+void setMove(void *p, int alt, float x, float z) {
+    const Inlined &in = *gB->in;
+    using VisitFn = void (*)(void *, void *);
+    void *storage = static_cast<char *>(p) + in.move;
+    int &idx = field<int>(p, in.moveIndex);
+    if (idx < 0) return;  // 游戏会抛 bad_variant_access
+    void *self = p;
+    void *visitor = &self;
+    reinterpret_cast<VisitFn>(reinterpret_cast<void *const *>(at(in.moveVisit))[idx])(&visitor, storage);
+    if (idx != alt) {
+        if (idx >= 0) {
+            void *scratch[2] = {};
+            reinterpret_cast<VisitFn>(reinterpret_cast<void *const *>(at(in.moveDestroy))[idx])(scratch, storage);
+        }
+        if (alt == 0) idx = 0;
+    }
+    if (alt == 1) {
+        const float len = std::sqrt(x * x + z * z);
+        const bool zero = len < 1e-4f;
+        field<float>(p, in.move) = zero ? 0.f : x / len;
+        field<float>(p, in.move + 4) = 0.f;
+        field<float>(p, in.move + 8) = zero ? 0.f : z / len;
+        field<std::uint8_t>(p, in.move + 12) = 0;
+        idx = 1;
+    }
+}
+
+void localMove(void *p, const Vec3 &dir) {
+    if (gB->localMove) call<void>(gB->localMove, p, &dir, 1.0f);
+    else setMove(p, 1, dir.x, dir.z);
+}
+void stopMoving(void *p) {
+    if (gB->stopMoving) call<void>(gB->stopMoving, p);
+    else setMove(p, 0, 0.f, 0.f);
+}
+void stopUsingItem(void *p) {
+    if (gB->stopUsingItem) return call<void>(gB->stopUsingItem, p);
+    const Inlined &in = *gB->in;
+    auto *stack = static_cast<std::uint8_t *>(p) + in.usingItem;  // 正在用的东西：有效、有物品、数量不为 0
+    void *const *item = *reinterpret_cast<void *const *const *>(stack + 8);
+    if (!stack[0x23] || !item || !*item || !stack[0x22] || !isAlive(p)) return;
+    void *gm = field<void *>(p, in.gameMode);
+    if (gm) reinterpret_cast<void (*)(void *)>(vfn(gm, in.releaseSlot))(gm);
+}
+void stopInteracting(void *p) {
+    if (gB->stopInteracting) return call<void>(gB->stopInteracting, p);
+    reinterpret_cast<void (*)(void *)>(vfn(p, gB->in->stopInteractSlot))(p);
+}
+void stopDestroying(void *p) {
+    if (gB->stopDestroying) call<void>(gB->stopDestroying, p);  // 内联的版本不做：假人自己不挖方块
+}
+bool dropSelected(void *p) {
+    if (gB->dropSelected) return call<bool>(gB->dropSelected, p);
+    const Inlined &in = *gB->in;
+    using GetFn = const void *(*)(void *, int);
+    using SetFn = void (*)(void *, int, const void *);
+    using DropFn = bool (*)(void *, const void *, bool);
+    const void *empty = reinterpret_cast<const void *>(at(in.emptyStack));
+    void *inv = field<void *>(p, in.inventory);
+    const void *item = empty;
+    if (!field<std::uint8_t>(inv, in.noSelection)) {
+        void *cont = field<void *>(inv, in.container);
+        item = reinterpret_cast<GetFn>(vfn(cont, in.getItemSlot))(cont, field<int>(inv, in.selected));
+    }
+    if (!reinterpret_cast<DropFn>(vfn(p, in.dropSlot))(p, item, false)) return false;
+    inv = field<void *>(p, in.inventory);
+    if (!field<std::uint8_t>(inv, in.noSelection)) {
+        void *cont = field<void *>(inv, in.container);
+        reinterpret_cast<SetFn>(vfn(cont, in.setItemSlot))(cont, field<int>(inv, in.selected), empty);
+    }
+    return true;
+}
+bool respawn(void *p) {
+    if (gB->respawn) return call<bool>(gB->respawn, p);
+    const Inlined &in = *gB->in;
+    field<std::uint8_t>(p, in.respawnFlag2) = 0;
+    field<std::uint8_t>(p, in.respawnFlag) = 1;
+    const int *spawn = &field<int>(p, in.spawnPos);
+    float *dest = &field<float>(p, in.respawnPos);  // 出生点方块中间，眼睛高度
+    dest[0] = float(spawn[0]) + 0.5f;
+    dest[1] = float(spawn[1]) + 1.62001f;
+    dest[2] = float(spawn[2]) + 0.5f;
+    if (isAlive(p) || !field<std::uint8_t>(p, in.respawnFlag)) return false;
+    reinterpret_cast<void (*)(void *)>(vfn(p, in.respawnSlot))(p);
+    return true;
+}
+int dimensionOf(void *actor) {
+    if (gB->in && gB->in->dimRef) return *call<const int *>(gB->getDim, actor);  // 1.21.130：DimensionType 组件的地址
+    return call<int>(gB->getDim, actor);
+}
+
 // ---- 假人列表：只在服务器线程碰（加锁是为了析构可能从别的地方来）----
 struct Bot {
     std::string name;
@@ -312,7 +465,7 @@ void *spawnBot(void *snh, void *host, const std::string &name) {
 
     const Vec3 eye = actorPos(host);
     const Vec3 feet{eye.x, eye.y - kEyeHeight, eye.z};
-    const int dim = call<int>(gB->getDim, host);
+    const int dim = dimensionOf(host);
     const std::string xuid;
     using CreateFn = void *(*)(const std::string &, const Vec3 &, int, const NonOwner *, const std::string &,
                                std::uint64_t, std::uint64_t);
@@ -337,10 +490,10 @@ void doUse(Bot &b) {
 void stopAll(Bot &b) {
     b.attackEvery = b.useEvery = b.jumpEvery = 0;
     if (!b.player) return;
-    call<void>(gB->stopMoving, b.player);
-    call<void>(gB->stopUsingItem, b.player);
-    call<void>(gB->stopInteracting, b.player);
-    call<void>(gB->stopDestroying, b.player);
+    stopMoving(b.player);
+    stopUsingItem(b.player);
+    stopInteracting(b.player);
+    stopDestroying(b.player);
 }
 
 std::string repeatText(int every) {
@@ -368,7 +521,7 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
     case Verb::Tp: {
         if (!host) break;
         // teleportTo 不换维度：你在别的维度时会把它放到它那个维度的同一坐标（可能卡在方块里或掉进虚空）
-        if (call<int>(gB->getDim, p) != call<int>(gB->getDim, host)) {
+        if (dimensionOf(p) != dimensionOf(host)) {
             notice("假人 " + b.name + " 在别的维度，传送不过来：kill 掉再在这边 spawn，或者让它走传送门");
             break;
         }
@@ -405,7 +558,7 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         break;
     case Verb::Move: {
         const Vec3 dir{c.moveX, 0.f, c.moveZ};
-        call<void>(gB->localMove, p, &dir, 1.0f);
+        localMove(p, dir);
         break;
     }
     case Verb::Slot:
@@ -414,18 +567,18 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         notice("假人 " + b.name + " 拿第 " + std::to_string(c.slot + 1) + " 格");
         break;
     case Verb::Drop:
-        call<bool>(gB->dropSelected, p);
+        dropSelected(p);
         break;
     case Verb::DropAll:
         for (int i = 0; i < 9 && b.player; ++i) {
             call<void *>(gB->setSelectedSlot, b.player, i);
-            if (b.player) call<bool>(gB->dropSelected, b.player);
+            if (b.player) dropSelected(b.player);
         }
         if (b.player) call<void *>(gB->setSelectedSlot, b.player, b.slot);
         notice("假人 " + b.name + " 把快捷栏丢光了");
         break;
     case Verb::Respawn:
-        call<bool>(gB->respawn, p);
+        respawn(p);
         break;
     default:
         break;

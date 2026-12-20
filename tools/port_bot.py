@@ -311,6 +311,23 @@ def main():
             if any(x.mnemonic == 'movk' and x.op_str.endswith('#0xdead, lsl #16') for x in body):
                 c9.add(s)
     c9 = [s for s in c9 if lib.callers(s)]
+    if len(c9) == 1 and len(lib.callers(c9[0])) != 1:
+        c9 = []  # 1.21.130: that one is something else (called twice from one big function)
+    if not c9:
+        # from SimulatedPlayer's constructor (the other function storing its vtable) up to the 7-argument create,
+        # which keeps x6 first thing (mov x22, x6); the inner create is the one under it
+        ctor = [lib.func_start(x) for x in lib.adrp_add_refs(r['sim_vt'])]
+        ctor = [c for c in ctor if c != lib.func_start(r['sim_dtor'])]
+        chain, fn = [], ctor[0] if len(ctor) == 1 else None
+        while fn and len(chain) < 5:
+            chain.append(fn)
+            if any(x.mnemonic == 'mov' and x.op_str.endswith(', x6') for x in lib.dis(fn, 12)):
+                break
+            up = lib.callers(fn)
+            fn = lib.func_start(up[0]) if len(up) == 1 else None
+        need(len(chain) >= 2 and fn == chain[-1], 'create from the SimulatedPlayer constructor')
+        c9 = [chain[-2]]
+        notes.append('check: create found from the constructor up (no 1.62f / 0xdeadc0de function with one caller)')
     if len(c9) > 1:  # 1.26.21/33: another function has both too; the real one builds a SimulatedPlayer
         # the one among SimulatedPlayer's own functions (next to its destructor)
         c9 = [min(c9, key=lambda s: abs(s - r['sim_dtor']))]
@@ -326,10 +343,22 @@ def main():
         if x.mnemonic == 'bl' and ins[k + 1].mnemonic == 'cmp' and re.fullmatch(r'w0, w\d+', ins[k + 1].op_str):
             r['get_dim'] = int(x.op_str[1:], 16)
             break
-    if 'get_dim' not in r:  # 1.26.21/33 inline it here; the out-of-line one comes from another build's function map
-        r['get_dim'] = 0
-        notes.append('check: getDimensionId is inlined in create; fill it in by hand (1.26.66: 0xfd8344c)')
-    print('Actor::getDimensionId', hex(r['get_dim']) if r['get_dim'] else 'inlined')
+    if 'get_dim' not in r:  # 1.21.130 / 1.26.21/33 inline it here: take the out-of-line one by its shape,
+        # stp x29,x30,[sp,#-0x10]!; mov x29,sp; ldr x9,[x0,#0x10]; mov w10,#0x3816; movk w10,#0xaf99,lsl#16
+        # (the DimensionType component's type hash), the one with the most callers
+        w = lib.w
+        hit = np.nonzero((w[:-4] == 0xA9BF7BFD) & (w[1:-3] == 0x910003FD) & (w[2:-2] == 0xF9400809)
+                         & (w[3:-1] == 0x528702CA) & (w[4:] == 0x72B5F32A))[0]
+        cands = sorted(((len(lib.callers(int(lib.pcs[i]))), int(lib.pcs[i])) for i in hit), reverse=True)
+        need(cands, 'getDimensionId (inlined in create, and no function of its shape)')
+        r['get_dim'] = cands[0][1]
+        body = lib.dis(r['get_dim'], 64)
+        body = body[:[x.mnemonic for x in body].index('ret')]
+        ret = [x for x in body if re.fullmatch(r'x0|w0', x.op_str.split(',')[0])][-1]
+        r['dim_ref'] = ret.mnemonic == 'add'  # add x0, x8, x9, lsl #2: the address of the id (1.21.130); ldr w0: the id
+        notes.append(f'check: getDimensionId is inlined in create; took {hex(r["get_dim"])} by its shape '
+                     f'({cands[0][0]} callers, returns {"the address of the id" if r["dim_ref"] else "the id"})')
+    print('Actor::getDimensionId', hex(r['get_dim']))
 
     # Level::getNetEventCallback: what GameTest's spawnSimulatedPlayer calls right before create
     for site in lib.callers(r['create']):
@@ -368,19 +397,30 @@ def main():
     need(marks, 'SimulatedPlayer script binding')
     reg_lo, reg_hi = min(marks) - 0x2000, max(marks) + 0x2000
     print('script binding registration around %#x..%#x' % (reg_lo, reg_hi))
+    lambdas = sorted({imm(x.op_str) for x in lib.dis(reg_lo, (reg_hi - reg_lo) // 4) if x.mnemonic == 'adr'})
+    lam_of = {}
     for js, key in names.items():
         found = collections.Counter()
         for ref in refs_of(js):
             if not reg_lo <= ref < reg_hi:
                 continue
             lam = None
-            for x in lib.dis(ref + 4, 400):
+            # 1.21.130: a name passed as a pointer (adrp/add x8) comes right after its lambda's adr x8;
+            # one copied into a std::string (x9) has the adr after it, as in the other builds
+            reg = lib.dis(ref, 1)[0].op_str.split(',')[0]
+            for x in lib.dis(ref - 32, 8):
+                if x.mnemonic == 'adr' and reg == 'x8' and x.op_str.startswith('x8,'):
+                    lam = imm(x.op_str)
+            for x in [] if lam is not None else lib.dis(ref + 4, 400):
                 if x.mnemonic == 'adr':
                     lam = imm(x.op_str)
                     break
             if lam is None:
                 continue
-            cs = lib.calls(lam, 0x60)
+            lam_of.setdefault(key, lam)
+            nxt = [t for t in lambdas if t > lam]  # stop at the next lambda (1.21.130 packs them tight)
+            n = min(0x60, (min(nxt) - lam) // 4) if nxt else 0x60
+            cs = lib.calls(lam, n)
             if key == 'rotate_body':
                 if cs:
                     found[cs[0]] += 1
@@ -388,6 +428,12 @@ def main():
             inside = [c for c in cs if lo <= c < hi]
             if inside:
                 found[inside[0]] += 1  # the lambda's own call comes first; later ones belong to the next lambda
+        if not found and key in ('stop_moving', 'stop_destroying', 'stop_interacting', 'stop_using_item', 'drop_selected',
+                                 'respawn', 'local_move', 'set_item'):
+            r[key] = 0  # 1.21.130 inlines these into the binding: the bot does without (see bot/BotMod.cpp)
+            notes.append(f'check: {js} is inlined (0)')
+            print(f'{js:18s} -> inlined')
+            continue
         need(found, f'script method {js}')
         if key == 'rotate_body':
             r['get_rot_fn'] = found.most_common(1)[0][0]
@@ -399,7 +445,13 @@ def main():
             notes.append(f'check: {js} had more than one candidate')
 
     # Player::setSelectedSlot: simulateSetItem calls it with the slot when slot <= 8
-    ins = lib.dis(r['set_item'], 40)
+    ins = lib.dis(r['set_item'], 40) if r['set_item'] else []
+    if not r['set_item'] and 'set_item' in lam_of:  # 1.21.130: inlined; with select set: mov x0, <player>; mov w1, <slot>; bl
+        body = lib.dis(lam_of['set_item'], 0x60)
+        for k, x in enumerate(body[2:], 2):
+            if x.mnemonic == 'bl' and body[k - 1].op_str.startswith('w1, w') and body[k - 2].op_str.startswith('x0, x'):
+                r['set_selected_slot'] = int(x.op_str[1:], 16)
+                break
     for k, x in enumerate(ins):
         if x.mnemonic == 'cmp' and x.op_str.endswith('#8'):
             for y in ins[k:k + 8]:
@@ -420,8 +472,13 @@ def main():
 
     # Actor rotation / position members: getRotation is `ldr x0, [x0, #R]; ret`, getPosition sits just before it
     ins = lib.dis(r['get_rot_fn'], 2)
-    need(ins[0].op_str.startswith('x0, [x0, #') and ins[1].mnemonic == 'ret', 'getRotation shape')
-    r['rot'] = imm(ins[0].op_str)
+    if ins[0].op_str.startswith('x0, [x0, #') and ins[1].mnemonic == 'ret':
+        r['rot'] = imm(ins[0].op_str)
+    else:  # 1.21.130: getRotation inlined in the rotateBody lambda (the player is x1 there): ldr xN, [x1, #R]
+        loads = [x for x in lib.dis(lam_of.get('rotate_body', 0), 12) if x.mnemonic == 'ldr' and ', [x1, #' in x.op_str]
+        need(loads, 'getRotation shape')
+        r['rot'] = imm(loads[0].op_str)
+        notes.append('check: getRotation is inlined; rotation member read from the rotateBody lambda')
     pos = None
     for back in range(1, 12):
         ins = lib.dis(r['get_rot_fn'] - 4 * back, 2)
@@ -435,7 +492,56 @@ def main():
     print('Actor: position at *(+%#x), rotation at *(+%#x)' % (r['pos'], r['rot']))
     notes.append('check: position member is a guess from the getter next to getRotation (1.26.66: +0x228 / +0x238)')
 
+    # what the bot does itself for the inlined methods (bot/BotMod.cpp Inlined), read from their binding lambdas
+    inl = None
+    if any(r[k] == 0 for k in ('stop_moving', 'stop_using_item', 'stop_interacting', 'drop_selected', 'respawn')):
+        def body(key):
+            lam = lam_of.get(key)
+            if lam is None:
+                return []
+            nxt = [t for t in lambdas if t > lam]
+            return lib.dis(lam, min(0x80, (min(nxt) - lam) // 4) if nxt else 0x80)
+
+        def imms(ins, mn, pat):  # the immediates of the instructions `mn` whose operands match pat, in order
+            return [int(m.group(1), 16) for x in ins if x.mnemonic == mn
+                    for m in [re.fullmatch(pat, x.op_str)] if m]
+
+        def addrs(ins):  # adrp + add pairs
+            return [imm(a.op_str) + imm(b.op_str) for a, b in zip(ins, ins[1:])
+                    if a.mnemonic == 'adrp' and b.mnemonic == 'add' and b.op_str.startswith(a.op_str.split(',')[0])]
+        sm, su, si, ds, rs = (body(k) for k in ('stop_moving', 'stop_using_item', 'stop_interacting', 'drop_selected',
+                                                 'respawn'))
+        X = r'(0x[0-9a-f]+)'
+        try:
+            gm = [k for k, x in enumerate(su) if x.mnemonic == 'ldr' and re.fullmatch(r'x0, \[x2\d, #0x\w+\]', x.op_str)][0]
+            inl = [
+                imms(sm, 'add', rf'x1, x1, #{X}')[0], imms(sm, 'ldr', rf'w8, \[x1, #{X}\]')[0], *addrs(sm)[:2],
+                imms(su, 'ldr', rf'x8, \[x8, #{X}\]')[0] // 8, imm(su[gm].op_str),
+                imms(su[gm:], 'ldr', rf'x8, \[x8, #{X}\]')[0] // 8, imms(su, 'add', rf'x1, x1, #{X}')[0],
+                imms(si, 'ldr', rf'x9, \[x9, #{X}\]')[0] // 8,
+                imms(ds, 'ldr', rf'x9, \[x1, #{X}\]')[0], imms(ds, 'ldrb', rf'w10, \[x9, #{X}\]')[0],
+                imms(ds, 'ldr', rf'x0, \[x9, #{X}\]')[0], imms(ds, 'ldr', rf'w1, \[x9, #{X}\]')[0],
+                imms(ds, 'ldr', rf'x8, \[x8, #{X}\]')[0] // 8, imms(ds, 'ldr', rf'x8, \[x9, #{X}\]')[0] // 8,
+                imms(ds, 'ldr', rf'x8, \[x8, #{X}\]')[1] // 8, addrs(ds)[0],
+                imms(rs, 'ldr', rf'x8, \[x8, #{X}\]')[0] // 8, imms(rs, 'strb', rf'w9, \[x1, #{X}\]')[0],
+                imms(rs, 'strb', rf'wzr, \[x1, #{X}\]')[0], imms(rs, 'add', rf'x9, x1, #{X}')[0],
+                imms(rs, 'str', rf'd1, \[x1, #{X}\]')[0],
+            ]
+        except IndexError:
+            notes.append('check: could not read the Inlined values from the binding lambdas; read them by hand')
+        notes.append('check: Inlined (move/index, isAlive, GameMode release, inventory, respawn) read from the binding '
+                     'lambdas; compare with kInlined130 in bot/BotMod.cpp')
+
     # C++ entry
+    if inl:
+        print('\n// ---- Inlined (in front of kBuilds) ----')
+        print('constexpr Inlined kInlined<版本> = {')
+        print('    %#x, %#x, %#x, %#x, %#x / 8, %#x, %#x / 8, %#x, %#x / 8,' % (*inl[:4], inl[4] * 8, inl[5], inl[6] * 8,
+                                                                         inl[7], inl[8] * 8))
+        print('    %#x, %#x, %#x, %#x, %#x / 8, %#x / 8, %#x / 8, %#x,' % (*inl[9:13], inl[13] * 8, inl[14] * 8,
+                                                                       inl[15] * 8, inl[16]))
+        print('    %#x / 8, %#x, %#x, %#x, %#x, %s,' % (inl[17] * 8, *inl[18:22], 'true' if r.get('dim_ref') else 'false'))
+        print('};')
     print('\n// ---- kBuilds entry ----')
     print('    {')
     print('        "<版本号>",')
@@ -446,7 +552,8 @@ def main():
               'stop_interacting', 'stop_using_item', 'drop_selected', 'disconnect', 'respawn', 'look_at', 'player_dtor']
     print('        ' + ', '.join('%#x' % r[f] for f in fields) + ',')
     print('        %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22,' % (
-        r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot']))
+        r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot']) +
+          (' &kInlined<版本>,' if inl else ' nullptr,'))
     print('    },')
     if notes:
         print()

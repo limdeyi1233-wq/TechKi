@@ -9,8 +9,8 @@ Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviL
 3. 进游戏，点屏幕左边的草方块悬浮球打开菜单。
 
 可选的两个模组（和 TechKi 分开装）：
-- 假人：[techki-bot-1.2.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.2.0.levipack)
-- 平躺掉落物：[techki-itemflat-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.1.0.levipack)
+- 假人：[techki-bot-1.3.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.3.0.levipack)
+- 平躺掉落物：[techki-itemflat-1.2.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.2.0.levipack)
 
 ## 功能（0.83.0）
 

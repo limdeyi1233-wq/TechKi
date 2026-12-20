@@ -25,3 +25,4 @@
 用户在新版本游戏里用 TechKi「设置 → 显示全部设置 → 调试 → 导出游戏文件」导出 `libminecraftpe.so`（在 `Android/media/org.levimc.launcher/TechKi/game/`），传到 Drive，共享改成「任何知道链接的人」（三百多 MB，连接器下不了，用 `drive.usercontent.google.com/download?id=<id>&export=download&confirm=t`）。下载后：
 `tools/port_bot.py <so>`（需要 pyelftools capstone numpy；游戏类没有 RTTI 名的版本加 `--vt 类名=虚表地址`，见 docs/开发.md「游戏版本」）→ 打印一条 `kBuilds` 记录（有内联的版本还有一段 `kInlined`），核对 check 行（尤其位置偏移，1.26.66 是 +0x228/+0x238），
 加进 `bot/BotMod.cpp` 的 `kBuilds`，填版本号，升假人版本，按上面的流程发布。
+灵魂出窍同理：`tools/port_soul.py <so>`（只认有 RTTI 类名的版本）打印一条 `kSoulBuilds` 记录，加进 `src/game/SoulFreecam.cpp`，填 `GameBuild`，升本体版本。

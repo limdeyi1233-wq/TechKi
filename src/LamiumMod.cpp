@@ -83,7 +83,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.83.0";
+constexpr const char *kVersion = "0.84.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1492,7 +1492,7 @@ private:
         {"assist", "查看容器", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
          "在背包里看潜影盒的说明时，列出里面所有东西（同种合并、按数量排）和总数，不再只显示前 5 种。联机也能用"},
         {"soul", "灵魂出窍", "soul", "灵魂出窍（/fc）", ConfigType::Toggle, b(s.soul), "", "",
-         "在聊天里输 /fc：视角离开身体自由飞，身体留在原地；再输 /fc 飞回身体。摇杆移动、跳上升、潜行下降、滑屏转视角，往前推时按疾跑 ×2。/fc speed 数字 改速度。出窍时身体不会挖、放、打。只支持 1.26.66，版本不对时不启用。关掉时 /fc 照常发给服务器"},
+         "在聊天里输 /fc：视角离开身体自由飞，身体留在原地；再输 /fc 飞回身体。摇杆移动、跳上升、潜行下降、滑屏转视角，往前推时按疾跑 ×2。/fc speed 数字 改速度。出窍时身体不会挖、放、打。1.26.71 还不支持，版本不对时不启用。关掉时 /fc 照常发给服务器"},
         {"soul", "灵魂出窍", "soulSpeed", "飞行速度（格/秒）", ConfigType::SliderFloat, std::to_string(s.soulSpeed), "1",
          "100", ""},
         {"soul", "灵魂出窍", "soulMaxDistance", "最远距离（格）", ConfigType::SliderInt, std::to_string(s.soulMaxDistance),

@@ -1,14 +1,12 @@
 // SoulFreecam.cpp —— 灵魂出窍（自由视角），并入自 SoulFreecam 0.8.1（同一作者的独立模组）。
 //
-// 只用到下面这些【逆向确认】的接口（libminecraftpe.so 1.26.66，
+// 只用到下面这些【逆向确认】的接口（下面的地址是 libminecraftpe.so 1.26.66 的，
 // MD5 91f59829cceb47e82020ac5e471591b2，见 docs/灵魂出窍.md）：
 //   * UpdatePlayerFromCamera (VA 0x8a42900)：每帧按相机朝向转玩家
 //     参数 x0 = 当前激活相机的 Camera，x2 = 玩家
-//     定位方式（优先）：RTTI 接口
-//       StrictTickingSystemFunctionAdapter<&UpdatePlayerFromCameraSystemUtil::
-//       _tickUpdatePlayerFromCamera> 的 vtable 槽 6（tick，VA 0x8a7adb0），
-//       tick 内部 3 次 BL 到 UpdatePlayerFromCamera；在这些 BL 目标里就地比对签名选出它。
-//     兜底：全库扫字节签名（唯一命中），两条路结果会互相核对。
+//     它是 StrictTickingSystemFunctionAdapter<&UpdatePlayerFromCameraSystemUtil::
+//       _tickUpdatePlayerFromCamera> 的 vtable 槽 6（tick，VA 0x8a7adb0）里 3 次 BL 的目标。
+//     地址按版本分表（kSoulBuilds），tools/port_soul.py 照这些结构在每个版本里找。
 //   * x0 实际是 MinecraftCamera::CameraComponent（entt 里每个 0x118 字节）
 //   * +0x28：朝向四元数 (x,y,z,w)
 //   * +0x38：位置 vec3 —— 游戏自己的 CameraFlyMoveSystem（0x11e73fec 起）就是
@@ -48,10 +46,9 @@
 
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
-#include <pl/memory/Signature.hpp>
-#include <pl/memory/Vtable.hpp>
 
 #include "game/SoulFreecam.h"
+#include "game/GameModule.h"
 #include "game/LibFile.h"
 #include "game/SoulLogic.h"
 
@@ -59,32 +56,84 @@ namespace lamium::game::soulcam {
 
 namespace {
 
-constexpr std::string_view kLib = "libminecraftpe.so";
-
-// UpdatePlayerFromCamera，1.26.66 唯一命中（VA 0x8a42900）
-constexpr std::string_view kSigUpdatePlayerFromCamera =
-    "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
-    "54 D0 3B D5 ? ? ? 52";
-
-// UpdatePlayerFromCamera 系统适配器的 RTTI 名（typeinfo 0x13793… 处的 name 字符串）
-constexpr std::string_view kAdapterRtti =
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN32UpdatePlayerFromCameraSystemUtil"
-    "27_tickUpdatePlayerFromCameraERK5ViewTI19StrictEntityContextJKN15MinecraftCamera"
-    "15CameraComponentE8OptionalIKN13VanillaCamera31UpdatePlayerFromCameraComponentEES6_"
-    "IKNS3_28RedirectCameraInputComponentEE7IncludeIJNS3_21ActiveCameraComponentEEEEERKS1_"
-    "IS2_JS5_S9_SE_IJNS3_27DefaultInputCameraComponentEEEEERK14OptionalGlobalI29Camera"
-    "ClientInstanceComponentEEEJEE";
-constexpr std::size_t kAdapterTickSlot = 6;
-constexpr std::size_t kTickScanBytes = 0x880;  // tick 函数长度（0x8a7adb0..0x8a7b630）
+// ---- 每个版本的地址（tools/port_soul.py 从 RTTI 类名、选项名和代码里的常量找出来的）----
+// 1.26.66 的推导见 docs/灵魂出窍.md；其他版本按同样的结构找到，布局（CameraComponent 0x118 字节、
+// 位置 +0x38、朝向 +0x28，MoveInputComponent，DirectLook，entt 注册表）脚本都核对过一样。
+constexpr std::size_t kSoulMaxWriters = 9;
+constexpr std::size_t kGuardSlotCount = 11;
+// GameMode / SurvivalMode 里「玩家操作」的槽（见下面「出窍时禁止交互」）
+constexpr std::size_t kGuardSlots[kGuardSlotCount] = {2, 3, 4, 6, 7, 8, 12, 13, 14, 15, 16};
+struct SoulBuild {
+    GameBuild build;
+    std::uintptr_t upfc;                       // UpdatePlayerFromCamera（相机、组件、玩家）
+    std::uintptr_t writers[kSoulMaxWriters];   // 会写相机位置的相机系统 tick，0 = 没有
+    std::uintptr_t inputTick;                  // ClientInputUpdateSystemInternal::tick（槽 6）
+    std::uintptr_t send;                       // LoopbackPacketSender::send（槽 3）
+    std::uintptr_t clientUpdate;               // ClientInstance::update
+    std::uintptr_t getMoveInput;               // getMoveInput(ClientInstance&)；0 = 内联了，自己查
+    std::size_t clientEntitySlot;              // 内联时：ClientInstance 虚表里取本地玩家实体的槽
+    std::uintptr_t hideHud, hideHand;          // OptionRegistry：gfx_hidehud / gfx_hidehand 的读取
+    std::uintptr_t visTick, sparsePush;        // CameraPlayerVisibilitySystem::tick，entt 稀疏集合放入
+    std::uintptr_t entityEvent;                // LocalPlayer::handleEntityEvent
+    std::uintptr_t gameModeVt, survivalVt;     // 虚表地址点
+    std::uintptr_t gameModeSlots[kGuardSlotCount], survivalSlots[kGuardSlotCount];  // 槽里原来的函数
+};
+constexpr SoulBuild kSoulBuilds[] = {
+    {GameBuild::V1_21_130, 0x7a0df94,
+     {0x7a2dc20, 0x101a3aec, 0x101a95f4, 0x101ab240, 0x101b063c, 0x101b5fb8, 0x101df2f4, 0x101e2af8, 0},
+     0x92ec91c, 0xbb7acd0, 0x922995c, 0, 32,
+     0xa64c718, 0xa64c79c, 0xfeb0464, 0x78fe3f8, 0xa4ae34c,
+     0x117e70d8, 0x117e7190,
+     {0xe9c32f8, 0xe9c3b5c, 0xe9c4214, 0xe9c4d9c, 0xe9c4db0, 0xe9c5500, 0xe9c79f8, 0xe9c833c, 0xe9c6160, 0xe9c2448, 0xe9c2cd8},
+     {0xe9c8c00, 0xe9c8be0, 0xe9c4214, 0xe9c8e44, 0xe9c8e74, 0xe9c5500, 0xe9c8e98, 0xe9c8ecc, 0xe9c8eec, 0xe9c8bc0, 0xe9c8b9c}},
+    {GameBuild::V1_26_21, 0x82e8adc,
+     {0x830cf6c, 0x120a378c, 0x120a9240, 0x120aadc4, 0x120b039c, 0x120b65d4, 0x120d264c, 0x120d6078, 0},
+     0x9a28dd4, 0xd00efd0, 0x998ce80, 0, 32,
+     0xb183ffc, 0xb184080, 0x120713f4, 0x81ac3ec, 0xafaa3b0,
+     0x138c35d8, 0x138c3690,
+     {0x102b28bc, 0x102b31fc, 0x102b3800, 0x102b42f0, 0x102b4304, 0x102b4a8c, 0x102b6e68, 0x102b77ac, 0x102b56ec, 0x102b183c, 0x102b229c},
+     {0x102b8930, 0x102b8910, 0x102b3800, 0x102b8b74, 0x102b8ba4, 0x102b4a8c, 0x102b8bc8, 0x102b8bfc, 0x102b8c1c, 0x102b88f0, 0x102b88cc}},
+    {GameBuild::V1_26_33, 0x8718668,
+     {0x873cb1c, 0x12ac81e8, 0x12acdc9c, 0x12acf820, 0x12ad4d94, 0x12adaea0, 0x12af7bf4, 0x12afb5bc, 0},
+     0x9ea3960, 0xd5f02d8, 0x9d6cb54, 0, 32,
+     0xb604a4c, 0xb604ad0, 0x12a964f8, 0x85662e8, 0xb3f1030,
+     0x14459888, 0x14459940,
+     {0x10a097e4, 0x10a0a124, 0x10a0a5dc, 0x10a0b0cc, 0x10a0b0e0, 0x10a0b840, 0x10a0dacc, 0x10a0e410, 0x10a0c4a0, 0x10a08758, 0x10a091b8},
+     {0x10a0f598, 0x10a0f578, 0x10a0a5dc, 0x10a0f7dc, 0x10a0f80c, 0x10a0b840, 0x10a0f830, 0x10a0f864, 0x10a0f884, 0x10a0f558, 0x10a0f530}},
+    {GameBuild::V1_26_45, 0x82feebc,
+     {0x831ab14, 0x1099e49c, 0x109a2be4, 0x109a450c, 0x109a8d88, 0x109ada0c, 0x109c8e68, 0x109cc278, 0},
+     0x94c1d78, 0xc2e26fc, 0x943ec54, 0x9c01d68, 32,
+     0xa79c974, 0xa79c9cc, 0x109732c8, 0x81ba8b0, 0xa64b34c,
+     0x1226edb0, 0x1226eee0,
+     {0xef72684, 0xef72c18, 0xef72f9c, 0xef739c8, 0xef739dc, 0xef7401c, 0xef7590c, 0xef75f40, 0xef749a8, 0xef71b7c, 0xef721d8},
+     {0xef76cc8, 0xef76ca8, 0xef72f9c, 0xef76e70, 0xef76ea0, 0xef7401c, 0xef76ec4, 0xef76ef8, 0xef76f18, 0xef76c88, 0xef76c60}},
+    {GameBuild::V1_26_52, 0x86b28e4,
+     {0x86ce6cc, 0x114bde94, 0x114c25ec, 0x114c3f18, 0x114c878c, 0x114cd410, 0x114e8d7c, 0x114ec18c, 0},
+     0x988d230, 0xc68fad4, 0x98036a4, 0xa015424, 32,
+     0xac09858, 0xac098b0, 0x11492ff0, 0x856b834, 0xaad1bac,
+     0x13016d98, 0x13016ec8,
+     {0xf89fe18, 0xf8a03ac, 0xf8a073c, 0xf8a1168, 0xf8a117c, 0xf8a16ec, 0xf8a2eb0, 0xf8a33ec, 0xf8a2084, 0xf89f57c, 0xf89fa74},
+     {0xf8a4048, 0xf8a4028, 0xf8a073c, 0xf8a41f0, 0xf8a4220, 0xf8a16ec, 0xf8a4244, 0xf8a4278, 0xf8a4298, 0xf8a4008, 0xf8a3fe0}},
+    // 下面这些地址的来历写在各自用到的地方
+    {GameBuild::V1_26_66, 0x8a42900,
+     {0x8a622c4, 0x11e87a38, 0x11e8bda4, 0x11e8d5a8, 0x11e92808, 0x11e975d0, 0x11eb68b0, 0x11eb835c, 0x11ebbb90},
+     0x9c50cd4, 0xcc89f38, 0x9b7b418, 0xa429c68, 31,
+     0xb092264, 0xb0922bc, 0x11e5be28, 0x88dae90, 0xaf68020,
+     0x13d23360, 0x13d23490,
+     {0x1009db70, 0x1009e104, 0x1009e494, 0x1009eec0, 0x1009eed4, 0x1009f440, 0x100a0c94, 0x100a11d0, 0x1009fe48, 0x1009d218, 0x1009d7cc},
+     {0x100a1e64, 0x100a1e44, 0x1009e494, 0x100a200c, 0x100a203c, 0x1009f440, 0x100a2060, 0x100a2094, 0x100a20b4, 0x100a1e24, 0x100a1dfc}},
+};
+const SoulBuild *gB = nullptr;
 
 constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
 
 // ---- 移动输入（逆向接口）----
-constexpr std::string_view kClientInstanceRtti = "14ClientInstance";
-constexpr std::size_t kClientUpdateSlot = 24;
-constexpr std::string_view kCameraApiRtti = "9CameraAPI";
-constexpr std::size_t kCameraApiFlyInputSlot = 8;
+// ClientInstance：hook update（1.26.66 槽 24，0x9b7b418）抓 this；CameraAPI 槽 8 里第一个 BL = getMoveInput。
+// 1.21.130、1.26.21、1.26.33 的 getMoveInput 内联了：ClientInstance 虚表槽 32 取本地玩家（+0x10 注册表，
+// +0x18 实体），再按 MoveInputComponent 的类型哈希查（0x7a08ed8 起，和 1.26.66 的 0xa429c68 一样）。
+constexpr std::uint32_t kHashMoveInput = 0x018B1887u;
+constexpr std::size_t kMoveInputSize = 0x64;
 constexpr std::size_t kMoveInputFlags = 0x00;
 constexpr std::size_t kMoveInputVec = 0x24;
 constexpr unsigned kBitJump = 7;
@@ -113,128 +162,25 @@ constexpr std::uint32_t kRawMoveBits =
     (1u << kBitJump) | (1u << kBitSneak) | (1u << kBitUp) | (1u << kBitDown) | (1u << kBitSprintDown);
 // 唯一写移动向量 +0x24/+0x28 的系统（0x9c54674: stp s0, s1, [x19, #0x24]）。
 // 它的 tick（vtable 槽 6，0x9c50cd4）跑完立刻把输入取走并清零，后面所有身体移动系统读到的都是 0。
-constexpr std::string_view kInputUpdateRtti = "31ClientInputUpdateSystemInternal";
-constexpr std::size_t kInputUpdateTickSlot = 6;
-
-// 在某个地址上就地比对字节签名（"?" 为通配），不扫整个库
-bool matchesAt(std::uintptr_t addr, std::string_view sig) {
-    const auto *p = reinterpret_cast<const std::uint8_t *>(addr);
-    std::size_t i = 0, k = 0;
-    while (i < sig.size()) {
-        while (i < sig.size() && sig[i] == ' ') ++i;
-        if (i >= sig.size()) break;
-        if (sig[i] == '?') {
-            ++i;
-        } else {
-            const unsigned v = static_cast<unsigned>(std::strtoul(std::string(sig.substr(i, 2)).c_str(), nullptr, 16));
-            if (p[k] != v) return false;
-            i += 2;
-        }
-        ++k;
-    }
-    return true;
-}
-
-// 函数开头 bytes 字节内第一条 BL 的目标（没有就 0）
-std::uintptr_t firstBlTarget(std::uintptr_t fn, std::size_t bytes) {
-    const auto *code = reinterpret_cast<const std::uint32_t *>(fn);
-    for (std::size_t i = 0; i < bytes / 4; ++i) {
-        const std::uint32_t insn = code[i];
-        if ((insn >> 26) != 0x25) continue;
-        std::int64_t imm = insn & 0x3FFFFFF;
-        if (imm & 0x2000000) imm -= 0x4000000;
-        return fn + i * 4 + static_cast<std::uintptr_t>(imm * 4);
-    }
-    return 0;
-}
-
-// tick 函数里所有 BL 的目标中（跳过只有一条 B 的跳板），找出符合签名的那个。
-// 正常只会有 1 个；0 个或多个都视为失败。
-std::uintptr_t findCalleeInTick(std::uintptr_t fn, std::size_t bytes, std::string_view sig) {
-    std::uintptr_t found = 0;
-    const auto *code = reinterpret_cast<const std::uint32_t *>(fn);
-    for (std::size_t i = 0; i < bytes / 4; ++i) {
-        const std::uint32_t insn = code[i];
-        if ((insn >> 26) != 0x25) continue;  // BL imm26
-        std::int64_t imm = insn & 0x3FFFFFF;
-        if (imm & 0x2000000) imm -= 0x4000000;
-        const std::uintptr_t target = fn + i * 4 + static_cast<std::uintptr_t>(imm * 4);
-        if ((*reinterpret_cast<const std::uint32_t *>(target) >> 26) == 0x05) continue;  // 跳板
-        if (!matchesAt(target, sig)) continue;
-        if (found && found != target) return 0;  // 不唯一
-        found = target;
-    }
-    return found;
-}
 
 using UpdatePlayerFromCameraFn = void (*)(void *camera, void *a1, void *player);
 UpdatePlayerFromCameraFn gOrig = nullptr;
 std::uintptr_t gTarget = 0;
-const char *gTargetSource = "none";
 
 // ---- 会写 CameraComponent 的相机系统（RTTI 父类 Write<> 里含 CameraComponent）----
 // v0.3.0 真机：/fc 生效但画面不动 —— 说明 UpdatePlayerFromCamera 之后还有系统
 // 按身体位置重算了 +0x38。所以在这些系统的 tick（vtable 槽 6）之后再把灵魂坐标写回去，
 // 哪个系统最后跑，最终都是我们的值。
-constexpr const char *kCameraWriterRtti[] = {
-    // CameraBobSystem::tick  (tick 0x8a622c4)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN15CameraBobSystem4tickERK5ViewTI19StrictEntity"
-    "ContextJ7IncludeIJN13VanillaCamera18CameraBobComponentEEEN15MinecraftCamera15CameraCompone"
-    "ntENS7_21CameraAttachComponentEEERK14OptionalGlobalI18CameraAPIComponentERKSD_I25VanillaCa"
-    "meraAPIComponentEEEJEE",
-    // CameraSetPositionSystem::cameraSetPosSystem  (tick 0x11e87a38)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN23CameraSetPositionSystem18cameraSetPosSystemE"
-    "RK5ViewTI19StrictEntityContextJKN15MinecraftCamera31CameraAdjustedPositionComponentENS3_15"
-    "CameraComponentEEERKS1_IS2_JNS3_21CameraTargetComponentES6_NS3_32TargetCameraOrientationCo"
-    "mponentEEEEEJEE",
-    // CameraShakeApplyToCameraSystemUtil::_tickCameraShakeApplyToCamera  (tick 0x11e8bda4)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN34CameraShakeApplyToCameraSystemUtil29_tickCam"
-    "eraShakeApplyToCameraERK5ViewTI19StrictEntityContextJ7IncludeIJN15MinecraftCamera21ActiveC"
-    "ameraComponentEEEKNS4_27CameraShakeSupportComponentEEERKS1_IS2_JS3_IJNS4_19GameCameraCompo"
-    "nentEEENS4_15CameraComponentEEERK14OptionalGlobalI18CameraAPIComponentEEEJEE",
-    // CameraSplineSystem::_tick  (tick 0x11e8d5a8)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN18CameraSplineSystem5_tickERK5ViewTI19StrictEn"
-    "tityContextJ7ExcludeIJN15MinecraftCamera29CameraSetUpAnimationComponentEEE7IncludeIJNS4_33"
-    "CameraCalculateAnimationComponentENS4_15CameraComponentENS4_25StationaryCameraComponentEEE"
-    "NS4_28CameraAnimationDataComponentENS4_31CameraAnimationStorageComponentEEERKS1_IS2_JS6_S7"
-    "_IJS8_SA_EES9_SC_EERKS1_IS2_JS7_IJS5_EESC_SD_EERK14EntityModifierIJS5_S8_EERKSP_IJS8_SD_EE"
-    "RK14OptionalGlobalINS4_19CameraTimeComponentEEEEJEE",
-    // CameraTargetSystem::cameraTargetSystem  (tick 0x11e92808)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN18CameraTargetSystem18cameraTargetSystemERK5Vi"
-    "ewTI19StrictEntityContextJ7IncludeIJN15MinecraftCamera25StationaryCameraComponentEEENS4_15"
-    "CameraComponentENS4_21CameraTargetComponentENS4_26CameraInstructionComponentENS4_29CameraT"
-    "argetSettingsComponentE8OptionalIKNS4_34TargetCameraRotationLimitComponentEEEERK14EntityMo"
-    "difierIJS8_NS4_31TargetCameraOutOfRangeComponentEEERK14OptionalGlobalIK18CameraAPIComponen"
-    "tEEEJEE",
-    // StationaryCameraSystem::stationaryCameraSystem  (tick 0x11e975d0)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN22StationaryCameraSystem22stationaryCameraSyst"
-    "emERK5ViewTI19StrictEntityContextJN15MinecraftCamera15CameraComponentENS3_25StationaryCame"
-    "raComponentE7ExcludeIJNS3_26CameraInstructionComponentENS3_21CameraTargetComponentEEEEERKS"
-    "1_IS2_JS4_S7_S5_S6_IJS8_EEEEEEJEE",
-    // StrictTickingSystemFunctionAdapter<&(void CameraAvoi  (tick 0x11eb68b0)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN21CameraAvoidanceSystem4tickILb1EEEvRK5ViewTI1"
-    "9StrictEntityContextJN15MinecraftCamera21CameraOffsetComponentENS4_29CameraLookAtPositionC"
-    "omponentENS0_26CameraAvoidanceViewFiltersIXT_EE6CameraEEERKS2_IS3_JS6_S9_7ExcludeIJS5_EEEE"
-    "RKS2_IS3_JNS4_15CameraComponentENS0_14AvoidanceCacheENS8_9AvoidanceESD_IJNS4_20CameraOrbit"
-    "ComponentEEEEERKS2_IS3_JSI_SL_SJ_SK_EERKNS8_4MainERK14OptionalGlobalINS4_19CameraTimeCompo"
-    "nentEERKSW_I18CameraAPIComponentERK14EntityModifierIJSJ_EEEEJEE",
-    // StrictTickingSystemFunctionAdapter<&(void CameraAvoi  (tick 0x11eb835c)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN21CameraAvoidanceSystem4tickILb0EEEvRK5ViewTI1"
-    "9StrictEntityContextJN15MinecraftCamera21CameraOffsetComponentENS4_29CameraLookAtPositionC"
-    "omponentENS0_26CameraAvoidanceViewFiltersIXT_EE6CameraEEERKS2_IS3_JS6_S9_7ExcludeIJS5_EEEE"
-    "RKS2_IS3_JNS4_15CameraComponentENS0_14AvoidanceCacheENS8_9AvoidanceESD_IJNS4_20CameraOrbit"
-    "ComponentEEEEERKS2_IS3_JSI_SL_SJ_SK_EERKNS8_4MainERK14OptionalGlobalINS4_19CameraTimeCompo"
-    "nentEERKSW_I18CameraAPIComponentERK14EntityModifierIJSJ_EEEEJEE",
-    // CameraBlendSystem::_tick  (tick 0x11ebbb90)
-    "34StrictTickingSystemFunctionAdapterIXadL_ZN17CameraBlendSystem5_tickERK5ViewTI19StrictEnt"
-    "ityContextJN15MinecraftCamera15CameraComponentENS3_25CameraBlendStateComponentEEERK14Optio"
-    "nalGlobalINS3_19CameraTimeComponentEEEEJEE",
-};
-constexpr std::size_t kCameraWriterCount = sizeof(kCameraWriterRtti) / sizeof(kCameraWriterRtti[0]);
+// 1.26.66：CameraBobSystem::tick 0x8a622c4、CameraSetPositionSystem 0x11e87a38、
+// CameraShakeApplyToCamera 0x11e8bda4、CameraSplineSystem 0x11e8d5a8、CameraTargetSystem 0x11e92808、
+// StationaryCameraSystem 0x11e975d0、CameraAvoidanceSystem::tick<true/false> 0x11eb68b0 / 0x11eb835c、
+// CameraBlendSystem 0x11ebbb90（适配器 vtable 槽 6；1.26.52 及更早 Avoidance 只有一个）
+constexpr std::size_t kCameraWriterCount = kSoulMaxWriters;
 using TickFn = void (*)(void *, void *, void *, void *);
 TickFn gWriterOrig[kCameraWriterCount]{};
 std::uintptr_t gWriterTarget[kCameraWriterCount]{};
 int gWriterHooked = 0;
+int gWriterCount = 0;  // 这个版本有几个
 
 // 出窍时：当前激活相机的 CameraComponent 指针和灵魂坐标（游戏线程读写）
 void *gActiveCam = nullptr;
@@ -257,8 +203,6 @@ constexpr std::array<void *, sizeof...(I)> makeWriterDetours(std::index_sequence
 const auto kWriterDetours = makeWriterDetours(std::make_index_sequence<kCameraWriterCount>{});
 
 // ---- /fc 指令：LoopbackPacketSender::send(Packet&) ----
-constexpr std::string_view kSenderRtti = "20LoopbackPacketSender";
-constexpr std::size_t kSenderSendSlot = 3;
 constexpr int kCommandRequestPacketId = 0x4d;
 using SendFn = void (*)(void *self, void *packet);
 SendFn gOrigSend = nullptr;
@@ -279,6 +223,22 @@ std::uintptr_t clientUpdateDetour(void *self, void *a, void *b, void *c) {
     return gOrigClientUpdate ? gOrigClientUpdate(self, a, b, c) : 0;
 }
 
+const char *findStorage(const char *reg, std::uint32_t hash);
+char *componentOf(const char *storage, std::uint32_t entity, std::size_t size);
+
+// 本地玩家的 MoveInputComponent：有 getMoveInput 就调它，内联了的版本照它的做法查
+void *moveInputOf(void *client) {
+    if (gGetMoveInput) return gGetMoveInput(client);
+    if (!gB || !gB->clientEntitySlot) return nullptr;
+    using EntityFn = void *(*)(void *);
+    const auto *vt = *reinterpret_cast<void *const *const *>(client);
+    const auto *ctx = static_cast<const char *>(reinterpret_cast<EntityFn>(vt[gB->clientEntitySlot])(client));
+    if (!ctx) return nullptr;
+    const char *reg = *reinterpret_cast<const char *const *>(ctx + 0x10);
+    const char *store = reg ? findStorage(reg, kHashMoveInput) : nullptr;
+    return store ? componentOf(store, *reinterpret_cast<const std::uint32_t *>(ctx + 0x18), kMoveInputSize) : nullptr;
+}
+
 // 读一次移动输入，并把它从身体那边「吃掉」
 // sprintDown / gameSprinting：疾跑键是否按着、游戏自己的疾跑状态（给锁存用）
 bool gTakenSprintDown = false;
@@ -288,8 +248,8 @@ soul::Input takeMoveInput() {
     gTakenGameSprinting = false;
     soul::Input in{};
     void *client = gClient.load(std::memory_order_relaxed);
-    if (!client || !gGetMoveInput) return in;
-    auto *comp = static_cast<char *>(gGetMoveInput(client));
+    if (!client || (!gGetMoveInput && !(gB && gB->clientEntitySlot))) return in;
+    auto *comp = static_cast<char *>(moveInputOf(client));
     if (!comp) return in;
     auto *flags = reinterpret_cast<std::uint32_t *>(comp + kMoveInputFlags);
     auto *move = reinterpret_cast<float *>(comp + kMoveInputVec);
@@ -484,56 +444,11 @@ void restoreLook(const void *camera, const void *player, float frac) {
 }
 
 // =====================================================================
-// v0.8.0 新功能。下面用到的地址全部只对 1.26.66（build-id 见 kBuildNote）成立，
-// 推导过程见 docs/灵魂出窍.md 第 13 节。版本不对时一个 hook 都不装。
+// v0.8.0 新功能。下面注释里的地址是 1.26.66 的（推导见 docs/灵魂出窍.md 第 13 节），
+// 其他版本的在 kSoulBuilds。版本不在表里时一个 hook 都不装。
 // =====================================================================
-
-// ---- 版本保护 ----
-// libminecraftpe.so 1.26.66 的 NOTE 段（文件 VA 0x14320098，在只读 LOAD 段里，运行时有映射）：
-//   namesz=4 descsz=0x14 type=3(NT_GNU_BUILD_ID) "GNU\0" + build-id e96ddd68…66c51232
-constexpr std::uintptr_t kBuildNoteVa = 0x14320098;
-constexpr std::uint8_t kBuildNote[36] = {
-    0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'G',  'N',  'U',  0x00, 0xe9, 0x6d,
-    0xdd, 0x68, 0x54, 0x18, 0x14, 0x92, 0x3c, 0x35, 0x46, 0x0f, 0x8b, 0x99, 0xf2, 0x7a, 0x66, 0xc5, 0x12, 0x32};
-// 基址从三个互不相关的 RTTI 接口反推，三者必须一致（地址见 CLAUDE.md「关键地址」）
-struct VersionAnchor {
-    std::string_view rtti;
-    std::size_t slot;
-    std::uintptr_t va;
-};
-constexpr VersionAnchor kVersionAnchors[] = {
-    {"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4},
-    {"20LoopbackPacketSender", 3, 0xcc89f38},
-    {"14ClientInstance", 24, 0x9b7b418},
-};
 std::uintptr_t gBase = 0;
 bool gVersionOk = false;
-const char *gVersionWhy = "not checked";
-
-bool checkGameVersion() {
-    std::uintptr_t base = 0;
-    for (const auto &a : kVersionAnchors) {
-        const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
-        if (!fn) {
-            gVersionWhy = "rtti not found";
-            return false;
-        }
-        const std::uintptr_t b = fn - a.va;
-        if (base && b != base) {
-            gVersionWhy = "layout differs";
-            return false;
-        }
-        base = b;
-    }
-    const auto note = pl::memory::readBytes(base + kBuildNoteVa, sizeof(kBuildNote));
-    if (note.size() != sizeof(kBuildNote) || std::memcmp(note.data(), kBuildNote, sizeof(kBuildNote)) != 0) {
-        gVersionWhy = "build-id differs";
-        return false;
-    }
-    gBase = base;
-    gVersionWhy = "1.26.66 ok";
-    return true;
-}
 std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
 
 // ---- 游戏线程以外也要读的状态 ----
@@ -555,25 +470,19 @@ std::atomic<bool> gLeaveOnHit{true};
 // GameMode 构造函数 0x1009cf78：stp x8, x1, [x0] → +8 = 玩家。只拦本地玩家的。
 // 返回值都在 w0（SurvivalMode 返回 0 的写法就是 mov w0, wzr），返回 0 = 没成功。
 // 用改 vtable 槽而不是改函数开头：槽 16（0x1009d7cc）只有 12 字节，后面紧跟另一个函数入口。
-constexpr std::uintptr_t kGameModeVt = 0x13d23360;
-constexpr std::uintptr_t kSurvivalVt = 0x13d23490;
-constexpr std::size_t kGameModePlayer = 0x8;
+// （1.26.66：GameMode vtable 0x13d23360，SurvivalMode 0x13d23490；各版本的在 kSoulBuilds）
+constexpr std::size_t kGameModePlayer = 0x8;  // 各版本构造函数里都是 stp x8, x1, [x0]
 struct VtPatch {
     std::uintptr_t vt;
     std::size_t slot;
     std::uintptr_t expect;  // 槽里原来的函数（用来核对）
 };
-constexpr VtPatch kGuardPatches[] = {
-    {kGameModeVt, 2, 0x1009db70},  {kGameModeVt, 3, 0x1009e104},  {kGameModeVt, 4, 0x1009e494},
-    {kGameModeVt, 6, 0x1009eec0},  {kGameModeVt, 7, 0x1009eed4},  {kGameModeVt, 8, 0x1009f440},
-    {kGameModeVt, 12, 0x100a0c94}, {kGameModeVt, 13, 0x100a11d0}, {kGameModeVt, 14, 0x1009fe48},
-    {kGameModeVt, 15, 0x1009d218}, {kGameModeVt, 16, 0x1009d7cc}, {kSurvivalVt, 2, 0x100a1e64},
-    {kSurvivalVt, 3, 0x100a1e44},  {kSurvivalVt, 4, 0x1009e494},  {kSurvivalVt, 6, 0x100a200c},
-    {kSurvivalVt, 7, 0x100a203c},  {kSurvivalVt, 8, 0x1009f440},  {kSurvivalVt, 12, 0x100a2060},
-    {kSurvivalVt, 13, 0x100a2094}, {kSurvivalVt, 14, 0x100a20b4}, {kSurvivalVt, 15, 0x100a1e24},
-    {kSurvivalVt, 16, 0x100a1dfc},
-};
-constexpr std::size_t kGuardCount = sizeof(kGuardPatches) / sizeof(kGuardPatches[0]);
+constexpr std::size_t kGuardCount = 2 * kGuardSlotCount;  // 先 GameMode 的，再 SurvivalMode 的
+VtPatch guardPatch(std::size_t i) {
+    const bool surv = i >= kGuardSlotCount;
+    const std::size_t k = surv ? i - kGuardSlotCount : i;
+    return {surv ? gB->survivalVt : gB->gameModeVt, kGuardSlots[k], surv ? gB->survivalSlots[k] : gB->gameModeSlots[k]};
+}
 using GuardFn = std::uintptr_t (*)(void *, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t,
                                    std::uintptr_t, std::uintptr_t, std::uintptr_t);
 GuardFn gGuardOrig[kGuardCount]{};
@@ -627,9 +536,9 @@ void installGuard() {
     gGuardMismatch = 0;
     gGuardErrno = 0;
     for (std::size_t i = 0; i < kGuardCount; ++i) {
-        const auto &p = kGuardPatches[i];
+        const VtPatch p = guardPatch(i);
         const std::uintptr_t slotAddr = at(p.vt) + p.slot * 8;
-        // 基址已经由 checkGameVersion 用三个接口核对过，这块 vtable 一定在本库映射里
+        // build-id 对上了，这块 vtable 一定在本库映射里
         const std::uintptr_t fn = __atomic_load_n(reinterpret_cast<const std::uintptr_t *>(slotAddr), __ATOMIC_ACQUIRE);
         if (fn != at(p.expect)) {  // 不是预期的函数就不动
             ++gGuardMismatch;
@@ -648,8 +557,6 @@ void installGuard() {
 //   槽 96 = 0xb092264：取选项 0x1a5 → 读布尔（0xcf93620）为真返回 1，否则再看选项 0x11a → 「隐藏界面」
 //   槽 97 = 0xb0922bc：取选项 0x1a6 → 读布尔 → 「隐藏手」
 // 出窍时让它们返回 1，由游戏自己隐藏，不改玩家的设置。
-constexpr std::uintptr_t kGetHideHudVa = 0xb092264;
-constexpr std::uintptr_t kGetHideHandVa = 0xb0922bc;
 using BoolGetFn = bool (*)(void *);
 BoolGetFn gOrigHideHud = nullptr;
 BoolGetFn gOrigHideHand = nullptr;
@@ -675,8 +582,6 @@ bool hideHandDetour(void *self) {
 // MinecraftCamera::CameraRenderPlayerModelComponent）。
 // 做法：这个系统跑完后，灵魂在外面时给所有渲染相机实体补上标记（游戏第三人称时就是这样）；
 // 回魂后下一 tick 游戏会自己去掉。
-constexpr std::uintptr_t kVisibilityTickVa = 0x11e5be28;
-constexpr std::uintptr_t kSparsePushVa = 0x88dae90;
 constexpr std::uint32_t kHashBlendState = 0x7935F153u;
 constexpr std::uint32_t kHashRenderPlayerModel = 0x838D12E1u;
 using SparsePushFn = void *(*)(void *storage, const std::uint32_t *entity, std::uint32_t forceBack,
@@ -708,7 +613,7 @@ void tagBodyVisible() {
     const auto packedEnd = rdp<std::uintptr_t>(blend, 0x28);
     if (!packed) return;
     const std::size_t count = (packedEnd - reinterpret_cast<std::uintptr_t>(packed)) / 4;
-    const auto push = reinterpret_cast<SparsePushFn>(at(kSparsePushVa));
+    const auto push = reinterpret_cast<SparsePushFn>(at(gB->sparsePush));
     int tagged = 0;
     for (std::size_t i = 0; i < count && i < 64; ++i) {
         const std::uint32_t e = packed[i];
@@ -738,7 +643,6 @@ void visibilityDetour(void *a, void *b, void *c, void *d) {
 // 换维度：每帧读身体实体的 DimensionTypeComponent（哈希 0xaf993816，每个 4 字节 = 维度编号，
 //   0x9b8928c 处内联查找后 cmp w8,#1 判断下界）。Actor+0x10 = 注册表、+0x18 = 实体 ID
 //   （Mob 事件 3 分支 0xfa87de8: ldr x10,[x19,#0x10] / ldr w9,[x19,#0x18]）。
-constexpr std::uintptr_t kEntityEventVa = 0xaf68020;
 constexpr std::uint32_t kEventHurt = 2;
 constexpr std::uint32_t kEventDeath = 3;
 constexpr std::uint32_t kEventHurtNoDamage = 0x51;
@@ -1036,15 +940,10 @@ bool otherModMapped() {
     return other;
 }
 
-// 装一个 RTTI vtable 槽上的内联 hook，成功返回目标地址
-std::uintptr_t hookSlot(std::string_view rtti, std::size_t slot, void *detour, void *orig) {
-    const std::uintptr_t t = pl::memory::resolveVtableFunction(rtti, slot, kLib);
-    if (!t) return 0;
-    if (pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(t), reinterpret_cast<pl::memory::FuncPtr>(detour),
-                         reinterpret_cast<pl::memory::FuncPtr *>(orig)) != 0) {
-        return 0;
-    }
-    return t;
+// 函数开头像个正常的函数：sub sp, sp, #N 或 stp x29, x30, [sp, #-N]!（各版本的 UpdatePlayerFromCamera 都是前者）
+bool looksLikeFunction(std::uintptr_t fn) {
+    const std::uint32_t w = *reinterpret_cast<const std::uint32_t *>(fn);
+    return (w & 0xFFC003FFu) == 0xD10003FFu || (w & 0xFFC07FFFu) == 0xA9807BFDu;
 }
 
 }  // namespace
@@ -1063,64 +962,47 @@ bool install(std::string &status) {
         status = gInstallStatus;
         return true;
     }
-    // 版本保护：不是 1.26.66 就一个 hook 都不装（地址全是按这一版逆向的）
-    if (const GameBuild build = gameBuild(); build != GameBuild::V1_26_66) {
-        gInstallStatus = std::string("灵魂出窍：只支持 1.26.66，当前是 ") + std::string(gameBuildName(build)) + "，没有启用";
-        status = gInstallStatus;
-        return true;
-    }
-    gVersionOk = checkGameVersion();
+    // 版本保护：不在 kSoulBuilds 里的版本一个 hook 都不装（地址全是按版本逆向的）
+    const GameBuild build = gameBuild();
+    for (const auto &b : kSoulBuilds)
+        if (b.build == build) gB = &b;
+    const auto mod = gB ? GameModule::find() : std::nullopt;
+    if (mod) gBase = mod->base();
+    gVersionOk = mod && mod->isCode(at(gB->upfc)) && looksLikeFunction(at(gB->upfc));
     if (!gVersionOk) {
-        gInstallStatus = std::string("灵魂出窍：只支持 1.26.66，当前游戏版本对不上（") + gVersionWhy + "），没有启用";
+        gInstallStatus = std::string("灵魂出窍：不支持 ") + std::string(gameBuildName(build)) +
+                         (gB ? "（游戏代码对不上）" : "") + "，没有启用";
+        gB = nullptr;
         status = gInstallStatus;
         return true;
     }
     // /fc 指令
-    gSendTarget = hookSlot(kSenderRtti, kSenderSendSlot, reinterpret_cast<void *>(&sendDetour), &gOrigSend);
-    // 移动输入：ClientInstance::update 抓 this；CameraAPI 槽 8 里第一个 BL = getMoveInput
-    gClientUpdateTarget =
-        hookSlot(kClientInstanceRtti, kClientUpdateSlot, reinterpret_cast<void *>(&clientUpdateDetour), &gOrigClientUpdate);
-    if (const std::uintptr_t flyInput = pl::memory::resolveVtableFunction(kCameraApiRtti, kCameraApiFlyInputSlot, kLib)) {
-        gGetMoveInput = reinterpret_cast<GetMoveInputFn>(firstBlTarget(flyInput, 0x40));
-    }
+    gSendTarget = hookAt(gB->send, reinterpret_cast<void *>(&sendDetour), &gOrigSend);
+    // 移动输入：ClientInstance::update 抓 this；getMoveInput（内联了的版本 moveInputOf 自己查）
+    gClientUpdateTarget = hookAt(gB->clientUpdate, reinterpret_cast<void *>(&clientUpdateDetour), &gOrigClientUpdate);
+    if (gB->getMoveInput) gGetMoveInput = reinterpret_cast<GetMoveInputFn>(at(gB->getMoveInput));
     // 相机系统 tick（之后把灵魂坐标写回 +0x38）
     for (std::size_t i = 0; i < kCameraWriterCount; ++i) {
-        gWriterTarget[i] = hookSlot(kCameraWriterRtti[i], 6, kWriterDetours[i], &gWriterOrig[i]);
+        if (!gB->writers[i]) continue;
+        ++gWriterCount;
+        gWriterTarget[i] = hookAt(gB->writers[i], kWriterDetours[i], &gWriterOrig[i]);
         if (gWriterTarget[i]) ++gWriterHooked;
     }
     // 输入系统 tick（写完输入立刻截走，身体就读不到）
-    gInputUpdateTarget =
-        hookSlot(kInputUpdateRtti, kInputUpdateTickSlot, reinterpret_cast<void *>(&inputUpdateDetour), &gOrigInputUpdate);
+    gInputUpdateTarget = hookAt(gB->inputTick, reinterpret_cast<void *>(&inputUpdateDetour), &gOrigInputUpdate);
     // 禁止交互 / 隐藏手和界面 / 看见身体 / 自动回魂
     installGuard();
-    gHideHudTarget = hookAt(kGetHideHudVa, reinterpret_cast<void *>(&hideHudDetour), &gOrigHideHud);
-    gHideHandTarget = hookAt(kGetHideHandVa, reinterpret_cast<void *>(&hideHandDetour), &gOrigHideHand);
-    gVisibilityTarget = hookAt(kVisibilityTickVa, reinterpret_cast<void *>(&visibilityDetour), &gOrigVisibility);
-    gEntityEventTarget = hookAt(kEntityEventVa, reinterpret_cast<void *>(&entityEventDetour), &gOrigEntityEvent);
-
-    // UpdatePlayerFromCamera：RTTI → 系统适配器 vtable 槽 6（tick）→ tick 里调用的、字节符合签名的那个函数，
-    // 再和全库签名互相核对
-    std::uintptr_t viaRtti = 0;
-    if (const std::uintptr_t tick = pl::memory::resolveVtableFunction(kAdapterRtti, kAdapterTickSlot, kLib)) {
-        viaRtti = findCalleeInTick(tick, kTickScanBytes, kSigUpdatePlayerFromCamera);
-    }
-    const std::uintptr_t viaSig = pl::memory::resolveSignature(kSigUpdatePlayerFromCamera, kLib);
-    if (viaRtti && viaSig && viaRtti != viaSig) {
-        gTargetSource = "conflict";
-    } else {
-        gTarget = viaRtti ? viaRtti : viaSig;
-        gTargetSource = viaRtti && viaSig ? "rtti+sig" : viaRtti ? "rtti" : viaSig ? "sig" : "none";
-        if (gTarget && pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(gTarget),
-                                        reinterpret_cast<pl::memory::FuncPtr>(&updatePlayerFromCameraDetour),
-                                        reinterpret_cast<pl::memory::FuncPtr *>(&gOrig)) != 0) {
-            gTarget = 0;
-        }
-    }
+    gHideHudTarget = hookAt(gB->hideHud, reinterpret_cast<void *>(&hideHudDetour), &gOrigHideHud);
+    gHideHandTarget = hookAt(gB->hideHand, reinterpret_cast<void *>(&hideHandDetour), &gOrigHideHand);
+    gVisibilityTarget = hookAt(gB->visTick, reinterpret_cast<void *>(&visibilityDetour), &gOrigVisibility);
+    gEntityEventTarget = hookAt(gB->entityEvent, reinterpret_cast<void *>(&entityEventDetour), &gOrigEntityEvent);
+    // UpdatePlayerFromCamera
+    gTarget = hookAt(gB->upfc, reinterpret_cast<void *>(&updatePlayerFromCameraDetour), &gOrig);
     char buf[256];
     std::snprintf(buf, sizeof buf,
-                  "灵魂出窍：%s  相机 %s  /fc %d  写回 %d/%d  输入 %d%d%d  禁止交互 %d/%d  隐藏 %d%d  身体 %d  事件 %d",
-                  gTarget ? "已挂钩" : "没挂上", gTargetSource, gSendTarget ? 1 : 0, gWriterHooked,
-                  static_cast<int>(kCameraWriterCount), gClientUpdateTarget ? 1 : 0, gGetMoveInput ? 1 : 0,
+                  "灵魂出窍：%s  %s  /fc %d  写回 %d/%d  输入 %d%d%d  禁止交互 %d/%d  隐藏 %d%d  身体 %d  事件 %d",
+                  gTarget ? "已挂钩" : "没挂上", std::string(gameBuildName(build)).c_str(), gSendTarget ? 1 : 0,
+                  gWriterHooked, gWriterCount, gClientUpdateTarget ? 1 : 0, gGetMoveInput || gB->clientEntitySlot ? 1 : 0,
                   gInputUpdateTarget ? 1 : 0, gGuardCount, static_cast<int>(kGuardCount), gHideHandTarget ? 1 : 0,
                   gHideHudTarget ? 1 : 0, gVisibilityTarget ? 1 : 0, gEntityEventTarget ? 1 : 0);
     gInstallStatus = buf;
@@ -1139,7 +1021,7 @@ bool checkOtherMod() {
 
 std::uintptr_t slotValue(std::uintptr_t slotAddr) {
     for (std::size_t i = 0; i < kGuardCount; ++i) {
-        if (gGuardPatched[i] && at(kGuardPatches[i].vt) + kGuardPatches[i].slot * 8 == slotAddr) return gGuardOrigSlot[i];
+        if (gGuardPatched[i] && at(guardPatch(i).vt) + guardPatch(i).slot * 8 == slotAddr) return gGuardOrigSlot[i];
     }
     return *reinterpret_cast<const std::uintptr_t *>(slotAddr);
 }

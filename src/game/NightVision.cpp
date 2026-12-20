@@ -18,9 +18,11 @@ namespace {
 // BaseLightTextureImageBuilder's virtual functions (Itanium: two destructors first): init, buildImage,
 // buildImageSplit, createBaseLightTextureData.
 constexpr std::size_t kSlotCreate = 5;
-constexpr std::uint32_t kMovW0_0x44 = 0x52800880; // mov w0, #0x44: new BaseLightData (68 bytes)
+// new BaseLightData: operator new (mov w0, #0x44: 68 bytes), or up to 1.26.33 the game's allocator (mov w1, #0x44;
+// #0x40 in 1.21.130 and 1.26.21, which lack the last field: the ones used here are at the same offsets).
+constexpr std::uint32_t kMovW0_0x44 = 0x52800880, kMovW1_0x44 = 0x52800881, kMovW1_0x40 = 0x52800801;
 
-// BaseLightData, as createBaseLightTextureData fills it in on 1.26.
+// BaseLightData, as createBaseLightTextureData fills it in (the same from 1.21.130 to 1.26.71).
 constexpr std::size_t kGamma = 0x10, kDimension = 0x18, kDarken = 0x1c, kPrevDarken = 0x20, kNightActive = 0x24,
                       kNightScale = 0x28, kUnderwater = 0x2c, kUnderwaterScale = 0x30, kDarkness = 0x38,
                       kPrevDarkness = 0x3c;
@@ -105,13 +107,15 @@ LightDataPtr netherDetour(void *self, void *client, const void *current) {
   return r;
 }
 
-/** The create function of a class's table, checked to allocate the 68-byte light data; 0 if not found. */
+/** The create function of a class's table, checked to allocate the light data; 0 if not found. */
 std::uintptr_t createFunction(const GameModule &mod, std::string_view cls) {
   for (const auto vt : mod.findVtables(cls)) {
     const auto fn = *reinterpret_cast<const std::uintptr_t *>(vt + kSlotCreate * 8);
     if (!mod.isCode(fn)) continue;
-    for (int i = 0; i < 12; i++)
-      if (reinterpret_cast<const std::uint32_t *>(fn)[i] == kMovW0_0x44) return fn;
+    for (int i = 0; i < 16; i++)
+      if (const auto w = reinterpret_cast<const std::uint32_t *>(fn)[i];
+          w == kMovW0_0x44 || w == kMovW1_0x44 || w == kMovW1_0x40)
+        return fn;
   }
   return 0;
 }
@@ -137,7 +141,9 @@ bool install(std::string &status) {
     return false;
   }
   gInstallDone = true; // one try: what is found now is what there is
-  const auto base = createFunction(*mod, "BaseLightTextureImageBuilder");
+  // Up to 1.26.33 the base class has no table of its own: the overworld's (and the End's) is its create.
+  auto base = createFunction(*mod, "BaseLightTextureImageBuilder");
+  if (!base) base = createFunction(*mod, "OverworldLightTextureImageBuilder");
   const auto nether = createFunction(*mod, "NetherLightTextureImageBuilder");
   if (!base) {
     status = gStatus = "夜视：游戏里没找到光照函数（游戏版本不支持？）";

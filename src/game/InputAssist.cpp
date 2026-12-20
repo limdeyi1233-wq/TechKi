@@ -17,6 +17,7 @@
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
 #include "game/GameModule.h"
+#include "game/LibFile.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
 
@@ -33,6 +34,18 @@ constexpr std::uint32_t kTickHead[] = {0x6DB923E9, 0xA9017BFD, 0xA9026FFC, 0xA90
                                        0xA90557F6, 0xA9064FF4, 0x910043FD, 0xD10703FF};
 constexpr std::uint32_t kTickMarks[] = {0xD53BD048, 0xF9413C13};
 constexpr std::size_t kTickWindow = 15; // words after the head where the marks must be
+// The same function in every supported build (file VAs; matched against 1.26.66 by what it calls). The older and
+// newer ones keep its first 8 instructions but move the member it starts with, so the marks above miss them.
+struct TickAt {
+  GameBuild build;
+  std::uintptr_t va;
+};
+constexpr TickAt kTickAt[] = {
+    {GameBuild::V1_21_130, 0x1020a4ec}, {GameBuild::V1_26_21, 0x120fe1fc}, {GameBuild::V1_26_33, 0x12b220f0},
+    {GameBuild::V1_26_45, 0x109f2a94},  {GameBuild::V1_26_52, 0x1151354c}, {GameBuild::V1_26_66, 0x11ee2904},
+    {GameBuild::V1_26_71, 0x134bdbd4},
+};
+constexpr std::size_t kTickSameWords = 8; // stp d9, d8 … add x29, sp, #0x10
 bool isTick(const std::uint32_t *w) {
   if (std::memcmp(w, kTickHead, sizeof kTickHead) != 0) return false;
   for (const auto m : kTickMarks)
@@ -419,6 +432,14 @@ bool install(std::string &status) {
       if (w[i] == kMoveCode[0] && moveHits.size() < 2 && std::memcmp(w + i, kMoveCode, sizeof(kMoveCode)) == 0)
         moveHits.push_back(seg.start + i * 4);
     }
+  }
+  // Known builds: the listed address, if its first instructions are the expected ones.
+  const GameBuild build = gameBuild();
+  for (const auto &t : kTickAt) {
+    if (t.build != build) continue;
+    const std::uintptr_t fn = mod->base() + t.va;
+    if (mod->isCode(fn) && std::memcmp(reinterpret_cast<const void *>(fn), kTickHead, kTickSameWords * 4) == 0)
+      hits.assign(1, fn);
   }
   if (hits.size() != 1) return giveUp(hits.empty() ? "这个游戏版本里没找到输入处理函数" : "输入处理函数不唯一");
   if (pl::memory::hook(reinterpret_cast<void *>(hits[0]), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)

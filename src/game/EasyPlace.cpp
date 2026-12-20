@@ -41,20 +41,33 @@ namespace se = schematic::easy;
 
 // ---- 按版本的地址 ----
 // GameMode 的四个函数从 GameMode 虚表里取（槽 7 buildBlock、8 continueBuildBlock、12 useItem、14 useItemOn），
-// 其余是 Actor / ItemStack 的小函数，按 build-id 选（1.26.52 / 1.26.71 和 1.26.66 逐条核对过机器码）。
+// 其余按 build-id 选（和 1.26.66 逐条核对过机器码）。1.26.45 及更早的这几个 GameMode 函数没有「哪只手」参数。
+// 是不是客户端、手上的东西：有包装函数的版本直接调，没有的调 Level / Actor 虚表的那一格（同一段代码）。
 struct EpBuild {
   GameBuild build;
-  std::size_t levelOff; // Actor → Level*
-  std::uintptr_t isClientSide, region, carried, stackItem, sneakInput;
+  std::size_t levelOff;        // Actor → Level*
+  std::uintptr_t isClientSide; // Actor 包装；0 = 调 Level 虚表 clientSlot
+  std::size_t clientSlot;
+  std::uintptr_t region;  // Actor::getDimensionBlockSourceConst
+  std::uintptr_t carried; // Actor 包装（带 hand）；0 = 调 Actor 虚表 carriedSlot（主手）
+  std::size_t carriedSlot;
+  std::uintptr_t sneakInput; // useItemOn 开头问潜行的小函数；0 = 这个版本不挂「站立不互动」
+  std::size_t hitResultSlot; // Level 虚表：getHitResult
+  bool noHand;
 };
 constexpr EpBuild kEpBuilds[] = {
-    {GameBuild::V1_26_52, 0x1d0, 0xf56af74, 0xf560600, 0xf57a04c, 0xff7ff3c, 0xf9bd8b8},
-    {GameBuild::V1_26_66, 0x1f0, 0xfd8e5d8, 0xfd833d4, 0xfd9d254, 0x1076eb10, 0x10194854},
-    {GameBuild::V1_26_71, 0x1f0, 0xf590280, 0xf585cfc, 0xf59ebb8, 0xffedba0, 0xfad32b4},
+    {GameBuild::V1_21_130, 0x1d0, 0, 310, 0xe5bf094, 0, 79, 0, 327, true},
+    {GameBuild::V1_26_21, 0x1d0, 0, 316, 0xfe21aa4, 0, 78, 0, 334, true},
+    {GameBuild::V1_26_33, 0x1d0, 0, 316, 0x1058a844, 0, 78, 0, 334, true},
+    {GameBuild::V1_26_45, 0x1d0, 0, 318, 0xec844cc, 0, 78, 0xf08d60c, 336, true},
+    {GameBuild::V1_26_52, 0x1d0, 0xf56af74, 0, 0xf560600, 0xf57a04c, 0, 0xf9bd8b8, 336, false},
+    {GameBuild::V1_26_66, 0x1f0, 0xfd8e5d8, 0, 0xfd833d4, 0xfd9d254, 0, 0x10194854, 336, false},
+    {GameBuild::V1_26_71, 0x1f0, 0xf590280, 0, 0xf585cfc, 0xf59ebb8, 0, 0xfad32b4, 336, false},
 };
 constexpr std::size_t kSlotBuildBlock = 7, kSlotContinueBuild = 8, kSlotUseItem = 12, kSlotUseItemOn = 14;
-constexpr std::uint32_t kBuildBlockCode[] = {0xD104C3FF, 0xA90D7BFD, 0xF90073FC, 0xA90F67FA};
-constexpr std::uint32_t kUseItemCode[] = {0xA9BC7BFD, 0xA9015FFC, 0xA90257F6, 0xA9034FF4};
+// 开头的样子：buildBlock 是 sub sp, sp, #N；useItem 是 stp x29, x30, [sp, #-N]!
+constexpr std::uint32_t kSubSpMask = 0xFFC003FF, kSubSp = 0xD10003FF;
+constexpr std::uint32_t kStpFpLrMask = 0xFFC07FFF, kStpFpLr = 0xA9807BFD;
 // GameMode::buildBlock(BlockPos const&, FacingID, hand, bool)：SurvivalMode 的 vtable 第 7 格跳到这里，
 // 创造模式直接用它。点击位置 = Level 的 HitResult 的命中点 - pos，填进 ItemUseInventoryTransaction。
 // GameMode::useItem(ItemStack&, …)：第 12 格（对着空中用东西）。
@@ -66,11 +79,8 @@ constexpr std::uint32_t kUseItemCode[] = {0xA9BC7BFD, 0xA9015FFC, 0xA90257F6, 0x
 constexpr std::uint32_t kUseItemOnCode[] = {0xA9BA7BFD, 0xA9016FFC, 0xA90267FA, 0xA9035FF8, 0xA90457F6, 0xA9054FF4};
 constexpr std::uint32_t kSneakInputCode[] = {0xF9400409, 0x528310EA, 0x72A0316A, 0xB9404128, 0xF9401D2B, 0x4B0B0108};
 constexpr std::size_t kLastBuildTimeOff = 0x88;
-// Actor：Level 在 +0x1f0；isClientSide 包装（Level 的 vtable +0x9f0）；
-// getDimensionBlockSourceConst；拿手上的 ItemStack（hand 1 = 副手）。
-// ItemStackBase::getItem。
-// Level 的 vtable：getHitResult。
-constexpr std::size_t kHitResultSlot = 0xa80 / 8;
+// ItemStackBase：+8 是 Item 的 WeakPtr（ItemStackBase::getItem 就是读它）。
+constexpr std::size_t kStackItemPtr = 8;
 // HitResult：起点、射线、类型（0 方块）、面、方块坐标、命中点。
 constexpr std::size_t kHrStart = 0x00, kHrDir = 0x0c, kHrType = 0x18, kHrFace = 0x1c, kHrBlock = 0x20, kHrPos = 0x2c;
 constexpr std::size_t kHrPatched = 0x38;
@@ -81,11 +91,15 @@ struct BlockPos {
   int x, y, z;
 };
 using BuildFn = bool (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim);
+using BuildNoHandFn = bool (*)(void *gm, const BlockPos *pos, std::uint8_t face, bool sim);
 using UseItemOnFn = std::uint32_t (*)(void *gm, void *stack, const BlockPos *pos, std::uint8_t face, const float *hit,
                                       std::int32_t hand, const void *expected, bool firstEvent);
+using UseItemOnNoHandFn = std::uint32_t (*)(void *gm, void *stack, const BlockPos *pos, std::uint8_t face,
+                                            const float *hit, const void *expected, bool firstEvent);
 using SneakInputFn = bool (*)(void *ctx);
 using UseItemFn = bool (*)(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3);
 using ContinueFn = void (*)(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale);
+using ContinueNoHandFn = void (*)(void *gm, const BlockPos *pos, std::uint8_t face, float scale);
 using PtrFn = void *(*)(void *);
 using BoolFn = bool (*)(void *);
 using CarriedFn = void *(*)(void *, std::uint32_t);
@@ -214,6 +228,37 @@ std::unordered_map<std::uintptr_t, std::string> gItemNames;  // Item* -> 名字
 
 std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
 
+std::uintptr_t vslot(const void *obj, std::size_t slot) {
+  return (*reinterpret_cast<const std::uintptr_t *const *>(obj))[slot];
+}
+
+/** 原来的 buildBlock / continueBuildBlock（没有 hand 参数的版本不传它）。 */
+bool callBuild(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
+  if (gB->noHand) return reinterpret_cast<BuildNoHandFn>(gBuildOrig)(gm, pos, face, sim);
+  return reinterpret_cast<BuildFn>(gBuildOrig)(gm, pos, face, hand, sim);
+}
+void callContinue(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
+  if (gB->noHand) return reinterpret_cast<ContinueNoHandFn>(gContinueOrig)(gm, pos, face, scale);
+  reinterpret_cast<ContinueFn>(gContinueOrig)(gm, pos, face, hand, scale);
+}
+
+bool clientSide(void *player) {
+  if (gB->isClientSide) return reinterpret_cast<BoolFn>(at(gB->isClientSide))(player);
+  void *level = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(player) + gB->levelOff);
+  return !level || reinterpret_cast<BoolFn>(vslot(level, gB->clientSlot))(level);
+}
+
+/** 手上的 ItemStack（hand 1 = 副手；没有包装函数的版本只有主手，那些版本也不会传副手）。 */
+void *carriedStack(void *player, std::uint32_t hand) {
+  if (gB->carried) return reinterpret_cast<CarriedFn>(at(gB->carried))(player, hand);
+  return reinterpret_cast<PtrFn>(vslot(player, gB->carriedSlot))(player);
+}
+
+std::uintptr_t stackItem(const void *stack) {
+  const auto weak = *reinterpret_cast<const std::uintptr_t *>(reinterpret_cast<std::uintptr_t>(stack) + kStackItemPtr);
+  return weak ? *reinterpret_cast<const std::uintptr_t *>(weak) : 0;
+}
+
 bool checkVersion(std::string &why) {
   const GameBuild build = gameBuild();
   for (const auto &b : kEpBuilds)
@@ -239,8 +284,8 @@ bool checkVersion(std::string &why) {
       return false;
     }
   gBase = mod->base();
-  if (std::memcmp(reinterpret_cast<const void *>(gBuildBlock), kBuildBlockCode, sizeof kBuildBlockCode) != 0 ||
-      std::memcmp(reinterpret_cast<const void *>(gUseItem), kUseItemCode, sizeof kUseItemCode) != 0) {
+  const auto first = [](std::uintptr_t fn) { return *reinterpret_cast<const std::uint32_t *>(fn); };
+  if ((first(gBuildBlock) & kSubSpMask) != kSubSp || (first(gUseItem) & kStpFpLrMask) != kStpFpLr) {
     why = "放方块的函数对不上";
     return false;
   }
@@ -266,7 +311,7 @@ const std::string *blockName(const void *block) {
 
 std::string itemName(const void *stack) {
   if (!stack) return {};
-  const auto item = reinterpret_cast<std::uintptr_t>(reinterpret_cast<PtrFn>(at(gB->stackItem))(const_cast<void *>(stack)));
+  const auto item = stackItem(stack);
   if (!item) return {};
   if (auto it = gItemNames.find(item); it != gItemNames.end()) return it->second;
   // Item 里第一个 "minecraft:…" 字符串就是它的名字（同 ServerBridge）。
@@ -313,12 +358,12 @@ bool context(void *gm, Ctx &c) {
   if (!gm) return false;
   c.player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
   if (!c.player) return false;
-  if (!reinterpret_cast<BoolFn>(at(gB->isClientSide))(c.player)) return false; // 服务器那边的 GameMode：不管
+  if (!clientSide(c.player)) return false; // 服务器那边的 GameMode：不管
   void *level = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(c.player) + gB->levelOff);
   if (!level) return false;
   const auto vt = *reinterpret_cast<const std::uintptr_t *>(level);
   c.hr = reinterpret_cast<std::uint8_t *>(reinterpret_cast<PtrFn>(*reinterpret_cast<const std::uintptr_t *>(
-      vt + kHitResultSlot * 8))(level));
+      vt + gB->hitResultSlot * 8))(level));
   c.region = reinterpret_cast<PtrFn>(at(gB->region))(c.player);
   return c.hr && c.region;
 }
@@ -487,7 +532,7 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
   c.hr[kHrFace] = std::uint8_t(d.click.face);
   std::memcpy(c.hr + kHrBlock, &pos, sizeof(pos));
   std::memcpy(c.hr + kHrPos, d.click.hit, sizeof(d.click.hit));
-  const bool r = reinterpret_cast<BuildFn>(gBuildOrig)(gm, &pos, std::uint8_t(d.click.face), hand, sim);
+  const bool r = callBuild(gm, &pos, std::uint8_t(d.click.face), hand, sim);
   std::memcpy(c.hr, saved, kHrPatched);
   {
     std::lock_guard lock(gMutex);
@@ -598,7 +643,7 @@ bool placeEntity(void *gm, const Ctx &c, const EntityTarget &t, std::uint8_t han
   c.hr[kHrFace] = 1;
   std::memcpy(c.hr + kHrBlock, &pos, sizeof(pos));
   std::memcpy(c.hr + kHrPos, hit, sizeof(hit));
-  const bool r = reinterpret_cast<BuildFn>(gBuildOrig)(gm, &pos, 1, hand, sim);
+  const bool r = callBuild(gm, &pos, 1, hand, sim);
   std::memcpy(c.hr, saved, kHrPatched);
   std::lock_guard lock(gMutex);
   gRedirects++;
@@ -675,7 +720,7 @@ bool firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
 std::string heldName(void *player, std::uint8_t hand) {
   std::lock_guard lock(gReadMutex);
   ensureMap();
-  return itemName(reinterpret_cast<CarriedFn>(at(gB->carried))(player, hand));
+  return itemName(carriedStack(player, hand));
 }
 
 // ---- 自动换物品：准星对着的格子要的不在手上时换上它 ----
@@ -1094,7 +1139,7 @@ schematic::Vec3i placedCell(const Ctx &c, const BlockPos *pos, std::uint8_t face
 /** 照原样放（轻松放置关着、没有投影）：放置限制不让放就不放（check：不是我们自己调的）。 */
 bool vanillaPlace(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim, bool hold,
                   std::int64_t now, bool check) {
-  const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
+  const auto orig = &callBuild;
   if (!due(false, hold, now)) return false;
   if (check && gRestrict.load(std::memory_order_relaxed) && pos && face <= 5) {
     Ctx c;
@@ -1105,7 +1150,7 @@ bool vanillaPlace(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t
 }
 
 bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
-  const auto orig = reinterpret_cast<BuildFn>(gBuildOrig);
+  const auto orig = &callBuild;
   if (bool r; tapDetour(gm, hand, sim, r)) return r;
   const bool hold = std::exchange(tHold, false);
   const std::int64_t now = hold ? tHoldNow : nowNs();
@@ -1247,7 +1292,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
  * 自己的 200 毫秒。放了的话游戏会记下新的时间，没放就改回去。
  */
 void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
-  const auto orig = reinterpret_cast<ContinueFn>(gContinueOrig);
+  const auto orig = &callContinue;
   struct Cont {
     Cont() { tCont = true; }
     ~Cont() { tCont = false; }
@@ -1263,7 +1308,7 @@ void continueDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8
     planned = gPlan && gPlan->structure;
   }
   void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
-  if (!planned || !player || !reinterpret_cast<BoolFn>(at(gB->isClientSide))(player))
+  if (!planned || !player || !clientSide(player))
     return orig(gm, pos, face, hand, scale);
   const std::int64_t now =
       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -1630,11 +1675,10 @@ bool noInteractBlock(std::string_view name) { return se::sneakClickable(name); }
 
 bool sneakInputDetour(void *ctx) { return tSneakAs || reinterpret_cast<SneakInputFn>(gSneakInputOrig)(ctx); }
 
-std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::uint8_t face, const float *hit,
-                              std::int32_t hand, const void *expected, bool firstEvent) {
-  const auto orig = reinterpret_cast<UseItemOnFn>(gUseItemOnOrig);
+/** 站立不互动：拿着方块点箱子这类时当作潜行（call = 调原来的 useItemOn）。 */
+template <class Call> std::uint32_t useItemOnCommon(void *gm, void *stack, const BlockPos *pos, Call call) {
   if (!gNoInteract.load(std::memory_order_relaxed) || tSneakAs || !gm || !stack || !pos || !server::inLocalWorld())
-    return orig(gm, stack, pos, face, hit, hand, expected, firstEvent);
+    return call();
   bool as = false, client = false;
   if (void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8))
     if (void *region = reinterpret_cast<PtrFn>(at(gB->region))(player)) {
@@ -1647,14 +1691,36 @@ std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::u
         const auto *name = blockName(block);
         as = name && noInteractBlock(*name);
       }
-      client = as && reinterpret_cast<BoolFn>(at(gB->isClientSide))(player);
+      client = as && clientSide(player);
     }
-  if (!as) return orig(gm, stack, pos, face, hit, hand, expected, firstEvent);
+  if (!as) return call();
   if (client) gSneakAs++;
   tSneakAs = true;
-  const auto r = orig(gm, stack, pos, face, hit, hand, expected, firstEvent);
+  const auto r = call();
   tSneakAs = false;
   return r;
+}
+
+std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::uint8_t face, const float *hit,
+                              std::int32_t hand, const void *expected, bool firstEvent) {
+  return useItemOnCommon(gm, stack, pos, [&] {
+    return reinterpret_cast<UseItemOnFn>(gUseItemOnOrig)(gm, stack, pos, face, hit, hand, expected, firstEvent);
+  });
+}
+
+std::uint32_t useItemOnNoHandDetour(void *gm, void *stack, const BlockPos *pos, std::uint8_t face, const float *hit,
+                                    const void *expected, bool firstEvent) {
+  return useItemOnCommon(gm, stack, pos, [&] {
+    return reinterpret_cast<UseItemOnNoHandFn>(gUseItemOnOrig)(gm, stack, pos, face, hit, expected, firstEvent);
+  });
+}
+
+// 没有 hand 参数的版本（1.26.45 及更早）：只有主手
+bool buildNoHandDetour(void *gm, const BlockPos *pos, std::uint8_t face, bool sim) {
+  return buildDetour(gm, pos, face, 0, sim);
+}
+void continueNoHandDetour(void *gm, const BlockPos *pos, std::uint8_t face, float scale) {
+  continueDetour(gm, pos, face, 0, scale);
 }
 
 bool codeIs(std::uintptr_t addr, const std::uint32_t *words, std::size_t n) {
@@ -1672,7 +1738,8 @@ bool install(std::string &status) {
     status = gInstallNote;
     return true;
   }
-  if (pl::memory::hook(reinterpret_cast<void *>(gBuildBlock), reinterpret_cast<void *>(&buildDetour),
+  if (pl::memory::hook(reinterpret_cast<void *>(gBuildBlock),
+                       gB->noHand ? reinterpret_cast<void *>(&buildNoHandDetour) : reinterpret_cast<void *>(&buildDetour),
                        &gBuildOrig) != 0 ||
       !gBuildOrig) {
     gInstallNote = "轻松放置用不了：放方块的函数挂不上";
@@ -1683,18 +1750,22 @@ bool install(std::string &status) {
                        &gUseOrig) != 0 ||
       !gUseOrig)
     gUseOrig = nullptr;
-  if (pl::memory::hook(reinterpret_cast<void *>(gContinueBuild), reinterpret_cast<void *>(&continueDetour),
+  if (pl::memory::hook(reinterpret_cast<void *>(gContinueBuild),
+                       gB->noHand ? reinterpret_cast<void *>(&continueNoHandDetour)
+                                  : reinterpret_cast<void *>(&continueDetour),
                        &gContinueOrig) != 0 ||
       !gContinueOrig)
     gContinueOrig = nullptr;
   input::setTapPoll(&tapPoll); // 打印机手放、换上物品后放：按使用键
   // 站立不互动：两处都对得上才挂
-  if (codeIs(gUseItemOn, kUseItemOnCode, std::size(kUseItemOnCode)) &&
+  if (gB->sneakInput && codeIs(gUseItemOn, kUseItemOnCode, std::size(kUseItemOnCode)) &&
       codeIs(at(gB->sneakInput), kSneakInputCode, std::size(kSneakInputCode)) &&
       pl::memory::hook(reinterpret_cast<void *>(at(gB->sneakInput)), reinterpret_cast<void *>(&sneakInputDetour),
                        &gSneakInputOrig) == 0 &&
       gSneakInputOrig) {
-    if (pl::memory::hook(reinterpret_cast<void *>(gUseItemOn), reinterpret_cast<void *>(&useItemOnDetour),
+    if (pl::memory::hook(reinterpret_cast<void *>(gUseItemOn),
+                         gB->noHand ? reinterpret_cast<void *>(&useItemOnNoHandDetour)
+                                    : reinterpret_cast<void *>(&useItemOnDetour),
                          &gUseItemOnOrig) != 0 ||
         !gUseItemOnOrig)
       gUseItemOnOrig = nullptr;

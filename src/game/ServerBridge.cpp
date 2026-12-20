@@ -168,6 +168,20 @@ constexpr std::size_t kSlotActorSave = 3;
 constexpr std::uint8_t kSaveContextStructure = 2;
 constexpr std::uint32_t kLdrX0X0_8 = 0xF9400400, kLdrX8X8_38 = 0xF9401D08, kMovW2_2 = 0x52800042,
                         kLdrX8X8_50 = 0xF9402908, kMovX19X2 = 0xAA0203F3;
+// Up to 1.26.33 CompoundTag::load / write have the depth level inlined (no mov w2, wzr), and in 1.26.45 and before
+// BlockActor::load / save keep their arguments in other registers: those builds are checked by address instead,
+// each function read against 1.26.66 (load: the result flag at +0x40; write: type, name, the tag, then End;
+// BlockActor::load reads the tag in x2; save before 1.26.45 takes no SaveContext, so it is just ignored).
+struct BlockDataAt {
+  GameBuild build;
+  std::uintptr_t tagLoad, tagWrite, actorLoad, actorSave; // 0: checked by its code
+};
+constexpr BlockDataAt kBlockDataAt[] = {
+    {GameBuild::V1_21_130, 0xbb94484, 0xbb94308, 0xfa31900, 0xfa32538},
+    {GameBuild::V1_26_21, 0x11ac6894, 0x11ac6718, 0x114a4840, 0x114a5478},
+    {GameBuild::V1_26_33, 0x12496590, 0x12496414, 0x11c8e078, 0x11c8e198},
+    {GameBuild::V1_26_45, 0, 0, 0xfdb15b4, 0xfdb161c},
+};
 // Container::removeItem(int slot, int count) (slot 15): getItem (ldr x8, [x8, #0x40]), then setItem (#0x68).
 constexpr std::size_t kSlotRemoveItem = 15;
 constexpr std::uint32_t kLdrX8X8_40 = 0xF9402108, kLdrX8X8_68 = 0xF9403508;
@@ -3084,9 +3098,16 @@ bool install(std::string &status) {
     const auto tagLoad = code(c.tagVt, kSlotTagLoad), tagId = code(c.tagVt, kSlotTagId), tagDtor = code(c.tagVt, 0);
     const auto left = code(c.inputVt, kSlotInputLeft), helperDtor = code(c.helperVt, 0);
     const auto actorLoad = code(actorVt, kSlotActorLoad);
-    bool ok = tagLoad && tagId && tagDtor && left && helperDtor && actorLoad && word(tagLoad) == kMovW2Zero &&
-              word(tagId) == kMovW0_10 && word(tagId + 4) == kRet && word(helperDtor) == kRet &&
-              hasWord(*mod, actorLoad, 8, kMovX20X2) && hasWord(*mod, actorLoad, 8, kMovX19X1);
+    const BlockDataAt *known = nullptr;
+    for (const auto &k : kBlockDataAt)
+      if (k.build == gameBuild()) known = &k;
+    const auto base = mod->base();
+    auto is = [&](std::uintptr_t fn, std::uintptr_t BlockDataAt::*va) { return known && known->*va && fn - base == known->*va; };
+    bool ok = tagLoad && tagId && tagDtor && left && helperDtor && actorLoad &&
+              (word(tagLoad) == kMovW2Zero || is(tagLoad, &BlockDataAt::tagLoad)) && word(tagId) == kMovW0_10 &&
+              word(tagId + 4) == kRet && word(helperDtor) == kRet &&
+              ((hasWord(*mod, actorLoad, 8, kMovX20X2) && hasWord(*mod, actorLoad, 8, kMovX19X1)) ||
+               is(actorLoad, &BlockDataAt::actorLoad));
     for (std::size_t i = 0; ok && i < 4; i++) ok = word(left + i * 4) == kInputLeft[i];
     c.blockData = ok;
     // saving: the tag's write, the output it writes to, the block actor's save
@@ -3094,10 +3115,12 @@ bool install(std::string &status) {
     const auto tagWrite = code(c.tagVt, kSlotTagWrite), bytes = code(outVt, kSlotOutBytes),
                str = code(outVt, kSlotOutString), shortFn = code(outVt, kSlotOutShort),
                actorSave = code(actorVt, kSlotActorSave);
-    bool save = ok && tagWrite && bytes && str && shortFn && actorSave && word(tagWrite) == kMovW2Zero &&
-                (word(tagWrite + 4) & 0xFC000000u) == 0x14000000u && word(bytes) == kLdrX0X0_8 &&
-                hasWord(*mod, str, 12, kLdrX8X8_38) && hasWord(*mod, shortFn, 10, kMovW2_2) &&
-                hasWord(*mod, shortFn, 12, kLdrX8X8_50) && hasWord(*mod, actorSave, 8, kMovX19X2);
+    bool save = ok && tagWrite && bytes && str && shortFn && actorSave &&
+                ((word(tagWrite) == kMovW2Zero && (word(tagWrite + 4) & 0xFC000000u) == 0x14000000u) ||
+                 is(tagWrite, &BlockDataAt::tagWrite)) &&
+                word(bytes) == kLdrX0X0_8 && hasWord(*mod, str, 12, kLdrX8X8_38) &&
+                hasWord(*mod, shortFn, 10, kMovW2_2) && hasWord(*mod, shortFn, 12, kLdrX8X8_50) &&
+                (hasWord(*mod, actorSave, 8, kMovX19X2) || is(actorSave, &BlockDataAt::actorSave));
     for (std::size_t i = 0; save && i < kOutSlots; i++) save = code(outVt, i) != 0;
     if (save) {
       gOutVtable[0] = rd(outVt - 16); // offset to top, type info

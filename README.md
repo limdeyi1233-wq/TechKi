@@ -5,14 +5,14 @@ Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviL
 ## 下载安装
 
 1. 装好 LeviLauncher，用它装基岩版（需要 Google Play 正版）。
-2. 下载 **[techki-0.80.5.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.80.5.levipack)**，在 LeviLauncher 里导入。
+2. 下载 **[techki-0.81.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.81.0.levipack)**，在 LeviLauncher 里导入。
 3. 进游戏，点屏幕左边的草方块悬浮球打开菜单。
 
 可选的两个模组（和 TechKi 分开装）：
 - 假人：[techki-bot-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.1.0.levipack)
 - 平躺掉落物：[techki-itemflat-1.1.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.1.0.levipack)
 
-## 功能（0.80.5）
+## 功能（0.81.0）
 
 菜单共 7 页：
 
@@ -21,7 +21,7 @@ Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviL
 | 投影 | 选结构文件、摆位置和方向、同时显示多个投影、报错与替换 |
 | 分层 | 一层一层显示投影（只显示这一层 / 这层以下），上一层、下一层 |
 | 放置 | 轻松放置（看着就放、自动换物品、方向放对）、打印机、一键粘贴 |
-| 显示 | 缺的方块怎么画、材料清单、信息 HUD、夜视、区块边界、红石能量、容器预览 |
+| 显示 | 缺的方块怎么画、材料清单、信息 HUD、夜视、区块边界、红石能量、村庄（绑定关系、刷铁机生成区）、容器预览 |
 | 玩家 | 自动疾跑、防掉边、自动点击、自动换工具、补货、换鞘翅、灵魂出窍（/fc） |
 | 工具 | 保存选区为结构文件、漏斗计数器、形状、路标 |
 | 设置 | 菜单显示、方块名称语言、对齐调整、调试、界面 |

@@ -44,6 +44,7 @@
 #include "game/EasyPlace.h"
 #include "game/EntityModels.h"
 #include "game/ServerBridge.h"
+#include "game/VillageLogic.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
 #include "schematic/Entities.h"
@@ -80,7 +81,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.80.5";
+constexpr const char *kVersion = "0.81.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1424,6 +1425,15 @@ private:
          "100", ""},
         {"assist", "区块", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
+        {"assist", "村庄", "villages", "显示村庄", ConfigType::Toggle, b(s.villages), "", "",
+         "画出附近村庄的范围（绿框）和中心，右边列出村民、床、铁傀儡、猫的数量。读的是游戏自己的村庄数据，"
+         "只在单人或本机开的世界、游戏 1.26.66；每秒更新一次"},
+        {"assist", "村庄", "villageLinks", "村民绑定连线", ConfigType::Toggle, b(s.villageLinks), "", "",
+         "每个村民连到他认领的床（红）、钟（黄）、工作方块（青）；没人认领的床、钟、工作方块画灰框。"
+         "村民的位置是村庄记下的位置，村民走动时隔一会儿才更新"},
+        {"assist", "村庄", "villageGolem", "刷铁机生成区", ConfigType::Toggle, b(s.villageGolem), "", "",
+         "黄框是铁傀儡能生成的范围：村庄中心水平各 8 格、上下各 6 格（17×13×17）。"
+         "基岩版要村庄至少 10 个村民、20 张床才会生成，右边写着够不够"},
         {"assist", "红石", "redstonePower", "显示红石能量", ConfigType::Toggle, b(s.redstonePower), "", "",
          "和「红区亮显」材质包一样：附近每根红石线上画一个白色小数字，就是它的能量等级（0–15），下面两条线中间是二进制（四格，左边是最高位）。数字朝北方向正着读。"
          "中继器上画它的档位（1–4）；比较器上画它输出的信号（只在单人或本机开的世界读得到），相减模式时数字左边多一个减号。"
@@ -1601,7 +1611,7 @@ private:
         {"shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle + "，按世界分开保存"},
         {"wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存"},
         {"hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用"},
-        {"assist", "视觉", "夜视、区块边界、红石能量、容器和潜影盒内容"},
+        {"assist", "视觉", "夜视、区块边界、红石能量、村庄、容器和潜影盒内容"},
         {"player", "玩家", "移动、自动点击、挖掘、物品、放置：替你按键、换工具、补货、换鞘翅、站着往熔炉上放方块"},
         {"soul", "灵魂出窍", "/fc 让视角离开身体自由飞（自由视角），身体留在原地"},
         {"align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息"},
@@ -2051,6 +2061,12 @@ private:
       mSettings.hudTps = parseBool(value);
     } else if (key == "hudClock") {
       mSettings.hudClock = parseBool(value);
+    } else if (key == "villages") {
+      mSettings.villages = parseBool(value);
+    } else if (key == "villageLinks") {
+      mSettings.villageLinks = parseBool(value);
+    } else if (key == "villageGolem") {
+      mSettings.villageGolem = parseBool(value);
     } else if (key == "chunkBorders") {
       mSettings.chunkBorders = parseBool(value);
     } else if (key == "redstonePower") {
@@ -3439,6 +3455,7 @@ private:
         game::input::setUse(mAutoUse, s.useTicks);
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
+        game::server::setVillageScan(s.villages);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
         if (const auto v = game::soulcam::takeSpeedChange()) { // /fc speed N: kept, and shown in the menu
@@ -3840,7 +3857,8 @@ private:
     if (s.containerPreview) drawContainer(out, s, W, H);
     float rightBottom = H * 0.36f - 10;
     if (s.errorList && lf.structure) rightBottom = drawErrorList(out, s, cam, W, H);
-    if (s.hopperCounter) drawHoppers(out, s, cam, rightBottom + 10, W, H);
+    if (s.hopperCounter) rightBottom = drawHoppers(out, s, cam, rightBottom + 10, W, H);
+    if (s.villages) drawVillagePanel(out, s, cam, rightBottom + 10, W);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
@@ -4562,6 +4580,8 @@ private:
         box({c.x - 0.06, c.y - 0.06, c.z - 0.06}, {c.x + 1.06, c.y + 1.06, c.z + 1.06}, m->placed ? kGreen : kRed,
             lw + 3);
       }
+
+    if (s.villages) drawVillagesWorld(out, s, cam, proj, lw, W, H);
 
     const auto &p = s.placement;
     if (!lf.structure || !projectionShown()) {
@@ -5895,8 +5915,8 @@ private:
   }
 
   /** The hopper counters, at the right side from top. */
-  void drawHoppers(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top, float W,
-                   float H) {
+  float drawHoppers(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top, float W,
+                    float H) {
     std::vector<HudLine> lines;
     const auto list = game::server::hopperCounts();
     if (!game::server::inLocalWorld()) lines.emplace_back("漏斗计数器：只在单人或本机开的世界", kGrey);
@@ -5930,7 +5950,111 @@ private:
           text(out, (*at)[0] - textWidth(label, 18) / 2, (*at)[1] - 22, label, kYellow, 18);
         }
     }
+    return drawLinesBox(out, lines, W - 12, top, 19, true, W);
+  }
+
+  /** 村庄按离镜头的距离排（近的在前），最多 n 个。 */
+  static std::vector<const game::server::VillageData *> nearVillages(const game::server::VillageScan &scan,
+                                                                     const game::CameraState &cam, std::size_t n) {
+    std::vector<std::pair<double, const game::server::VillageData *>> v;
+    for (const auto &d : scan.villages) {
+      const auto c = game::village::centerOf(d.bounds);
+      const double dx = c[0] + 0.5 - cam.position[0], dz = c[2] + 0.5 - cam.position[2];
+      v.emplace_back(dx * dx + dz * dz, &d);
+    }
+    std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+    std::vector<const game::server::VillageData *> out;
+    for (std::size_t i = 0; i < v.size() && i < n; i++) out.push_back(v[i].second);
+    return out;
+  }
+
+  /** 村庄：右边的文字（最近的 3 个）。 */
+  void drawVillagePanel(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top,
+                        float W) {
+    std::vector<HudLine> lines;
+    const auto scan = game::server::villageScan();
+    if (!game::server::inLocalWorld()) lines.emplace_back("村庄：只在单人或本机开的世界", kGrey);
+    else if (!scan) lines.emplace_back("村庄：读取中…", kGrey);
+    else if (!scan->error.empty()) lines.emplace_back("村庄：" + scan->error, kGrey);
+    else if (scan->villages.empty()) lines.emplace_back("村庄：这个维度没有村庄（已加载的区块里）", kGrey);
+    if (scan && scan->error.empty() && cam.valid) {
+      const auto list = nearVillages(*scan, cam, 3);
+      char buf[200];
+      std::snprintf(buf, sizeof(buf), "村庄 %zu 个%s", scan->villages.size(), list.size() < scan->villages.size() ? "（列出最近 3 个）" : "");
+      if (!list.empty()) lines.emplace_back(buf, kGreen);
+      for (std::size_t i = 0; i < list.size(); i++) {
+        const auto &d = *list[i];
+        const auto c = game::village::centerOf(d.bounds);
+        int unclaimed[3]{}, total[3]{};
+        for (const auto &p : d.pois)
+          if (p.type >= 0 && p.type < 3) {
+            total[p.type]++;
+            if (!p.claimed) unclaimed[p.type]++;
+          }
+        std::snprintf(buf, sizeof(buf), "%zu. 中心 %d, %d, %d", i + 1, c[0], c[1], c[2]);
+        lines.emplace_back(buf, kWhite);
+        std::snprintf(buf, sizeof(buf), "   村民 %zu  铁傀儡 %d  猫 %d%s", d.villagers.size(), d.golems, d.cats,
+                      d.raiders ? ("  袭击者 " + std::to_string(d.raiders)).c_str() : "");
+        lines.emplace_back(buf, kWhite);
+        std::snprintf(buf, sizeof(buf), "   床 %d（空 %d）  钟 %d  工作方块 %d（空 %d）", total[0], unclaimed[0], total[1],
+                      total[2], unclaimed[2]);
+        lines.emplace_back(buf, kWhite);
+        if (s.villageGolem) {
+          const bool ok = int(d.villagers.size()) >= game::village::kGolemVillagers && d.beds >= game::village::kGolemBeds;
+          lines.emplace_back("   " + game::village::golemConditions(int(d.villagers.size()), d.beds), ok ? kGreen : kYellow);
+        }
+      }
+    }
     drawLinesBox(out, lines, W - 12, top, 19, true, W);
+  }
+
+  /** 村庄：世界里的范围、中心、铁傀儡生成区、村民到 POI 的连线。 */
+  void drawVillagesWorld(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam,
+                         const render::Projector &proj, float lw, float W, float H) {
+    const auto scan = game::server::villageScan();
+    if (!scan || !scan->error.empty()) return;
+    constexpr std::uint32_t kPoiColor[3] = {kRed, kYellow, kCyan};
+    constexpr std::uint32_t kVillage = 0xFF60FF80u, kUnclaimed = 0xC0B0B0B0u;
+    auto box = [&](const render::Vec3 &a, const render::Vec3 &b, std::uint32_t color, float width) {
+      for (const auto &e : render::boxEdges(a, b))
+        if (auto l = proj.segment(e[0], e[1])) line(out, *l, color, width);
+    };
+    for (const auto *dp : nearVillages(*scan, cam, 6)) {
+      const auto &d = *dp;
+      box({d.bounds[0], d.bounds[1], d.bounds[2]}, {d.bounds[3], d.bounds[4], d.bounds[5]}, kVillage, lw);
+      const auto c = game::village::centerOf(d.bounds);
+      box({c[0] + 0.3, c[1] + 0.3, c[2] + 0.3}, {c[0] + 0.7, c[1] + 0.7, c[2] + 0.7}, kVillage, lw + 2);
+      if (auto pt = proj.point({c[0] + 0.5, c[1] + 1.2, c[2] + 0.5}))
+        if ((*pt)[0] > 0 && (*pt)[0] < W && (*pt)[1] > 0 && (*pt)[1] < H)
+          text(out, (*pt)[0] - textWidth("村庄中心", 18) / 2, (*pt)[1], "村庄中心", kVillage, 18);
+      if (s.villageGolem) {
+        const auto z = game::village::golemZone(c);
+        box({double(z.x0), double(z.y0), double(z.z0)}, {z.x1 + 1.0, z.y1 + 1.0, z.z1 + 1.0}, kYellow, lw + 1);
+        if (auto pt = proj.point({c[0] + 0.5, z.y1 + 1.3, c[2] + 0.5}))
+          if ((*pt)[0] > 0 && (*pt)[0] < W && (*pt)[1] > 0 && (*pt)[1] < H)
+            text(out, (*pt)[0] - textWidth("铁傀儡生成区", 18) / 2, (*pt)[1], "铁傀儡生成区", kYellow, 18);
+      }
+      if (!s.villageLinks) continue;
+      for (const auto &p : d.pois) {
+        const double e = p.claimed ? 0.04 : 0.12;
+        box({p.x + e, p.y + e, p.z + e}, {p.x + 1 - e, p.y + 1 - e, p.z + 1 - e},
+            p.claimed && p.type >= 0 && p.type < 3 ? kPoiColor[p.type] : kUnclaimed, p.claimed ? lw + 1 : lw);
+      }
+      for (const auto &v : d.villagers) {
+        if (!v.hasPos) continue;
+        const render::Vec3 from{v.x + 0.5, v.y + 1.0, v.z + 0.5};
+        bool any = false;
+        for (int t = 0; t < 3; t++) {
+          const int i = v.poi[std::size_t(t)];
+          if (i < 0 || std::size_t(i) >= d.pois.size()) continue;
+          const auto &p = d.pois[std::size_t(i)];
+          any = true;
+          if (auto l = proj.segment(from, {p.x + 0.5, p.y + 0.5, p.z + 0.5})) line(out, *l, kPoiColor[t], lw);
+        }
+        // 村民自己：小框（白的；什么都没认领是灰的）
+        box({v.x + 0.35, v.y + 0.0, v.z + 0.35}, {v.x + 0.65, v.y + 1.8, v.z + 0.65}, any ? kWhite : kGrey, lw);
+      }
+    }
   }
 
   /** The palette index of the projection's block the crosshair points at (in 48 blocks), -1 none. */

@@ -66,6 +66,9 @@ struct Settings {
   // Player helpers.
   bool nightVision = false;   // the world lit as with the night vision effect (the UI unchanged)
   int nightStrength = 100;    // 0..100
+  bool villages = false;       // 村庄：范围、中心（单人或本机开的世界）
+  bool villageLinks = true;    // 村民到认领的床、钟、工作方块的连线
+  bool villageGolem = true;    // 铁傀儡生成区和条件
   bool chunkBorders = false;   // the chunk edges painted on the terrain within 48 blocks, like the shader pack
   bool redstonePower = false;  // the power of the redstone parts around the player, as numbers on them
   int redstoneRadius = 12;     // blocks around the player

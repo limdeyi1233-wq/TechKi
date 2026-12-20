@@ -141,6 +141,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.hudClock = j.value("hudClock", s.hudClock);
   s.redstonePower = j.value("redstonePower", s.redstonePower);
   s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
+  s.villages = j.value("villages", s.villages);
+  s.villageLinks = j.value("villageLinks", s.villageLinks);
+  s.villageGolem = j.value("villageGolem", s.villageGolem);
   s.redstoneRadius = std::clamp(j.value("redstoneRadius", s.redstoneRadius), 4, 24);
   s.redstoneHideZero = j.value("redstoneHideZero", s.redstoneHideZero);
   s.shapes = j.value("shapes", s.shapes);
@@ -299,6 +302,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"hudClock", s.hudClock},
       {"redstonePower", s.redstonePower},
       {"chunkBorders", s.chunkBorders},
+      {"villages", s.villages},
+      {"villageLinks", s.villageLinks},
+      {"villageGolem", s.villageGolem},
       {"redstoneRadius", s.redstoneRadius},
       {"redstoneHideZero", s.redstoneHideZero},
       {"shapes", s.shapes},

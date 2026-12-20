@@ -3,6 +3,7 @@
 // ServerPlayer::normalTick and does its work on the server thread, after the player's tick.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -350,6 +351,36 @@ bool toggleHopper(int x, int y, int z, bool &nowOn);
 void resetHoppers();
 std::vector<HopperCount> hopperCounts();
 bool canCountHoppers();
+
+/**
+ * 村庄（单人或本机开的世界，只有 1.26.66）：玩家所在维度的村庄，开着时服务端线程每秒读一次游戏的村庄管理器。
+ */
+struct VillagePoi {
+  int x = 0, y = 0, z = 0;
+  int type = 0;           // 0 床，1 聚集点（钟），2 工作方块
+  bool claimed = false;   // 有村民认领
+  int owners = 0, capacity = 0;
+};
+struct VillageDweller {
+  std::int64_t id = 0;
+  bool hasPos = false; // 村庄记下的位置（村民走动时游戏隔一会儿更新）
+  int x = 0, y = 0, z = 0;
+  std::array<int, 3> poi{-1, -1, -1}; // 床、钟、工作方块在 pois 里的序号，-1 没有
+};
+struct VillageData {
+  float bounds[6]{}; // X0 Y0 Z0 X1 Y1 Z1
+  std::vector<VillagePoi> pois;
+  std::vector<VillageDweller> villagers;
+  int beds = 0;    // 已认领的加上这个村庄没人认领的
+  int golems = 0, cats = 0, raiders = 0;
+};
+struct VillageScan {
+  std::string error; // 空 = 读到了
+  std::vector<VillageData> villages;
+};
+void setVillageScan(bool on);
+/** 最近一次读到的；没开或还没读到是 null。 */
+std::shared_ptr<const VillageScan> villageScan();
 
 /** Text for the debug dump. */
 std::string report();

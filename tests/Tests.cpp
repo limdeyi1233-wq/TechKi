@@ -15,6 +15,7 @@
 #include "MenuLimits.h"
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
+#include "game/VillageLogic.h"
 #include "bot/BotCommand.h"
 #include "game/CameraScan.h"
 #include "assets/Image.h"
@@ -3145,6 +3146,24 @@ static void testPanel() {
   CHECK(!p.isOpen());
 }
 
+static void testVillage() {
+  using namespace lamium::game::village;
+  const float b[6] = {-40.0f, 50.0f, 10.0f, 25.0f, 90.0f, 75.0f};
+  const auto c = centerOf(b);
+  CHECK(c[0] == -8 && c[1] == 70 && c[2] == 42);
+  const float neg[6] = {-11.0f, -64.0f, -11.0f, -4.0f, -60.0f, -4.0f};
+  const auto n = centerOf(neg);
+  CHECK(n[0] == -8 && n[1] == -62 && n[2] == -8); // floor(-7.5) = -8
+  const auto z = golemZone(c);
+  CHECK(z.x1 - z.x0 + 1 == 17 && z.y1 - z.y0 + 1 == 13 && z.z1 - z.z0 + 1 == 17);
+  CHECK(z.x0 == -16 && z.y0 == 64 && z.z0 == 34);
+  CHECK(golemConditions(10, 20).find("能刷铁傀儡") != std::string::npos);
+  CHECK(golemConditions(10, 20).find("还不能") == std::string::npos);
+  CHECK(golemConditions(9, 30).find("还不能") != std::string::npos);
+  CHECK(golemConditions(20, 19).find("床 19/20") != std::string::npos);
+  CHECK(std::string(poiName(0)) == "床" && std::string(poiName(1)) == "钟" && std::string(poiName(2)) == "工作方块");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -3155,6 +3174,7 @@ int main(int argc, char **argv) {
     testBlockEntityData(argv[1]);
   }
   testWriteStructure();
+  testVillage();
   testWriteSgpk();
   testMips();
   testPanel();

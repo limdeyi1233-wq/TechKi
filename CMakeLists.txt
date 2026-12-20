@@ -33,6 +33,7 @@ add_library(lamium_core STATIC
     src/game/ItemNbt.cpp
     src/game/BlockTag.cpp
     src/game/Helpers.cpp
+    src/game/LibFile.cpp
     src/bot/BotCommand.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp

@@ -16,6 +16,7 @@
 #include "MenuLimits.h"
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
+#include "game/LibFile.h"
 #include "game/VillageLogic.h"
 #include "bot/BotCommand.h"
 #include "game/CameraScan.h"
@@ -3302,6 +3303,48 @@ static void testVillageRead() {
   }
 }
 
+static void testLibFile() {
+  using namespace lamium::game;
+  // /proc/self/maps 的行
+  auto e = parseMapsLine("7a1b200000-7a1b9e5000 r--p 00000000 fd:2e 131095                     /data/app/x/lib/arm64/libminecraftpe.so\n");
+  CHECK(e && e->start == 0x7a1b200000 && e->end == 0x7a1b9e5000 && e->offset == 0 &&
+        e->path == "/data/app/x/lib/arm64/libminecraftpe.so");
+  e = parseMapsLine("7a1b9e5000-7a1c000000 r-xp 07e1c000 fd:2e 131095  /data/app/x/base.apk (deleted)");
+  CHECK(e && e->offset == 0x7e1c000 && e->path == "/data/app/x/base.apk (deleted)");
+  e = parseMapsLine("7ffd1000-7ffd2000 rw-p 00000000 00:00 0");
+  CHECK(e && e->path.empty());
+  CHECK(!parseMapsLine("garbage"));
+  CHECK(!parseMapsLine("1000-2000 r-xp zz 00:00 0"));
+
+  // 真的找一个这个进程加载的库，复制出来，和原文件逐字节比
+  std::string why;
+  const auto lib = findLoadedLib("libc.so.6", why);
+  if (!lib) {
+    std::printf("  (libc.so.6 not loaded here: %s; copy not tested)\n", why.c_str());
+    return;
+  }
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  CHECK(lib->offset == 0 && lib->path == lib->openPath && lib->size == fs::file_size(lib->path, ec));
+  CHECK(lib->buildId.empty() || lib->buildId.size() >= 16);
+  const auto to = fs::temp_directory_path() / "lamium-libfile-test" / "copy.so";
+  CHECK(copyLoadedLib(*lib, to, why));
+  CHECK(!fs::exists(fs::path(to.string() + ".part"), ec));
+  std::ifstream a(lib->path, std::ios::binary), b(to, std::ios::binary);
+  const std::string da((std::istreambuf_iterator<char>(a)), {}), db((std::istreambuf_iterator<char>(b)), {});
+  CHECK(!da.empty() && da == db);
+  // 同一个文件放在一个更大的文件中间（像直接从 APK 加载）：按 offset 读出来的大小一样
+  {
+    std::ofstream big(to.parent_path() / "big.bin", std::ios::binary);
+    big << std::string(4096, 'x') << da << std::string(1000, 'y');
+  }
+  std::ifstream big(to.parent_path() / "big.bin", std::ios::binary);
+  const auto sz = elfSize(big, 4096);
+  CHECK(sz && *sz == da.size());
+  CHECK(!elfSize(big, 4095));
+  fs::remove_all(to.parent_path(), ec);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -3314,6 +3357,7 @@ int main(int argc, char **argv) {
   testWriteStructure();
   testVillage();
   testVillageRead();
+  testLibFile();
   testWriteSgpk();
   testMips();
   testPanel();

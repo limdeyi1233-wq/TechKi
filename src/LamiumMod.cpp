@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <set>
 #include <array>
@@ -45,6 +46,7 @@
 #include "game/EntityModels.h"
 #include "game/ServerBridge.h"
 #include "game/VillageLogic.h"
+#include "game/LibFile.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
 #include "schematic/Entities.h"
@@ -81,7 +83,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.81.1";
+constexpr const char *kVersion = "0.81.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -593,6 +595,7 @@ public:
     mRunning = false;
     if (mWorker.joinable()) mWorker.join();
     if (mEntityLoader.joinable()) mEntityLoader.join();
+    if (mExportThread.joinable()) mExportThread.join();
     if (mKeyboardOn) { // the worker is done: its fields are this thread's now
       if (mKeyboardOwn)
         game::textbox::hide();
@@ -724,6 +727,8 @@ private:
   // 准星对着时轻松放置会放的格子（调色板序号）；每帧算。
   std::optional<std::pair<schematic::Vec3i, int>> mEasyPreview;
   std::atomic_bool mDump{false};
+  std::atomic_bool mExporting{false}; // 「导出游戏文件」在复制
+  std::thread mExportThread;
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
   std::atomic_bool mSweepModuleOn{true};  // the 扫放 switch is on screen
   std::atomic_bool mBallModuleOn{true};   // the floating ball is on screen
@@ -1504,6 +1509,8 @@ private:
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "",
          "左上角面板多显示相机、钩子、方块读取等排查问题用的信息；平时关着"},
         {"align", "调试", "dump", "导出调试数据", ConfigType::Button, "", "", "", "发给开发者"},
+        {"align", "调试", "exportGameLib", "导出游戏文件", ConfigType::Button, "", "", "",
+         "把游戏正在用的 libminecraftpe.so（三百多 MB）复制到 TechKi 文件夹的 game 里。换了游戏版本、要开发者适配时传给他"},
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
     };
 
@@ -1945,6 +1952,10 @@ private:
     if (key == "hopperReset") {
       game::server::resetHoppers();
       notice("漏斗计数器已清零");
+      return;
+    }
+    if (key == "exportGameLib") {
+      exportGameLib();
       return;
     }
     if (key == "dump" || key == "dumpToggle") {
@@ -2441,7 +2452,7 @@ private:
         "lineWidth", "signText", "entities", "errorListExtra", "selHere1", "selHere2", "selX1", "selY1", "selZ1",
         "selX2", "selY2", "selZ2", "hopperReset", "easyLook", "easyNear", "easyAir", "easyAttachLast", "easyFix",
         "noInteractEasy", "easyRate", "printerSpeed", "reach", "pasteAir", "alignTest", "fovSource", "fov",
-        "fovHorizontal", "flipForward", "dump", "dumpToggle", "hudSize", "hudScaled", "hudChunk", "hudLight",
+        "fovHorizontal", "flipForward", "dump", "dumpToggle", "exportGameLib", "hudSize", "hudScaled", "hudChunk", "hudLight",
         "hudClock", "nightStrength", "redstoneHideZero", "redstoneRadius", "edgeMargin", "attackTicks", "useTicks",
         "toolGuardLeft", "autoElytraDurability", "soulMaxDistance", "soulRestoreLook", "soulSeeBody", "soulHideHand",
         "deathTemporary", "shSpacing", "placeRestrict", "ui:panelScale", "ui:ballScale", "ui:hideInMenus",
@@ -3183,6 +3194,37 @@ private:
       std::lock_guard lock(mMutex);
       mLastDump = written;
     }
+  }
+
+  /**
+   * 「导出游戏文件」：把游戏正在用的 libminecraftpe.so 复制到 TechKi/game/（后台线程，三百多 MB）。
+   * 文件名带启动器里这个版本文件夹的名字和 build-id 前 8 位。
+   */
+  void exportGameLib() {
+    if (mExporting.exchange(true)) return notice("正在导出游戏文件，等它复制完…");
+    if (mExportThread.joinable()) mExportThread.join(); // 上一次的已经结束了
+    notice("正在导出游戏文件（三百多 MB，要十几秒）…");
+    mExportThread = std::thread([this] {
+      std::string why, msg;
+      if (const auto lib = game::findLoadedLib("libminecraftpe.so", why)) {
+        std::string tag;
+        if (const auto mods = mSelf.getModDir().parent_path(); mods.filename() == "mods")
+          for (const char c : mods.parent_path().filename().string())
+            tag += std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_' ? c : '_';
+        if (!lib->buildId.empty()) tag += (tag.empty() ? "" : "-") + lib->buildId.substr(0, 8);
+        const auto to = mHome / "game" / ("libminecraftpe" + (tag.empty() ? std::string() : "-" + tag) + ".so");
+        mSelf.getLogger().info("Game library {} (offset {}, {} bytes, build-id {}) -> {}", lib->path, lib->offset,
+                               lib->size, lib->buildId, to.string());
+        if (game::copyLoadedLib(*lib, to, why))
+          msg = "已导出：" + to.string() + "（" + std::to_string((lib->size + (1u << 19)) >> 20) + " MB）";
+        else
+          msg = "导出失败：" + why;
+      } else {
+        msg = "导出失败：" + why;
+      }
+      notice(msg);
+      mExporting = false;
+    });
   }
 
   /** Writes the debug file by itself, once when the camera is not found and once when it is. */

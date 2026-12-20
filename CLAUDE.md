@@ -22,6 +22,6 @@
 
 ## 假人适配新版本
 
-用户把 `libminecraftpe.so` 传到 Drive（文件名带版本号）。下载后：
+用户在新版本游戏里用 TechKi「设置 → 显示全部设置 → 调试 → 导出游戏文件」导出 `libminecraftpe.so`（在 `Android/media/org.levimc.launcher/TechKi/game/`），传到 Drive，共享改成「任何知道链接的人」（三百多 MB，连接器下不了，用 `drive.usercontent.google.com/download?id=<id>&export=download&confirm=t`）。下载后：
 `tools/port_bot.py <so>`（需要 pyelftools capstone numpy）→ 打印一条 `kBuilds` 记录，核对 check 行（尤其位置偏移 +0x228/+0x238），
 加进 `bot/BotMod.cpp` 的 `kBuilds`，填版本号，升假人版本，按上面的流程发布。

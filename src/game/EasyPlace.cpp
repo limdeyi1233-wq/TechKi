@@ -26,6 +26,7 @@
 #include "game/InputAssist.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
+#include "game/SoulFreecam.h"
 #include "render/Projection.h"
 #include "schematic/Entities.h"
 #include "schematic/JavaBlocks.h"
@@ -273,7 +274,8 @@ bool checkVersion(std::string &why) {
     why = "找不到 GameMode";
     return false;
   }
-  const auto slot = [&](std::size_t i) { return *reinterpret_cast<const std::uintptr_t *>(vt + i * 8); };
+  // 灵魂出窍（默认开，加载时就挂）把这几格换成了「出窍时禁止交互」：取它换之前的游戏函数
+  const auto slot = [&](std::size_t i) { return soulcam::slotValue(vt + i * 8); };
   gBuildBlock = slot(kSlotBuildBlock);
   gContinueBuild = slot(kSlotContinueBuild);
   gUseItem = slot(kSlotUseItem);

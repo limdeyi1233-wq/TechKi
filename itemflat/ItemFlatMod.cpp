@@ -5,13 +5,14 @@
 //   sin(2t + 浮动偏移) * 0.1 + 0.1 (+ 刚掉出来时的弹跳)，t = (存活刻数 + 插值) * 0.05，
 // 然后 glm::rotate(矩阵, t 弧度, (0,1,0)) 转圈，最后按物品种类画（堆叠多的画几份）。
 // 这里：
-//   1. 那两处 sin 改成固定的 -1：物品停在浮动的最低点（原版保证这时不陷进地面）。1.26.66 是两条 bl sinf；
-//      1.21.130 是查 sin 表（浮动高度在 render 调的一个小函数里，只有 render 调它），改那两条 ldr；
+//   1. 那两处 sin 改成固定的 -1：物品停在浮动的最低点（原版保证这时不陷进地面）。1.26.66、1.26.71 是 render 里
+//      两条 bl sinf；1.26.45、1.26.52 是 render 调的一个小函数（只有 render 调它）里的两条 bl；
+//      1.21.130、1.26.21、1.26.33 是那个小函数里查 sin 表，改那两条 ldr；
 //   2. 挂 glm::rotate：渲染入口做标记，标记后的第一次旋转（就是转圈那次）换成
 //      绕竖轴转一个每个物品固定的角度（用它的浮动偏移，原版本来就是随机的），再绕 X 轴放倒 90 度
 //      （正面朝上）。空中的物品（看它位置的竖直变化）再绕 X 轴翻滚，落地后转回最近的平躺角度。
 //   立体方块的判断和原版 render 一样：物品对应方块的渲染形状是立体的，或者物品带那个标签。
-// 锁版本：地址只对表里的版本，build-id 不对就什么都不改。
+// 锁版本：地址只对表里的版本，build-id 不对就什么都不改。新版本的地址用 tools/port_itemflat.py 从游戏文件里找。
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -32,7 +33,7 @@
 
 namespace {
 
-constexpr const char *kVersion = "1.2.0";
+constexpr const char *kVersion = "1.3.0";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.itemflat";
 constexpr std::uint32_t kFmovS0 = 0x1E3E1000, kFmovS1 = 0x1E3E1001;  // fmov s0 / s1, #-1.0
@@ -57,7 +58,7 @@ struct Build {
     std::uintptr_t blockGraphics;  // BlockLegacy → 渲染信息（+shapeOff 是渲染形状）
     std::size_t graphicsArg;     // 非 0：blockGraphics 传的是 BlockLegacy 这个偏移上的指针
     std::size_t shapeOff;
-    std::size_t itemShapeSlot;   // Item 虚函数：渲染形状
+    std::size_t itemShapeSlot;   // Item 虚函数：渲染形状；0：没有这一步（1.26.71：没有方块就当形状 -1）
     std::uintptr_t shapeIs3D;    // 渲染形状 → 是否画成立体
     std::uintptr_t stackHasTag;  // ItemStack 是否带某标签
     std::uintptr_t tag3D;        // 那个标签（带它的物品也画成立体）
@@ -77,6 +78,41 @@ constexpr Build kBuilds[] = {
         0x11cd4098,
         0xa0e4e88, 0x8f62540, {0xa0e4130, 0xa0e4184}, 0xbc685921, 0xbc685920, {kFmovS1, kFmovS0}, 0x440, 0x434,
         0x208, 0x390, 0, 0, 0xa02a800, 0x288, 0x10, 0x100, 0xa0b5f64, 0xf144f0c, 0x11bc4420,
+    },
+    {
+        "1.26.21",
+        "f63cd9d5270c274bb9422f050a3677ccdeb8b8b5",
+        0x13dfc098,
+        0xabbfe94, 0x979779c, {0xabbf13c, 0xabbf190}, 0xbc685921, 0xbc685920, {kFmovS1, kFmovS0}, 0x440, 0x434,
+        0x208, 0x390, 0, 0, 0xaab32bc, 0x258, 0x10, 0x100, 0xab3fbf4, 0x10b0710c, 0x13ce7428,
+    },
+    {
+        "1.26.33",
+        "2e318db12824cadb2618754ab7c82fa96fb30659",
+        0x149e0098,
+        0xb031a40, 0x9bee9c4, {0xb030ce8, 0xb030d3c}, 0xbc685921, 0xbc685920, {kFmovS1, kFmovS0}, 0x440, 0x434,
+        0x208, 0x390, 0, 0, 0xaf362a8, 0x200, 0x10, 0x100, 0xafc3848, 0x11304a48, 0x148c0ad0,
+    },
+    {
+        "1.26.45",
+        "868e275cb295e9a275bb29d2258edc2f7dc48761",
+        0x1281c098,
+        0xa29f708, 0x88de3a0, {0xa29ec24, 0xa29ec58}, 0x95e0fec7, 0x95e0feba, {kFmovS0, kFmovS0}, 0x440, 0x434,
+        0x208, 0x390, 0, 0xf63929c, 0xa2189dc, 0, 0x10, 0x100, 0xa280e68, 0xf63be90, 0x126f2328,
+    },
+    {
+        "1.26.52",
+        "56de9eed077631e03a31f4f58eb2f0e00071d335",
+        0x135f4098,
+        0xa71214c, 0x8cbf8e0, {0xa711668, 0xa71169c}, 0x94f6c5a7, 0x94f6c59a, {kFmovS0, kFmovS0}, 0x440, 0x434,
+        0x208, 0x390, 0xffa4814, 0xff7ff3c, 0xa65fb0c, 0, 0x10, 0x100, 0xa6c8364, 0xff87240, 0x134c07f0,
+    },
+    {
+        "1.26.71",
+        "fe42af0577971740c92ff18cd32978ef4287d824",
+        0x14468098,
+        0xa094c40, 0x7dda170, {0xa094f58, 0xa094f8c}, 0x94e5b3ce, 0x94e5b3c1, {kFmovS0, kFmovS0}, 0x470, 0x464,
+        0x230, 0x3c0, 0x10011cbc, 0xffedba0, 0x9ffecbc, 0, 0x10, 0, 0xa0695c0, 0xfff3324, 0x14313a78,
     },
 };
 
@@ -211,13 +247,15 @@ void *stackBlock(std::uint8_t *stack) {
 /** 和原版 render 一样判断：画成立体方块，还是平面贴图。 */
 bool rendersSolid(const std::uint8_t *actor) {
     auto *stack = const_cast<std::uint8_t *>(actor + gB->stack);
-    int shape = 0;
+    int shape = -1;
     if (void *legacy = stackBlock(stack)) {
         auto *info = call<const std::uint8_t *>(
             gB->blockGraphics, gB->graphicsArg ? *reinterpret_cast<void **>(static_cast<std::uint8_t *>(legacy) + gB->graphicsArg)
                                                : legacy);
-        if (!info) return false;
-        std::memcpy(&shape, info + gB->shapeOff, sizeof shape);
+        if (info) std::memcpy(&shape, info + gB->shapeOff, sizeof shape);
+        else if (gB->itemShapeSlot) return false;
+    } else if (!gB->itemShapeSlot) {
+        // 1.26.71：原版不问物品自己的形状，按 -1 判断
     } else if (void *item = stackItem(stack)) {
         auto *vt = *reinterpret_cast<std::uintptr_t *const *>(item);
         shape = reinterpret_cast<int (*)(void *)>(vt[gB->itemShapeSlot / 8])(item);

@@ -104,4 +104,16 @@ constexpr KnownVtable kVtables12671[] = {
      "ityContextJN15MinecraftCamera15CameraComponentENS3_25CameraBlendStateComponentEEERK14Optio"
      "nalGlobalINS3_19CameraTimeComponentEEEEJEE",
      0x13f71368},
+    // 可见性（第一人称看见自己身体）：tick 往下三层用到的组件类型哈希和 1.26.66 的一样（旁边是 PortalDistortion）；
+    // 飞行系统（port_soul.py 核对相机组件布局用）：按相机系统适配器虚表的顺序和 1.26.66 对齐
+    {"34StrictTickingSystemFunctionAdapterIXadL_ZN7details16CandidateAdapterIXadL_ZN28CameraPlay"
+     "erVisibilitySystem5_tickERK19StrictEntityContextRKN15MinecraftCamera25CameraBlendStateComp"
+     "onentERK5ViewTIS3_J7IncludeIJNS6_32CameraRenderPlayerModelComponentEEEEERK14EntityModifier"
+     "IJSC_EEEEE4ImplIN4entt9type_listIJS9_SG_SK_EEENSO_IJS5_S9_SG_SK_EEENSO_IJSG_SK_EEEE10tickS"
+     "ystemERKSA_IS3_JS8_EESG_SK_EEJXadL_ZNSS_16singleTickSystemES5_SV_SG_SK_EEEE",
+     0x139e58a8},
+    {"34StrictTickingSystemFunctionAdapterIXadL_ZN19CameraFlyMoveSystem5_tickERK5ViewTI19StrictE"
+     "ntityContextJKN15MinecraftCamera22CameraFlyMoveComponentENS3_15CameraComponentEEERK14Optio"
+     "nalGlobalIK18CameraAPIComponentERKSA_IKNS3_19CameraTimeComponentEEEEJEE",
+     0x13f6fbd8},
 };

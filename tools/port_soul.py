@@ -5,17 +5,21 @@ Usage: tools/port_soul.py path/to/libminecraftpe.so
 
 Needs pyelftools, capstone and numpy (same as tools/port_bot.py, whose Lib it uses). Everything is found
 from RTTI names (the camera / input systems' StrictTickingSystemFunctionAdapter<...> classes, LocalPlayer,
-GameMode, ClientInstance, CameraAPI, LoopbackPacketSender), option names and constants in the code, so
-it only works on builds with RTTI class names (not 1.26.71). Prints a kSoulBuilds entry and the checks
-it made on the layouts SoulFreecam.cpp assumes; read them, and test in game.
+GameMode, ClientInstance, CameraAPI, LoopbackPacketSender), option names and constants in the code.
+A build without RTTI class names (1.26.71) gets those vtables from src/game/KnownVtablesData.inc:
+  tools/port_soul.py path/to/libminecraftpe.so --known kVtables12671
+(or one at a time: --vt 11LocalPlayer=0x13bc81f0; an adapter by its class and method,
+--vt 15CameraBobSystem4tick=0x139e2070). Prints a kSoulBuilds entry and the checks it made on the
+layouts SoulFreecam.cpp assumes; read them, and test in game.
 """
+import os
 import re
 import sys
 
 import numpy as np
 
 sys.path.insert(0, __file__.rsplit('/', 1)[0])
-from port_bot import Lib, imm  # noqa: E402
+from port_bot import VT_OVERRIDE, Lib, imm  # noqa: E402
 
 ADAPTER = b'34StrictTickingSystemFunctionAdapter'
 # camera systems that set the camera position (the soul's position is written back after each of them)
@@ -33,6 +37,19 @@ H_RENDER_PLAYER = 0x838D12E1    # MinecraftCamera::CameraRenderPlayerModelCompon
 
 def fail(what):
     sys.exit(f'FAILED: {what}')
+
+
+def load_known(array):
+    """{mangled name: [vtable, ...]} of one version's table in src/game/KnownVtablesData.inc."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'game', 'KnownVtablesData.inc')
+    text = open(path, encoding='utf-8').read()
+    m = re.search(r'KnownVtable\s+%s\[\]\s*=\s*\{(.*?)\n\};' % re.escape(array), text, re.S)
+    if not m:
+        fail(f'{array} not in {path}')
+    out = {}
+    for name, va in re.findall(r'\{"([^"]+)",\s*(0x[0-9a-fA-F]+)\}', re.sub(r'"\s*\n\s*"', '', m.group(1))):
+        out.setdefault(name, []).append(int(va, 16))
+    return out
 
 
 class Soul:
@@ -54,7 +71,14 @@ class Soul:
         """StrictTickingSystemFunctionAdapter<&cls::method...> vtables (the name may be the tail of a longer string)."""
         L = self.L
         key = f'IXadL_ZN{cls}{method}'.encode()
+        if f'{cls}{method}' in VT_OVERRIDE:
+            return VT_OVERRIDE[f'{cls}{method}']
         out = []
+        for name, vts in VT_OVERRIDE.items():  # --known: full adapter names
+            if re.match(re.escape(ADAPTER) + rb'[^\0]{0,120}?' + re.escape(key), name.encode()):
+                out += vts
+        if out:
+            return sorted(set(out))
         for m in re.finditer(re.escape(ADAPTER) + rb'[^\0]{0,120}?' + re.escape(key), L.data):
             sa = L.va_of_off(m.start())
             if sa is not None:
@@ -94,6 +118,12 @@ class Soul:
         regs = {x.op_str.split(',')[0] for x in ins if x.mnemonic == 'mov' and x.op_str.endswith(', ' + lo)}
         return any(x.mnemonic == 'movk' and x.op_str.split(',')[0] in regs and x.op_str.endswith(hi) for x in ins)
 
+    def tails(self, f, ins):
+        """Targets of tail calls (`b` out of the function)."""
+        end = f + 4 * len(ins)
+        return sorted({imm(x.op_str) for x in ins if x.mnemonic == 'b' and x.op_str.startswith('#')
+                       and not f <= imm(x.op_str) < end})
+
     def lambdas(self, ins):
         return sorted({imm(x.op_str) for x in ins if x.mnemonic == 'adr'})
 
@@ -104,8 +134,26 @@ class Soul:
         if len(vts) != 1:
             fail('UpdatePlayerFromCamera adapter')
         tick = L.slot(vts[0], 6)
-        cands = sorted({self.resolve(c) for c in L.calls(tick, self.flen(tick) or 0x300)})
-        cands = [c for c in cands if self.has_hash(self.body(c, 400), H_UPFC_COMPONENT)]
+        # called from the tick (1.26.66), or from a lambda the tick passes on that tail-calls it (1.26.71)
+        todo, seen, cands = [tick], set(), []
+        for depth in range(3):
+            nxt = []
+            for f in todo:
+                if f in seen:
+                    continue
+                seen.add(f)
+                ins = self.body(f, 1500)
+                outs = [self.resolve(c) for c in L.calls(f, len(ins))] + self.lambdas(ins) + self.tails(f, ins)
+                for c in outs:
+                    if c not in cands and self.has_hash(self.body(c, 400), H_UPFC_COMPONENT):
+                        cands.append(c)
+                nxt += outs
+            todo = nxt
+            if cands:
+                break
+        if len(cands) > 1:  # it takes the player in x2 and keeps it
+            cands = [c for c in cands if any(x.mnemonic == 'mov' and re.fullmatch(r'x\d+, x2', x.op_str)
+                                             for x in L.dis(c, 24))]
         if len(cands) != 1:
             fail(f'UpdatePlayerFromCamera candidates {[hex(c) for c in cands]}')
         r['upfc'] = cands[0]
@@ -140,7 +188,7 @@ class Soul:
                 size |= any(x.op_str.endswith('#0x118') for x in ins)
                 store |= any(x.mnemonic.startswith('st') and x.op_str.endswith(', #0x38]') and 'sp' not in x.op_str
                              for x in ins)
-                nxt += sorted(set(L.calls(f, len(ins))))
+                nxt += sorted(set(L.calls(f, len(ins)))) + self.lambdas(ins) + self.tails(f, ins)
             todo = nxt
         ok = size and store
         print('CameraComponent: 0x118 bytes, position +0x38:', 'ok' if ok else 'NOT FOUND')
@@ -166,7 +214,7 @@ class Soul:
                         before = ' ; '.join(y.op_str for y in ins[max(0, k - 5):k])
                         if 'w2, wzr' in before and 'x3, xzr' in before:
                             push.add(self.resolve(int(x.op_str[1:], 16)))
-                nxt += [self.resolve(c) for c in L.calls(f, len(ins))] + self.lambdas(ins)
+                nxt += [self.resolve(c) for c in L.calls(f, len(ins))] + self.lambdas(ins) + self.tails(f, ins)
             todo = nxt
         if len(push) != 1:
             fail(f'sparse-set insert in CameraPlayerVisibilitySystem {[hex(p) for p in push]}')
@@ -186,9 +234,20 @@ class Soul:
         r['send'] = L.slot(self.class_vtable('20LoopbackPacketSender', 3), 3)
         print('LoopbackPacketSender::send', hex(r['send']))
 
-        # ClientInstance::update: the biggest function among slots 20..30
+        # ClientInstance::update: the slot that draws the "textures/ui/pointer" cursor (24 in 1.26.66, 11 in 1.26.71)
         ci = self.class_vtable('14ClientInstance', 24)
-        best = max(range(20, 31), key=lambda s: self.flen(L.slot(ci, s) or 0) if L.slot(ci, s) else -1)
+        refs = set()
+        for m in re.finditer(re.escape(b'\0textures/ui/pointer\0'), L.data):
+            refs |= set(L.adrp_add_refs(L.va_of_off(m.start() + 1)))
+        found, s = [], 0
+        while L.slot(ci, s) is not None:
+            f = L.slot(ci, s)
+            if any(f <= a < f + 4 * self.flen(f) for a in refs):
+                found.append(s)
+            s += 1
+        if len(found) != 1:
+            fail(f'ClientInstance::update (slots using textures/ui/pointer: {found})')
+        best = found[0]
         r['client_update'] = L.slot(ci, best)
         print('ClientInstance::update slot %d %#x (%d instructions)' % (best, r['client_update'],
                                                                          self.flen(r['client_update'])))
@@ -233,7 +292,7 @@ class Soul:
                 a = int(L.pcs[i])
                 near = ' ; '.join(x.op_str for x in L.dis(a - 16, 12))
                 f = L.func_start(a)
-                if 'x8, [x8, #0x10]' in near and f in L.byaddend:
+                if 'x8, [x8, #0x10]' in near and f in L.byaddend and a - f <= 0x20:  # a small getter
                     fns.add(f)
             if len(fns) != 1:
                 fail(f'{opt} getter {[hex(f) for f in fns]}')
@@ -271,7 +330,17 @@ class Soul:
 
 
 def main():
-    lib = Lib(sys.argv[1])
+    args = sys.argv[1:]
+    while '--known' in args:
+        i = args.index('--known')
+        VT_OVERRIDE.update(load_known(args[i + 1]))
+        del args[i:i + 2]
+    while '--vt' in args:
+        i = args.index('--vt')
+        k, v = args[i + 1].split('=')
+        VT_OVERRIDE[k] = [int(x, 16) for x in v.split(',')]
+        del args[i:i + 2]
+    lib = Lib(args[0])
     s = Soul(lib)
     r = s.run()
     w = r['writers'] + [0] * (MAX_WRITERS - len(r['writers']))

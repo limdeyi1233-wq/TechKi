@@ -367,6 +367,8 @@ struct HopperCount {
 /** False when this game version's functions did not check out, or there are 4 already. */
 bool toggleHopper(int x, int y, int z, bool &nowOn);
 void resetHoppers();
+/** Paused: the hoppers keep what comes in, the counters what they have. */
+void pauseHoppers(bool paused);
 std::vector<HopperCount> hopperCounts();
 bool canCountHoppers();
 

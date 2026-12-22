@@ -14,6 +14,10 @@ struct CameraState {
   float right[3]{}, up[3]{}, forward[3]{};
   float aspect = 0, fov = 0, zNear = 0, zFar = 0;
   std::uint64_t frame = 0;
+  // Where the player is: the eyes (the camera's place, but for the third person) and the soles of the feet. While the
+  // soul is out of the body: the soul's place.
+  float eyes[3]{};
+  float feet = 0;
 };
 
 /** Installs the hook once the game library is loaded. Safe to call repeatedly; returns true when installed. */

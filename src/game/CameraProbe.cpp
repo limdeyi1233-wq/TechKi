@@ -18,6 +18,7 @@
 #include "game/Memory.h"
 #include "game/GameModule.h"
 #include "game/ServerBridge.h"
+#include "game/SoulFreecam.h"
 #include "game/Textures.h"
 
 namespace lamium::game {
@@ -303,10 +304,21 @@ void onFrame(void *self) {
   gCamera.zNear = b.zNear;
   gCamera.zFar = b.zFar;
   gCamera.frame = gFrames;
+  std::memcpy(gCamera.eyes, b.position, 12);
+  gCamera.feet = b.position[1] - 1.62f;
+  if (!soulcam::out())
+    if (const auto me = soulcam::body()) {
+      const float dx = me->eyes[0] - b.position[0], dy = me->eyes[1] - b.position[1], dz = me->eyes[2] - b.position[2];
+      const float d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < 64 * 64) { // else it is not this camera's player
+        if (d2 > 0.75f * 0.75f) std::memcpy(gCamera.eyes, me->eyes, 12);
+        gCamera.feet = me->feet;
+      }
+    }
   gHistory[gFrames % gHistory.size()] = gCamera;
   if (gFrames % 600 == 0) requestMap(); // new allocations since the last scan; read on the worker thread, not in a frame
   gMap.takeNewer();
-  blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera.position, gCamera.forward);
+  blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera);
 }
 
 void frameUpdateDetour(void *self, void *ctx) {

@@ -44,6 +44,12 @@ struct Eyes {
   float pos[3];
   float forward[2];
 };
+/** 玩家的身体：眼睛的位置，脚底的高度（碰撞箱的底）。不知道时为空。在客户端线程调。 */
+struct Body {
+  float eyes[3];
+  float feet;
+};
+std::optional<Body> body();
 /** 相机不在玩家眼睛那里（第三人称、灵魂在外面）时，玩家自己的眼睛；就在那里、或不知道时为空。在客户端线程调。 */
 std::optional<Eyes> eyesApart(const float (&camera)[3]);
 /** /fc speed N 改过的速度（取一次就清掉）。 */

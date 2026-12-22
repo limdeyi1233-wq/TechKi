@@ -975,6 +975,18 @@ std::uint8_t *moveInputOfPlayer(const void *player) {
                  : nullptr;
 }
 
+std::optional<Body> body() {
+    void *player = gLocalPlayer.load(std::memory_order_relaxed);
+    const auto *game = gameData();
+    if (!player || !game || !worldAlive()) return std::nullopt;
+    const auto *pos = rdp<const float *>(player, game->easy.pos);
+    if (!pos || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return std::nullopt;
+    Body b{{pos[0], pos[1], pos[2]}, pos[1] - 1.62f};
+    const auto *box = rdp<const float *>(player, game->easy.pos + 8);
+    if (box && box[1] > pos[1] - 2.f && box[1] <= pos[1]) b.feet = box[1];
+    return b;
+}
+
 std::optional<Eyes> eyesApart(const float (&camera)[3]) {
     void *player = gLocalPlayer.load(std::memory_order_relaxed);
     const auto *game = gameData();

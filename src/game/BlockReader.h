@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "game/BlockTag.h"
+#include "game/CameraProbe.h"
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
 
@@ -144,7 +145,6 @@ HudReads hudReads();
 
 /** Render thread, from the frame hook: finds the block source once, then reads a batch of queries. */
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
-                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos,
-                      const float *cameraForward);
+                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const CameraState &camera);
 
 } // namespace lamium::game

@@ -290,8 +290,9 @@ bool targetable(const BlockInfo *b) {
            n == "structure_void" || n.find("light_block") != std::string_view::npos);
 }
 
-void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::uintptr_t lo, std::uintptr_t hi) {
+void hudFrame(const ReadableMap &map, const CameraState &camera, std::uintptr_t lo, std::uintptr_t hi) {
   if (!gHudOn.load(std::memory_order_relaxed)) return;
+  const float *pos = camera.position, *fwd = camera.forward;
   HudReads r;
   r.valid = true;
   const double fl = std::sqrt(double(fwd[0]) * fwd[0] + double(fwd[1]) * fwd[1] + double(fwd[2]) * fwd[2]);
@@ -308,7 +309,7 @@ void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::u
   }
   ensureRawBrightness(lo, hi);
   if (gRawBrightness) {
-    const BlockPos feet{int(std::floor(pos[0])), int(std::floor(pos[1] - 1.62f + 0.01f)), int(std::floor(pos[2]))};
+    const BlockPos feet{int(std::floor(camera.eyes[0])), int(std::floor(camera.feet + 0.01f)), int(std::floor(camera.eyes[2]))};
     const auto block = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 15, true, true);
     const auto both = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 0, true, true);
     if (block <= 15 && both <= 15) {
@@ -713,8 +714,8 @@ static void forgetReads() {
 }
 
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
-                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos,
-                      const float *cameraForward) {
+                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const CameraState &camera) {
+  const float *cameraPos = camera.position;
   if (renderer != gLastRenderer) { // new world: everything is found again
     gLastRenderer = renderer;
     gSource = 0;
@@ -753,8 +754,8 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
 
   // Block under the feet, as a visible check that reading works.
   {
-    const int fx = int(std::floor(cameraPos[0])), fy = int(std::floor(cameraPos[1] - 1.62f + 0.01f)) - 1,
-              fz = int(std::floor(cameraPos[2]));
+    const int fx = int(std::floor(camera.eyes[0])), fy = int(std::floor(camera.feet + 0.01f)) - 1,
+              fz = int(std::floor(camera.eyes[2]));
     const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(fx, fy, fz)));
     gFeetName = info ? info->name : "?";
   }
@@ -772,7 +773,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   }
   powerFrame(map, cameraPos);
   surfaceFrame(map, cameraPos);
-  hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
+  hudFrame(map, camera, moduleLo, moduleHi);
   edgeFrame(map, cameraPos);
 
   if (!gPending) {

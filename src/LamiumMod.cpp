@@ -696,7 +696,10 @@ private:
   std::atomic_bool mSaveRequest{false};
   std::atomic_bool mSelectProjection{false}; // the selection to the projection's box (the worker has the structure)
   std::atomic_int mSelHere{0};               // corner 1 or 2 to where the player is
+  std::string mRoundFailure; // worker: what roundFailed said last
   bool mSaving = false; // worker
+  std::string mSaveWorld;                             // the world it is of
+  std::chrono::steady_clock::time_point mSaveSeen{};  // when the game last ran
   std::uint64_t mSaveGen = 0;
   std::string mSaveFileName;
   std::filesystem::path mSaveFolder;                   // several pieces: where they go
@@ -1050,7 +1053,7 @@ private:
     for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator();
          it.increment(ec)) {
       if (!it->is_regular_file(ec)) continue;
-      auto name = fs::relative(it->path(), root, ec).generic_string();
+      auto name = it->path().lexically_relative(root).generic_string(); // no file system calls: this runs every 2 seconds
       if (schematic::looksLikeStructure(it->path())) files.push_back(std::move(name));
       else if (others && !it->path().filename().string().starts_with(".")) others->push_back(std::move(name));
     }
@@ -1066,7 +1069,7 @@ private:
         continue;
       }
       if (it->is_regular_file(ec) && schematic::isStructureFile(it->path()))
-        downloads.push_back(std::string(kDownloadPrefix) + fs::relative(it->path(), downloadDir(), ec).generic_string());
+        downloads.push_back(std::string(kDownloadPrefix) + it->path().lexically_relative(downloadDir()).generic_string());
     }
     std::sort(downloads.begin(), downloads.end());
     files.insert(files.end(), downloads.begin(), downloads.end());
@@ -1135,8 +1138,9 @@ private:
     {
       std::lock_guard lock(mMutex);
       if (files != mFiles) {
+        const std::unordered_set<std::string> had(mFiles.begin(), mFiles.end()); // the two folders one after the other: not sorted
         for (const auto &f : files)
-          if (!std::binary_search(mFiles.begin(), mFiles.end(), f)) added.push_back(f);
+          if (!had.count(f)) added.push_back(f);
         mFiles = std::move(files);
         if (mSettings.placement.file.empty() && !mFiles.empty()) mSettings.placement.file = mFiles.front();
         listChanged = true;
@@ -1384,12 +1388,12 @@ private:
         {"easy", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"printer", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
-         "自动放好身边缺的方块（用背包里的材料，方向按投影）。联机服务器上要打开「像手放一样」"},
+         "自动放好身边缺的方块（用背包里的材料，方向按投影）。生存模式不会用掉装着东西的潜影盒、改过名的方块。联机服务器上要打开「像手放一样」"},
         {"printer", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
          "1", "60", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
         {"printer", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
          "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
-         "方向不对的放下后改；水、双层台阶、床还是直接放。联机服务器也能用：只用快捷栏里的方块，水、双层台阶、床不放，"
+         "方向不对的放下后改；水、床还是直接放。联机服务器也能用：只用快捷栏里的方块，水、床不放，"
          "方向点不对的放下后改不了，服务器没收下的同一格点四次就不再点；太快可能被反作弊拦，调低速度。"
          "关：直接把方块放进世界（没有声音，更快，只能单人或本机开的世界）"},
         {"printer", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
@@ -1453,7 +1457,7 @@ private:
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "村庄", "villages", "显示村庄", ConfigType::Toggle, b(s.villages), "", "",
          "画出附近村庄的范围（绿框）和中心，右边列出村民、床、铁傀儡、猫的数量。读的是游戏自己的村庄数据，"
-         "只在单人或本机开的世界，每秒更新一次。没适配过的游戏版本也会试（右边写着没适配过），对不上就只提示、不显示"},
+         "只在单人或本机开的世界，每秒更新一次。数据对不上时只提示、不显示"},
         {"assist", "村庄", "villageLinks", "村民绑定连线", ConfigType::Toggle, b(s.villageLinks), "", "",
          "每个村民连到他认领的床（红）、钟（黄）、工作方块（青）；没人认领的床、钟、工作方块画灰框。"
          "村民的位置是村庄记下的位置，村民走动时隔一会儿才更新"},
@@ -1471,7 +1475,7 @@ private:
         {"player", "移动", "autoSprint", "自动疾跑", ConfigType::Toggle, b(s.autoSprint), "", "",
          "一直按住疾跑键：往前走就是疾跑。游戏照常判断能不能跑（要往前走、饱食度够）。联机也能用"},
         {"player", "移动", "edgeGuard", "防掉边", ConfigType::Toggle, b(s.edgeGuard), "", "",
-         "走到方块边上会停住，不用潜行也不减速；往里走、沿着边走都照常。跳起来可以离开边。需要第一人称视角（按镜头位置算脚的位置）"},
+         "走到方块边上会停住，不用潜行也不减速；往里走、沿着边走都照常。跳起来可以离开边。水、岩浆、细雪不算站得住的地方。第三人称视角也行"},
         {"player", "移动", "edgeMargin", "提前量（1/100 格）", ConfigType::SliderInt, std::to_string(s.edgeMargin), "5",
          "60", "停在离边多远的地方（身体至少还有这么多压在方块上）；联机掉下去时调大一点"},
         {"player", "自动点击", "autoAttack", "自动攻击", ConfigType::Toggle, b(mAutoAttack.load()), "", "",
@@ -2211,7 +2215,9 @@ private:
     } else if (key == "selShow") {
       mSettings.selShow = parseBool(value);
     } else if (key == "saveName") {
-      mSettings.saveName = std::string(value).substr(0, 120);
+      std::size_t n = std::min<std::size_t>(value.size(), 120);
+      while (n > 0 && n < value.size() && (static_cast<unsigned char>(value[n]) & 0xC0) == 0x80) n--; // no half character
+      mSettings.saveName = std::string(value.substr(0, n));
     } else if (key == "saveFormat") {
       if (auto v = parseInt(value)) mSettings.saveFormat = std::clamp(*v, 0, 1);
     } else if (key == "hopperCounter") {
@@ -2578,8 +2584,8 @@ private:
       };
       add("sw:proj", "显示投影", mSwitchOn, "关掉就把投影藏起来，位置和设置都留着");
       add("sw:sweep", "扫放", mSweepOn,
-          "轻松放置用（先在「轻松放置」页打开）：准星扫到投影里缺的格子就自动放，不用一下一下点");
-      add("materials", "材料清单", materials, "屏幕上列出还缺哪些材料（和「投影显示」页的同一项）");
+          "轻松放置用（先在「放置」页打开）：准星扫到投影里缺的格子就自动放，不用一下一下点");
+      add("materials", "材料清单", materials, "屏幕上列出还缺哪些材料（和「显示」页的同一项）");
       out.insert(out.begin(), std::make_move_iterator(quick.begin()), std::make_move_iterator(quick.end()));
     } else {
       // TechKi's modules in the launcher's list, switched on and off here too.
@@ -2739,7 +2745,7 @@ private:
         own = mSettings.ownUi;
       }
       if (!own) {
-        useLauncherUi(mUiCrashed ? "上次 TechKi 自己绘制界面时游戏退出了（可在 TechKi 菜单「模块」页改回）" : "");
+        useLauncherUi(mUiCrashed ? "上次 TechKi 自己绘制界面时游戏退出了（可在 TechKi 菜单「设置」页打开「显示全部设置」后改回）" : "");
         return;
       }
       if (!mUiFontsTried) {
@@ -3164,10 +3170,9 @@ private:
     mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(20);
   }
 
-  /** Block the player stands on: one below the feet, which are about 1.62 under the eye. */
+  /** Block the player stands on: one below the feet. */
   static schematic::Vec3i feetBlock(const game::CameraState &c) {
-    return {int(std::floor(c.position[0])), int(std::floor(c.position[1] - 1.62f + 0.01f)) - 1,
-            int(std::floor(c.position[2]))};
+    return {int(std::floor(c.eyes[0])), int(std::floor(c.feet + 0.01f)) - 1, int(std::floor(c.eyes[2]))};
   }
 
   void moveToPlayer() {
@@ -3272,7 +3277,7 @@ private:
     int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
     std::uint64_t glWatchFrom = 0;
     std::string wrong; // this package is for another game version: says so on the screen, and hooks nothing of the game
-    while (mRunning) {
+    const auto round = [&] {
       if (wrong.empty()) wrong = game::wrongPackage();
       if (wrong.empty() && !hooked && steady_clock::now() >= nextInstall) { // the other hooks wait for this one
         std::string status;
@@ -3462,7 +3467,7 @@ private:
         if (const bool sweep = mSweepModuleOn && mSweepOn; sweep != mSweepWas) {
           mSweepWas = sweep;
           if (sweep)
-            notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（菜单「轻松放置」页）"
+            notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（菜单「放置」页）"
                    : !game::easy::handReady()    ? "扫放：自动按键没挂上，用不了"
                    : !projectionShown()          ? "扫放：开了，不过投影现在隐藏着"
                                                  : "扫放：开了。准星扫到投影里缺的格子就放，再点一下关掉");
@@ -3521,6 +3526,7 @@ private:
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
         game::server::setVillageScan(s.villages);
+        game::server::pauseHoppers(false);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
         if (const auto v = game::soulcam::takeSpeedChange()) { // /fc speed N: kept, and shown in the menu
@@ -3572,41 +3578,82 @@ private:
           mEntityScene.reset();
           mEntityKey = 0;
         }
-        game::nightvision::set(false, 0);
-        game::input::setSprint(false);
-        game::input::setEdgeGuard(false, 0);
-        game::setEdgeScan(false, 0);
-        game::input::setAttack(false, 10);
-        game::input::setHoldAttack(false);
-        game::input::setUse(false, 4);
-        game::easy::setSweep(false, false);
-        game::server::setTools(false, false, 3);
-        game::server::setContainerPreview(false);
-        game::server::setNoBreakCooldown(false);
-        game::server::setAutoElytra(false, 10);
-        game::soulcam::set({.enabled = false});
-        game::server::setRestock(false);
+        stopActing();
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
         if (mHelpers) {
           game::ghostgl::setHelpers(nullptr, {});
           mHelpers.reset();
         }
+        mHelperKey = {}; // on again: looks at everything anew
         if (mFigureMesh) {
           game::ghostgl::setShapes(nullptr, {});
           mFigureMesh.reset();
           mFigureMeshGen = 0;
         }
         game::setHudReads(false);
+        if (mSaving) pollSave(); // like a paste, a save going on is finished
+      }
+    };
+    while (mRunning) {
+      try {
+        round();
+      } catch (const std::exception &e) { // a folder gone while it is read, no memory left: the game goes on
+        roundFailed(e.what());
       }
       std::this_thread::sleep_for(milliseconds(33));
     }
+    stopActing();
     submitHud({});
     game::ghostgl::setScene(nullptr, {});
     game::ghostgl::setHelpers(nullptr, {});
     game::ghostgl::setShapes(nullptr, {});
     game::ghostgl::setEntities(nullptr, {});
     game::ghostgl::setExtraScenes({}, {});
+  }
+
+  /** One round of the worker was cut short: logged and said on the screen, once for each cause. */
+  void roundFailed(const std::string &what) {
+    if (what == mRoundFailure) return;
+    mRoundFailure = what;
+    mSelf.getLogger().error("Worker: {}", what);
+    notice("TechKi 有一步没做成：" + what);
+  }
+
+  /** TechKi switched off: all that does something in the game stops (a paste going on is finished). */
+  void stopActing() {
+    Settings off;
+    off.printer = off.autoSelect = off.easyPlace = off.errorList = false;
+    const LoadedFile none;
+    planAutoPlace(off, none, {}); // each drops what it planned last
+    planEasy(off, none);
+    planStock(off, none, {});
+    planSweep(off, none, {});
+    updateErrorScan(off, none);
+    game::easy::set({});
+    game::easy::setHandPrinter(false, 1);
+    game::easy::setNoInteract(false);
+    game::easy::setSweep(false, false);
+    mSweepWas = false; // on again: says so again
+    game::server::setPrinter(false, 1);
+    game::server::setAutoSelect(false);
+    game::server::setRestock(false);
+    game::server::setTools(false, false, 3);
+    game::server::setContainerPreview(false);
+    game::server::setNoBreakCooldown(false);
+    game::server::setAutoElytra(false, 10);
+    game::server::setVillageScan(false);
+    game::server::watchComparators({});
+    game::server::pauseHoppers(true);
+    game::nightvision::set(false, 0);
+    game::input::setSprint(false);
+    game::input::setEdgeGuard(false, 0);
+    game::setEdgeScan(false, 0);
+    game::input::setAttack(false, 10);
+    game::input::setHoldAttack(false);
+    game::input::setUse(false, 4);
+    game::soulcam::set({.enabled = false});
+    game::shulkertip::set(false, true);
   }
 
   static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
@@ -3963,7 +4010,7 @@ private:
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
-    if (cam.valid && lf.structure && projectionShown() && s.signText) drawSigns(out, s, *lf.structure, cam, W, H);
+    if (cam.valid && lf.structure && projectionShown() && s.signText) drawSigns(out, s, lf, cam, W, H);
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
     game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
     updateHelperScene(s, cam, W, H);
@@ -4023,7 +4070,7 @@ private:
       lines.emplace_back("信息：还没拿到相机位置", kYellow);
       return lines;
     }
-    const double x = cam.position[0], y = cam.position[1] - 1.62, z = cam.position[2];
+    const double x = cam.eyes[0], y = cam.feet, z = cam.eyes[2];
     const int bx = int(std::floor(x)), by = int(std::floor(y + 0.01)), bz = int(std::floor(z));
     int dim;
     {
@@ -4493,6 +4540,7 @@ private:
     if (picks.size() > 64) picks.resize(64);
     for (auto &pk : picks) pk.model = game::entityModel(schematic::bedrockEntityId(st.entities[pk.i].id));
     std::erase_if(picks, [](const Pick &pk) { return !pk.model; });
+    std::sort(picks.begin(), picks.end(), [](const Pick &a, const Pick &b) { return a.i < b.i; }); // moving about: the same mesh
     std::uint64_t key = std::hash<std::string>{}(lf.id()) ^ (std::uint64_t(game::entityModelsGen()) << 40);
     auto mix = [&key](std::uint64_t v) { key = (key ^ v) * 0x100000001B3ull; };
     mix(std::uint64_t(std::uint32_t(p.origin.x)) << 32 | std::uint32_t(p.origin.z));
@@ -4576,9 +4624,16 @@ private:
   }
 
   /** The structure's sign text over the signs near the camera (nearest 12 within 16 blocks). */
-  void drawSigns(std::vector<DrawCommand> &out, const Settings &s, const schematic::McStructure &st,
-                 const game::CameraState &cam, float W, float H) {
-    if (st.blockExtras.empty()) return;
+  void drawSigns(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, const game::CameraState &cam,
+                 float W, float H) {
+    const auto &st = *lf.structure;
+    if (mSignsFor != lf.id()) { // of all the blocks with data only these are gone through every frame
+      mSignsFor = lf.id();
+      mSignCells.clear();
+      for (const auto &[cell, extra] : st.blockExtras)
+        if (!extra.text.empty()) mSignCells.push_back(cell);
+    }
+    if (mSignCells.empty()) return;
     const render::Camera c = overlayCamera(s, cam, W, H);
     const render::Projector proj(c);
     const auto &p = s.placement;
@@ -4588,8 +4643,8 @@ private:
       const std::string *text;
     };
     std::vector<Sign> signs;
-    for (const auto &[cell, extra] : st.blockExtras) {
-      if (extra.text.empty()) continue;
+    for (const auto cell : mSignCells) {
+      const auto &extra = st.blockExtras.at(cell);
       const auto pos = st.position(cell);
       if (!schematic::layerShown(p, pos[1])) continue;
       const auto w = schematic::toPlaced(pos[0], pos[1], pos[2], st.size, p.transform);
@@ -4941,6 +4996,8 @@ private:
   };
   std::vector<ExtraView> mExtraViews;
   std::map<std::string, std::shared_ptr<LoadedFile>> mExtraFiles;
+  std::string mSignsFor;                // the file mSignCells is of
+  std::vector<std::size_t> mSignCells;  // its cells with text
   std::vector<schematic::Vec3i> mMainQueries, mMainWater, mExtraQueries; // what the block reader reads
   std::string mExtraQueryKey;
   bool mExtraScenesSet = false;
@@ -4999,6 +5056,9 @@ private:
         next.push_back(std::move(v));
       }
     mExtraViews = std::move(next);
+    std::erase_if(mExtraFiles, [&](const auto &f) { // taken off the list: its memory is given back
+      return std::none_of(s.extras.begin(), s.extras.end(), [&](const auto &e) { return e.file == f.first; });
+    });
 
     // The cells to read and check, again when the camera moves a few blocks.
     const int R = s.radius, q = std::max(2, R / 4), RQ = R + q;
@@ -5879,7 +5939,9 @@ private:
     }
     mSaveGen = game::server::startSave({s.selX1, s.selY1, s.selZ1, s.selX2, s.selY2, s.selZ2});
     mSaving = true;
-    mSaveNoteAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    mSaveWorld = mWorldId;
+    mSaveSeen = std::chrono::steady_clock::now();
+    mSaveNoteAt = mSaveSeen + std::chrono::seconds(1);
     notice("开始保存选区…");
   }
 
@@ -5901,7 +5963,10 @@ private:
         return;
       }
     if (st.gen == mSaveGen && st.active) {
-      if (!game::server::inLocalWorld()) {
+      // The game paused or in the background is no reason to stop: the world is still open.
+      if (game::server::inLocalWorld()) mSaveSeen = now;
+      if (mWorldId != mSaveWorld || (mSaveWorld.empty() && now - mSaveSeen > std::chrono::seconds(30))) {
+        game::server::stopSave();
         endSaving();
         notice("保存选区：离开了世界，没保存完");
       } else if (now >= mSaveNoteAt) {
@@ -6019,8 +6084,9 @@ private:
   float drawHoppers(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top, float W,
                     float H) {
     std::vector<HudLine> lines;
-    const auto list = game::server::hopperCounts();
-    if (!game::server::inLocalWorld()) lines.emplace_back("漏斗计数器：只在单人或本机开的世界", kGrey);
+    const bool local = game::server::inLocalWorld();
+    const auto list = local ? game::server::hopperCounts() : std::vector<game::server::HopperCount>{};
+    if (!local) lines.emplace_back("漏斗计数器：只在单人或本机开的世界", kGrey);
     else if (!game::server::canCountHoppers()) lines.emplace_back("漏斗计数器：这个游戏版本用不了", kGrey);
     else if (list.empty()) lines.emplace_back("漏斗计数器：准星对着漏斗，按菜单里的「设为计数器」", kGrey);
     char buf[240];
@@ -6187,7 +6253,7 @@ private:
               !st.palette[std::size_t(idx)].isVoid())
             return int(idx);
         }
-      if (info && !schematic::isReplaceable(info->name)) return -1; // a block of the world in the way
+      if (info && !schematic::isReplaceable(info->name, &info->states)) return -1; // a block of the world in the way
     }
     return -1;
   }
@@ -6788,14 +6854,15 @@ private:
     if (!handles && !hand) return;
     const auto handleOf = [&](int i) -> std::uintptr_t { return handles && i >= 0 ? mHandles[std::size_t(i)] : 0; };
     const auto &st = *lf.structure;
-    const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
+    const double ex = cam.eyes[0], ey = cam.eyes[1], ez = cam.eyes[2];
     const auto snap = game::blockSnapshot();
 
     if (s.autoSelect && !(s.printer && hand)) { // the hand printer picks the items itself
       std::string wanted;
       const double flip = s.flipForward ? -1.0 : 1.0;
-      const auto cells = render::rayCells({ex, ey, ez}, {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip},
-                                          s.reach + 1.5);
+      const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},
+                                          {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip},
+                                          s.reach + 1.5 + std::hypot(ex - cam.position[0], ey - cam.position[1], ez - cam.position[2]));
       for (std::size_t i = 1; i < cells.size(); i++) {
         const auto &c = cells[i];
         const int idx = expectedAt(s, st, c.x, c.y, c.z);
@@ -6860,8 +6927,8 @@ private:
         const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
         const double d2 = dx * dx + dy * dy + dz * dz;
         if (d2 > r2) continue;
-        // Not inside the player (feet 1.62 below the eye, 1.8 tall, 0.6 wide).
-        const double feet = ey - 1.62;
+        // Not inside the player (1.8 tall, 0.6 wide).
+        const double feet = cam.feet;
         if (c.x + 1 > ex - 0.3 && c.x < ex + 0.3 && c.z + 1 > ez - 0.3 && c.z < ez + 0.3 && c.y + 1 > feet &&
             c.y < feet + 1.8)
           continue;
@@ -7273,7 +7340,11 @@ private:
         expects = info ? schematic::compareBlock(here, info->name, info->states) != schematic::CellStatus::Correct
                        : !schematic::isWild(here.name) || schematic::isLiquidSource(here);
       }
-      if (!expects && !worldSolid) continue;
+      // Vines, fire… that are to go: looked at like any other block that is one too many.
+      const bool extra = info && !worldSolid && idx >= 0 && std::size_t(idx) < mExpected.size() &&
+                         schematic::compareBlock(mExpected[std::size_t(idx)], info->name, info->states) ==
+                             schematic::CellStatus::Extra;
+      if (!expects && !worldSolid && !extra) continue;
       want = idx >= 0 && std::size_t(idx) < mExpected.size() ? &mExpected[std::size_t(idx)] : nullptr;
       have = info;
       at = c;

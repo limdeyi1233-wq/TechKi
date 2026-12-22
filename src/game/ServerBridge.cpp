@@ -252,6 +252,7 @@ std::vector<FixRequest> gFixQueue; // easy place: blocks to set to the structure
 std::atomic<std::uint64_t> gBlockDataLoaded{0}, gBlockDataFailed{0};
 std::atomic<std::uint64_t> gFixesDone{0};
 std::atomic_bool gActive{false};
+std::atomic_bool gHoppersPaused{false};
 bool gPaletteFailed = false;
 bool gCreative = false;
 // server -> worker
@@ -2439,6 +2440,7 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
 
 /** Hopper counters: what is in each hopper now is counted and taken out. */
 void runHoppers(void *src, const schematic::PaletteIndex *pal) {
+  if (gHoppersPaused.load(std::memory_order_relaxed)) return;
   std::vector<std::array<int, 3>> want;
   std::uint64_t reset;
   {
@@ -2656,11 +2658,18 @@ void serverTick(void *self) {
   S.lastTick = now;
   S.ticks++;
   S.map.takeNewer(); // read on the worker thread: here it would hold up the tick
+  const bool perhapsNew = S.worldAsked == now;
   {
     std::lock_guard lock(gMutex);
     gLastTick = now;
+    if (perhapsNew) { // what was seen last may be another world's: its death is none of this one's, nor its villages
+      gPlayerInfo = {};
+      gVillageScan.reset();
+      gView = {};
+      gHeldAt = {};
+    }
   }
-  if (S.ticks >= S.nextInfo) {
+  if (perhapsNew || S.ticks >= S.nextInfo) {
     S.nextInfo = S.ticks + 20;
     readPlayerInfo(self);
     readVillages(self);
@@ -3431,12 +3440,12 @@ bool inLocalWorld() {
 
 std::shared_ptr<const InventoryCounts> inventoryCounts() {
   std::lock_guard lock(gMutex);
-  return gInventory;
+  return Clock::now() - gLastTick < std::chrono::seconds(3) ? gInventory : nullptr;
 }
 
 bool creativeMode() {
   std::lock_guard lock(gMutex);
-  return gCreative;
+  return gCreative && Clock::now() - gLastTick < std::chrono::seconds(3); // not on a server joined after a creative world
 }
 
 PlayerInfo playerInfo() {
@@ -3636,6 +3645,8 @@ bool toggleHopper(int x, int y, int z, bool &nowOn) {
   return true;
 }
 
+void pauseHoppers(bool paused) { gHoppersPaused = paused; }
+
 void resetHoppers() {
   std::lock_guard lock(gMutex);
   gHopperReset++;
@@ -3654,7 +3665,7 @@ void setVillageScan(bool on) {
 
 std::shared_ptr<const VillageScan> villageScan() {
   std::lock_guard lock(gMutex);
-  return gVillageScan;
+  return Clock::now() - gLastTick < std::chrono::seconds(3) ? gVillageScan : nullptr;
 }
 
 bool canCountHoppers() {

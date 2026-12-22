@@ -3038,8 +3038,9 @@ static void testCanvas(const std::filesystem::path &) {
   t.x = 100, t.y = 50, t.size = 24, t.color = 0xFFFFFFFFu, t.text = chinese ? "Ab 中文" : "Ab c";
   words.push_back(t);
   text.build({&words}, {}, verts, batches);
-  CHECK(verts.size() == 6 * 4); // the space has no picture
-  CHECK(text.glyphCount() == 5);
+  const std::size_t letters = chinese ? 4 : 3;
+  CHECK(verts.size() == 6 * letters); // the space has no picture
+  CHECK(text.glyphCount() == letters + 1);
   const auto rows = text.takeDirtyRows();
   CHECK(rows.second > rows.first);
   CHECK(text.takeDirtyRows().second == 0);
@@ -3050,7 +3051,7 @@ static void testCanvas(const std::filesystem::path &) {
   CHECK(lit > 40);
   // Drawn again: nothing new in the atlas.
   text.build({&words}, {}, verts, batches);
-  CHECK(text.glyphCount() == 5 && text.takeDirtyRows().second == 0);
+  CHECK(text.glyphCount() == letters + 1 && text.takeDirtyRows().second == 0);
   // More sizes than the atlas holds: started again with this frame's glyphs.
   std::vector<Cmd> many;
   for (int k = 0; k < 60; k++) {

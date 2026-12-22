@@ -5,6 +5,8 @@
 #include <cmath>
 #include <string>
 
+#include "schematic/Neighbours.h"
+
 namespace lamium::render {
 
 namespace {
@@ -280,8 +282,16 @@ Shape trapdoor(const BlockSpec &b) {
 }
 
 Shape stairs(const BlockSpec &b) {
-  Shape s = boxes({{0, 0, 0, 8, 8, 16}, {8, 0, 0, 16, 16, 16}}); // weirdo_direction 0: high side east
-  constexpr int kTurns[4] = {0, 2, 1, 3};                         // east, west, south, north
+  // weirdo_direction 0: the high half is east. At a corner only its left or right half stays high (outer), or that
+  // side of the low half is high too (inner); left of east is north.
+  const auto corner = strState(b, "minecraft:corner");
+  const int z = corner.ends_with("_left") ? 0 : 8, rest = 8 - z;
+  std::vector<Box> list;
+  if (corner.starts_with("outer")) list = {{0, 0, 0, 8, 8, 16}, {8, 0, z, 16, 16, z + 8}, {8, 0, rest, 16, 8, rest + 8}};
+  else if (corner.starts_with("inner")) list = {{8, 0, 0, 16, 16, 16}, {0, 0, z, 8, 16, z + 8}, {0, 0, rest, 8, 8, rest + 8}};
+  else list = {{0, 0, 0, 8, 8, 16}, {8, 0, 0, 16, 16, 16}};
+  Shape s = boxes(std::move(list));
+  constexpr int kTurns[4] = {0, 2, 1, 3}; // east, west, south, north
   transformShape(s, false, false, kTurns[intState(b, "weirdo_direction") & 3]);
   if (intState(b, "upside_down_bit")) flipY(s);
   return s;
@@ -536,18 +546,27 @@ Shape hopper(const BlockSpec &b) {
 } // namespace
 
 Family connectFamily(std::string_view name) {
-  const auto n = shortName(name);
-  if (n.ends_with("fence")) return Family::Fence;
-  if (n.ends_with("glass_pane") || n.ends_with("bars")) return Family::Pane;
-  return Family::None;
+  if (!schematic::joinsSides(name)) return Family::None;
+  return !name.ends_with("fence") ? Family::Pane : has(name, "nether_brick") ? Family::BrickFence : Family::Fence;
 }
 
-bool joins(Family f, const BlockSpec &neighbour) {
+bool joins(Family f, const BlockSpec &neighbour, int dx, int dz) {
   if (f == Family::None || neighbour.isAir() || neighbour.isVoid()) return false;
   const auto n = shortName(neighbour.name);
   if (connectFamily(neighbour.name) == f) return true;
-  if (f == Family::Fence && n.ends_with("fence_gate")) return true;
-  if (f == Family::Pane && n.ends_with("_wall")) return true;
+  const bool fence = f != Family::Pane;
+  if (n.ends_with("fence_gate")) { // at its two ends, not through it
+    const auto c = strState(neighbour, "minecraft:cardinal_direction");
+    const bool alongX = c.empty() ? (intState(neighbour, "direction") & 1) == 0 : c == "north" || c == "south";
+    return fence && alongX == (dx != 0);
+  }
+  if (!fence && n.ends_with("_wall")) return true;
+  if (n.ends_with("_stairs")) { // its high side, when that is toward this block
+    constexpr int kDx[4] = {1, -1, 0, 0}, kDz[4] = {0, 0, 1, -1}; // weirdo_direction: east, west, south, north
+    const int d = intState(neighbour, "weirdo_direction") & 3;
+    return kDx[d] == -dx && kDz[d] == -dz;
+  }
+  if (n.ends_with("leaves") || n == "melon_block" || n.ends_with("pumpkin")) return false; // full, but not held on to
   return isFullCube(neighbour);
 }
 

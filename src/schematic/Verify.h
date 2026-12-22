@@ -1,7 +1,9 @@
 // Compares the block the structure expects with the block in the world.
 #pragma once
 
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "schematic/McStructure.h"
 
@@ -38,10 +40,12 @@ bool isLiquidSource(const BlockSpec &b);
 std::int32_t waterIn(const McStructure &s, int x, int y, int z);
 
 /**
- * States that change by themselves in the world (leaf decay, updates) or with the redstone (power, a powered
- * rail, a locked hopper, an observer's pulse), never compared.
+ * Whether placing a block decides this state of it: its direction, half, whether it is open, how many candles… Only
+ * these are compared and shown. The rest comes by itself: redstone and machines, growth, and what the game works out
+ * from the blocks around (stair corners, the sides fences and walls join); or it is not to be seen (which way a plain
+ * quartz block lies, the hinge in a door's lower half).
  */
-bool isVolatileState(std::string_view key);
+bool isPlacedState(const BlockSpec &b, std::string_view key);
 
 /**
  * The block's name with what the redstone or the machine running changes taken off: a lit furnace is a furnace,
@@ -50,9 +54,13 @@ bool isVolatileState(std::string_view key);
 std::string_view runningName(std::string_view name);
 
 /**
- * expected must already carry the placement's transformed states (transformStates).
- * Every state of the expected block must match; extra states in the world are ignored.
+ * The states placing decides (isPlacedState) that the world's block of the same kind has otherwise; expected must
+ * already carry the placement's transform (transformStates). States this game version's block does not have, from a
+ * file saved in a newer or older game, do not count.
  */
+std::vector<std::string> wrongStates(const BlockSpec &expected, const StateMap &actualStates);
+
+/** expected must already carry the placement's transformed states. Which states count: wrongStates. */
 CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates);
 
 } // namespace lamium::schematic

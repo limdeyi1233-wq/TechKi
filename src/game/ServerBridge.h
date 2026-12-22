@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -64,6 +65,13 @@ std::shared_ptr<const schematic::PaletteIndex> palette();
 
 /** Worker thread, every frame: reads the game's block list once the server side has found it. */
 void workerUpdate();
+
+/**
+ * Worker thread, about once a second: the open world's id ("" when unknown), looked up from `read` on. After the player comes in, or the game was
+ * paused for long, nothing is done until this says which world it is: a paste, its undo list and the hopper counters go
+ * on only in the world they were started in.
+ */
+void setWorld(const std::string &id, std::chrono::steady_clock::time_point read);
 
 /**
  * A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet. An op with data gets

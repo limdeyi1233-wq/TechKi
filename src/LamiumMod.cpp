@@ -318,7 +318,9 @@ public:
    * removes reached temporary waypoints, and adds or moves one at the player's feet when asked.
    */
   void updateWaypoints() {
+    const auto asked = std::chrono::steady_clock::now();
     const auto worldId = currentWorldId();
+    game::server::setWorld(worldId, asked);
     const auto info = game::server::playerInfo();
     const auto cam = game::latestCamera();
     Settings s;
@@ -1442,8 +1444,7 @@ private:
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "村庄", "villages", "显示村庄", ConfigType::Toggle, b(s.villages), "", "",
          "画出附近村庄的范围（绿框）和中心，右边列出村民、床、铁傀儡、猫的数量。读的是游戏自己的村庄数据，"
-         "只在单人或本机开的世界，每秒更新一次。按 1.26.66 做的；别的版本数据结构没变也能用（右边写「没测过」），"
-         "对不上就只提示、不显示"},
+         "只在单人或本机开的世界，每秒更新一次。没适配过的游戏版本也会试（右边写着没适配过），对不上就只提示、不显示"},
         {"assist", "村庄", "villageLinks", "村民绑定连线", ConfigType::Toggle, b(s.villageLinks), "", "",
          "每个村民连到他认领的床（红）、钟（黄）、工作方块（青）；没人认领的床、钟、工作方块画灰框。"
          "村民的位置是村庄记下的位置，村民走动时隔一会儿才更新"},
@@ -4847,7 +4848,7 @@ private:
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
       for (int i = 0; i < (t.rot & 3); i++) wx = -std::exchange(wz, wx);
       const int j = expectedAtP(p, st, x + wx, y, z + wz);
-      return j >= 0 && std::size_t(j) < palette.size() && render::joins(fam, palette[std::size_t(j)]);
+      return j >= 0 && std::size_t(j) < palette.size() && render::joins(fam, palette[std::size_t(j)], dx, dz);
     });
     render::transformShape(out, t.mirrorX, t.mirrorZ, t.rot);
     return true;
@@ -4995,12 +4996,7 @@ private:
         if (v.expected.empty()) {
           const auto &t = e.transform;
           v.expected = lf->structure->palette;
-          for (auto &b : v.expected) {
-            b.states = schematic::transformStates(b.states, t);
-            if (!t.isIdentity())
-              for (auto it2 = b.states.begin(); it2 != b.states.end();)
-                it2 = schematic::isUnturnableState(it2->first) ? b.states.erase(it2) : std::next(it2);
-          }
+          for (auto &b : v.expected) b.states = schematic::transformStates(b.states, t);
         }
         next.push_back(std::move(v));
       }
@@ -6084,7 +6080,7 @@ private:
       char buf[200];
       std::snprintf(buf, sizeof(buf), "村庄 %zu 个%s%s", scan->villages.size(),
                     list.size() < scan->villages.size() ? "（列出最近 3 个）" : "",
-                    scan->confirmed ? "" : "（这个游戏版本没测过）");
+                    scan->confirmed ? "" : "（这个游戏版本没适配过，可能不准）");
       if (!list.empty()) lines.emplace_back(buf, kGreen);
       if (scan->skipped > 0) lines.emplace_back("另有 " + std::to_string(scan->skipped) + " 个村庄数据不对，没显示", kGrey);
       for (std::size_t i = 0; i < list.size(); i++) {
@@ -6325,12 +6321,7 @@ private:
     mExpectedKey = key;
     buildPalette(s, *lf.structure, replace.empty() ? nullptr : pal.get());
     mExpected = mPalette;
-    for (auto &b : mExpected) {
-      b.states = schematic::transformStates(b.states, t);
-      if (!t.isIdentity())
-        for (auto it = b.states.begin(); it != b.states.end();)
-          it = schematic::isUnturnableState(it->first) ? b.states.erase(it) : std::next(it);
-    }
+    for (auto &b : mExpected) b.states = schematic::transformStates(b.states, t);
   }
 
   /**
@@ -6642,7 +6633,7 @@ private:
       if (const auto got = pal->specOf(m->handle))
         for (const auto &[key, value] : want.states)
           if (auto it = got->states.find(key); (it == got->states.end() || it->second != value) &&
-                                               !schematic::isVolatileState(key))
+                                               schematic::isPlacedState(want, key))
             keys += (keys.empty() ? "" : "、") + key;
       mInexactNote = shortName(want.name) + (keys.empty() ? "" : " 的 " + keys);
     }
@@ -7254,7 +7245,7 @@ private:
     std::string states;
     if (wantBlock)
       for (const auto &[k, v] : want->states) {
-        if (schematic::isVolatileState(k)) continue;
+        if (!schematic::isPlacedState(*want, k)) continue;
         if (!states.empty()) states += "  ";
         states += k + "=" + stateText(v);
       }
@@ -7275,12 +7266,8 @@ private:
       case CellStatus::Extra: line = "多余：现在是 " + shortName(have->name) + "，应是空的", color = kExtra; break;
       case CellStatus::WrongState: {
         line = "方向/状态不对：";
-        for (const auto &[k, v] : want->states) {
-          if (schematic::isVolatileState(k)) continue;
-          auto it = have->states.find(k);
-          if (it == have->states.end() || it->second != v)
-            line += k + " 应为 " + stateText(v) + "，现在 " + (it == have->states.end() ? "无" : stateText(it->second)) + "  ";
-        }
+        for (const auto &k : schematic::wrongStates(*want, have->states))
+          line += k + " 应为 " + stateText(want->states.at(k)) + "，现在 " + stateText(have->states.at(k)) + "  ";
         color = kState;
         break;
       }

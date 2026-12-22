@@ -23,8 +23,9 @@ public:
   };
 
   /**
-   * The permutation with all of want's states. States that change by themselves (leaf persistence…) are
-   * matched when possible but not required. nullopt when the game has no block of that name.
+   * The permutation with all of want's states. Those that placing does not decide (isPlacedState) are matched when
+   * possible but not required; those want does not name are the block's first ones. nullopt when the game has no block
+   * of that name.
    */
   [[nodiscard]] std::optional<Match> find(const BlockSpec &want) const;
 
@@ -36,6 +37,8 @@ public:
 
   /** Handles of every state of the blocks whose name passes keep. */
   [[nodiscard]] std::vector<std::uintptr_t> handlesWhere(bool (*keep)(std::string_view name)) const;
+  /** Handles of every state of the blocks that have a state whose name passes keep. */
+  [[nodiscard]] std::vector<std::uintptr_t> handlesWithState(bool (*keep)(std::string_view key)) const;
   /** The name of the block with this handle ("" if not one of them). */
   [[nodiscard]] const std::string &nameOf(std::uintptr_t handle) const;
   /** The block with this handle, as a spec; nullopt if not one of them. */

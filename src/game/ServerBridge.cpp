@@ -22,6 +22,7 @@
 #include "game/BlockReader.h"
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
+#include "game/ComparatorCode.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
@@ -29,6 +30,7 @@
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
+#include "schematic/Neighbours.h"
 #include "schematic/Verify.h"
 
 namespace lamium::game::server {
@@ -261,14 +263,18 @@ PaletteSource gPaletteSource;
 std::shared_ptr<const schematic::PaletteIndex> gPalette;
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gReplaceable;
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gRails; // every state of the rail blocks
+std::shared_ptr<const std::unordered_set<std::uintptr_t>> gFitted; // of those that fit themselves to their neighbours
 PaletteSource gBuiltFrom;
 // status
 Clock::time_point gLastTick{};
+std::string gWorldId;
+Clock::time_point gWorldRead{};
 std::string gProblem;  // why something is unavailable in this world
 std::string gFoundReport, gInstallReport;
 struct PasteStatus {
   bool active = false, finished = false;
   bool undo = false; // putting back what a paste changed
+  bool away = false; // the player is in another dimension: waits
   std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0;
   std::size_t filled = 0; // block entities loaded (chests' contents…)
 } gPasteStatus;
@@ -349,11 +355,9 @@ constexpr std::uint32_t kStpW1W2Sp = 0x29000BE1;
 using GetChunkFn = void *(*)(const void *source, int x, int z);
 std::vector<ComparatorReading> gComparatorsWanted; // worker -> server
 std::shared_ptr<const std::vector<ComparatorReading>> gComparators; // server -> worker
-// ComparatorBlockActor: its vtable once checked, its output signal (load() stores it there; checked in its code)
-std::atomic<std::uintptr_t> gComparatorVt{0};
-std::uintptr_t gNotComparatorVt = 0;
-constexpr std::size_t kComparatorSignalOff = 0xe0, kComparatorLoadStoreAt = 0x2c;
-constexpr std::uint32_t kStrW0X20_E0 = 0xB900E280; // str w0, [x20, #0xe0]
+// ComparatorBlockActor (server thread): its vtable once checked, where it keeps its output signal (from its load())
+std::uintptr_t gComparatorVt = 0, gNotComparatorVt = 0;
+std::size_t gComparatorSignalOff = 0;
 HandInfo gHand;
 // look: asked by the worker, answered by the server (gMutex)
 struct LookRequest {
@@ -444,6 +448,8 @@ struct Server {
   std::unordered_map<std::size_t, int> entityTries;
   std::uint64_t entityNext = 0;
   Clock::time_point lastTick{};
+  std::string worldId;            // the world S's pastes, undo list, hoppers… belong to
+  Clock::time_point worldAsked{}; // perhaps another world since then: wait for gWorldId to be read again
   std::uint64_t ticks = 0, nextDiscover = 0;
   ReadableMap map;
   std::uint64_t mapReload = 0; // tick from which the map is read again (shulker box contents)
@@ -463,8 +469,12 @@ struct Server {
   std::vector<PlaceOp> pasteFillLater; // the block is in, its block entity was not yet: tried once more
   std::size_t pasteCursor = 0;
   std::uint64_t pasteNextRetry = 0;
+  void *pasteSource = nullptr;       // the dimension's BlockSource it goes into
   std::vector<PlaceOp> pasteRails; // set again at the end: rails placed later turn their neighbours
   int pasteFixPasses = 0;
+  // Fences, panes, stairs, redstone dust: set anew at the end, when all their neighbours are in (refit).
+  std::vector<PlaceOp> pasteFitted;
+  std::size_t pasteFitCursor = 0;
   // undo: per paste, the blocks it changed as they were before, in the order it changed them
   struct Old {
     std::uintptr_t block;
@@ -510,7 +520,6 @@ struct Server {
   std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
   // 村庄：Dimension 里放 VillageManager 的字段（0 = 还没找），核对过代码的 VillageManager 虚表
   std::size_t villageOff = 0;
-  std::uintptr_t villageVtOk = 0, villageVtBad = 0;
   std::uint64_t villageMapNext = 0; // 从这一刻起才能再为找村庄管理器要一张新的内存表
   int villageFails = 0;             // 连着几次读村庄读不到（内存表旧了）
   std::uint64_t nextInfo = 0;
@@ -978,8 +987,12 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
   return ok;
 }
 
+bool isOneOf(const std::unordered_set<std::uintptr_t> *handles, std::uintptr_t block) {
+  return handles && handles->count(block);
+}
+
 bool isRailBlock(const std::unordered_set<std::uintptr_t> *rails, const void *block) {
-  return rails && rails->count(reinterpret_cast<std::uintptr_t>(block));
+  return isOneOf(rails, reinterpret_cast<std::uintptr_t>(block));
 }
 
 /** Sets a rail again when the world has a rail there turned another way. */
@@ -987,6 +1000,27 @@ bool fixRail(void *src, const PlaceOp &op, const std::unordered_set<std::uintptr
   const auto *now = getBlock(src, op);
   if (now == reinterpret_cast<const void *>(op.block) || !isRailBlock(rails, now)) return false;
   return setBlock(src, op, flags);
+}
+
+/**
+ * Takes a block off and sets it again, telling no neighbour: since 1.26.51 the game works out the corner of stairs, the
+ * sides fences and panes join and redstone dust's sides as it sets them, from the blocks there at that moment.
+ */
+void refit(void *src, const PlaceOp &op, std::uintptr_t air, const std::unordered_set<std::uintptr_t> *fitted,
+           const schematic::PaletteIndex &pal) {
+  const auto now = reinterpret_cast<std::uintptr_t>(getBlock(src, op));
+  if (!now || !fitted || !fitted->count(now) || pal.nameOf(now) != pal.nameOf(op.block)) return; // changed since
+  PlaceOp water = op;
+  water.extra = true;
+  water.block = gCode.extra ? reinterpret_cast<std::uintptr_t>(getBlock(src, water)) : 0;
+  PlaceOp gone = op;
+  gone.block = air;
+  if (!setBlock(src, gone, kFlagsPaste)) return;
+  PlaceOp again = op;
+  again.block = now; // as it is, so what the redstone made of it meanwhile stays
+  setBlock(src, again, kFlagsPaste);
+  if (water.block && water.block != air && reinterpret_cast<std::uintptr_t>(getBlock(src, water)) != water.block)
+    setBlock(src, water, kFlagsPaste); // the water in it went with the block
 }
 
 constexpr std::size_t kUndoMax = 2000000; // blocks kept for undo, all pastes together (24 bytes each)
@@ -1018,7 +1052,8 @@ std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src) {
 
 void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
               const std::shared_ptr<const std::vector<BlockData>> &data, std::uint64_t gen, bool stop, bool undo,
-              const std::unordered_set<std::uintptr_t> *rails) {
+              const std::unordered_set<std::uintptr_t> *rails, const std::unordered_set<std::uintptr_t> *fitted,
+              const schematic::PaletteIndex *pal) {
   if (gen != S.pasteGen) {
     if (undo && !src) return; // the list is built from the records of this dimension: wait for it
     S.pasteGen = gen;
@@ -1033,6 +1068,9 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     S.pasteFillLater.clear();
     S.pasteRails.clear();
     S.pasteFixPasses = 0;
+    S.pasteFitted.clear();
+    S.pasteFitCursor = 0;
+    S.pasteSource = src;
     S.pasteRetry.clear();
     S.pasteCursor = 0;
     S.paste = {};
@@ -1042,6 +1080,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
   }
   if (stop) S.paste.active = false;
   if (!S.paste.active || !S.pasteOps || !src) return;
+  S.paste.away = src != S.pasteSource;
+  if (S.paste.away) return;
   int minY = -1 << 30, maxY = 1 << 30;
   if (gCode.minHeightOff && gCode.maxHeightOff) {
     minY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.minHeightOff);
@@ -1066,6 +1106,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     if (before == reinterpret_cast<const void *>(op.block)) {
       S.paste.same++;
       fill(op, true);
+      if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
       continue;
     }
     if (setBlock(src, op, op.update ? kFlagsPrint : kFlagsPaste)) {
@@ -1078,6 +1119,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       }
       fill(op, true);
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
+      if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
     } else if (op.extra) {
       S.paste.same++; // the block there takes no water (or water cannot be set): not tried again
     } else {
@@ -1085,7 +1127,12 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     }
   }
   if (S.pasteCursor >= list.size()) {
-    if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
+    if (S.pasteRetry.empty() && S.pasteFitCursor < S.pasteFitted.size()) {
+      const auto air = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt;
+      if (!air) S.pasteFitCursor = S.pasteFitted.size();
+      for (int n = 0; S.pasteFitCursor < S.pasteFitted.size() && ((n & 63) != 63 || Clock::now() <= deadline); n++)
+        refit(src, S.pasteFitted[S.pasteFitCursor++], air->handle, fitted, *pal);
+    } else if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
       for (const auto &op : S.pasteRails) fixRail(src, op, rails, kFlagsPaste);
       S.pasteFixPasses++;
     } else if (S.pasteRetry.empty() && S.pasteFillLater.empty()) {
@@ -1481,29 +1528,10 @@ void readPlayerInfo(void *self) {
 }
 
 // ---- 村庄 ------------------------------------------------------------------------------------------------------
-// 读法和检查在 VillageLogic.h（布局按 1.26.66 逆向，推导见 docs/开发.md「村庄」）。这里找到玩家维度的
-// VillageManager（按 RTTI 名，+0x18 指回 Dimension），它 +0x68 是 unordered_map<mce::UUID, shared_ptr<Village>>，
-// 节点 +0x20 是 Village*。全部用安全读：偏移不对也不会崩，数据不像就不显示，所以不核对游戏版本。
-// GameData::village 只用来认出逆向过的那一版（别的版本面板上写「没测过」）：按 VillageManager 虚表算出库的基址，
-// 核对用到每个偏移的那条指令。
-bool villageCodeOk(std::uintptr_t vt) {
-  if (vt == S.villageVtOk) return true;
-  if (vt == S.villageVtBad) return false;
-  const auto *game = gameData();
-  const VillageCode known = game ? game->village : VillageCode{};
-  const std::uintptr_t base = vt - known.managerVt;
-  bool ok = known.managerVt != 0;
-  for (const auto &c : known.code) {
-    if (!c.va) break;
-    const auto w = S.map.read<std::uint32_t>(base + c.va);
-    if (!w || *w != c.word) {
-      ok = false;
-      break;
-    }
-  }
-  (ok ? S.villageVtOk : S.villageVtBad) = vt;
-  return ok;
-}
+// 读法和检查在 VillageLogic.h（推导见 docs/开发.md「村庄」）。这里找到玩家维度的 VillageManager（按 RTTI 名，+0x18 指回
+// Dimension），它 +0x68 是 unordered_map<mce::UUID, shared_ptr<Village>>，节点 +0x20 是 Village*。各版本只有 POIInstance
+// 的位置不一样（GameData::villagePoi），每个适配过的版本都对着游戏代码核对过。全部用安全读：偏移不对也不会崩，数据不像就
+// 不显示，所以没适配过的版本也试（面板上写明）。
 
 /** 内存表可能旧了（后来分配的对象读不到）：叫工作线程重读，最多 5 秒一次。下一秒再读村庄时就用新的。 */
 void renewVillageMap() {
@@ -1548,8 +1576,8 @@ void readVillages(void *self) {
     scan->error = "这个维度没有村庄管理器（下界、末地没有村庄）";
     return done();
   }
-  const auto vt = S.map.read<std::uintptr_t>(vm);
-  scan->confirmed = vt && villageCodeOk(*vt);
+  scan->confirmed = gameData() != nullptr;
+  const std::size_t poiOff = gameDataOrNearest().villagePoi;
   village::Reader<ReadableMap> r(S.map);
   std::vector<VillageData> list;
   int bad = 0;
@@ -1561,7 +1589,7 @@ void readVillages(void *self) {
       continue;
     }
     village::Reader<ReadableMap> one(S.map);
-    auto d = village::readVillage(one, v);
+    auto d = village::readVillage(one, v, poiOff);
     if (one.readFail) {
       r.readFail = true;
       break;
@@ -2034,19 +2062,22 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
   }
 }
 
-/** Whether actor is a ComparatorBlockActor whose signal is where this game version keeps it. */
+/** Whether actor is a ComparatorBlockActor, and where it keeps its signal is known (gComparatorSignalOff). */
 bool isComparator(std::uintptr_t actor) {
   const auto vt = rd(actor);
   if (!vt) return false;
-  if (vt == gComparatorVt.load(std::memory_order_relaxed)) return true;
+  if (vt == gComparatorVt) return true;
   if (vt == gNotComparatorVt) return false;
   if (typeNameOf(S.map, actor) != "20ComparatorBlockActor") return false; // another block actor: asked again
-  const auto load = S.map.read<std::uintptr_t>(vt + 2 * 8); // slot 2: load(), which sets the signal last
-  const auto word = load ? S.map.read<std::uint32_t>(*load + kComparatorLoadStoreAt) : std::nullopt;
-  if (!word || *word != kStrW0X20_E0) {
+  std::array<std::uint32_t, 48> code{};
+  const auto load = S.map.read<std::uintptr_t>(vt + kSlotActorLoad * 8);
+  for (std::size_t i = 0; load && i < code.size(); i++) code[i] = S.map.read<std::uint32_t>(*load + i * 4).value_or(0);
+  const auto off = comparatorSignalOffset(code);
+  if (!off) {
     gNotComparatorVt = vt; // another game version: not read
     return false;
   }
+  gComparatorSignalOff = *off;
   gComparatorVt = vt;
   return true;
 }
@@ -2065,14 +2096,14 @@ void runComparators(void *src) {
     }
     return;
   }
-  bool changed = !S.comparatorsShown || want.size() != S.comparators.size();
   if (want.size() > 512) want.resize(512);
+  bool changed = !S.comparatorsShown || want.size() != S.comparators.size();
   for (std::size_t i = 0; i < want.size(); i++) {
     auto &c = want[i];
     const BlockPos pos{c.x, c.y, c.z};
     const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
     c.signal = -1;
-    if (heapPtr(actor) && isComparator(actor)) c.signal = std::clamp(*reinterpret_cast<const std::int32_t *>(actor + kComparatorSignalOff), 0, 15);
+    if (heapPtr(actor) && isComparator(actor)) c.signal = std::clamp(*reinterpret_cast<const std::int32_t *>(actor + gComparatorSignalOff), 0, 15);
     if (!changed) {
       const auto &o = S.comparators[i];
       changed = o.x != c.x || o.y != c.y || o.z != c.z || o.signal != c.signal;
@@ -2459,9 +2490,18 @@ void runHoppers(void *src, const schematic::PaletteIndex *pal) {
 /** Another world: what was kept for this one goes. */
 void forgetWorld() {
   S.undo.clear();
+  S.paste = {}; // a paste going on ends with its world
+  S.pasteOps = nullptr;
+  S.pasteData = nullptr;
+  S.pasteRetry.clear();
+  S.pasteFillLater.clear();
+  S.pasteRails.clear();
+  S.pasteFitted.clear();
+  S.fixes.clear();
   S.hoppers.clear();
   if (S.save.active) endSave("换了世界，没保存");
   std::lock_guard lock(gMutex);
+  S.pasteGen = gPasteGen; // nor does one asked for in the old world begin in this one
   gHoppers.clear();
   gHopperCounts.clear();
 }
@@ -2563,15 +2603,15 @@ void serverTick(void *self) {
   if (self == S.player || !S.player || now - S.lastTick >= std::chrono::seconds(2)) countTick(now);
   if (self != S.player) {
     if (S.player && now - S.lastTick < std::chrono::seconds(2)) return; // another player on this host: keep the first
-    forgetWorld();
     S.player = self;
     gServerPlayer = self;
+    S.worldAsked = now;
     S.found = false;
     S.nextDiscover = S.ticks;
     S.lastWanted.clear();
   } else if (now - S.lastTick > std::chrono::seconds(20)) {
-    forgetWorld();
-    S.found = false; // probably another world: look again (a short pause keeps what was found)
+    S.worldAsked = now;
+    S.found = false; // perhaps another world: look again (a short pause keeps what was found)
     S.nextDiscover = S.ticks;
   }
   S.lastTick = now;
@@ -2585,6 +2625,17 @@ void serverTick(void *self) {
     S.nextInfo = S.ticks + 20;
     readPlayerInfo(self);
     readVillages(self);
+  }
+  if (S.worldAsked != Clock::time_point{}) {
+    std::string world;
+    {
+      std::lock_guard lock(gMutex);
+      if (gWorldRead <= S.worldAsked) return;
+      world = gWorldId;
+    }
+    if (world.empty() || world != S.worldId) forgetWorld();
+    S.worldId = std::move(world);
+    S.worldAsked = {};
   }
   if (!S.found) {
     if (!gActive.load(std::memory_order_relaxed) || S.ticks < S.nextDiscover) return;
@@ -2604,7 +2655,7 @@ void serverTick(void *self) {
   std::shared_ptr<const std::vector<PrintOp>> plan;
   std::shared_ptr<const std::vector<EntityPrintOp>> entityOps;
   std::string entityKey;
-  std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
+  std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails, fitted;
   std::uint64_t pasteGen;
   bool pasteUndo;
   bool stop, printerOn, autoSelect, reselect, restock, toolGuard, preview, autoElytra;
@@ -2635,6 +2686,7 @@ void serverTick(void *self) {
     reselect = std::exchange(gReselect, false);
     replaceable = gReplaceable;
     rails = gRails;
+    fitted = gFitted;
     toolGuard = gToolGuard;
     guardLeft = gToolGuardLeft;
     preview = gPreview;
@@ -2692,7 +2744,7 @@ void serverTick(void *self) {
   if (S.ticks % 10 == 3 && S.inventory)
     if (const int sel = selectedSlot(); sel >= 0 && sel < kHotbarSlots)
       if (const auto inv = readInventory(); !inv.empty()) held = inv[std::size_t(sel)].item;
-  runPaste(src, pasteOps, pasteData, pasteGen, stop, pasteUndo, rails.get());
+  runPaste(src, pasteOps, pasteData, pasteGen, stop, pasteUndo, rails.get(), fitted.get(), pal.get());
   std::string missing, note;
   std::uint64_t printed = 0;
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
@@ -3074,9 +3126,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: save=%d removeItem=%d blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: extra=%d sendArmor=%d save=%d removeItem=%d blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.save, c.removeItem != 0, c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.extra, c.sendArmor, c.save, c.removeItem != 0, c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -3110,12 +3162,21 @@ void workerUpdate() {
   auto replaceable = std::make_shared<std::unordered_set<std::uintptr_t>>(rep.begin(), rep.end());
   auto railList = index->handlesWhere(&schematic::isRail);
   auto rails = std::make_shared<std::unordered_set<std::uintptr_t>>(railList.begin(), railList.end());
+  const auto fitList = index->handlesWithState(&schematic::isFittedState);
+  auto fitted = std::make_shared<std::unordered_set<std::uintptr_t>>(fitList.begin(), fitList.end());
   std::lock_guard lock(gMutex);
   gBuiltFrom = src;
   gPaletteFailed = !index->size();
   gPalette = index->size() ? std::move(index) : nullptr;
   gReplaceable = std::move(replaceable);
   gRails = std::move(rails);
+  gFitted = std::move(fitted);
+}
+
+void setWorld(const std::string &id, Clock::time_point read) {
+  std::lock_guard lock(gMutex);
+  gWorldId = id;
+  gWorldRead = read;
 }
 
 void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data) {
@@ -3363,7 +3424,9 @@ std::vector<std::string> statusLines() {
     char buf[200];
     std::snprintf(buf, sizeof(buf), "%s：%s 已放%s %zu，本来就对 %zu%s", p.undo ? "撤销粘贴" : "粘贴",
                   p.active ? "进行中" : "完成", p.undo ? "回" : "", p.placed, p.same,
-                  p.waiting ? ("，等区块加载 " + std::to_string(p.waiting) + "（走近一点）").c_str() : "");
+                  p.away      ? "，你在别的维度：回去就接着放"
+                  : p.waiting ? ("，等区块加载 " + std::to_string(p.waiting) + "（走近一点）").c_str()
+                              : "");
     out.emplace_back(buf);
     if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));
     if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));

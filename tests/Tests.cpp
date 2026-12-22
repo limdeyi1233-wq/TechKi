@@ -1,20 +1,31 @@
 // Host-side tests for the game-independent core. Run: cmake -S . -B build-host && cmake --build build-host && ctest --test-dir build-host
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
+#include <new>
 #include <optional>
 #include <tuple>
 #include <set>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
 #include "MenuLimits.h"
+#include "game/ComparatorCode.h"
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
 #include "game/LibFile.h"
@@ -385,7 +396,6 @@ static void testStates() {
     for (int i = 0; i < 4; i++) w = rail(w, r1);
     CHECK(w == v);
   }
-  CHECK(!schematic::isUnturnableState("rail_direction"));
 
   // Four quarter turns are the identity.
   StateMap s = stairs;
@@ -1082,7 +1092,7 @@ static void testSgpk(const char *dir) {
   CHECK(s.javaFormat.empty());
   CHECK(s.size.x == 109 && s.size.y == 25 && s.size.z == 14);
   // Each structure's palette whole, its default (0) air as in a .litematic.
-  CHECK(s.palette.size() == 8 && s.palette[0].name == "minecraft:air" && s.palette[1].name == "minecraft:stone");
+  CHECK(s.palette.size() >= 8 && s.palette[0].name == "minecraft:air" && s.palette[1].name == "minecraft:stone");
   CHECK(s.palette[2].name == "minecraft:oak_stairs" &&
         std::get<std::int32_t>(s.palette[2].states.at("weirdo_direction")) == 2 &&
         std::get<std::int32_t>(s.palette[2].states.at("upside_down_bit")) == 1);
@@ -1094,7 +1104,13 @@ static void testSgpk(const char *dir) {
     for (int x = 0; x < 9; x++)
       for (int y = 0; y < 5; y++)
         for (int z = 0; z < 7; z++) {
-          const auto i = s.at(ox + x, oy + y, oz + z);
+          auto i = s.at(ox + x, oy + y, oz + z);
+          if (i >= 8) { // stairs whose corner was worked out: the file's entry they came from
+            auto states = s.palette[std::size_t(i)].states;
+            CHECK(states.erase("minecraft:corner") == 1);
+            for (i = base; i < base + 4 && s.palette[std::size_t(i)].states != states; i++) {}
+            CHECK(i < base + 4);
+          }
           const auto raw = std::uint32_t(i < 0 || i == base ? -1 : i - base);
           for (int b = 0; b < 32; b += 8) {
             h ^= (raw >> b) & 0xFF;
@@ -1828,10 +1844,10 @@ void testShapes() {
   const auto armN = render::blockShape({"minecraft:oak_fence", {}}, [](int dx, int dz) { return dx == 0 && dz == -1; });
   bounds(armN, lo, hi, 'z');
   CHECK(lo < 1e-9 && hi < 0.7);
-  CHECK(render::joins(render::Family::Fence, {"minecraft:stone", {}}));
-  CHECK(render::joins(render::Family::Fence, {"minecraft:spruce_fence", {}}));
-  CHECK(!render::joins(render::Family::Fence, {"minecraft:air", {}}));
-  CHECK(!render::joins(render::Family::Pane, {"minecraft:oak_slab", {}}));
+  CHECK(render::joins(render::Family::Fence, {"minecraft:stone", {}}, 1, 0));
+  CHECK(render::joins(render::Family::Fence, {"minecraft:spruce_fence", {}}, 1, 0));
+  CHECK(!render::joins(render::Family::Fence, {"minecraft:air", {}}, 1, 0));
+  CHECK(!render::joins(render::Family::Pane, {"minecraft:oak_slab", {}}, 1, 0));
 
   // Doors: facing east, closed, against the west side; trapdoors closed lie flat.
   const auto door = render::blockShape({"minecraft:oak_door", StateMap{{"direction", 0}}});
@@ -3253,11 +3269,12 @@ struct FakeBlock {
   void putf(std::size_t off, float v) { std::memcpy(reinterpret_cast<char *>(w.data()) + off, &v, 4); }
 };
 
-static void testVillageRead() {
+/** poiOff：POIInstance → 位置（各版本不一样）。 */
+static void testVillageRead(std::size_t poiOff) {
   namespace v = lamium::game::village;
   FakeVillageMem mem;
-  FakeBlock village(0x180, mem), buckets(0x40, mem), poiNode(0x60, mem), dwNode(0x40, mem), bed(0xc0, mem),
-      bell(0xc0, mem), bed2(0xc0, mem), ctrlBed(0x20, mem), ctrlBell(0x20, mem), ctrlBed2(0x20, mem), vec(0x40, mem);
+  FakeBlock village(0x180, mem), buckets(0x40, mem), poiNode(0x60, mem), dwNode(0x40, mem), bed(0xe0, mem),
+      bell(0xe0, mem), bed2(0xe0, mem), ctrlBed(0x20, mem), ctrlBell(0x20, mem), ctrlBed2(0x20, mem), vec(0x40, mem);
   const float b[6] = {-40.0f, 50.0f, 10.0f, 25.0f, 90.0f, 75.0f};
   for (int i = 0; i < 6; i++) village.putf(0x128 + 4 * std::size_t(i), b[i]);
   // 认领表 +0x60：一个村民（ID 42）认领了床和钟
@@ -3271,13 +3288,13 @@ static void testVillageRead() {
   poiNode.put64(0x20, ctrlBed.addr());
   poiNode.put64(0x28, bell.addr());
   poiNode.put64(0x30, ctrlBell.addr());
-  auto poi = [](FakeBlock &o, int x, int y, int z, int type) {
-    o.put32(0x80, x);
-    o.put32(0x84, y);
-    o.put32(0x88, z);
-    o.put64(0x90, 1);
-    o.put64(0x98, 1);
-    o.put32(0xac, type);
+  auto poi = [&](FakeBlock &o, int x, int y, int z, int type) {
+    o.put32(poiOff, x);
+    o.put32(poiOff + 4, y);
+    o.put32(poiOff + 8, z);
+    o.put64(poiOff + 0x10, 1);
+    o.put64(poiOff + 0x18, 2);
+    o.put32(poiOff + 0x2c, type);
   };
   poi(bed, 1, 64, 2, 0);
   poi(bell, 5, 64, 5, 1);
@@ -3301,7 +3318,7 @@ static void testVillageRead() {
 
   {
     v::Reader<FakeVillageMem> r(mem);
-    const auto d = v::readVillage(r, village.addr());
+    const auto d = v::readVillage(r, village.addr(), poiOff);
     CHECK(!r.failed());
     CHECK(d.villagers.size() == 1 && d.villagers[0].id == 42 && d.villagers[0].hasPos && d.villagers[0].x == 3);
     CHECK(d.pois.size() == 3 && d.beds == 2 && d.golems == 0 && d.cats == 0);
@@ -3311,62 +3328,99 @@ static void testVillageRead() {
     CHECK(got[1] >= 0 && d.pois[std::size_t(got[1])].type == 1 && d.pois[std::size_t(got[1])].z == 5);
     CHECK(got[2] == -1);
     CHECK(std::count_if(d.pois.begin(), d.pois.end(), [](const v::VillagePoi &p) { return !p.claimed; }) == 1);
+    CHECK(d.pois[0].owners == 1 && d.pois[0].capacity == 2);
+  }
+  { // POI 的位置用错了版本的偏移：不像
+    v::Reader<FakeVillageMem> r(mem);
+    v::readVillage(r, village.addr(), poiOff == 0x80 ? 0x98 : 0x80);
+    CHECK(r.failed());
   }
   { // 钟已经没了（共享计数 -1）：跳过，不算错
     ctrlBell.put64(8, std::uint64_t(-1));
     v::Reader<FakeVillageMem> r(mem);
-    const auto d = v::readVillage(r, village.addr());
+    const auto d = v::readVillage(r, village.addr(), poiOff);
     CHECK(!r.failed() && d.pois.size() == 2 && d.villagers[0].poi[1] == -1);
     ctrlBell.put64(8, 0);
   }
   { // 钟放在类型 2 的格子里不对：数据不像
-    bell.put32(0xac, 2);
+    bell.put32(poiOff + 0x2c, 2);
     v::Reader<FakeVillageMem> r(mem);
-    v::readVillage(r, village.addr());
+    v::readVillage(r, village.addr(), poiOff);
     CHECK(r.checkFail);
-    bell.put32(0xac, 1);
+    bell.put32(poiOff + 0x2c, 1);
   }
   { // 记的个数比链表长：不像
     village.put64(0x78, 2);
     v::Reader<FakeVillageMem> r(mem);
-    v::readVillage(r, village.addr());
+    v::readVillage(r, village.addr(), poiOff);
     CHECK(r.checkFail);
     village.put64(0x78, 1);
   }
   { // 链表绕回自己：不像
     poiNode.put64(0, poiNode.addr());
     v::Reader<FakeVillageMem> r(mem);
-    v::readVillage(r, village.addr());
+    v::readVillage(r, village.addr(), poiOff);
     CHECK(r.checkFail);
     poiNode.put64(0, 0);
   }
   { // vector 结尾在开头前面：不像
     village.put64(0x20, vec.addr() - 16);
     v::Reader<FakeVillageMem> r(mem);
-    v::readVillage(r, village.addr());
+    v::readVillage(r, village.addr(), poiOff);
     CHECK(r.checkFail);
     village.put64(0x20, vec.addr() + 16);
   }
   { // 指到读不了的地方：读不到，不是不像
     poiNode.put64(0x18, 0x100000);
     v::Reader<FakeVillageMem> r(mem);
-    v::readVillage(r, village.addr());
+    v::readVillage(r, village.addr(), poiOff);
     CHECK(r.readFail && !r.checkFail);
     poiNode.put64(0x18, bed.addr());
   }
   { // 偏移错了 8 字节（别的版本多了个字段）：读出来不像
     v::Reader<FakeVillageMem> r(mem);
-    v::readVillage(r, village.addr() + 8);
+    v::readVillage(r, village.addr() + 8, poiOff);
     CHECK(r.failed());
   }
   { // 恢复后又能读
     v::Reader<FakeVillageMem> r(mem);
-    const auto d = v::readVillage(r, village.addr());
+    const auto d = v::readVillage(r, village.addr(), poiOff);
     CHECK(!r.failed() && d.pois.size() == 3);
   }
 }
 
+static void testComparatorCode() {
+  using lamium::game::comparatorSignalOffset;
+  // ComparatorBlockActor::load 的真实机器码
+  const std::vector<std::uint32_t> v130 = {
+      0xD10143FF, 0xA9027BFD, 0xF9001BF5, 0xA9044FF4, 0x910083FD, 0xD53BD055, 0xAA0203F4, 0xAA0003F3, 0xF94016A8, 0xF81F83A8,
+      0x97FF3C11, 0xF0F93608, 0x911A5108, 0x52800189, 0x91002280, 0x910023E1, 0xA900A7E8, 0x97055E77, 0x91004288, 0xEB00011F,
+      0x540000C0, 0xB9406008, 0x71000D1F, 0x54000061, 0xB9404008, 0x14000002, 0x2A1F03E8, 0xB9008A68, 0xF94016A8, 0xF85F83A9,
+      0xEB09011F, 0x540000C1, 0xA9444FF4, 0xF9401BF5, 0xA9427BFD, 0x910143FF, 0xD65F03C0};
+  const std::vector<std::uint32_t> v66 = {0xA9BE7BFD, 0xA9014FF4, 0x910003FD, 0xAA0203F3, 0xAA0003F4, 0x97FC7957, 0x90F8BD01, 0x910A7821,
+                                          0xAA1303E0, 0x52800182, 0x94315E74, 0xB900E280, 0xA9414FF4, 0xA8C27BFD, 0xD65F03C0};
+  auto v71 = v66;
+  v71[11] = 0xB900E680;
+  CHECK(comparatorSignalOffset(v130) == 0x88u);
+  CHECK(comparatorSignalOffset(v66) == 0xe0u);
+  CHECK(comparatorSignalOffset(v71) == 0xe4u);
+  auto two = v66; // 往自己里写了两处：认不出是哪个
+  two[9] = 0xB900EA80;
+  CHECK(!comparatorSignalOffset(two));
+  auto none = v66; // 没有往自己里写
+  none[11] = 0xD503201F;
+  CHECK(!comparatorSignalOffset(none));
+  CHECK(!comparatorSignalOffset(std::span(v66).first(12))); // 没到结尾
+  auto low = v66; // 偏移小得像是基类的头
+  low[11] = 0xB9000A80;
+  CHECK(!comparatorSignalOffset(low));
+  CHECK(!comparatorSignalOffset({}));
+}
+
 int testVersions(); // tests/VersionsTest.cpp: failures
+int testTurning(int part, int parts); // tests/TurnTest.cpp: failures
+int testBlockStates(); // tests/StatesTest.cpp: failures
+int testShapesTurning(int part, int parts);
 
 static void testLibFile() {
   using namespace lamium::game;
@@ -3410,61 +3464,102 @@ static void testLibFile() {
   fs::remove_all(to.parent_path(), ec);
 }
 
-int main(int argc, char **argv) {
-  if (argc > 1) {
-    testSampleFile(argv[1]);
-    testZip(argv[1]);
-    testJavaFiles(argv[1]);
-    testSgpk(argv[1]);
-    testBlockEntities(argv[1]);
-    testBlockEntityData(argv[1]);
+/** Every test, by name. dir: tests/data. */
+static std::vector<std::pair<const char *, std::function<void()>>> allTests(const char *dir) {
+  std::vector<std::pair<const char *, std::function<void()>>> out;
+#define TEST(...) out.emplace_back(#__VA_ARGS__, [=] { __VA_ARGS__; })
+  for (int part = 0; part < 4; part++) { // the slowest first
+    TEST(gFailures += testTurning(part, 4));
+    TEST(gFailures += testShapesTurning(part, 4));
   }
-  testWriteStructure();
-  testVillage();
-  testVillageRead();
-  testLibFile();
-  gFailures += testVersions();
-  testWriteSgpk();
-  testMips();
-  testPanel();
-  testFloaters();
-  testCanvas({});
-  testGhostMesh();
-  testCameraScan();
-  testJavaBlocks();
-  testUpgradeBedrock();
-  testJavaEntities();
-  testPointTransform();
+  if (dir) {
+    TEST(testSampleFile(dir));
+    TEST(testZip(dir));
+    TEST(testJavaFiles(dir));
+    TEST(testSgpk(dir));
+    TEST(testBlockEntities(dir));
+    TEST(testBlockEntityData(dir));
+  }
+  TEST(testWriteStructure());
+  TEST(testVillage());
+  TEST(testVillageRead(0x80));
+  TEST(testVillageRead(0x98)); // 1.26.71
+  TEST(testComparatorCode());
+  TEST(testLibFile());
+  TEST(gFailures += testVersions());
+  TEST(gFailures += testBlockStates());
+  TEST(testWriteSgpk());
+  TEST(testMips());
+  TEST(testPanel());
+  TEST(testFloaters());
+  TEST(testCanvas({}));
+  TEST(testGhostMesh());
+  TEST(testCameraScan());
+  TEST(testJavaBlocks());
+  TEST(testUpgradeBedrock());
+  TEST(testJavaEntities());
+  TEST(testPointTransform());
 #ifdef LAMIUM_TEST_JSON
-  testEntityGeometry();
-  gFailures += testSettingsEntities();
+  TEST(testEntityGeometry());
+  TEST(gFailures += testSettingsEntities());
 #else
   std::printf("(entity models not tested: no nlohmann/json)\n");
 #endif
-  testMaterials();
-  testPaletteIndex();
-  testHeldItem();
-  testShapes();
-  testNames();
-  testMenuLimits();
-  testBrArchive();
-  testVerify();
-  testMemory();
-  testItemNbt();
-  testRay();
-  testParse();
-  testTransforms();
-  testStates();
-  testProjection();
-  testHelpers();
-  testFigures();
-  testSoul();
-  testBot();
-  testEasyPlace();
-  if (gFailures) {
-    std::printf("%d check(s) failed\n", gFailures);
-    return 1;
+  TEST(testMaterials());
+  TEST(testPaletteIndex());
+  TEST(testHeldItem());
+  TEST(testShapes());
+  TEST(testNames());
+  TEST(testMenuLimits());
+  TEST(testBrArchive());
+  TEST(testVerify());
+  TEST(testMemory());
+  TEST(testItemNbt());
+  TEST(testRay());
+  TEST(testParse());
+  TEST(testTransforms());
+  TEST(testStates());
+  TEST(testProjection());
+  TEST(testHelpers());
+  TEST(testFigures());
+  TEST(testSoul());
+  TEST(testBot());
+  TEST(testEasyPlace());
+#undef TEST
+  return out;
+}
+
+/** Runs the tests in several processes at once, each taking the next one not started yet. */
+int main(int argc, char **argv) {
+  const auto tests = allTests(argc > 1 ? argv[1] : nullptr);
+  auto *next = static_cast<std::atomic<std::size_t> *>(
+      mmap(nullptr, sizeof(std::atomic<std::size_t>), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  if (next == MAP_FAILED) return std::printf("mmap failed\n"), 1;
+  new (next) std::atomic<std::size_t>(0);
+  std::fflush(nullptr);
+  const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+  std::vector<pid_t> children;
+  for (unsigned w = 0; w < workers; w++) {
+    const pid_t child = fork();
+    if (child < 0) return std::printf("fork failed\n"), 1;
+    if (child == 0) {
+      for (std::size_t i; (i = next->fetch_add(1)) < tests.size();) {
+        const auto t0 = std::chrono::steady_clock::now();
+        tests[i].second();
+        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - t0;
+        if (took.count() > 5) std::printf("  %s: %.0f s\n", tests[i].first, took.count());
+      }
+      if (gFailures) std::printf("%d check(s) failed\n", gFailures);
+      std::fflush(nullptr);
+      std::exit(gFailures ? 1 : 0); // not _exit: leaks are looked for at the end
+    }
+    children.push_back(child);
   }
-  std::printf("all tests passed\n");
-  return 0;
+  bool ok = true;
+  for (const pid_t child : children) {
+    int status = 0;
+    ok &= waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  }
+  std::printf(ok ? "all tests passed\n" : "some tests failed\n");
+  return ok ? 0 : 1;
 }

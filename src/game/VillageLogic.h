@@ -1,7 +1,8 @@
 #pragma once
 // 村庄显示：数据、从内存读村庄（带检查，电脑上能用假内存测）、村庄中心、铁傀儡生成区、生成条件。
 //
-// 内存布局是按 1.26.66 逆向的（推导见 docs/开发.md「村庄」），读的时候不核对游戏版本，只检查数据像不像：
+// 内存布局先按 1.26.66 逆向（推导见 docs/开发.md「村庄」），再对着每个适配过的版本的代码核对过：只有 POIInstance 里
+// 位置那一段会挪（GameData::villagePoi），别的都一样。读的时候不核对游戏版本，只检查数据像不像：
 // 哈希表顺着链表数出来的个数要等于它记的个数、vector 的三个指针要排好、村庄范围要合理、
 // 认领表第 t 格（和第 t 个没人认领的列表）里 POI 的类型要是 t。读法由 Mem 决定（游戏里是 ReadableMap：
 // 地址不在内存表里就不读），偏移不对也不会崩，只会读不出来。
@@ -42,7 +43,7 @@ struct VillageData {
 };
 struct VillageScan {
   std::string error;      // 空 = 读到了
-  bool confirmed = false; // 是逆向过的 1.26.66；别的版本只是数据检查通过
+  bool confirmed = false; // 适配过的版本；别的版本只是数据检查通过
   int skipped = 0;        // 数据不像、没显示的村庄
   std::vector<VillageData> villages;
 };
@@ -124,9 +125,9 @@ template <class Mem> struct Reader {
  *           +0x60 认领表 unordered_map<ActorUniqueID, array<weak_ptr<POIInstance>, 3>>，节点 +0x10 村民 ID，+0x18 起三格；
  *           +0x88 四个住户表（村民、铁傀儡、袭击者、猫，各 0x28），节点 +0x10 ID，+0x20 三个 int 位置；
  *           +0x128 六个 float 村庄范围。
- *   POIInstance +0x80 三个 int 位置，+0x90 认领数，+0x98 容量，+0xac 类型。
+ *   POIInstance +poiOff 三个 int 位置，往后 +0x10 认领数，+0x18 容量，+0x2c 类型（poiOff：1.26.66 及更早 0x80，1.26.71 0x98）。
  */
-template <class Mem> VillageData readVillage(Reader<Mem> &r, std::uintptr_t v) {
+template <class Mem> VillageData readVillage(Reader<Mem> &r, std::uintptr_t v, std::size_t poiOff) {
   constexpr std::size_t kMax = 4096;
   VillageData d;
   for (int i = 0; i < 6; i++) d.bounds[i] = r.template get<float>(v + 0x128 + 4 * std::uintptr_t(i));
@@ -144,12 +145,13 @@ template <class Mem> VillageData readVillage(Reader<Mem> &r, std::uintptr_t v) {
   auto addPoi = [&](std::uintptr_t poi, int t, bool claimed) -> int {
     if (auto it = poiIndex.find(poi); it != poiIndex.end()) return it->second;
     VillagePoi p;
-    p.x = r.i32(poi + 0x80);
-    p.y = r.i32(poi + 0x84);
-    p.z = r.i32(poi + 0x88);
-    p.owners = int(std::min<std::uintptr_t>(r.ptr(poi + 0x90), 1u << 30));
-    p.capacity = int(std::min<std::uintptr_t>(r.ptr(poi + 0x98), 1u << 30));
-    p.type = r.i32(poi + 0xac);
+    const auto at = poi + poiOff;
+    p.x = r.i32(at);
+    p.y = r.i32(at + 4);
+    p.z = r.i32(at + 8);
+    p.owners = int(std::min<std::uintptr_t>(r.ptr(at + 0x10), 1u << 30));
+    p.capacity = int(std::min<std::uintptr_t>(r.ptr(at + 0x18), 1u << 30));
+    p.type = r.i32(at + 0x2c);
     p.claimed = claimed;
     r.check(p.type == t && sanePos(p.x, p.y, p.z));
     if (r.failed()) return -1;

@@ -37,6 +37,7 @@ inline constexpr GameData kGame_1_26_52 = {
                           0xf8a4244, 0xf8a4278, 0xf8a4298, 0xf8a4008, 0xf8a3fe0},
     },
     .hovertextSlot = 55,
+    .villagePoi = 0x80,
 };
 
 } // namespace lamium::game

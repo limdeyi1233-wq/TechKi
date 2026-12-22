@@ -14,6 +14,7 @@
 #include "schematic/BlockEntities.h"
 #include "schematic/Entities.h"
 #include "schematic/JavaBlocks.h"
+#include "schematic/Neighbours.h"
 
 namespace lamium::schematic {
 
@@ -877,6 +878,8 @@ McStructure loadAny(const std::filesystem::path &path) {
 McStructure loadStructure(const std::filesystem::path &path) {
   auto s = loadAny(path);
   for (auto &b : s.palette) upgradeBedrockBlock(b); // a file from an older game: today's names
+  joinDoorHalves(s);
+  fillStairCorners(s);
   applyBlockColors(s);
   return s;
 }

@@ -54,7 +54,4 @@ bool layerShown(const Placement &p, int y);
 /** Block states as they must look in the world after the transform. */
 StateMap transformStates(const StateMap &states, const Transform &t);
 
-/** True for states we cannot turn yet; they are skipped when the placement is turned. */
-bool isUnturnableState(std::string_view name);
-
 } // namespace lamium::schematic

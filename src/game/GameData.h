@@ -89,17 +89,6 @@ struct KnownVtable {
   std::uintptr_t va;
 };
 
-/** 某个地址上应该是哪条指令。 */
-struct CodeWord {
-  std::uintptr_t va;
-  std::uint32_t word;
-};
-/** 村庄：布局是对着哪一版的代码逆向的。只有那一版填：VillageManager 虚表，和用到每个偏移的那条指令。 */
-struct VillageCode {
-  std::uintptr_t managerVt; // 0：没逆向过这一版
-  CodeWord code[12];        // 没用到的是 0
-};
-
 /**
  * 一个版本的全部数据。里面没有指针，每个版本一样大：各版本的安装包编出来除了这一块逐字节相同，git 只要存一份
  * （tools/pack.py）。
@@ -112,7 +101,7 @@ struct GameData {
   EasyPlaceAt easy;
   SoulAt soul;
   std::size_t hovertextSlot; // Item::appendFormattedHovertext(stack, level, text, showCategory)
-  VillageCode village{};
+  std::size_t villagePoi;    // 村庄：POIInstance → 位置（三个 int）；认领数、容量、类型跟在后面，间隔各版本一样
   KnownVtable vtables[48]{}; // 有 RTTI 类名的版本是空的；没用到的是 0
 
   [[nodiscard]] std::span<const KnownVtable> knownVtables() const {

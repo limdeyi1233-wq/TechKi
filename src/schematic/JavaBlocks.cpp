@@ -10,6 +10,7 @@
 
 #include "assets/Image.h"
 #include "schematic/Materials.h"
+#include "schematic/Neighbours.h"
 
 namespace lamium::schematic {
 
@@ -346,6 +347,43 @@ JavaBlock parseJavaState(std::string_view text) {
   return b;
 }
 
+namespace {
+
+/**
+ * What the table has wrong, and the states newer than it, straight from the Java properties. Games before 1.26.51 do
+ * not have the new ones: nothing looks for them there.
+ */
+void fromJavaProps(BlockSpec &b, std::string_view name, const JavaProps &props) {
+  auto prop = [&](std::string_view key) -> std::string_view {
+    const auto it = props.find(key);
+    return it == props.end() ? std::string_view{} : std::string_view(it->second);
+  };
+  auto bit = [&](std::string_view key, std::string_view state, std::string_view on = "true") {
+    if (const auto v = prop(key); !v.empty()) b.states[std::string(state)] = std::int32_t(v == on);
+  };
+  // 表里漏斗反了：Java 的 enabled=true（没被红石锁住）是基岩版的 toggle_bit=0
+  if (name == "hopper") bit("enabled", "toggle_bit", "false");
+  // 表里地上和天花板的拉杆有一半反了：照着样子对的，不是照着开没开
+  if (name == "lever") bit("powered", "open_bit");
+  constexpr std::string_view kSides[] = {"north", "east", "south", "west"};
+  const std::string_view bedrock = stripNs(b.name);
+  const bool wire = bedrock == "redstone_wire";
+  if (wire || bedrock == "trip_wire" || bedrock == "chorus_plant" || joinsSides(b.name))
+    for (const auto side : kSides) {
+      const auto v = prop(side);
+      if (wire && !v.empty()) b.states["redstone_" + std::string(side)] = std::string(v);
+      else if (!wire) bit(side, "minecraft:connection_" + std::string(side));
+    }
+  if (bedrock == "chorus_plant") bit("up", "minecraft:connection_up"), bit("down", "minecraft:connection_down");
+  if (bedrock.ends_with("_stairs"))
+    if (const auto shape = prop("shape"); !shape.empty())
+      b.states["minecraft:corner"] = std::string(shape == "straight" ? "none" : shape);
+  if (name == "repeater") bit("locked", "locked");
+  if (name == "scaffolding") bit("bottom", "bottom");
+}
+
+} // namespace
+
 std::optional<Converted> javaToBedrock(const JavaBlock &java) {
   const auto &t = table();
   if (!t.ok) return std::nullopt;
@@ -381,10 +419,7 @@ std::optional<Converted> javaToBedrock(const JavaBlock &java) {
   }
   if (!target || *target >= t.targets.size()) return std::nullopt;
   out.block = t.targets[*target];
-  // 表里漏斗反了：Java 的 enabled=true（没被红石锁住）是基岩版的 toggle_bit=0
-  if (name == "hopper")
-    if (auto it = java.props.find("enabled"); it != java.props.end())
-      out.block.states["toggle_bit"] = std::int32_t(it->second == "false" ? 1 : 0);
+  fromJavaProps(out.block, name, java.props);
   if (out.block.name == "minecraft:water" || out.block.name == "minecraft:flowing_water") out.waterlogged = false;
   return out;
 }

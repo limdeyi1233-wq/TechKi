@@ -5,6 +5,7 @@
 // servers too: it is the client's input.
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 namespace lamium::game::input {

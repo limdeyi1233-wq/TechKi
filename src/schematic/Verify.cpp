@@ -65,21 +65,79 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z) {
   return liquidFamily(w.name) == "water" && isLiquidSource(w) ? e : -1;
 }
 
-bool isVolatileState(std::string_view key) {
-  static constexpr std::array<std::string_view, 22> kKeys = {
-      "update_bit", "persistent_bit", "stability", "stability_check", "age_bit",
-      "drag_down", // bubble columns follow the block under them
-      // set by redstone and by the machine running, not by whoever built it
+namespace {
+
+/** States that come by themselves on every block that has them. */
+bool comesByItselfState(std::string_view key) {
+  static constexpr std::string_view kKeys[] = {
+      // redstone, and machines running
       "redstone_signal", "rail_data_bit", "toggle_bit", "powered_bit", "triggered_bit", "output_lit_bit",
-      "button_pressed_bit", "crafting", "attached_bit", "sculk_sensor_phase", "bloom", "big_dripleaf_tilt",
-      "vault_state", "trial_spawner_state", "honey_level", "moisturized_amount"};
+      "button_pressed_bit", "crafting", "attached_bit", "sculk_sensor_phase", "bloom", "big_dripleaf_tilt", "vault_state",
+      "trial_spawner_state", "ominous", "locked", "potent_sulfur_state",
+      // growth, weather, use
+      "age", "age_bit", "growth", "kelp_age", "weeping_vines_age", "twisting_vines_age", "growing_plant_age",
+      "propagule_stage", "bamboo_leaf_size", "bamboo_stalk_thickness", "honey_level", "moisturized_amount",
+      "rehydration_level", "composter_fill_level", "cracked_state", "brushed_progress", "occupied_bit", "dead_bit",
+      "covered_bit", "creaking_heart_state", "active",
+      // what the game works out from the blocks around
+      "minecraft:corner", "wall_post_bit", "in_wall_bit", "dripstone_thickness", "bottom", "tip", "suspended_bit",
+      "powered_shelf_type", "big_dripleaf_head", "drag_down", "stability", "stability_check", "persistent_bit",
+      // what is inside
+      "item_frame_map_bit", "item_frame_photo_bit", "brewing_stand_slot_a_bit", "brewing_stand_slot_b_bit",
+      "brewing_stand_slot_c_bit",
+      // only commands and world generation set them
+      "update_bit", "deprecated", "natural", "can_summon", "infiniburn_bit", "explode_bit", "disarmed_bit",
+      "huge_mushroom_bits", "coral_fan_direction"};
+  // One per side, of fences, panes, walls, redstone dust, pale moss carpet.
+  static constexpr std::string_view kSides[] = {"minecraft:connection_", "redstone_", "wall_connection_type_",
+                                                "pale_moss_carpet_side_"};
   for (auto k : kKeys)
     if (key == k) return true;
+  for (auto k : kSides)
+    if (key.starts_with(k)) return true;
   return false;
 }
 
+int intState(const StateMap &states, std::string_view key) {
+  const auto it = states.find(key);
+  const auto *v = it == states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+  return v ? *v : 0;
+}
+
+} // namespace
+
+bool isPlacedState(const BlockSpec &b, std::string_view key) {
+  const auto n = shortName(b.name);
+  auto has = [&](std::string_view k) { return b.states.find(k) != b.states.end(); };
+  const bool turns = key == "direction" || key == "minecraft:cardinal_direction";
+  if (key == "growth" && (n == "pink_petals" || n == "wildflowers" || n == "leaf_litter")) return true; // how many
+  if (n.ends_with("hanging_sign")) { // two chains, or one point it hangs from: then it turns in sixteenths
+    const bool point = intState(b.states, "hanging") && intState(b.states, "attached_bit");
+    if (key == "attached_bit") return true;
+    if (key == "ground_sign_direction") return point;
+    if (key == "facing_direction") return !point;
+  }
+  if (comesByItselfState(key)) return false;
+  if (has("door_hinge_bit")) { // the game reads the hinge in the upper half, the rest in the lower one
+    const bool upper = intState(b.states, "upper_block_bit");
+    if (key == "door_hinge_bit") return upper;
+    if (turns || key == "open_bit") return !upper;
+  }
+  if (turns && n == "pumpkin") return false;
+  if (key == "facing_direction" && (n == "melon_stem" || n == "pumpkin_stem")) return false; // toward its fruit
+  if (key == "pillar_axis" && (n == "quartz_block" || n == "smooth_quartz" || n == "purpur_block")) return false;
+  if ((key == "minecraft:vertical_half" || key == "top_slot_bit") && n.ends_with("slab") &&
+      n.find("double") != std::string_view::npos)
+    return false;
+  if (key == "cauldron_liquid") return intState(b.states, "fill_level") != 0;
+  if (key == "open_bit" && n == "barrel") return false;           // someone looking inside
+  if (key == "lit" && n.ends_with("copper_bulb")) return false;   // toggled by redstone pulses
+  if (key == "hanging" && n.starts_with("suspicious_")) return false; // nothing under it
+  return true;
+}
+
 std::string_view runningName(std::string_view name) {
-  static constexpr std::array<std::pair<std::string_view, std::string_view>, 9> kSame = {{
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kSame = {{
       {"lit_furnace", "furnace"},
       {"lit_blast_furnace", "blast_furnace"},
       {"lit_smoker", "smoker"},
@@ -89,11 +147,39 @@ std::string_view runningName(std::string_view name) {
       {"unlit_redstone_torch", "redstone_torch"},
       {"powered_repeater", "unpowered_repeater"},
       {"powered_comparator", "unpowered_comparator"},
+      {"cave_vines_body_with_berries", "cave_vines"},
+      {"cave_vines_head_with_berries", "cave_vines"},
+      {"open_eyeblossom", "closed_eyeblossom"}, // by the time of day
   }};
   const auto n = shortName(name);
   for (const auto &[from, to] : kSame)
     if (n == from) return to;
   return n;
+}
+
+namespace {
+
+/** Whether the world's block has this state of the expected one otherwise. */
+bool differs(const BlockSpec &expected, std::string_view key, const StateValue &value, const StateMap &actual) {
+  const auto it = actual.find(key);
+  if (it == actual.end() || it->second == value || !isPlacedState(expected, key)) return false;
+  if (key == "torch_facing_direction") { // standing on the floor: either name
+    auto floor = [](const StateValue &v) {
+      const auto *s = std::get_if<std::string>(&v);
+      return s && (*s == "top" || *s == "unknown");
+    };
+    return !(floor(value) && floor(it->second));
+  }
+  return true;
+}
+
+} // namespace
+
+std::vector<std::string> wrongStates(const BlockSpec &expected, const StateMap &actualStates) {
+  std::vector<std::string> out;
+  for (const auto &[key, value] : expected.states)
+    if (differs(expected, key, value, actualStates)) out.push_back(key);
+  return out;
 }
 
 CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates) {
@@ -110,13 +196,8 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
     return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;
   }
   if (expected.name == actualName || runningName(expected.name) == runningName(actualName)) {
-    const bool fire = shortName(expected.name) == "fire" || shortName(expected.name) == "soul_fire";
-    const bool bulb = shortName(expected.name).ends_with("copper_bulb"); // lit: toggled by redstone pulses
-    for (const auto &[key, value] : expected.states) {
-      if (isVolatileState(key) || (fire && key == "age") || (bulb && key == "lit")) continue; // fire ages by itself
-      auto it = actualStates.find(key);
-      if (it == actualStates.end() || it->second != value) return CellStatus::WrongState;
-    }
+    for (const auto &[key, value] : expected.states)
+      if (differs(expected, key, value, actualStates)) return CellStatus::WrongState;
     return CellStatus::Correct;
   }
   if (isReplaceable(expected.name) && haveNothing) return CellStatus::Correct;

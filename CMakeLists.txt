@@ -54,6 +54,7 @@ add_library(lamium_core STATIC
     src/schematic/Placement.cpp
     src/schematic/Materials.cpp
     src/schematic/Names.cpp
+    src/schematic/Neighbours.cpp
     src/schematic/PaletteIndex.cpp
     src/schematic/Verify.cpp
     src/schematic/EasyPlace.cpp
@@ -88,7 +89,7 @@ if(NOT ANDROID)
     foreach(mod TechKi Bot ItemFlat)
         techki_versions_source("${CMAKE_BINARY_DIR}/gen/All${mod}.cpp" ${mod} "${TECHKI_KNOWN_VERSIONS}")
     endforeach()
-    add_executable(lamium_tests tests/Tests.cpp tests/VersionsTest.cpp "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp"
+    add_executable(lamium_tests tests/Tests.cpp tests/StatesTest.cpp tests/TurnTest.cpp tests/VersionsTest.cpp "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp"
         "${CMAKE_BINARY_DIR}/gen/AllBot.cpp" "${CMAKE_BINARY_DIR}/gen/AllItemFlat.cpp")
     target_link_libraries(lamium_tests PRIVATE lamium_core)
     add_test(NAME lamium_tests COMMAND lamium_tests "${CMAKE_CURRENT_LIST_DIR}/tests/data")
@@ -99,6 +100,20 @@ if(NOT ANDROID)
         target_sources(lamium_tests PRIVATE src/render/EntityGeo.cpp src/Settings.cpp tests/SettingsTest.cpp)
         target_include_directories(lamium_tests SYSTEM PRIVATE "${LAMIUM_JSON_INCLUDE}")
         target_compile_definitions(lamium_tests PRIVATE LAMIUM_TEST_JSON=1)
+    endif()
+    # The mods' own checks, run on a real libminecraftpe.so: tools/check_game.sh. Needs the preloader's headers, which
+    # the Android build fetched.
+    find_path(LAMIUM_PRELOADER_INCLUDE pl/memory/Hook.hpp
+        HINTS "${CMAKE_CURRENT_LIST_DIR}/build-android/_deps/preloader_android-src/include")
+    if(LAMIUM_PRELOADER_INCLUDE)
+        add_executable(techki_realcheck EXCLUDE_FROM_ALL
+            tools/realcheck/RealCheck.cpp tools/realcheck/LightCheck.cpp
+            src/game/ServerBridge.cpp src/game/EasyPlace.cpp src/game/InputAssist.cpp src/game/NightVision.cpp
+            src/game/SoulFreecam.cpp src/game/ShulkerTip.cpp src/game/CameraProbe.cpp
+            "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp" "${CMAKE_BINARY_DIR}/gen/AllBot.cpp" "${CMAKE_BINARY_DIR}/gen/AllItemFlat.cpp")
+        target_include_directories(techki_realcheck SYSTEM PRIVATE "${LAMIUM_PRELOADER_INCLUDE}")
+        target_link_libraries(techki_realcheck PRIVATE lamium_core ${CMAKE_DL_LIBS})
+        target_link_options(techki_realcheck PRIVATE -Wl,--wrap=dlopen -Wl,--wrap=dlsym)
     endif()
     return()
 endif()

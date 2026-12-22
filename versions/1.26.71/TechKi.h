@@ -39,6 +39,7 @@ inline constexpr GameData kGame_1_26_71 = {
                           0xf9c6f98, 0xf9c6fcc, 0xf9c6fec, 0xf9c6d48, 0xf9c6d20},
     },
     .hovertextSlot = 54,
+    .villagePoi = 0x98,
     .vtables = {
         {"12ServerPlayer", 0x13dba9a8},
         {"6Player", 0x13e7b6a0},
@@ -67,6 +68,7 @@ inline constexpr GameData kGame_1_26_71 = {
         {"16StringByteOutput", 0x139e8108},
         {"21DefaultDataLoadHelper", 0x13c55ef8},
         {"10BlockActor", 0x13f34ba0},
+        {"20ComparatorBlockActor", 0x13f38030},
         {"19LevelRendererPlayer", 0x13c0d4b8},
         {"28BaseLightTextureImageBuilder", 0x13c0c070},
         {"30NetherLightTextureImageBuilder", 0x139c1198},

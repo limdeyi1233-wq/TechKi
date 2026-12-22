@@ -47,14 +47,14 @@ struct Shape {
 };
 
 /** Blocks joined to their neighbours by arms (fences, panes): their shape depends on the cells around. */
-enum class Family { None, Fence, Pane };
+enum class Family { None, Fence, BrickFence, Pane };
 Family connectFamily(std::string_view name);
 
 /** Whether a block is drawn as a whole cube (neighbouring fences join it, its neighbours hide faces). */
 bool isFullCube(const schematic::BlockSpec &b);
 
-/** Whether the arms of a block of family f reach a neighbour with this name. */
-bool joins(Family f, const schematic::BlockSpec &neighbour);
+/** Whether the arms of a block of family f reach this neighbour, (dx, dz) from it (in the frame of its states). */
+bool joins(Family f, const schematic::BlockSpec &neighbour, int dx, int dz);
 
 /** Side (dx, dz: one of the four horizontal neighbours, in the block's own frame) -> whether an arm goes there. */
 using ConnectFn = std::function<bool(int dx, int dz)>;

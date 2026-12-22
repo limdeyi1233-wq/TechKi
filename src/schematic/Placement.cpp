@@ -1,7 +1,9 @@
 #include "schematic/Placement.h"
 
 #include <array>
+#include <string>
 #include <string_view>
+#include <utility>
 
 namespace lamium::schematic {
 
@@ -115,37 +117,106 @@ constexpr std::array<int, 4> kCardToDir{2, 3, 0, 1};
 constexpr std::array<int, 4> kWeirdoToCard{1, 3, 2, 0};
 constexpr std::array<int, 4> kCardToWeirdo{3, 0, 2, 1};
 
-StateValue transformOne(std::string_view name, const StateValue &value, const Transform &t) {
-  if (const auto *s = std::get_if<std::string>(&value)) {
-    for (int i = 0; i < 4; i++)
-      if (*s == kCardNames[std::size_t(i)]) return std::string(kCardNames[std::size_t(mapCard(i, t))]);
-    if (name == "pillar_axis" && (t.rot & 1)) {
-      if (*s == "x") return std::string("z");
-      if (*s == "z") return std::string("x");
+bool has(const StateMap &states, std::string_view key) { return states.find(key) != states.end(); }
+
+int intOf(const StateMap &states, std::string_view key, int fallback) {
+  const auto it = states.find(key);
+  const auto *v = it == states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+  return v ? *v : fallback;
+}
+
+int cardOf(std::string_view name) {
+  for (int i = 0; i < 4; i++)
+    if (name == kCardNames[std::size_t(i)]) return i;
+  return -1;
+}
+
+/** One side's name turned; "up", "down" and anything else as they are. */
+std::string turnName(std::string_view name, const Transform &t) {
+  const int c = cardOf(name);
+  return std::string(c < 0 ? name : kCardNames[std::size_t(mapCard(c, t))]);
+}
+
+/** Bits that stand for the four sides: those of value moved to the sides they turn to, the others kept. */
+int turnBits(int value, const std::array<int, 4> &bitOfCard, const Transform &t) {
+  int out = value;
+  for (int b : bitOfCard) out &= ~b;
+  for (int i = 0; i < 4; i++)
+    if (value & bitOfCard[std::size_t(i)]) out |= bitOfCard[std::size_t(mapCard(i, t))];
+  return out;
+}
+
+/** huge_mushroom_bits 1..9: which cap piece, north-west to south-east in rows of three from above. */
+int turnMushroom(int v, const Transform &t) {
+  if (v < 1 || v > 9 || v == 5) return v; // all pores, the middle, the stem
+  int x = (v - 1) % 3 - 1, z = (v - 1) / 3 - 1;
+  if (t.mirrorX) x = -x;
+  if (t.mirrorZ) z = -z;
+  for (int i = 0; i < (t.rot & 3); i++) x = -std::exchange(z, x);
+  return (z + 1) * 3 + (x + 1) + 1;
+}
+
+int turnRail(int v, const Transform &t) {
+  // 0 north-south, 1 east-west; 2..5 rising toward east, west, north, south; 6..9 curves joining
+  // south-east, south-west, north-west, north-east.
+  if (v < 0 || v > 9) return v;
+  if (v <= 1) return (t.rot & 1) ? 1 - v : v;
+  if (v <= 5) {
+    constexpr int kRiseToCard[4] = {1, 3, 0, 2};
+    constexpr int kCardToRise[4] = {4, 2, 5, 3};
+    return kCardToRise[std::size_t(mapCard(kRiseToCard[v - 2], t))];
+  }
+  constexpr int kCurve[4][2] = {{2, 1}, {2, 3}, {0, 3}, {0, 1}};
+  const int a = mapCard(kCurve[v - 6][0], t), b = mapCard(kCurve[v - 6][1], t);
+  for (int i = 0; i < 4; i++)
+    if ((kCurve[i][0] == a && kCurve[i][1] == b) || (kCurve[i][0] == b && kCurve[i][1] == a)) return 6 + i;
+  return v;
+}
+
+/** The value of a state after the turn; states is the whole block (some names mean different things by block). */
+StateValue turnValue(const StateMap &states, std::string_view name, const StateValue &value, const Transform &t) {
+  const bool flipped = t.mirrorX != t.mirrorZ, quarter = t.rot & 1; // left and right change places; x and z do
+  if (const auto *text = std::get_if<std::string>(&value)) {
+    const std::string_view s = *text;
+    if (const int c = cardOf(s); c >= 0) {
+      // Written a quarter off the side the block really faces: doors one clockwise of it, small dripleaves one
+      // counter-clockwise. Turning hides it, mirroring does not.
+      int off = 0;
+      if (name == "minecraft:cardinal_direction") {
+        if (has(states, "door_hinge_bit")) off = 1;
+        else if (has(states, "upper_block_bit")) off = 3;
+      }
+      return std::string(kCardNames[std::size_t((mapCard((c + 4 - off) % 4, t) + off) % 4)]);
+    }
+    if (name == "pillar_axis" || name == "portal_axis") {
+      if (quarter && s == "x") return std::string("z");
+      if (quarter && s == "z") return std::string("x");
+    } else if (name == "lever_direction") { // on the floor or ceiling: up_north_south, down_east_west…
+      const auto bar = s.find('_');
+      if (quarter && bar != std::string_view::npos)
+        return std::string(s.substr(0, bar)) + (s.ends_with("_north_south") ? "_east_west" : "_north_south");
+    } else if (name == "orientation") { // crafter: front_top
+      if (const auto bar = s.find('_'); bar != std::string_view::npos)
+        return turnName(s.substr(0, bar), t) + "_" + turnName(s.substr(bar + 1), t);
+    } else if (name == "minecraft:corner" && flipped) { // stairs: inner_left, outer_right…
+      if (s.ends_with("_left")) return std::string(s.substr(0, s.size() - 4)) + "right";
+      if (s.ends_with("_right")) return std::string(s.substr(0, s.size() - 5)) + "left";
     }
     return value;
   }
   const int v = std::get<std::int32_t>(value);
   if (name == "facing_direction") {
-    int c = facingToCard(v);
+    const int c = facingToCard(v);
     return c < 0 ? v : kCardToFacing[std::size_t(mapCard(c, t))];
   }
-  if (name == "direction" && v >= 0 && v < 4) return kCardToDir[std::size_t(mapCard(kDirToCard[std::size_t(v)], t))];
-  if (name == "rail_direction" && v >= 0 && v < 10) {
-    // 0 north-south, 1 east-west; 2..5 rising toward east, west, north, south; 6..9 curves joining
-    // south-east, south-west, north-west, north-east.
-    if (v <= 1) return (t.rot & 1) ? 1 - v : v;
-    if (v <= 5) {
-      constexpr int kRiseToCard[4] = {1, 3, 0, 2};
-      constexpr int kCardToRise[4] = {4, 2, 5, 3};
-      return kCardToRise[std::size_t(mapCard(kRiseToCard[v - 2], t))];
+  if (name == "direction" && v >= 0 && v < 4) {
+    if (has(states, "upside_down_bit") && has(states, "open_bit")) { // trapdoors count like stairs
+      return kCardToWeirdo[std::size_t(mapCard(kWeirdoToCard[std::size_t(v)], t))];
     }
-    constexpr int kCurve[4][2] = {{2, 1}, {2, 3}, {0, 3}, {0, 1}};
-    const int a = mapCard(kCurve[v - 6][0], t), b = mapCard(kCurve[v - 6][1], t);
-    for (int i = 0; i < 4; i++)
-      if ((kCurve[i][0] == a && kCurve[i][1] == b) || (kCurve[i][0] == b && kCurve[i][1] == a)) return 6 + i;
-    return v;
+    const int off = has(states, "door_hinge_bit") ? 1 : 0; // doors: as in cardinal_direction above
+    return kCardToDir[std::size_t((mapCard((kDirToCard[std::size_t(v)] + 4 - off) % 4, t) + off) % 4)];
   }
+  if (name == "rail_direction") return turnRail(v, t);
   if (name == "weirdo_direction" && v >= 0 && v < 4)
     return kCardToWeirdo[std::size_t(mapCard(kWeirdoToCard[std::size_t(v)], t))];
   if (name == "ground_sign_direction" && v >= 0 && v < 16) {
@@ -156,20 +227,36 @@ StateValue transformOne(std::string_view name, const StateValue &value, const Tr
     q = (q + 4 * t.rot) % 16;
     return (q + 8) % 16;
   }
+  if (name == "door_hinge_bit") return flipped ? (v ? 0 : 1) : v;
+  if (name == "powered_shelf_type") return flipped && (v == 1 || v == 3) ? 4 - v : v; // 1 right, 2 middle, 3 left
+  if (name == "coral_direction" && v >= 0 && v < 4) { // 0 west, 1 east, 2 north, 3 south
+    constexpr int kToCard[4] = {3, 1, 0, 2}, kFromCard[4] = {2, 1, 3, 0};
+    return kFromCard[std::size_t(mapCard(kToCard[v], t))];
+  }
+  if (name == "coral_fan_direction") return quarter && (v == 0 || v == 1) ? 1 - v : v;
+  if (name == "vine_direction_bits") return turnBits(v, {4, 8, 1, 2}, t);
+  if (name == "multi_face_direction_bits") return turnBits(v, {16, 32, 4, 8}, t); // 1 down, 2 up
+  if (name == "huge_mushroom_bits") return turnMushroom(v, t);
+  if (name == "rotation" && v >= 0 && v < 4) { // jigsaw: where its top points when it faces up or down
+    const int facing = intOf(states, "facing_direction", -1);
+    if (facing == 1) return mapCard(v, t);
+    if (facing == 0) return (4 - mapCard((4 - v) % 4, t)) % 4;
+  }
   return value;
 }
 
 } // namespace
 
-bool isUnturnableState(std::string_view name) {
-  return name == "vine_direction_bits" || name == "multi_face_direction_bits" ||
-         name == "huge_mushroom_bits" || name == "coral_direction" || name == "facing_direction_bits";
-}
-
 StateMap transformStates(const StateMap &states, const Transform &t) {
   if (t.isIdentity()) return states;
   StateMap out;
-  for (const auto &[name, value] : states) out.emplace(name, transformOne(name, value, t));
+  for (const auto &[name, value] : states) {
+    // One state per side (walls, fences' and panes' connections, redstone, pale moss carpet): it moves with the side.
+    if (const auto bar = name.rfind('_'); bar != std::string::npos && cardOf(std::string_view(name).substr(bar + 1)) >= 0)
+      out.emplace(name.substr(0, bar + 1) + turnName(std::string_view(name).substr(bar + 1), t), value);
+    else
+      out.emplace(name, turnValue(states, name, value, t));
+  }
   return out;
 }
 

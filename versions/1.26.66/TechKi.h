@@ -38,23 +38,7 @@ inline constexpr GameData kGame_1_26_66 = {
                           0x100a2060, 0x100a2094, 0x100a20b4, 0x100a1e24, 0x100a1dfc},
     },
     .hovertextSlot = 55,
-    // 村庄的布局是对着这一版逆向的（推导见 docs/开发.md「村庄」）：用到每个偏移的那条指令
-    .village = {
-        .managerVt = 0x13cb30a8,
-        .code = {
-            {0xf99657c, 0xf9403c15}, // ldr x21, [x0, #0x78]      VillageManager 村庄表第一个节点
-            {0xf996588, 0xf94012b4}, // ldr x20, [x21, #0x20]     节点里的 Village*
-            {0xf9915dc, 0xf9403a73}, // ldr x19, [x19, #0x70]     认领表第一个节点
-            {0xf991638, 0xf9400a62}, // ldr x2, [x19, #0x10]      村民 ID
-            {0xf991678, 0xf9401260}, // ldr x0, [x19, #0x20]      weak_ptr 的控制块
-            {0xf990f1c, 0x910222e8}, // add x8, x23, #0x88        住户表
-            {0xf990f70, 0xf9400913}, // ldr x19, [x8, #0x10]      住户表第一个节点
-            {0xf9904d4, 0xbd412aad}, // ldr s13, [x21, #0x128]    村庄范围
-            {0xf98b708, 0xb9408002}, // ldr w2, [x0, #0x80]       POI 的 X
-            {0xf98b8a4, 0xb940ae82}, // ldr w2, [x20, #0xac]      POI 类型
-            {0xf9999ec, 0xa941a788}, // ldp x8, x9, [x28, #0x18]  没人认领的床
-        },
-    },
+    .villagePoi = 0x80,
 };
 
 } // namespace lamium::game

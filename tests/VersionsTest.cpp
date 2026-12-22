@@ -107,10 +107,9 @@ int testVersions() {
     }
     CHECK(classes.size() == known.size() && vas.size() == known.size());
     const std::string_view name = g->name;
-    if (name == "1.26.71") CHECK(classes.size() > 40 && classes.count("12ServerPlayer") && classes.count("8GameMode"));
+    if (name == "1.26.71") CHECK(classes.size() > 40 && classes.count("12ServerPlayer") && classes.count("8GameMode") && classes.count("20ComparatorBlockActor"));
     else CHECK(classes.empty());
-    CHECK((name == "1.26.66") == (g->village.managerVt != 0)); // 村庄只逆向过这一版
-    CHECK(!g->village.managerVt || (data(g->village.managerVt) && g->village.code[0].va && g->village.code[10].va));
+    CHECK(g->villagePoi == (name == "1.26.71" ? 0x98u : 0x80u)); // 1.26.71 的 POIInstance 前面多了 0x18 字节
   }
   CHECK(seen == names); // 每个版本一份
   CHECK(ticks.size() == count && upfcs.size() == count && regions.size() == count); // 没有两个版本抄成一样的

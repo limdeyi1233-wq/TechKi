@@ -1,5 +1,6 @@
 #include "schematic/PaletteIndex.h"
 
+#include <algorithm>
 #include <limits>
 
 #include "schematic/Verify.h"
@@ -16,14 +17,16 @@ void PaletteIndex::add(std::string name, StateMap states, std::uintptr_t handle)
 std::optional<PaletteIndex::Match> PaletteIndex::find(const BlockSpec &want) const {
   const auto it = mByName.find(want.name);
   if (it == mByName.end() || it->second.empty()) return std::nullopt;
+  std::vector<bool> placed; // which of want's states count
+  for (const auto &[key, value] : want.states) placed.push_back(isPlacedState(want, key));
   const Entry *best = nullptr;
   int bestMissing = std::numeric_limits<int>::max(), bestVolatile = 0;
   for (const auto &e : it->second) {
     int missing = 0, volatileMiss = 0;
+    std::size_t i = 0;
     for (const auto &[key, value] : want.states) {
       const auto f = e.states.find(key);
-      if (f != e.states.end() && f->second == value) continue;
-      (isVolatileState(key) ? volatileMiss : missing)++;
+      if (const bool counts = placed[i++]; f == e.states.end() || f->second != value) (counts ? missing : volatileMiss)++;
     }
     if (missing < bestMissing || (missing == bestMissing && volatileMiss < bestVolatile)) {
       best = &e;
@@ -41,6 +44,15 @@ std::vector<std::uintptr_t> PaletteIndex::handlesWhere(bool (*keep)(std::string_
   std::vector<std::uintptr_t> out;
   for (const auto &[name, entries] : mByName)
     if (keep(name))
+      for (const auto &e : entries) out.push_back(e.handle);
+  return out;
+}
+
+std::vector<std::uintptr_t> PaletteIndex::handlesWithState(bool (*keep)(std::string_view key)) const {
+  std::vector<std::uintptr_t> out;
+  for (const auto &[name, entries] : mByName)
+    if (!entries.empty() && std::any_of(entries[0].states.begin(), entries[0].states.end(),
+                                        [&](const auto &state) { return keep(state.first); }))
       for (const auto &e : entries) out.push_back(e.handle);
   return out;
 }

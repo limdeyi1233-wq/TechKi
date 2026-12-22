@@ -55,6 +55,34 @@ bool isTick(const std::uint32_t *w) {
   return true;
 }
 
+// Two virtual functions of the client (IClientInstance) the game's own use handler asks, read from that handler in
+// each build (the lambda registered for "button.build_or_interact"):
+// - worldInput: the keys go to the world now, no screen that takes them is over it (the handler's first question);
+// - useDelaySet: after using something at the air the game ignores further uses at the air for 200 ms; this sets until
+//   when. str x1, [x0, #off]; ret, with its getter (ldr x0, [x0, #off]; ret) in the slot before it.
+struct ClientSlots {
+  GameBuild build;
+  std::size_t worldInput, useDelaySet;
+};
+constexpr ClientSlots kClientSlots[] = {
+    {GameBuild::V1_21_130, 160, 382}, {GameBuild::V1_26_21, 159, 381}, {GameBuild::V1_26_33, 159, 380},
+    {GameBuild::V1_26_45, 157, 378},  {GameBuild::V1_26_52, 158, 379}, {GameBuild::V1_26_66, 156, 375},
+    {GameBuild::V1_26_71, 133, 337},
+};
+constexpr std::uint32_t kGet64 = 0xF9400000, kSet64 = 0xF9000001, kImm12 = 0xFFFu << 10, kRetWord = 0xD65F03C0;
+/**
+ * worldInput's code, near its start in every supported build: if (!client->isX()) return false; the top scene =
+ * client->topScene(); (then its answer). Anything else in that slot is not called.
+ */
+bool asksTopScene(const std::uint32_t *w) {
+  for (int i = 0; i < 16; i++, w++)
+    if (w[0] == 0xF9400008 && (w[1] & ~kImm12) == 0xF9400108 && w[2] == 0xD63F0100 && // ldr x8, [x0]; …; blr x8
+        (w[3] & 0xFFF8001F) == 0x36000000 && w[4] == 0xF9400268 && w[5] == 0xAA1303E0 && // tbz w0, #0; x0 = the client
+        (w[6] & ~kImm12) == 0xF9400109 && w[7] == 0x910003E8 && w[8] == 0xD63F0120) // …; mov x8, sp; blr x9
+      return true;
+  return false;
+}
+
 // InputHandler: std::multimap<std::uint32_t, ButtonHandler> of the "down" handlers at +0x18 and of the "up" ones at
 // +0x30, keyed by the FNV-1a hash of the button name. A libc++ tree: begin node, then the end node (its left child
 // is the root), then the size. Node: left, right, parent, colour, key at +0x20, ButtonHandler at +0x30:
@@ -69,12 +97,21 @@ constexpr std::size_t kFuncCallSlot = 6; // std::__function::__base: operator() 
 constexpr std::uint32_t kMoveCode[] = {0x6DBB23E9, 0xA9017BFD, 0xF90013F7, 0xA90357F6, 0xA9044FF4, 0x910043FD,
                                        0x2D408400, 0xAA0403F3, 0x2A0303F4, 0xAA0203F5, 0x2A0103F6, 0x1E202008,
                                        0x54000061, 0x1E202028, 0x54000340, 0x1E200802};
+// The same function in 1.21.130 / 1.26.21 / 1.26.33, compiled without a stack frame: its first 21 instructions, up to
+// and including the read of the button flags (ldr w8, [x0]). Same arguments, same state, same result.
+constexpr std::uint32_t kMoveLeafCode[] = {0xFC404000, 0x2F00E401, 0x5E0C0402, 0x1E202048, 0x1E210400, 0x540002A0,
+                                           0x2E20DC01, 0x1E2E1002, 0x7E30D821, 0x1E222020, 0x540009CD, 0x1E21C021,
+                                           0x5296E2E8, 0x72A71A28, 0x1E270103, 0x0E040422, 0x1E232020, 0x2E22FC00,
+                                           0x2F00E402, 0x1E60BC40, 0xB9400008};
 // MoveInputState: the button flags first (bits 9-16 the eight move directions), then the analog move vector.
 constexpr std::uint32_t kDirectionBits = 0x1FE00;
 struct Vec2 {
   float x, y;
 };
 using MoveFn = Vec2 (*)(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking);
+
+static_assert(std::size(kMoveCode) <= std::size(kTickHead) + kTickWindow &&
+              std::size(kMoveLeafCode) <= std::size(kTickHead) + kTickWindow); // the scan stops that far from the end
 
 using TickFn = void (*)(void *self, void *clientInstance, void *client, void *context, std::uint32_t multi);
 using CallFn = void (*)(void *func, std::uint8_t *focus, void *client);
@@ -93,6 +130,10 @@ int gInstallTries = 0;
 std::string gStatus = "自动按键：等待游戏加载";
 void *gOriginal = nullptr, *gMoveOriginal = nullptr;
 std::atomic_bool gMoveHooked{false};
+std::atomic_bool gMoveSeen{false}; // the game did come through the hook, on the client's thread
+std::atomic_bool gSneakGuard{false}; // the edge guard holds sneak instead
+const ClientSlots *gClientSlots = nullptr; // this build's
+std::atomic<World> gWorld{World::Unknown};
 std::atomic<std::thread::id> gClientThread{};
 std::atomic<float> gMargin{0.15f};
 std::atomic<std::uint64_t> gGuarded{0};
@@ -118,6 +159,12 @@ struct State {
   std::uint64_t lastCamFrame = 0;
   Clock::time_point camChanged{};
   std::uint64_t clicks = 0;
+  void *client = nullptr;         // the IClientInstance of the last tick
+  std::uintptr_t clientVt = 0;    // whose slots were looked at
+  std::size_t useDelayOff = 0;    // where the client keeps the use delay; 0: not found
+  std::uintptr_t worldInput = 0;  // the function; 0: not found
+  double guardWait = 0;           // seconds the edge guard was wanted without the move hook being reached
+  Clock::time_point lastTick{};
 } gState;
 
 bool readable(std::uintptr_t p) { return p >= 0x10000 && (p & 7) == 0; }
@@ -192,6 +239,37 @@ void check(void *self) {
   gState.usable = gState.counts[0] + gState.counts[1] + gState.counts[2] > 0;
 }
 
+/** The client's functions above: once per vtable, checked by their code. */
+void lookAtClient(void *client) {
+  auto &st = gState;
+  st.client = client;
+  const auto vt = *reinterpret_cast<const std::uintptr_t *>(client);
+  if (vt == st.clientVt) return;
+  st.clientVt = vt;
+  st.useDelayOff = 0;
+  st.worldInput = 0;
+  if (!gClientSlots || !readable(vt)) return;
+  const auto code = [&](std::size_t slot) -> std::uintptr_t {
+    const auto fn = reinterpret_cast<const std::uintptr_t *>(vt)[slot];
+    return fn >= gCodeLo && fn + 8 <= gCodeHi && (fn & 3) == 0 ? fn : 0;
+  };
+  if (const auto fn = code(gClientSlots->worldInput);
+      fn && fn + 128 <= gCodeHi && asksTopScene(reinterpret_cast<const std::uint32_t *>(fn)))
+    st.worldInput = fn;
+  const auto get = code(gClientSlots->useDelaySet - 1), set = code(gClientSlots->useDelaySet);
+  if (!get || !set) return;
+  const auto *g = reinterpret_cast<const std::uint32_t *>(get), *s = reinterpret_cast<const std::uint32_t *>(set);
+  if ((g[0] & ~kImm12) == kGet64 && g[1] == kRetWord && (s[0] & ~kImm12) == kSet64 && s[1] == kRetWord &&
+      (g[0] & kImm12) == (s[0] & kImm12))
+    st.useDelayOff = std::size_t((g[0] & kImm12) >> 10) * 8;
+}
+
+/** Lets the next use at the air through at once. */
+void clearUseDelay() {
+  if (gState.client && gState.useDelayOff)
+    *reinterpret_cast<std::int64_t *>(reinterpret_cast<std::uintptr_t>(gState.client) + gState.useDelayOff) = 0;
+}
+
 void afterTick(void *self, void *client) {
   auto &st = gState;
   const auto now = Clock::now();
@@ -201,18 +279,18 @@ void afterTick(void *self, void *client) {
     st.self = self;
   }
   st.selfSeen = now;
+  lookAtClient(client);
   if (!st.checked) {
     check(self);
     std::lock_guard lock(gMutex);
-    char buf[160];
+    char buf[200];
     std::snprintf(buf, sizeof(buf),
                   st.usable ? "自动按键：可用（疾跑 %d 潜行 %d 攻击 %d 使用 %d）%s"
                             : "自动按键：按钮表不对（%d %d %d %d），不可用%s",
-                  st.counts[0], st.counts[1], st.counts[2], st.counts[3], gMoveHooked ? "  防掉边：改移动" : "  防掉边：用潜行");
+                  st.counts[0], st.counts[1], st.counts[2], st.counts[3],
+                  st.useDelayOff ? "" : "  对着空中每 0.2 秒只能放一次");
     gStatus = buf;
   }
-  gTapsUsable = st.usable && st.counts[3] > 0;
-  if (!st.usable) return;
 
   // Only while the world is drawn: menus and loading screens pause everything.
   const auto cam = latestCamera();
@@ -221,6 +299,13 @@ void afterTick(void *self, void *client) {
     st.camChanged = now;
   }
   const bool live = cam.valid && now - st.camChanged < std::chrono::milliseconds(300);
+  // Asked only in a drawn world: the client's screens are certainly there then.
+  gWorld = !live || !st.worldInput ? World::Unknown
+           : reinterpret_cast<bool (*)(void *)>(st.worldInput)(client) ? World::Playing
+                                                                       : World::Screen;
+
+  gTapsUsable = st.usable && st.counts[3] > 0;
+  if (!st.usable) return;
 
   const bool sprint = live && gWantSprint.load();
   if (sprint && (!st.sprintDown || now - st.sprintAt > std::chrono::seconds(1))) {
@@ -232,7 +317,13 @@ void afterTick(void *self, void *client) {
     st.sprintDown = false;
   }
 
-  const bool sneak = live && gWantSneak.load() && !gMoveHooked && edgeState() == 1;
+  // The edge guard changes the move vector (moveDetour). Where that function was not found, or the game does not
+  // come through it (two seconds of play), it holds sneak at the edge instead.
+  const double dt = std::chrono::duration<double>(now - st.lastTick).count();
+  st.lastTick = now;
+  if (live && gWantSneak.load() && gMoveHooked && !gMoveSeen) st.guardWait += std::min(dt, 0.1);
+  gSneakGuard = !gMoveHooked || (!gMoveSeen && st.guardWait > 2);
+  const bool sneak = live && gWantSneak.load() && gSneakGuard && edgeState() == 1;
   if (sneak != st.sneakDown) {
     press(self, client, kSneak, sneak, 0);
     st.sneakDown = sneak;
@@ -260,7 +351,9 @@ void afterTick(void *self, void *client) {
   } else if (!st.useDown && st.counts[3] > 0) {
     const auto poll = gTapPoll.load(std::memory_order_relaxed);
     if (poll && poll(live)) {
+      clearUseDelay(); // aimed at the air the game would ignore it for 200 ms after the last one
       press(self, client, kUse, true, 2);
+      clearUseDelay(); // and not in the way of the player's own finger either
       st.tapDown = true;
     }
   }
@@ -343,9 +436,11 @@ struct Motion { // the player's speed, from the camera between ticks (client thr
 
 Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking) {
   const Vec2 out = reinterpret_cast<MoveFn>(gMoveOriginal)(state, flying, flags, inWater, sneaking);
-  if (!gWantSneak.load(std::memory_order_relaxed) || flying || inWater || !state ||
+  if (!gWantSneak.load(std::memory_order_relaxed) ||
       std::this_thread::get_id() != gClientThread.load(std::memory_order_relaxed))
     return out;
+  gMoveSeen.store(true, std::memory_order_relaxed);
+  if (flying || inWater || !state) return out;
   const auto cam = latestCamera();
   if (!cam.valid) return out;
   const auto now = Clock::now();
@@ -419,6 +514,11 @@ bool install(std::string &status) {
     status = gStatus;
     return false;
   }
+  // Every version by its own table and its own form of the move function; none is tried on another version.
+  const GameBuild build = gameBuild();
+  const bool leafMove = build == GameBuild::V1_21_130 || build == GameBuild::V1_26_21 || build == GameBuild::V1_26_33;
+  const std::uint32_t *moveCode = leafMove ? kMoveLeafCode : kMoveCode;
+  const std::size_t moveBytes = leafMove ? sizeof(kMoveLeafCode) : sizeof(kMoveCode);
   std::vector<std::uintptr_t> hits, moveHits;
   for (const auto &seg : mod->segments()) {
     if (!seg.exec || seg.size < (std::size(kTickHead) + kTickWindow) * 4) continue;
@@ -429,12 +529,13 @@ bool install(std::string &status) {
     for (std::size_t i = 0; i < n; i++) {
       if (w[i] == kTickHead[0] && hits.size() < 2 && isTick(w + i))
         hits.push_back(seg.start + i * 4);
-      if (w[i] == kMoveCode[0] && moveHits.size() < 2 && std::memcmp(w + i, kMoveCode, sizeof(kMoveCode)) == 0)
+      if (w[i] == moveCode[0] && moveHits.size() < 2 && std::memcmp(w + i, moveCode, moveBytes) == 0)
         moveHits.push_back(seg.start + i * 4);
     }
   }
   // Known builds: the listed address, if its first instructions are the expected ones.
-  const GameBuild build = gameBuild();
+  for (const auto &c : kClientSlots)
+    if (c.build == build) gClientSlots = &c;
   for (const auto &t : kTickAt) {
     if (t.build != build) continue;
     const std::uintptr_t fn = mod->base() + t.va;
@@ -474,7 +575,16 @@ void setAttack(bool on, int intervalTicks) {
 
 std::string status() {
   std::lock_guard lock(gMutex);
-  return gStatus;
+  if (!gWantSneak.load()) return gStatus;
+  return gStatus + (gSneakGuard.load()  ? "  防掉边：用潜行"
+                    : !gMoveSeen.load() ? "  防掉边：改移动（等你走动）"
+                                        : "  防掉边：改移动");
+}
+
+World world() { return gWorld.load(std::memory_order_relaxed); }
+
+void letUseThrough() {
+  if (std::this_thread::get_id() == gClientThread.load(std::memory_order_relaxed)) clearUseDelay();
 }
 
 void setTapPoll(TapPoll poll) { gTapPoll = poll; }

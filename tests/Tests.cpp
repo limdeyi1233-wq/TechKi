@@ -2743,6 +2743,67 @@ static void testEasyPlace() {
     wantZ = 3; // 离射线太远
     CHECK((decide(n, pal2, exp2, world).action == Action::Vanilla));
   }
+  { // 准星从矮的、小的方块旁边过去：后面的格子照样对得着
+    CHECK((sightHeight("minecraft:unpowered_repeater") == 0.125f && sightHeight("minecraft:redstone_wire") == 0.125f &&
+           sightHeight("minecraft:golden_rail") == 0.125f && sightHeight("minecraft:redstone_torch") == 0 &&
+           sightHeight("minecraft:stone_button") == 0 && sightHeight("minecraft:oak_standing_sign") == 0 &&
+           sightHeight("minecraft:stone") == 1 && sightHeight("minecraft:hopper") == 1 &&
+           sightHeight("minecraft:cactus") == 1 && sightHeight("minecraft:iron_door") == 1));
+    std::vector<BlockSpec> palS = {spec("minecraft:air"), spec("minecraft:stone")};
+    ExpectedFn expS = [](int x, int y, int z) { return x == 4 && y == 0 && z == 0 ? 1 : -1; };
+    std::string mid = "minecraft:unpowered_repeater"; // (2,0,0) 上的
+    const std::string air = "minecraft:air", stoneName = "minecraft:stone";
+    WorldFn worldS = [&](int x, int y, int z) -> const std::string * {
+      return y < 0 ? &stoneName : x == 2 && y == 0 && z == 0 ? &mid : &air;
+    };
+    Query sq;
+    sq.ray = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}, {4, 0, 0}};
+    sq.held = "minecraft:stone";
+    sq.redirectOnly = true;
+    sq.from[0] = 0.5f, sq.from[1] = 0.6f, sq.from[2] = 0.5f;
+    sq.dir[0] = 1.0f;
+    auto sd = decide(sq, palS, expS, worldS); // 从中继器上面过去
+    CHECK((sd.action == Action::Redirect && sd.target == Vec3i{4, 0, 0}));
+    sq.from[1] = 0.05f; // 正对着中继器
+    CHECK((decide(sq, palS, expS, worldS).palette < 0));
+    sq.from[1] = 0.6f;
+    mid = "minecraft:redstone_torch";
+    CHECK((decide(sq, palS, expS, worldS).target == Vec3i{4, 0, 0}));
+    sq.hitBlock = true; // 游戏说准星就在火把上：停在这里
+    sq.hit = {2, 0, 0};
+    CHECK((decide(sq, palS, expS, worldS).palette < 0));
+    sq.hitBlock = false;
+    mid = "minecraft:hopper"; // 一整格的：挡住
+    CHECK((decide(sq, palS, expS, worldS).palette < 0));
+    // 斜着往下看，过中继器那格时还在它上面
+    const float eye[3] = {0.5f, 1.6f, 0.5f}, down[3] = {0.94f, -0.34f, 0};
+    CHECK((!stopsSight(0.125f, {2, 0, 0}, eye, down) && stopsSight(0.125f, {4, 0, 0}, eye, down) &&
+           stopsSight(1, {2, 0, 0}, eye, down) && stopsSight(0.125f, {2, 0, 0}, nullptr, nullptr)));
+  }
+  { // 先不放的格子（刚放不下的）：射线看过去；贴着它的火把还是等它，不随便贴一面
+    std::vector<BlockSpec> palK = {spec("minecraft:air"), spec("minecraft:stone"),
+                                   spec("minecraft:redstone_torch", {{"torch_facing_direction", std::string("east")}})};
+    ExpectedFn expK = [](int x, int y, int z) { return y || z ? -1 : x == 2 ? 2 : x == 3 ? 1 : -1; };
+    const std::string air = "minecraft:air", stoneName = "minecraft:stone";
+    WorldFn worldK = [&](int, int y, int) -> const std::string * { return y < 0 ? &stoneName : &air; };
+    Query kq;
+    kq.ray = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}};
+    kq.held = "minecraft:redstone_torch";
+    kq.redirectOnly = true;
+    auto kd = decide(kq, palK, expK, worldK);
+    CHECK((kd.why == Why::WaitSupport && kd.hasFirst && kd.first == Vec3i{3, 0, 0}));
+    kq.skip = [](int x, int, int) { return x == 3; };
+    kd = decide(kq, palK, expK, worldK);
+    CHECK((kd.why == Why::WaitSupport && kd.target == Vec3i{2, 0, 0}));
+    kq.held = "minecraft:stone";
+    kq.skip = [](int x, int, int) { return x == 2; };
+    kd = decide(kq, palK, expK, worldK);
+    CHECK((kd.action == Action::Redirect && kd.target == Vec3i{3, 0, 0}));
+    // 只改道的（对着空中点、扫放）：放不下时照原样，也说得出为什么
+    WorldFn nothing = [&](int, int, int) -> const std::string * { return &air; };
+    kd = decide(kq, palK, expK, nothing);
+    CHECK((kd.action == Action::Vanilla && kd.why == Why::NoSupport && kd.target == Vec3i{3, 0, 0}));
+  }
   q.redirectOnly = true;
   CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
   q.redirectOnly = false;

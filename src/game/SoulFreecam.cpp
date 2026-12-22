@@ -241,11 +241,7 @@ void *moveInputOf(void *client) {
     if (!gB || !gB->clientEntitySlot) return nullptr;
     using EntityFn = void *(*)(void *);
     const auto *vt = *reinterpret_cast<void *const *const *>(client);
-    const auto *ctx = static_cast<const char *>(reinterpret_cast<EntityFn>(vt[gB->clientEntitySlot])(client));
-    if (!ctx) return nullptr;
-    const char *reg = *reinterpret_cast<const char *const *>(ctx + 0x10);
-    const char *store = reg ? findStorage(reg, kHashMoveInput) : nullptr;
-    return store ? componentOf(store, *reinterpret_cast<const std::uint32_t *>(ctx + 0x18), kMoveInputSize) : nullptr;
+    return moveInputOfPlayer(reinterpret_cast<EntityFn>(vt[gB->clientEntitySlot])(client));
 }
 
 // 读一次移动输入，并把它从身体那边「吃掉」
@@ -1033,6 +1029,15 @@ std::uintptr_t slotValue(std::uintptr_t slotAddr) {
         if (gGuardPatched[i] && at(guardPatch(i).vt) + guardPatch(i).slot * 8 == slotAddr) return gGuardOrigSlot[i];
     }
     return *reinterpret_cast<const std::uintptr_t *>(slotAddr);
+}
+
+std::uint8_t *moveInputOfPlayer(const void *player) {
+    if (!player) return nullptr;
+    const char *reg = rdp<const char *>(player, 0x10);
+    const char *store = reg ? findStorage(reg, kHashMoveInput) : nullptr;
+    return store ? reinterpret_cast<std::uint8_t *>(
+                       componentOf(store, rdp<std::uint32_t>(player, 0x18), kMoveInputSize))
+                 : nullptr;
 }
 
 void set(const Options &o) {

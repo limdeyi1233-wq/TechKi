@@ -1,8 +1,8 @@
-// Presses the game's own buttons for the player: keeps sprint held, holds sneak at block edges (edge guard) and
-// clicks attack on a timer. Hooks InputHandler::tick (found by its code) and, after the game has handled the
-// frame's input, calls the handlers the game registered for "button.sprint", "button.sneak" and
-// "button.destroy_or_attack", the same way a key or the touch buttons do. Works on servers too: it is the
-// client's input.
+// Presses the game's own buttons for the player: keeps sprint held, taps use, clicks attack on a timer, and keeps the
+// player from walking off block edges (edge guard). Hooks InputHandler::tick (found by its code) and, after the game
+// has handled the frame's input, calls the handlers the game registered for "button.sprint",
+// "button.build_or_interact" and "button.destroy_or_attack", the same way a key or the touch buttons do. Works on
+// servers too: it is the client's input.
 #pragma once
 
 #include <string>
@@ -16,8 +16,8 @@ bool install(std::string &status);
 void setSprint(bool on);
 /**
  * Edge guard: stops the player at block edges. Cuts the move input (PlayerMovement::calculateMoveVector) so the
- * player, sliding to a stop, stays on the ground, `margin` blocks inside it; where that function is not found,
- * holds sneak at edges instead.
+ * player, sliding to a stop, stays on the ground, `margin` blocks inside it, standing upright; where that function
+ * is not found, or the game does not come through it, holds sneak at edges instead.
  */
 void setEdgeGuard(bool on, float margin);
 /** Ticks the move input was cut so far. */
@@ -36,6 +36,20 @@ using TapPoll = bool (*)(bool live);
 void setTapPoll(TapPoll poll);
 /** Hooked and the use button's handlers found: taps work. */
 bool tapsReady();
+
+/**
+ * Aimed at the air, the game ignores uses for 200 ms after the last one. Called from inside such a use (client
+ * thread), this lets the next one through at once. Nothing where the build does not have the field.
+ */
+void letUseThrough();
+
+/** What the game's keys do right now, as its own use handler asks; written every input tick while a world is drawn. */
+enum class World {
+  Unknown, // no world drawn (title screen, loading), or this build's function is not known
+  Playing, // they move and build
+  Screen,  // a screen over the world takes them (a chest, the inventory, chat, the pause menu…)
+};
+World world();
 
 /** One line for the overlay. */
 std::string status();

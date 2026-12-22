@@ -11,6 +11,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "schematic/EasyPlace.h"
@@ -93,9 +94,10 @@ void setNoInteract(bool on);
 void setSweep(bool on, bool flipForward);
 /**
  * 扫放看的（worker 线程，约每 0.15 秒；从检查结果来）：附近投影里缺的、现在放得下的格子，和世界里有方块的格子
- * （射线停在那里）。
+ * （射线停在那里；挡多高见 schematic::easy::sightHeight）。
  */
-void setSweepCells(const std::vector<schematic::Vec3i> &missing, const std::vector<schematic::Vec3i> &solid);
+void setSweepCells(const std::vector<schematic::Vec3i> &missing,
+                   const std::vector<std::pair<schematic::Vec3i, float>> &solid);
 bool noInteractReady();
 std::string noInteractStatus();
 /** 点了两次游戏都没放的方块格子（种子要耕地这类）：打印机改成直接放。换了结构或摆放就清掉。 */

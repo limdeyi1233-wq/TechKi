@@ -34,6 +34,11 @@ std::string debugLine();
 bool checkOtherMod();
 /** vtable 槽里原来的函数：禁止交互改过的槽返回改之前的值，其他照读。 */
 std::uintptr_t slotValue(std::uintptr_t slotAddr);
+/**
+ * 玩家（客户端或服务器那边的都行）的 MoveInputComponent，没有时 nullptr：开头 4 字节是按键位（第 0 位潜行）。
+ * 只读游戏自己的组件表（各版本布局一样），和灵魂出窍装没装上无关；在那个玩家所在的线程调。
+ */
+std::uint8_t *moveInputOfPlayer(const void *player);
 /** /fc speed N 改过的速度（取一次就清掉）。 */
 std::optional<float> takeSpeedChange();
 

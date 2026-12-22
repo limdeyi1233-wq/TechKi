@@ -1,18 +1,17 @@
 #pragma once
 
 // Whether the game shows one of its screens over the world (a chest, the inventory, the pause menu…), read from the
-// launcher's own hooks (the preloader's PreloaderInput natives, exported for its Java side). TechKi's panels and ghost
-// blocks hide meanwhile and come back once the screen is closed. Any thread.
+// launcher's own hooks (the preloader's PreloaderInput natives, exported for its Java side); in game versions where
+// those see nothing, from the camera and the game's own use handler. TechKi's panels and ghost blocks hide meanwhile and
+// come back once the screen is closed. Any thread.
 
 #include <string>
 
 namespace lamium::game::screen {
 
-/** The launcher's hooks work: they saw the game's HUD screen at least once. Until then nothing is hidden. */
-bool known();
 /** In a world, with one of the game's screens over it. */
 bool menuInWorld();
-/** Not in a world (title screen, loading), once the hooks were seen working. */
+/** Not in a world (title screen, loading) after having been in one. */
 bool outOfWorld();
 
 /** The setting: hide while a game screen is shown. */

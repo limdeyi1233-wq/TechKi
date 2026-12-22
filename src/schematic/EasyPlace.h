@@ -46,6 +46,17 @@ bool needsFloor(const BlockSpec &want);
  */
 bool canSupport(std::string_view name);
 
+/**
+ * 方块挡视线挡多高（占一格的几分之几）：贴地的一层（红石线、中继器、比较器、铁轨、地毯、压力板）0.125；火把、按钮、拉杆、
+ * 花草、告示牌这类小东西 0；别的当作一整格 1。准星从矮的、小的旁边过去时，后面的格子照样对得着。
+ */
+float sightHeight(std::string_view name);
+/**
+ * 准星的射线（from 起，沿 dir）到 cell 这格停不停：里面的方块挡 height 这么高（sightHeight）。from 或 dir 是 null 时
+ * 有方块就停；hit：游戏说准星正点在这格的方块上（没有时 null），那它再小也停。
+ */
+bool stopsSight(float height, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit = nullptr);
+
 /** 点哪个方块（support）的哪一面：目标格 = support + kFaceDir[face]。hit 是点中的位置（世界坐标）。 */
 struct Click {
   Vec3i support;
@@ -83,6 +94,8 @@ enum class Why : std::uint8_t {
   Follows,     // 投影里这格是活塞头、门的上半这类：自己会出来，不用放东西进去
   WaitSupport, // 方向放不对：它要贴着的那格投影里有方块、还没放（那格现在就放得对），先放那格
   FaceBed,     // 床头朝人面朝的方向：人朝向和投影里的床不一样，放下去床头会进别的格子
+  InBody,      // 游戏不让放：人站在这一格里
+  Refused,     // 游戏不让放：有生物挡着、够不着……
 };
 
 struct Decision {
@@ -124,6 +137,8 @@ struct Query {
   bool patient = false;
   // 人面朝的水平方向（面号 2 北、3 南、4 西、5 东），-1 不知道：床头朝这边
   int facing = -1;
+  // 这次先不放的格子：找射线上的目标时跳过（还算投影里要放的，贴着它的火把照样等它）
+  std::function<bool(int, int, int)> skip;
 };
 
 /** 床脚（投影里的）要人面朝的方向（面号 2..5），不是床脚 -1。 */
@@ -136,10 +151,12 @@ using WorldFn = std::function<const std::string *(int, int, int)>;
 
 /**
  * 射线先穿过的、投影要放方块而世界里还空着的格子：返回调色板序号并写进 out，没有返回 -1。
- * 射线停在世界里的真方块上；投影里已经有的水（和别的能直接放进去的东西）看得穿。
+ * 射线停在世界里的真方块上（矮的、小的从旁边过去不停，见 stopsSight；没给 from、dir 时都停）；投影里已经有的水
+ * （和别的能直接放进去的东西）看得穿。
  */
 int findTarget(const std::vector<Vec3i> &ray, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
-               const WorldFn &world, Vec3i &out);
+               const WorldFn &world, Vec3i &out, const float *from = nullptr, const float *dir = nullptr,
+               const Vec3i *hit = nullptr);
 
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world);

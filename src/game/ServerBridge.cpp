@@ -565,6 +565,7 @@ struct Server {
   std::uint64_t mapFail = 0; // tick a user data read last failed (the map is read again)
   // container preview: the block actor last seen and its container subobject
   std::uintptr_t viewActor = 0, viewContainer = 0;
+  std::uint64_t viewMap = 0; // the map viewContainer was looked up with
   std::uintptr_t viewBlock = 0;
   std::string viewName;
   // player info
@@ -572,6 +573,8 @@ struct Server {
   // 村庄：Dimension 里放 VillageManager 的字段（0 = 还没找），核对过代码的 VillageManager 虚表
   std::size_t villageOff = 0;
   std::uintptr_t villageVtOk = 0, villageVtBad = 0;
+  std::uint64_t villageMapNext = 0; // 从这一刻起才能再为找村庄管理器要一张新的内存表
+  int villageFails = 0;             // 连着几次读村庄读不到（内存表旧了）
   std::uint64_t nextInfo = 0;
   // easy place: placed blocks to turn the structure's way, until a tick
   struct Fix {
@@ -616,6 +619,7 @@ struct Server {
     HopperCount count;
     std::unordered_map<std::string, std::uint64_t> items;
     std::uintptr_t actor = 0, container = 0;
+    std::uint64_t map = 0; // the map container was looked up with
     void *source = nullptr;
   };
   std::vector<Hopper> hoppers;
@@ -1579,13 +1583,11 @@ bool villageCodeOk(std::uintptr_t vt) {
   return ok;
 }
 
-/** 内存表旧了（后来分配的对象读不到）时重读，最多 5 秒一次；重读了返回 true。 */
-bool reloadVillageMap() {
-  static std::uint64_t next = 0;
-  if (S.ticks < next) return false;
-  S.map.load();
-  next = S.ticks + 100;
-  return true;
+/** 内存表可能旧了（后来分配的对象读不到）：叫工作线程重读，最多 5 秒一次。下一秒再读村庄时就用新的。 */
+void renewVillageMap() {
+  if (S.ticks < S.villageMapNext) return;
+  S.villageMapNext = S.ticks + 100;
+  requestMap();
 }
 
 /** 开着时每秒一次（服务端线程）：玩家所在维度的所有村庄。 */
@@ -1616,7 +1618,7 @@ void readVillages(void *self) {
   std::uintptr_t vm = S.villageOff ? vmAt(S.villageOff) : 0;
   if (!vm) {
     S.villageOff = 0;
-    reloadVillageMap();
+    renewVillageMap();
     for (std::size_t o = 8; o < kObjectScan * 2 && !vm; o += 8)
       if ((vm = vmAt(o))) S.villageOff = o;
   }
@@ -1626,37 +1628,35 @@ void readVillages(void *self) {
   }
   const auto vt = S.map.read<std::uintptr_t>(vm);
   scan->confirmed = vt && villageCodeOk(*vt);
-  for (int attempt = 0; attempt < 2; attempt++) {
-    village::Reader<ReadableMap> r(S.map);
-    std::vector<VillageData> list;
-    int bad = 0;
-    for (const auto node : r.nodes(vm + 0x68, 4096)) {
-      const auto v = r.ptr(node + 0x20);
-      if (r.failed()) break;
-      if (!heapPtr(v)) {
-        bad++;
-        continue;
-      }
-      village::Reader<ReadableMap> one(S.map);
-      auto d = village::readVillage(one, v);
-      if (one.readFail) {
-        r.readFail = true;
-        break;
-      }
-      if (one.checkFail) bad++;
-      else list.push_back(std::move(d));
+  village::Reader<ReadableMap> r(S.map);
+  std::vector<VillageData> list;
+  int bad = 0;
+  for (const auto node : r.nodes(vm + 0x68, 4096)) {
+    const auto v = r.ptr(node + 0x20);
+    if (r.failed()) break;
+    if (!heapPtr(v)) {
+      bad++;
+      continue;
     }
-    if (r.readFail && attempt == 0) {
-      if (reloadVillageMap()) continue; // 内存表旧了：重读后再试一次
-      return;                           // 刚重读过：这次不换，留着上次读到的
+    village::Reader<ReadableMap> one(S.map);
+    auto d = village::readVillage(one, v);
+    if (one.readFail) {
+      r.readFail = true;
+      break;
     }
-    if (r.failed() || (bad > 0 && list.empty())) {
-      scan->error = "村庄数据对不上（这个游戏版本没适配），没有读";
-    } else {
-      scan->villages = std::move(list);
-      scan->skipped = bad;
-    }
-    break;
+    if (one.checkFail) bad++;
+    else list.push_back(std::move(d));
+  }
+  if (r.readFail && ++S.villageFails < 6) { // 内存表旧了：叫工作线程重读，这次不换，留着上次读到的
+    requestMap();
+    return;
+  }
+  if (!r.readFail) S.villageFails = 0; // 连着几秒用新的内存表都读不到，才算对不上
+  if (r.failed() || (bad > 0 && list.empty())) {
+    scan->error = "村庄数据对不上（这个游戏版本没适配），没有读";
+  } else {
+    scan->villages = std::move(list);
+    scan->skipped = bad;
   }
   done();
 }
@@ -1682,10 +1682,9 @@ int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
     const auto user = rd(stack + gCode.stackItemOff + 8);
     if (user) {
       auto d = intTag(S.map, user, "Damage");
-      if (!d && S.ticks >= S.mapFail + 40) { // allocated after the map was read: read it again (not too often)
+      if (!d && S.ticks >= S.mapFail + 40) { // no damage yet, or allocated after the map was read: a newer one (not too often)
         S.mapFail = S.ticks;
-        S.map.load();
-        d = intTag(S.map, user, "Damage");
+        requestMap();
       }
       damage = d.value_or(0);
     }
@@ -1972,13 +1971,12 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
   const auto [hit, hitBlock] = *looked;
   const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &hit));
   if (!actor) return;
-  if (actor != S.viewActor) {
+  const bool other = actor != S.viewActor;
+  if (other || (!S.viewContainer && S.viewMap != S.map.generation())) {
     S.viewActor = actor;
+    S.viewMap = S.map.generation();
     S.viewContainer = containerOf(actor);
-    if (!S.viewContainer) { // maybe in memory mapped since the map was read
-      S.map.load();
-      S.viewContainer = containerOf(actor);
-    }
+    if (!S.viewContainer && other) requestMap(); // maybe in memory mapped since the map was read: again with a newer one
   }
   if (!S.viewContainer) return;
   if (reinterpret_cast<std::uintptr_t>(hitBlock) != S.viewBlock) {
@@ -2498,13 +2496,12 @@ void runHoppers(void *src, const schematic::PaletteIndex *pal) {
     const auto block = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
     if (pal && block && pal->nameOf(block) == "minecraft:hopper") {
       const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
-      if (heapPtr(actor) && actor != h.actor) {
+      const bool other = actor != h.actor;
+      if (heapPtr(actor) && (other || (!h.container && h.map != S.map.generation()))) {
         h.actor = actor;
+        h.map = S.map.generation();
         h.container = containerOf(actor);
-        if (!h.container) {
-          S.map.load();
-          h.container = containerOf(actor);
-        }
+        if (!h.container && other) requestMap();
       }
       if (heapPtr(actor) && h.container && slotOf(rd(h.container), kSlotRemoveItem) == gCode.removeItem) {
         c.found = true;
@@ -2657,6 +2654,7 @@ void serverTick(void *self) {
   }
   S.lastTick = now;
   S.ticks++;
+  S.map.takeNewer(); // read on the worker thread: here it would hold up the tick
   {
     std::lock_guard lock(gMutex);
     gLastTick = now;
@@ -2796,7 +2794,7 @@ void serverTick(void *self) {
       // ItemStackBase: item, user data, block, aux (short), count, valid: the layout found checks out.
       if (endsWith(slot.item, "shulker_box") && gCode.stackValidOff == gCode.stackItemOff + 19) {
         if (S.ticks >= S.mapReload) {
-          S.map.load();
+          requestMap();
           S.mapReload = S.ticks + 40;
         }
         const auto user = S.map.read<std::uintptr_t>(slot.stack + gCode.stackItemOff + 8);
@@ -3383,7 +3381,8 @@ bool hotbarSlotAgrees(int slot, const std::string &item) {
   std::lock_guard lock(gMutex);
   const auto now = Clock::now();
   if (now - gSlotChanged[std::size_t(slot)] < std::chrono::milliseconds(500)) return false;
-  return now - gHotbarNamesAt > std::chrono::milliseconds(500) || gHotbarNames[std::size_t(slot)] == item;
+  // Not read while the server went on ticking: nothing to compare with. A server that is behind still counts.
+  return gLastTick - gHotbarNamesAt > std::chrono::milliseconds(500) || gHotbarNames[std::size_t(slot)] == item;
 }
 
 void requestSelect(const std::string &item) {
@@ -3631,6 +3630,11 @@ bool canCountHoppers() {
 std::string heldItem() {
   std::lock_guard lock(gMutex);
   return Clock::now() - gHeldAt < std::chrono::seconds(2) ? gHeldItem : std::string();
+}
+
+bool handEmpty() {
+  std::lock_guard lock(gMutex);
+  return gHeldItem.empty() && Clock::now() - gHeldAt < std::chrono::seconds(1);
 }
 
 void watchComparators(std::vector<ComparatorReading> cells) {

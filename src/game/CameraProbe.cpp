@@ -304,7 +304,8 @@ void onFrame(void *self) {
   gCamera.zFar = b.zFar;
   gCamera.frame = gFrames;
   gHistory[gFrames % gHistory.size()] = gCamera;
-  if (gFrames % 600 == 0) gMap.load(); // new allocations since the last scan
+  if (gFrames % 600 == 0) requestMap(); // new allocations since the last scan; read on the worker thread, not in a frame
+  gMap.takeNewer();
   blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera.position, gCamera.forward);
 }
 

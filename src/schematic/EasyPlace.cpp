@@ -242,11 +242,54 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   return std::nullopt;
 }
 
+float sightHeight(std::string_view name) {
+  const auto n = shortOf(name);
+  if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
+      n.ends_with("carpet") || n.ends_with("pressure_plate") || n == "waterlily")
+    return 0.125f; // 地毯、红石线还要矮一点：差这么多看不出来
+  if (n.starts_with("daylight_detector")) return 0.375f;
+  if (n.ends_with("sculk_sensor")) return 0.5f;
+  if (n == "bed") return 0.5625f;
+  if (n == "cactus" || n.ends_with("cake") || n.ends_with("_door") || n == "ladder") return 1;
+  BlockSpec b;
+  b.name = std::string(name);
+  if (attaches(b) || needsFloor(b)) return 0;
+  static constexpr std::array<std::string_view, 9> kSmall = {"trip_wire", "tripWire",    "frame",      "glow_frame", "vine",
+                                                             "glow_lichen", "sculk_vein", "iron_chain", "chain"};
+  for (auto k : kSmall)
+    if (n == k) return 0;
+  return n.ends_with("_sign") || n.ends_with("banner") ? 0.0f : 1.0f;
+}
+
+bool stopsSight(float height, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit) {
+  if (height >= 1 || !from || !dir || (hit && *hit == cell)) return true;
+  if (height <= 0) return false;
+  // 射线碰不碰得到贴地的这一层
+  const double lo[3] = {double(cell.x), double(cell.y), double(cell.z)};
+  const double size[3] = {1, height, 1};
+  double in = 0, out = 1e9;
+  for (int k = 0; k < 3; k++) {
+    if (std::fabs(dir[k]) < 1e-6f) {
+      if (from[k] < lo[k] || from[k] > lo[k] + size[k]) return false;
+      continue;
+    }
+    double a = (lo[k] - from[k]) / dir[k], b = (lo[k] + size[k] - from[k]) / dir[k];
+    if (a > b) std::swap(a, b);
+    in = std::max(in, a);
+    out = std::min(out, b);
+  }
+  return in <= out;
+}
+
 int findTarget(const std::vector<Vec3i> &ray, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
-               const WorldFn &world, Vec3i &out) {
+               const WorldFn &world, Vec3i &out, const float *from, const float *dir, const Vec3i *hit) {
   for (const auto &c : ray) {
     const auto *name = world(c.x, c.y, c.z);
-    if (!name || !isReplaceable(*name)) break; // 没读到，或者射线停在真方块上
+    if (!name) break; // 没读到
+    if (!isReplaceable(*name)) {
+      if (stopsSight(sightHeight(*name), c, from, dir, hit)) break; // 射线停在真方块上
+      continue;
+    }
     const int i = expected(c.x, c.y, c.z);
     if (i < 0 || std::size_t(i) >= palette.size()) continue;
     const auto &w = palette[std::size_t(i)];
@@ -279,7 +322,9 @@ std::vector<std::pair<Vec3i, int>> nearTargets(const Query &q, const std::vector
   std::vector<Vec3i> seen;
   for (const auto &c : q.ray) {
     const auto *name = world(c.x, c.y, c.z);
-    if (!name || !isReplaceable(*name)) break; // 射线停在这里
+    if (!name || (!isReplaceable(*name) &&
+                  stopsSight(sightHeight(*name), c, q.from, q.dir, q.hitBlock ? &q.hit : nullptr)))
+      break; // 射线停在这里
     for (int dx = -1; dx <= 1; dx++)
       for (int dy = -1; dy <= 1; dy++)
         for (int dz = -1; dz <= 1; dz++) {
@@ -375,7 +420,10 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     return false;
   };
 
-  const int ti = findTarget(q.ray, palette, expected, world, d.target);
+  const bool aimed = q.dir[0] != 0 || q.dir[1] != 0 || q.dir[2] != 0; // 知道射线的方向
+  const int ti = findTarget(
+      q.ray, palette, [&](int x, int y, int z) { return q.skip && q.skip(x, y, z) ? -1 : expected(x, y, z); }, world,
+      d.target, aimed ? q.from : nullptr, aimed ? q.dir : nullptr, q.hitBlock ? &q.hit : nullptr);
 
   if (ti >= 0) {
     const auto &w = palette[std::size_t(ti)];
@@ -408,9 +456,9 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       }
       d.action = Action::Redirect;
       d.click = *c;
-    } else if (!q.redirectOnly) {
-      d.action = Action::Block;
+    } else {
       d.why = noFloor(w, d.target) ? Why::NoFloor : Why::NoSupport;
+      if (!q.redirectOnly) d.action = Action::Block;
     }
     return d;
   }

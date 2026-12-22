@@ -61,6 +61,7 @@
 #include "render/Canvas.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
+#include "game/Memory.h"
 #include "game/ShulkerTip.h"
 #include "game/NightVision.h"
 #include "game/SoulFreecam.h"
@@ -83,7 +84,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.85.1";
+constexpr const char *kVersion = "0.86.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -764,6 +765,7 @@ private:
     bool worldSolid;      // the world has a real block here (not air, liquid or grass)
     std::int32_t water = -1; // palette index of the water in the block (waterlogged), else -1
     bool needWater = false;  // the block is right but its water is not there yet
+    float sight = 1;         // how high the world's block stands in the way of the view (easy::sightHeight)
   };
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
@@ -798,7 +800,12 @@ private:
   std::shared_ptr<const game::BlockSnapshot> mUsedSnap, mUsedWater, mUsedNear;
   bool mUsedShowExtra = false, mUsedAlert = false;
   std::uint64_t mUsedPlaced = 0; // the just-placed cells the last classification hid
-  std::unordered_map<std::uint64_t, std::pair<schematic::CellStatus, bool>> mCompared;
+  struct Compared {
+    schematic::CellStatus status;
+    bool solid;  // Check::worldSolid
+    float sight; // Check::sight
+  };
+  std::unordered_map<std::uint64_t, Compared> mCompared;
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
@@ -3270,6 +3277,7 @@ private:
         mSelf.getLogger().info("Server bridge: {}", status);
         nextServerInstall = steady_clock::now() + seconds(3);
       }
+      game::refreshMap(); // the memory map the server's and the renderer's thread asked for
       if (serverDone) game::server::workerUpdate();
       // 单独的灵魂出窍模组比我们晚加载时，加载时查不到它：过一会儿再查一次
       if (soulDone && soulOtherCheck != steady_clock::time_point{} && steady_clock::now() >= soulOtherCheck) {
@@ -3483,6 +3491,8 @@ private:
             t += "投影里这一格是" + std::string(n->item.find("lava") != std::string::npos ? "岩浆" : "水");
             break;
           case schematic::easy::Why::Turned: t = "轻松放置：" + where + "旁边没有合适的面，方向可能和投影不一样"; break;
+          case schematic::easy::Why::InBody: t = "轻松放置：" + where + "你站在这一格里，走开一点就能放"; break;
+          case schematic::easy::Why::Refused: t = "轻松放置：" + where + "游戏不让放（有生物挡着，或者够不着）"; break;
           default: break;
           }
           std::lock_guard lock(mMutex);
@@ -6386,14 +6396,13 @@ private:
       mCompareKey = mExpectedKey;
       mCompared.clear();
     }
-    // (palette, block read) -> status and whether the world's block is solid; the same pairs come up again and again.
-    auto compare = [&](int palette, const game::BlockInfo &have) -> std::pair<schematic::CellStatus, bool> {
+    // (palette, block read) -> status and the world's block as an obstacle; the same pairs come up again and again.
+    auto compare = [&](int palette, const game::BlockInfo &have) -> Compared {
       const auto k = std::uint64_t(reinterpret_cast<std::uintptr_t>(&have)) << 16 ^ std::uint64_t(palette);
       if (palette < 0xFFFF)
         if (auto it = mCompared.find(k); it != mCompared.end()) return it->second;
-      std::pair<schematic::CellStatus, bool> r{
-          schematic::compareBlock(mExpected[std::size_t(palette)], have.name, have.states),
-          !schematic::isReplaceable(have.name)};
+      const Compared r{schematic::compareBlock(mExpected[std::size_t(palette)], have.name, have.states),
+                       !schematic::isReplaceable(have.name), schematic::easy::sightHeight(have.name)};
       if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
       return r;
     };
@@ -6417,9 +6426,12 @@ private:
         if (auto it = snap->find(pos); it != snap->end()) passHave = it->second;
       if (!have) have = passHave;
       if (have) {
-        std::tie(c.status, c.worldSolid) = compare(c.palette, *have);
+        const auto seen = compare(c.palette, *have);
+        c.status = seen.status;
+        c.worldSolid = seen.solid;
+        c.sight = seen.sight;
         if (alertPass && passHave) {
-          const auto passStatus = passHave == have ? c.status : compare(c.palette, *passHave).first;
+          const auto passStatus = passHave == have ? c.status : compare(c.palette, *passHave).status;
           auto [last, fresh] = mLastStatus.try_emplace(pos, passStatus);
           if (!fresh) {
             const auto before = std::exchange(last->second, passStatus);
@@ -6434,10 +6446,11 @@ private:
           !want.isAir() && placed.count(pos)) { // just placed: taken as done until a read says otherwise
         c.status = schematic::CellStatus::Correct;
         c.worldSolid = true;
+        c.sight = schematic::easy::sightHeight(want.name);
       }
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
         if (auto it = waterSnap->find(pos); it != waterSnap->end()) {
-          if (compare(c.water, *it->second).first != schematic::CellStatus::Correct) {
+          if (compare(c.water, *it->second).status != schematic::CellStatus::Correct) {
             c.needWater = true;
             mNeedWater.insert(pos);
             mCounts[std::size_t(schematic::CellStatus::Missing)]++;
@@ -6898,8 +6911,8 @@ private:
   }
 
   /**
-   * 轻松放置：准星对着时会放进哪一格（和钩子同样的找法：看得穿投影里已经有的水，停在真方块上）。
-   * 投影外面的格子没读，当作空的。
+   * 轻松放置：准星对着时会放进哪一格（和钩子同样的找法：看得穿投影里已经有的水，停在真方块上，矮的、小的从旁边过去
+   * 不停）。投影外面的格子没读，当作空的。
    */
   std::optional<std::pair<schematic::Vec3i, int>> easyPreview(const Settings &s, const schematic::McStructure &st,
                                                              const game::CameraState &cam) {
@@ -6914,6 +6927,7 @@ private:
     const auto nearSnap = game::nearSnapshot(); // newer: a block just placed is there at once
     static const std::string kAir = "minecraft:air";
     schematic::Vec3i at;
+    const float dir[3] = {float(cam.forward[0] * flip), float(cam.forward[1] * flip), float(cam.forward[2] * flip)};
     const int idx = schematic::easy::findTarget(
         ray, mExpected, [&](int x, int y, int z) { return expectedAt(s, st, x, y, z); },
         [&](int x, int y, int z) -> const std::string * {
@@ -6925,7 +6939,7 @@ private:
             if (auto it = snap->find(game::packPos(x, y, z)); it != snap->end()) return &it->second->name;
           return nullptr;
         },
-        at);
+        at, cam.position, dir);
     if (idx < 0) return std::nullopt;
     return std::make_pair(at, idx);
   }
@@ -6941,8 +6955,8 @@ private:
   }
 
   /**
-   * 扫放：附近（相机 7.5 格内）检查出来缺的、现在放得下的格子交给轻松放置，约每 0.15 秒：活塞头这类不用放的、
-   * 没有物品能放的、要站在方块上而下面（结构里那格）还空着的不算。还有世界里有方块的格子，射线停在那里。
+   * 扫放：附近（准星够得着的，创造 12 格、生存 6 格）检查出来缺的、现在放得下的格子交给轻松放置，约每 0.15 秒：
+   * 活塞头这类不用放的、没有物品能放的、要站在方块上而下面（结构里那格）还空着的不算。还有世界里有方块的格子，射线停在那里。
    */
   void planSweep(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
     if (!sweeping(s) || !lf.structure || !cam.valid) {
@@ -6953,18 +6967,19 @@ private:
     const auto now = std::chrono::steady_clock::now();
     if (now < mNextSweep) return;
     mNextSweep = now + std::chrono::milliseconds(150);
-    constexpr double r2 = 7.5 * 7.5; // 扫放看准星 6 格内的
+    const double reach = (game::server::creativeMode() ? 12.0 : 6.0) + 1.5, r2 = reach * reach; // 和白框一样远
     auto nearCam = [&](const Check &c) {
       const double vx = c.x + 0.5 - cam.position[0], vy = c.y + 0.5 - cam.position[1], vz = c.z + 0.5 - cam.position[2];
       return vx * vx + vy * vy + vz * vz <= r2;
     };
     std::unordered_set<std::uint64_t> checked, solid;
-    std::vector<schematic::Vec3i> missing, solidCells;
+    std::vector<schematic::Vec3i> missing;
+    std::vector<std::pair<schematic::Vec3i, float>> solidCells;
     for (const auto &c : mChecks) {
       checked.insert(game::packPos(c.x, c.y, c.z));
       if (c.worldSolid) {
         solid.insert(game::packPos(c.x, c.y, c.z));
-        if (nearCam(c)) solidCells.push_back({c.x, c.y, c.z});
+        if (nearCam(c)) solidCells.push_back({{c.x, c.y, c.z}, c.sight});
       }
     }
     for (const auto &c : mChecks) {

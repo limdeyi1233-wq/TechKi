@@ -291,6 +291,8 @@ std::string blockName(std::uintptr_t block);
 
 /** The item in the player's hand ("minecraft:stone"; "" empty or not known), read twice a second (single player). */
 std::string heldItem();
+/** That read found the hand empty, within the last second (false: something is in it, or not known). */
+bool handEmpty();
 
 /**
  * What the crosshair points at (single player): the first block that is not air, grass, water or the like, within

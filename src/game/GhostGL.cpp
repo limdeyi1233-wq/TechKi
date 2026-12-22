@@ -663,6 +663,26 @@ void upload(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr) {
   }
 }
 
+/** A mesh not shown any more: a big structure's buffers are worth giving back. */
+void release(MeshSlot &slot) {
+  if (!slot.mesh) return;
+  glBindVertexArray(slot.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
+  glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_STATIC_DRAW);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.ibo);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, 0, nullptr, GL_STATIC_DRAW);
+  slot.mesh = nullptr;
+  slot.meshKeep.reset();
+}
+
+/** False for a new context: the old objects went with the old one, everything is made again. */
+bool enterContext(EGLContext ctx) {
+  if (ctx == gGL.ctx && (!gGL.comp || stillThere(gGL.comp, "uKey", gGL.uKey))) return true;
+  gGL = GL{};
+  gGL.ctx = ctx;
+  return false;
+}
+
 /**
  * Meshes seen with the same opacity, all in one pass: the blocks already built of all of them into the depth first,
  * then their faces (nearest surface only, back faces skipped where the mesh allows), then once over the frame.
@@ -908,6 +928,20 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     return !m || m->indices.size() <= m->occluderIndexCount || !m->atlas || m->atlas->rgba.empty();
   });
   if (extras.size() > kMaxExtraMeshes) extras.resize(kMaxExtraMeshes);
+  const auto idle = [&](const MeshSlot &slot, bool shown) { return slot.mesh && !shown; };
+  bool leftover = idle(gGL.ghosts, bool(mesh)) || idle(gGL.entities, bool(entities));
+  for (std::size_t i = 0; i < gGL.extras.size(); i++) leftover |= idle(gGL.extras[i], i < extras.size());
+  if (leftover)
+    if (const EGLContext ctx = eglGetCurrentContext(); ctx != EGL_NO_CONTEXT) {
+      if (enterContext(ctx)) {
+        SavedState saved;
+        saved.save();
+        if (!mesh) release(gGL.ghosts);
+        if (!entities) release(gGL.entities);
+        for (std::size_t i = extras.size(); i < gGL.extras.size(); i++) release(gGL.extras[i]);
+        saved.restore();
+      }
+    }
   if (!mesh && !helpers && !shapes && !entities && extras.empty()) return;
   if (!mesh) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entityView;
   const auto cam = cameraFramesAgo(view.lagFrames);
@@ -926,10 +960,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   EGLint w = 0, h = 0;
   if (!eglQuerySurface(dpy, surf, EGL_WIDTH, &w) || !eglQuerySurface(dpy, surf, EGL_HEIGHT, &h) || w <= 0 || h <= 0)
     return;
-  if (ctx != gGL.ctx) { // a new context: the old objects went with the old one
-    gGL = GL{};
-    gGL.ctx = ctx;
-  }
+  enterContext(ctx);
   if (gGL.failed) return;
   while (glGetError() != GL_NO_ERROR) {
   }

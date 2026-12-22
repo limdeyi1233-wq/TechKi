@@ -412,7 +412,8 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
   if (std::all_of(layers.begin(), layers.end(), [](const auto &l) { return !l || l->empty(); })) return;
   const EGLContext ctx = eglGetCurrentContext();
   if (ctx == EGL_NO_CONTEXT) return;
-  if (ctx != gGL.ctx) { // a new context: the old objects went with the old one
+  // A new context: the old objects went with the old one.
+  if (ctx != gGL.ctx || (gGL.prog && !stillThere(gGL.prog, "uScreen", gGL.uScreen))) {
     gGL = GL{};
     gGL.ctx = ctx;
   }

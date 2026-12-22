@@ -4,9 +4,11 @@
 #include <array>
 #include <fstream>
 
-#include <nlohmann/json.hpp>
+#include "JsonFile.h"
 
 namespace lamium {
+
+using jsonfile::get;
 
 std::string worldName(const OpenWorld &world) {
   if (world.id.empty()) return "服务器 / 其他";
@@ -18,29 +20,24 @@ std::string worldName(const OpenWorld &world) {
 
 WorldWaypoints loadWaypoints(const std::filesystem::path &file) {
   WorldWaypoints w;
-  std::ifstream in(file);
-  if (!in) return w;
-  try {
-    const auto j = nlohmann::json::parse(in);
-    for (const auto &e : j.value("waypoints", nlohmann::json::array())) {
-      Waypoint p;
-      p.name = e.value("name", std::string("路标"));
-      p.x = e.value("x", 0);
-      p.y = e.value("y", 0);
-      p.z = e.value("z", 0);
-      p.dimension = e.value("dimension", -1);
-      p.color = std::clamp(e.value("color", 0), 0, kWaypointColorCount - 1);
-      p.death = e.value("death", false);
-      p.temporary = e.value("temporary", false);
-      p.armed = e.value("armed", true);
-      w.points.push_back(std::move(p));
-    }
-    if (j.contains("lastDeath") && j["lastDeath"].is_array() && j["lastDeath"].size() == 4)
-      w.lastDeath = std::array<int, 4>{j["lastDeath"][0].get<int>(), j["lastDeath"][1].get<int>(),
-                                       j["lastDeath"][2].get<int>(), j["lastDeath"][3].get<int>()};
-  } catch (const std::exception &) {
-    return {};
+  const auto j = jsonfile::read(file);
+  if (!j) return w;
+  for (const auto &e : get(*j, "waypoints", nlohmann::json::array())) {
+    if (!e.is_object()) continue;
+    Waypoint p;
+    p.name = get(e, "name", std::string("路标"));
+    p.x = get(e, "x", 0);
+    p.y = get(e, "y", 0);
+    p.z = get(e, "z", 0);
+    p.dimension = get(e, "dimension", -1);
+    p.color = std::clamp(get(e, "color", 0), 0, kWaypointColorCount - 1);
+    p.death = get(e, "death", false);
+    p.temporary = get(e, "temporary", false);
+    p.armed = get(e, "armed", true);
+    w.points.push_back(std::move(p));
   }
+  if (const auto at = get(*j, "lastDeath", std::vector<int>()); at.size() == 4)
+    w.lastDeath = std::array<int, 4>{at[0], at[1], at[2], at[3]};
   return w;
 }
 
@@ -52,17 +49,7 @@ bool saveWaypoints(const std::filesystem::path &file, const WorldWaypoints &w) {
                               {"color", p.color}, {"death", p.death}, {"temporary", p.temporary},
                               {"armed", p.armed}});
   if (w.lastDeath) j["lastDeath"] = *w.lastDeath;
-  std::error_code ec;
-  std::filesystem::create_directories(file.parent_path(), ec);
-  const auto tmp = file.string() + ".tmp";
-  {
-    std::ofstream out(tmp);
-    if (!out) return false;
-    out << j.dump(2);
-    if (!out) return false;
-  }
-  std::filesystem::rename(tmp, file, ec);
-  return !ec;
+  return jsonfile::write(file, j);
 }
 
 const char *dimensionName(int d) {

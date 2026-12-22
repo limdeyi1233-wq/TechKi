@@ -122,10 +122,20 @@ void *gActiveCam = nullptr;
 soul::Vec3 gSoulPos{};
 bool gSoulOn = false;
 
+// 上次跑 UpdatePlayerFromCamera 是什么时候。隔了这么久没跑 = 退出了世界：记着的相机和玩家已经释放，
+// 进下一个世界时别的系统可能先跑，不能再碰它们（updatePlayerFromCameraDetour 随后把状态复位）。
+constexpr float kStaleSeconds = 1.f;
+std::atomic<std::chrono::steady_clock::duration::rep> gLastFrame{0};
+bool worldAlive() {
+    const auto last = std::chrono::steady_clock::time_point(
+        std::chrono::steady_clock::duration(gLastFrame.load(std::memory_order_relaxed)));
+    return std::chrono::duration<float>(std::chrono::steady_clock::now() - last).count() <= kStaleSeconds;
+}
+
 template <std::size_t N>
 void writerTickDetour(void *a, void *b, void *c, void *d) {
     if (gWriterOrig[N]) gWriterOrig[N](a, b, c, d);
-    if (gSoulOn && gActiveCam) {
+    if (gSoulOn && gActiveCam && worldAlive()) {
         auto *pos = reinterpret_cast<soul::Vec3 *>(static_cast<char *>(gActiveCam) + kCameraPos);
         *pos = gSoulPos;
     }
@@ -534,7 +544,7 @@ bool storageContains(const char *storage, std::uint32_t entity) {
 
 void tagBodyVisible() {
     void *player = gLocalPlayer.load(std::memory_order_relaxed);
-    if (!player) return;
+    if (!player || !worldAlive()) return;
     const char *reg = rdp<const char *>(player, 0x10);
     if (!reg) return;
     const char *blend = findStorage(reg, kHashBlendState);
@@ -673,7 +683,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     const auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - gLast).count();
     // 超过 1 秒没被调用 = 换世界 / 退出过 / 加载画面，安全起见全部复位
-    if (gLast.time_since_epoch().count() == 0 || dt > 1.f) {
+    if (gLast.time_since_epoch().count() == 0 || dt > kStaleSeconds) {
         if (gSoul.active()) {
             gSoul.stop();
             gWant.store(false, std::memory_order_relaxed);
@@ -688,6 +698,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     }
     if (dt > 0.1f) dt = 0.1f;
     gLast = now;
+    gLastFrame.store(now.time_since_epoch().count(), std::memory_order_relaxed);
 
     if (!camera) {
         if (gOrig) gOrig(camera, a1, player);
@@ -962,6 +973,23 @@ std::uint8_t *moveInputOfPlayer(const void *player) {
     return store ? reinterpret_cast<std::uint8_t *>(
                        componentOf(store, rdp<std::uint32_t>(player, 0x18), kMoveInputSize))
                  : nullptr;
+}
+
+std::optional<Eyes> eyesApart(const float (&camera)[3]) {
+    void *player = gLocalPlayer.load(std::memory_order_relaxed);
+    const auto *game = gameData();
+    if (!player || !game || !worldAlive()) return std::nullopt;
+    const auto *pos = rdp<const float *>(player, game->easy.pos);
+    const auto *rot = rdp<const float *>(player, game->easy.pos + 0x10);  // (俯仰, 偏航)：每个版本都隔着碰撞箱
+    if (!pos || !rot) return std::nullopt;
+    Eyes e{{pos[0], pos[1], pos[2]}, {0, 0}};
+    const float dx = e.pos[0] - camera[0], dy = e.pos[1] - camera[1], dz = e.pos[2] - camera[2];
+    const float d2 = dx * dx + dy * dy + dz * dz, yaw = rot[1] * 3.14159265f / 180.f;
+    // 第一人称时相机差不了多少（插值、潜行、晃动）；差得太离谱的不是同一个地方
+    if (!(d2 > 0.75f * 0.75f) || !(d2 < 1024.f * 1024.f) || !std::isfinite(yaw)) return std::nullopt;
+    e.forward[0] = -std::sin(yaw);
+    e.forward[1] = std::cos(yaw);
+    return e;
 }
 
 void set(const Options &o) {

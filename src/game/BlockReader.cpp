@@ -12,6 +12,7 @@
 #include "game/BlockTag.h"
 #include "game/GameNames.h"
 #include "game/Memory.h"
+#include "game/SoulFreecam.h"
 #include "render/Projection.h"
 #include "render/Shapes.h"
 
@@ -325,11 +326,13 @@ std::atomic_bool gEdgeOn{false};
 std::atomic<float> gEdgeMargin{0.2f};
 std::atomic_int gEdge{-1};
 
-void edgeFrame(const ReadableMap &map, const float *pos) {
+void edgeFrame(const ReadableMap &map, const float *camera) {
   if (!gEdgeOn.load(std::memory_order_relaxed)) {
     gEdge = -1;
     return;
   }
+  float pos[3] = {camera[0], camera[1], camera[2]}; // the player's eyes
+  if (const auto eyes = soulcam::eyesApart(pos)) std::copy(eyes->pos, eyes->pos + 3, pos);
   const double x = pos[0], z = pos[2], feet = double(pos[1]) - 1.62;
   const int ly = int(std::floor(feet - 0.05)); // the layer the feet stand on
   SupportGrid g;

@@ -183,6 +183,8 @@ private:
   double mNow = 0;
 
   // The finger being followed.
+  bool handleTouch(int a, int pointerId, float x, float y);
+  std::uint32_t mFingers = 0; // the fingers (a bit each) that went down on the panel
   int mPointer = -1;
   float mDownX = 0, mDownY = 0, mLastY = 0;
   double mDownTime = 0, mNextRepeat = 0;

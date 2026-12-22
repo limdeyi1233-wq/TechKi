@@ -2,193 +2,192 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 
-#include <nlohmann/json.hpp>
+#include "JsonFile.h"
 
 namespace lamium {
 
+using jsonfile::get;
 using nlohmann::json;
 
 Settings loadSettings(const std::filesystem::path &file) {
   Settings s;
-  std::ifstream in(file);
-  if (!in) return s;
-  json j = json::parse(in, nullptr, false);
-  if (j.is_discarded() || !j.is_object()) return s;
+  const auto read = jsonfile::read(file);
+  if (!read) return s;
+  const json &j = *read;
   auto &p = s.placement;
   if (auto it = j.find("placement"); it != j.end() && it->is_object()) {
     const json &q = *it;
-    p.file = q.value("file", p.file);
-    p.dimension = q.value("dimension", p.dimension);
-    p.origin.x = q.value("x", 0);
-    p.origin.y = q.value("y", 64);
-    p.origin.z = q.value("z", 0);
-    p.transform.rot = q.value("rot", 0) & 3;
-    p.transform.mirrorX = q.value("mirrorX", false);
-    p.transform.mirrorZ = q.value("mirrorZ", false);
-    p.visible = q.value("visible", true);
-    p.layerMode = static_cast<schematic::LayerMode>(std::clamp(q.value("layerMode", 0), 0, 2));
-    p.layer = std::max(0, q.value("layer", 0));
+    p.file = get(q, "file", p.file);
+    p.dimension = get(q, "dimension", p.dimension);
+    p.origin.x = get(q, "x", 0);
+    p.origin.y = get(q, "y", 64);
+    p.origin.z = get(q, "z", 0);
+    p.transform.rot = get(q, "rot", 0) & 3;
+    p.transform.mirrorX = get(q, "mirrorX", false);
+    p.transform.mirrorZ = get(q, "mirrorZ", false);
+    p.visible = get(q, "visible", true);
+    p.layerMode = static_cast<schematic::LayerMode>(std::clamp(get(q, "layerMode", 0), 0, 2));
+    p.layer = std::max(0, get(q, "layer", 0));
   }
   if (auto it = j.find("extras"); it != j.end() && it->is_array())
     for (const auto &q : *it) {
       if (!q.is_object() || s.extras.size() >= Settings::kMaxExtras) continue;
       schematic::Placement e;
-      e.file = q.value("file", std::string());
-      e.origin.x = q.value("x", 0);
-      e.origin.y = q.value("y", 64);
-      e.origin.z = q.value("z", 0);
-      e.transform.rot = q.value("rot", 0) & 3;
-      e.transform.mirrorX = q.value("mirrorX", false);
-      e.transform.mirrorZ = q.value("mirrorZ", false);
-      e.visible = q.value("visible", true);
+      e.file = get(q, "file", std::string());
+      e.origin.x = get(q, "x", 0);
+      e.origin.y = get(q, "y", 64);
+      e.origin.z = get(q, "z", 0);
+      e.transform.rot = get(q, "rot", 0) & 3;
+      e.transform.mirrorX = get(q, "mirrorX", false);
+      e.transform.mirrorZ = get(q, "mirrorZ", false);
+      e.visible = get(q, "visible", true);
       if (!e.file.empty()) s.extras.push_back(std::move(e));
     }
-  s.extrasShown = j.value("extrasShown", s.extrasShown);
+  s.extrasShown = get(j, "extrasShown", s.extrasShown);
   if (auto it = j.find("placedEntities"); it != j.end() && it->is_object()) {
-    s.placedEntitiesFor = it->value("for", std::string());
+    s.placedEntitiesFor = get(*it, "for", std::string());
     if (auto d = it->find("done"); d != it->end() && d->is_array())
       for (const auto &v : *d)
         if (v.is_number_integer() && v.get<int>() >= 0 && s.placedEntities.size() < 4096)
           s.placedEntities.push_back(v.get<int>());
   }
   if (auto it = j.find("replace"); it != j.end() && it->is_object()) {
-    s.replaceFor = it->value("for", std::string());
+    s.replaceFor = get(*it, "for", std::string());
     if (auto d = it->find("pairs"); d != it->end() && d->is_array())
       for (const auto &v : *d)
         if (v.is_array() && v.size() == 2 && v[0].is_string() && v[1].is_string() && s.replaceBlocks.size() < 512)
           s.replaceBlocks.emplace_back(v[0].get<std::string>(), v[1].get<std::string>());
   }
-  s.preview = j.value("preview", s.preview);
-  s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 2000);
-  s.radius = std::clamp(j.value("radius", s.radius), 2, 64);
-  s.showAll = j.value("showAll", s.showAll);
-  s.fovY = std::clamp(j.value("fovY", s.fovY), 30.0f, 170.0f);
-  s.fovSource = std::clamp(j.value("fovSource", s.fovSource), 0, 7);
-  s.lineWidth = std::clamp(j.value("lineWidth", s.lineWidth), 1.0f, 8.0f);
-  s.fovHorizontal = j.value("fovHorizontal", s.fovHorizontal);
-  s.flipForward = j.value("flipForward", s.flipForward);
-  s.alignTest = j.value("alignTest", s.alignTest);
-  s.debugText = j.value("debugInfo", s.debugText); // (was "debugText", on by default: now off for everyone)
-  s.showPanel = j.value("showPanel", s.showPanel);
-  s.materials = j.value("materials", s.materials);
-  s.signText = j.value("signText", s.signText);
-  s.entities = j.value("entities", s.entities);
-  s.showExtra = j.value("showExtra", s.showExtra);
-  s.errorAlert = j.value("errorAlert", s.errorAlert);
-  s.errorList = j.value("errorList", s.errorList);
-  s.errorListExtra = j.value("errorListExtra", s.errorListExtra);
-  s.hotReload = j.value("hotReload", s.hotReload);
-  s.ownUi = j.value("ownUi", s.ownUi);
-  s.moduleOn = j.value("moduleOn", s.moduleOn);
-  s.showSwitch = j.value("showSwitch", s.showSwitch);
-  s.showSweep = j.value("showSweep", s.showSweep);
-  s.showMat = j.value("showMat", s.showMat);
-  s.switchOn = j.value("switchOn", s.switchOn);
-  s.sweepOn = j.value("sweepOn", s.sweepOn);
-  s.matOn = j.value("matOn", s.matOn);
-  s.screenButtons = j.value("screenButtons", s.screenButtons);
-  s.hideInMenus = j.value("hideInMenus", s.hideInMenus);
-  s.menuAll = j.value("menuAll", s.menuAll);
-  s.menuHints = j.value("menuHints", s.menuHints);
+  s.preview = get(j, "preview", s.preview);
+  s.maxBoxes = std::clamp(get(j, "maxBoxes", s.maxBoxes), 10, 2000);
+  s.radius = std::clamp(get(j, "radius", s.radius), 2, 64);
+  s.showAll = get(j, "showAll", s.showAll);
+  s.fovY = std::clamp(get(j, "fovY", s.fovY), 30.0f, 170.0f);
+  s.fovSource = std::clamp(get(j, "fovSource", s.fovSource), 0, 7);
+  s.lineWidth = std::clamp(get(j, "lineWidth", s.lineWidth), 1.0f, 8.0f);
+  s.fovHorizontal = get(j, "fovHorizontal", s.fovHorizontal);
+  s.flipForward = get(j, "flipForward", s.flipForward);
+  s.alignTest = get(j, "alignTest", s.alignTest);
+  s.debugText = get(j, "debugInfo", s.debugText); // (was "debugText", on by default: now off for everyone)
+  s.showPanel = get(j, "showPanel", s.showPanel);
+  s.materials = get(j, "materials", s.materials);
+  s.signText = get(j, "signText", s.signText);
+  s.entities = get(j, "entities", s.entities);
+  s.showExtra = get(j, "showExtra", s.showExtra);
+  s.errorAlert = get(j, "errorAlert", s.errorAlert);
+  s.errorList = get(j, "errorList", s.errorList);
+  s.errorListExtra = get(j, "errorListExtra", s.errorListExtra);
+  s.hotReload = get(j, "hotReload", s.hotReload);
+  s.ownUi = get(j, "ownUi", s.ownUi);
+  s.moduleOn = get(j, "moduleOn", s.moduleOn);
+  s.showSwitch = get(j, "showSwitch", s.showSwitch);
+  s.showSweep = get(j, "showSweep", s.showSweep);
+  s.showMat = get(j, "showMat", s.showMat);
+  s.switchOn = get(j, "switchOn", s.switchOn);
+  s.sweepOn = get(j, "sweepOn", s.sweepOn);
+  s.matOn = get(j, "matOn", s.matOn);
+  s.screenButtons = get(j, "screenButtons", s.screenButtons);
+  s.hideInMenus = get(j, "hideInMenus", s.hideInMenus);
+  s.menuAll = get(j, "menuAll", s.menuAll);
+  s.menuHints = get(j, "menuHints", s.menuHints);
   for (auto [key, v] : {std::pair{"panelScale", &s.panelScale}, {"ballScale", &s.ballScale}}) {
-    const float f = j.value(key, *v);
+    const float f = get(j, key, *v);
     if (std::isfinite(f)) *v = std::clamp(f, 0.5f, 2.0f);
   }
   for (auto [key, v] : {std::pair{"ballX", &s.ballX}, {"ballY", &s.ballY}, {"switchX", &s.switchX},
                         {"switchY", &s.switchY}, {"sweepX", &s.sweepX}, {"sweepY", &s.sweepY}, {"matX", &s.matX},
                         {"matY", &s.matY}}) {
-    const float f = j.value(key, *v);
+    const float f = get(j, key, *v);
     if (std::isfinite(f)) *v = std::clamp(f, 0.0f, 1.0f);
   }
-  s.waypoints = j.value("waypoints", s.waypoints);
-  s.deathPoints = j.value("deathPoints", s.deathPoints);
-  s.deathTemporary = j.value("deathTemporary", s.deathTemporary);
-  s.chineseNames = j.value("chineseNames", s.chineseNames);
-  s.nightVision = j.value("nightVision", s.nightVision);
-  s.nightStrength = std::clamp(j.value("nightStrength", s.nightStrength), 0, 100);
-  s.restock = j.value("restock", s.restock);
-  s.toolSwitch = j.value("toolSwitch", s.toolSwitch);
-  s.toolGuard = j.value("toolGuard", s.toolGuard);
-  s.noBreakCooldown = j.value("noBreakCooldown", s.noBreakCooldown);
-  s.toolGuardLeft = std::clamp(j.value("toolGuardLeft", s.toolGuardLeft), 1, 50);
-  s.autoElytra = j.value("autoElytraDefault", s.autoElytra);
-  s.autoElytraDurability = std::clamp(j.value("autoElytraDurability", s.autoElytraDurability), 0, 1000);
-  s.containerPreview = j.value("containerPreview", s.containerPreview);
-  s.soul = j.value("soul", s.soul);
-  s.soulSpeed = std::clamp(j.value("soulSpeed", s.soulSpeed), 1.0f, 100.0f);
-  s.soulMaxDistance = std::clamp(j.value("soulMaxDistance", s.soulMaxDistance), 8, 256);
-  s.soulRestoreLook = j.value("soulRestoreLook", s.soulRestoreLook);
-  s.soulFlyBack = j.value("soulFlyBack", s.soulFlyBack);
-  s.soulSeeBody = j.value("soulSeeBody", s.soulSeeBody);
-  s.soulHideHand = j.value("soulHideHand", s.soulHideHand);
-  s.soulHideHud = j.value("soulHideHud", s.soulHideHud);
-  s.soulLeaveOnHit = j.value("soulLeaveOnHit", s.soulLeaveOnHit);
-  s.shulkerTip = j.value("shulkerTip", s.shulkerTip);
-  s.infoHud = j.value("infoHud", s.infoHud);
-  s.hudCorner = std::clamp(j.value("hudCorner", s.hudCorner), 0, 2);
-  s.hudSize = std::clamp(j.value("hudSize", s.hudSize), 12, 36);
-  s.hudCoords = j.value("hudCoords", s.hudCoords);
-  s.hudScaled = j.value("hudScaled", s.hudScaled);
-  s.hudChunk = j.value("hudChunk", s.hudChunk);
-  s.hudFacing = j.value("hudFacing", s.hudFacing);
-  s.hudSpeed = j.value("hudSpeed", s.hudSpeed);
-  s.hudTarget = j.value("hudTarget", s.hudTarget);
-  s.hudLight = j.value("hudLight", s.hudLight);
-  s.hudFps = j.value("hudFps", s.hudFps);
-  s.hudTps = j.value("hudTps", s.hudTps);
-  s.hudClock = j.value("hudClock", s.hudClock);
-  s.redstonePower = j.value("redstonePower", s.redstonePower);
-  s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
-  s.villages = j.value("villages", s.villages);
-  s.villageLinks = j.value("villageLinks", s.villageLinks);
-  s.villageGolem = j.value("villageGolem", s.villageGolem);
-  s.redstoneRadius = std::clamp(j.value("redstoneRadius", s.redstoneRadius), 4, 24);
-  s.redstoneHideZero = j.value("redstoneHideZero", s.redstoneHideZero);
-  s.shapes = j.value("shapes", s.shapes);
-  s.autoSprint = j.value("autoSprint", s.autoSprint);
-  s.edgeGuard = j.value("edgeGuard", s.edgeGuard);
-  s.edgeMargin = std::clamp(j.value("edgeMargin", s.edgeMargin), 5, 60);
-  s.attackTicks = std::clamp(j.value("attackTicks", s.attackTicks), 1, 40);
-  s.useTicks = std::clamp(j.value("useTicks", s.useTicks), 1, 40);
-  s.locked = j.value("locked", s.locked);
-  s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
-  s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
-  s.ghostAlpha = std::clamp(j.value("ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
-  s.ghostBlue = j.value("ghostBlue", s.ghostBlue);
-  s.gl3d = j.value("gl3d", s.gl3d);
-  s.gl3dSmooth = j.value("gl3dSmooth", s.gl3dSmooth);
-  s.gl3dLag = std::clamp(j.value("gl3dLag", s.gl3dLag), 0, 4);
-  s.showTarget = j.value("showTarget", s.showTarget);
-  s.autoSelect = j.value("autoSelect", s.autoSelect);
-  s.easyPlace = j.value("easyPlace", s.easyPlace);
-  s.easyProtect = j.value("easyProtect", s.easyProtect);
-  s.easyFix = j.value("easyFix", s.easyFix);
-  s.easyAir = j.value("easyAir", s.easyAir);
-  s.easyPick = j.value("easyPick", s.easyPick);
-  s.easyNear = j.value("easyNear", s.easyNear);
-  s.easyLook = j.value("easyLook", s.easyLook);
-  s.easyAuto = j.value("easyAuto", s.easyAuto);
-  s.easyAttachLast = j.value("easyAttachLast", s.easyAttachLast);
-  s.placeRestrict = std::clamp(j.value("placeRestrict", s.placeRestrict), 0, 4);
-  s.selX1 = j.value("selX1", s.selX1);
-  s.selY1 = j.value("selY1", s.selY1);
-  s.selZ1 = j.value("selZ1", s.selZ1);
-  s.selX2 = j.value("selX2", s.selX2);
-  s.selY2 = j.value("selY2", s.selY2);
-  s.selZ2 = j.value("selZ2", s.selZ2);
-  s.selShow = j.value("selShow", s.selShow);
-  s.saveName = j.value("saveName", s.saveName);
-  s.saveFormat = std::clamp(j.value("saveFormat", s.saveFormat), 0, 1);
-  s.hopperCounter = j.value("hopperCounter", s.hopperCounter);
-  s.noInteract = j.value("noInteract", s.noInteract);
-  s.easyRate = std::clamp(j.value("easyRate", s.easyRate), 5, 40);
-  s.printer = j.value("printer", s.printer);
-  s.printerSpeed = std::clamp(j.value("printerSpeed", s.printerSpeed), 1, 60);
-  s.printerHand = j.value("printerHand", s.printerHand);
-  s.reach = std::clamp(j.value("reach", s.reach), 2.0f, 8.0f);
-  s.pasteAir = j.value("pasteAir", s.pasteAir);
+  s.waypoints = get(j, "waypoints", s.waypoints);
+  s.deathPoints = get(j, "deathPoints", s.deathPoints);
+  s.deathTemporary = get(j, "deathTemporary", s.deathTemporary);
+  s.chineseNames = get(j, "chineseNames", s.chineseNames);
+  s.nightVision = get(j, "nightVision", s.nightVision);
+  s.nightStrength = std::clamp(get(j, "nightStrength", s.nightStrength), 0, 100);
+  s.restock = get(j, "restock", s.restock);
+  s.toolSwitch = get(j, "toolSwitch", s.toolSwitch);
+  s.toolGuard = get(j, "toolGuard", s.toolGuard);
+  s.noBreakCooldown = get(j, "noBreakCooldown", s.noBreakCooldown);
+  s.toolGuardLeft = std::clamp(get(j, "toolGuardLeft", s.toolGuardLeft), 1, 50);
+  s.autoElytra = get(j, "autoElytraDefault", s.autoElytra);
+  s.autoElytraDurability = std::clamp(get(j, "autoElytraDurability", s.autoElytraDurability), 0, 1000);
+  s.containerPreview = get(j, "containerPreview", s.containerPreview);
+  s.soul = get(j, "soul", s.soul);
+  s.soulSpeed = std::clamp(get(j, "soulSpeed", s.soulSpeed), 1.0f, 100.0f);
+  s.soulMaxDistance = std::clamp(get(j, "soulMaxDistance", s.soulMaxDistance), 8, 256);
+  s.soulRestoreLook = get(j, "soulRestoreLook", s.soulRestoreLook);
+  s.soulFlyBack = get(j, "soulFlyBack", s.soulFlyBack);
+  s.soulSeeBody = get(j, "soulSeeBody", s.soulSeeBody);
+  s.soulHideHand = get(j, "soulHideHand", s.soulHideHand);
+  s.soulHideHud = get(j, "soulHideHud", s.soulHideHud);
+  s.soulLeaveOnHit = get(j, "soulLeaveOnHit", s.soulLeaveOnHit);
+  s.shulkerTip = get(j, "shulkerTip", s.shulkerTip);
+  s.infoHud = get(j, "infoHud", s.infoHud);
+  s.hudCorner = std::clamp(get(j, "hudCorner", s.hudCorner), 0, 2);
+  s.hudSize = std::clamp(get(j, "hudSize", s.hudSize), 12, 36);
+  s.hudCoords = get(j, "hudCoords", s.hudCoords);
+  s.hudScaled = get(j, "hudScaled", s.hudScaled);
+  s.hudChunk = get(j, "hudChunk", s.hudChunk);
+  s.hudFacing = get(j, "hudFacing", s.hudFacing);
+  s.hudSpeed = get(j, "hudSpeed", s.hudSpeed);
+  s.hudTarget = get(j, "hudTarget", s.hudTarget);
+  s.hudLight = get(j, "hudLight", s.hudLight);
+  s.hudFps = get(j, "hudFps", s.hudFps);
+  s.hudTps = get(j, "hudTps", s.hudTps);
+  s.hudClock = get(j, "hudClock", s.hudClock);
+  s.redstonePower = get(j, "redstonePower", s.redstonePower);
+  s.chunkBorders = get(j, "chunkBorders", s.chunkBorders);
+  s.villages = get(j, "villages", s.villages);
+  s.villageLinks = get(j, "villageLinks", s.villageLinks);
+  s.villageGolem = get(j, "villageGolem", s.villageGolem);
+  s.redstoneRadius = std::clamp(get(j, "redstoneRadius", s.redstoneRadius), 4, 24);
+  s.redstoneHideZero = get(j, "redstoneHideZero", s.redstoneHideZero);
+  s.shapes = get(j, "shapes", s.shapes);
+  s.autoSprint = get(j, "autoSprint", s.autoSprint);
+  s.edgeGuard = get(j, "edgeGuard", s.edgeGuard);
+  s.edgeMargin = std::clamp(get(j, "edgeMargin", s.edgeMargin), 5, 60);
+  s.attackTicks = std::clamp(get(j, "attackTicks", s.attackTicks), 1, 40);
+  s.useTicks = std::clamp(get(j, "useTicks", s.useTicks), 1, 40);
+  s.locked = get(j, "locked", s.locked);
+  s.ghostStyle = std::clamp(get(j, "ghostStyle", s.ghostStyle), 0, 1);
+  s.ghostDetail = std::clamp(get(j, "ghostDetail", s.ghostDetail), 0, 16);
+  s.ghostAlpha = std::clamp(get(j, "ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
+  s.ghostBlue = get(j, "ghostBlue", s.ghostBlue);
+  s.gl3d = get(j, "gl3d", s.gl3d);
+  s.gl3dSmooth = get(j, "gl3dSmooth", s.gl3dSmooth);
+  s.gl3dLag = std::clamp(get(j, "gl3dLag", s.gl3dLag), 0, 4);
+  s.showTarget = get(j, "showTarget", s.showTarget);
+  s.autoSelect = get(j, "autoSelect", s.autoSelect);
+  s.easyPlace = get(j, "easyPlace", s.easyPlace);
+  s.easyProtect = get(j, "easyProtect", s.easyProtect);
+  s.easyFix = get(j, "easyFix", s.easyFix);
+  s.easyAir = get(j, "easyAir", s.easyAir);
+  s.easyPick = get(j, "easyPick", s.easyPick);
+  s.easyNear = get(j, "easyNear", s.easyNear);
+  s.easyLook = get(j, "easyLook", s.easyLook);
+  s.easyAuto = get(j, "easyAuto", s.easyAuto);
+  s.easyAttachLast = get(j, "easyAttachLast", s.easyAttachLast);
+  s.placeRestrict = std::clamp(get(j, "placeRestrict", s.placeRestrict), 0, 4);
+  s.selX1 = get(j, "selX1", s.selX1);
+  s.selY1 = get(j, "selY1", s.selY1);
+  s.selZ1 = get(j, "selZ1", s.selZ1);
+  s.selX2 = get(j, "selX2", s.selX2);
+  s.selY2 = get(j, "selY2", s.selY2);
+  s.selZ2 = get(j, "selZ2", s.selZ2);
+  s.selShow = get(j, "selShow", s.selShow);
+  s.saveName = get(j, "saveName", s.saveName);
+  s.saveFormat = std::clamp(get(j, "saveFormat", s.saveFormat), 0, 1);
+  s.hopperCounter = get(j, "hopperCounter", s.hopperCounter);
+  s.noInteract = get(j, "noInteract", s.noInteract);
+  s.easyRate = std::clamp(get(j, "easyRate", s.easyRate), 5, 40);
+  s.printer = get(j, "printer", s.printer);
+  s.printerSpeed = std::clamp(get(j, "printerSpeed", s.printerSpeed), 1, 60);
+  s.printerHand = get(j, "printerHand", s.printerHand);
+  s.reach = std::clamp(get(j, "reach", s.reach), 2.0f, 8.0f);
+  s.pasteAir = get(j, "pasteAir", s.pasteAir);
   return s;
 }
 
@@ -351,17 +350,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"reach", s.reach},
       {"pasteAir", s.pasteAir},
   };
-  std::error_code ec;
-  std::filesystem::create_directories(file.parent_path(), ec);
-  const auto tmp = file.string() + ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    if (!out) return false;
-    out << j.dump(2);
-    if (!out) return false;
-  }
-  std::filesystem::rename(tmp, file, ec);
-  return !ec;
+  return jsonfile::write(file, j);
 }
 
 } // namespace lamium

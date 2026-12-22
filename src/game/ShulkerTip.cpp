@@ -16,6 +16,7 @@
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
+#include "schematic/Materials.h"
 #include "schematic/Names.h"
 
 namespace lamium::game::shulkertip {
@@ -85,7 +86,8 @@ std::string listText(const std::unordered_map<std::string, int> &items) {
   const bool zh = gChinese.load();
   for (const auto &[id, n] : v) {
     out += "\n\xC2\xA7" "7" + schematic::displayName(id, zh) + " x" + std::to_string(n);
-    if (n >= 64) out += "\xC2\xA7" "8（" + std::to_string(n / 64) + " 组" + (n % 64 ? " + " + std::to_string(n % 64) : "") + "）";
+    if (const int full = schematic::stackSize(id); full > 1 && n >= full)
+      out += "\xC2\xA7" "8（" + std::to_string(n / full) + " 组" + (n % full ? " + " + std::to_string(n % full) : "") + "）";
   }
   return out;
 }

@@ -52,7 +52,7 @@ namespace {
 using techki::bot::Build;
 using techki::bot::Inlined;
 
-constexpr const char *kVersion = "1.4.0";
+constexpr const char *kVersion = "1.4.1";
 constexpr const char *kModuleId = "techki.bot";
 
 constexpr float kEyeHeight = 1.62f;
@@ -537,7 +537,8 @@ void tickDetour(void *snh) {
     for (const auto &c : queued)
         if (void *host = gHost.load()) runCommand(snh, host, c);
     pruneDead();
-    for (std::size_t i = 0; i < gBots.size(); ++i) {
+    const bool on = gEnabled.load(std::memory_order_relaxed);  // 关掉时不再连续动作，假人还在
+    for (std::size_t i = 0; on && i < gBots.size(); ++i) {
         Bot &b = gBots[i];
         if (b.attackEvery > 0 && b.player && gTick % std::uint64_t(b.attackEvery) == 0) call<bool>(gB->attack, b.player);
         if (b.useEvery > 0 && b.player && gTick % std::uint64_t(b.useEvery) == 0) doUse(b);
@@ -627,20 +628,34 @@ void panelPress(int id) {
 }
 
 bool onTouch(const pl::input::TouchEvent &e) {
-    if (!gPanelOpen.load(std::memory_order_relaxed)) return false;
+    enum { kDown = 0, kUp = 1, kCancel = 3, kPointerDown = 5, kPointerUp = 6 };  // MotionEvent.ACTION_…
     const int action = e.action & 0xff;
+    const std::uint32_t finger = e.pointerId >= 0 && e.pointerId < 32 ? 1u << e.pointerId : 0;
     std::lock_guard lock(gPanelMutex);
-    const float *r = gPanelRect;
-    if (e.x < r[0] || e.y < r[1] || e.x > r[0] + r[2] || e.y > r[1] + r[3]) return false;  // 面板外面照常给游戏
-    if (action == 0 || action == 5) {  // ACTION_DOWN / ACTION_POINTER_DOWN
+    // 在面板上按下的手指（每根一位）：只吞这些，直到抬起。从摇杆、视角那边滑过来的一直是游戏的，
+    // 不然游戏收不到抬手，会一直走、一直挖。
+    static std::uint32_t mine = 0;
+    if (action == kDown) mine = 0;
+    if (action == kDown || action == kPointerDown) {
+        const float *r = gPanelRect;
+        if (!gPanelOpen.load(std::memory_order_relaxed) || e.x < r[0] || e.y < r[1] || e.x > r[0] + r[2] || e.y > r[1] + r[3])
+            return false;  // 面板外面照常给游戏
+        mine |= finger;
         for (const auto &h : gHits) {
             if (e.x >= h.x && e.y >= h.y && e.x <= h.x + h.w && e.y <= h.y + h.h) {
                 panelPress(h.id);
                 break;
             }
         }
+        return true;
     }
-    return true;
+    if (action == kCancel) {  // 整个手势作废，游戏的手指也是
+        mine = 0;
+        return false;
+    }
+    const bool held = (mine & finger) != 0;
+    if (action == kUp || action == kPointerUp) mine &= ~finger;
+    return held;
 }
 
 float textWidth(std::string_view text, float size) {
@@ -688,11 +703,13 @@ public:
             .description((mStatus.empty() ? std::string() : mStatus + "\n") +
                          "在单人或自己开的世界里生成和操控假人。聊天里输 /bot 打开面板，/bot help 看指令。\n" + lamium::bot::helpText())
             .defaultEnabled(true)
-            .onToggle([](std::string_view, bool on) { gEnabled.store(on); })
+            .onToggle([](std::string_view, bool on) {
+                gEnabled.store(on);
+                if (!on) gPanelOpen.store(false);
+            })
             .registerModule();
         if (!registered) mSelf.getLogger().warn("Mod Menu module not registered");
-        mRunning = true;
-        mWorker = std::thread([this] { drawLoop(); });
+        if (!mRunning.exchange(true)) mWorker = std::thread([this] { drawLoop(); });
         return true;
     }
 

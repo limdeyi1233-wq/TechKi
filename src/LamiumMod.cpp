@@ -597,8 +597,7 @@ public:
       });
       pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) { return instance().panelKey(e); });
     });
-    mRunning = true;
-    mWorker = std::thread([this] { workerLoop(); });
+    if (!mRunning.exchange(true)) mWorker = std::thread([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
     return true;
   }
@@ -2613,11 +2612,9 @@ private:
     // Own drawing: the ball and the switches are on top, then the open menu; the game gets the rest.
     const float k = mTouchScale.load(std::memory_order_relaxed), x = e.x * k, y = e.y * k;
     std::lock_guard lock(mPanelMutex);
-    bool taken = mFloaters.touch(e.action, e.pointerId, x, y);
-    if ((!taken || e.action == ui::Panel::kCancel) && mPanel.isOpen()) {
-      taken = mPanel.touch(e.action, e.pointerId, x, y) || taken;
-      mPanelOpen = mPanel.isOpen();
-    }
+    if (mFloaters.touch(e.action, e.pointerId, x, y)) return true;
+    const bool taken = mPanel.touch(e.action, e.pointerId, x, y);
+    mPanelOpen = mPanel.isOpen();
     return taken;
   }
 

@@ -20,6 +20,7 @@
 #include "game/GameModule.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
+#include "game/SoulFreecam.h"
 
 namespace lamium::game::input {
 
@@ -408,7 +409,7 @@ std::pair<double, double> guardInput(const Guard &g, double x, double z, double 
   return {gx, gz};
 }
 
-struct Motion { // the player's speed, from the camera between ticks (client thread)
+struct Motion { // the player's speed, from where the eyes are between ticks (client thread)
   double x = 0, z = 0, vx = 0, vz = 0;
   Clock::time_point at{};
 } gMotion;
@@ -422,27 +423,31 @@ Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater,
   if (flying || inWater || !state) return out;
   const auto cam = latestCamera();
   if (!cam.valid) return out;
+  // The camera is at the eyes, but for the third person and the soul out of the body.
+  double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2], fx = cam.forward[0], fz = cam.forward[2];
+  if (const auto eyes = soulcam::eyesApart(cam.position))
+    ex = eyes->pos[0], ey = eyes->pos[1], ez = eyes->pos[2], fx = eyes->forward[0], fz = eyes->forward[1];
   const auto now = Clock::now();
   auto &m = gMotion;
   const double dt = std::chrono::duration<double>(now - m.at).count();
-  if (dt > 0.3) {
-    m = {cam.position[0], cam.position[2], 0, 0, now};
+  if (dt > 0.3 || std::hypot(ex - m.x, ez - m.z) > 1.5) { // started, teleported, or another view
+    m = {ex, ez, 0, 0, now};
   } else if (dt >= 0.04) { // per tick (20 a second)
-    m.vx = (cam.position[0] - m.x) / dt * 0.05;
-    m.vz = (cam.position[2] - m.z) / dt * 0.05;
-    m.x = cam.position[0], m.z = cam.position[2], m.at = now;
+    m.vx = (ex - m.x) / dt * 0.05;
+    m.vz = (ez - m.z) / dt * 0.05;
+    m.x = ex, m.z = ez, m.at = now;
   }
   Guard g;
   g.grid = supportGrid();
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
   if (!g.grid.valid || ms - g.grid.atMs > 200) return out; // not standing on the ground (or not read)
-  g.x = cam.position[0], g.z = cam.position[2], g.feet = double(cam.position[1]) - 1.62;
+  g.x = ex, g.z = ez, g.feet = ey - 1.62;
   g.margin = gMargin.load();
   if (g.feet - g.grid.ly > 1.05 || !g.supported(0, 0, g.margin)) return out; // in the air, or already past the edge
-  // Input to world: yaw from the camera, facing +z at 0 and turning toward -x.
-  const double fl = std::hypot(double(cam.forward[0]), double(cam.forward[2]));
+  // Input to world: the yaw looked at, facing +z at 0 and turning toward -x.
+  const double fl = std::hypot(fx, fz);
   if (fl < 1e-6) return out;
-  const double c = cam.forward[2] / fl, s = -cam.forward[0] / fl;
+  const double c = fz / fl, s = -fx / fl;
   const double wx = out.x * c - out.y * s, wz = out.x * s + out.y * c;
   const double speed = std::hypot(m.vx, m.vz);
   const auto [gx, gz] = guardInput(g, wx, wz, m.vx, m.vz, speed > 0.2 ? 0.18 : 0.14);

@@ -39,6 +39,13 @@ std::uintptr_t slotValue(std::uintptr_t slotAddr);
  * 只读游戏自己的组件表（各版本布局一样），和灵魂出窍装没装上无关；在那个玩家所在的线程调。
  */
 std::uint8_t *moveInputOfPlayer(const void *player);
+/** 玩家自己的眼睛在哪、看向哪边（水平方向 x、z，长度 1）。 */
+struct Eyes {
+  float pos[3];
+  float forward[2];
+};
+/** 相机不在玩家眼睛那里（第三人称、灵魂在外面）时，玩家自己的眼睛；就在那里、或不知道时为空。在客户端线程调。 */
+std::optional<Eyes> eyesApart(const float (&camera)[3]);
 /** /fc speed N 改过的速度（取一次就清掉）。 */
 std::optional<float> takeSpeedChange();
 

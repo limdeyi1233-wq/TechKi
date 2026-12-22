@@ -3002,6 +3002,7 @@ static void testEasyPlace() {
 
 #ifdef LAMIUM_TEST_JSON
 int testSettingsEntities(); // tests/SettingsTest.cpp: failures
+int testBadJson();
 #endif
 
 static void testFloaters() {
@@ -3035,6 +3036,8 @@ static void testFloaters() {
   CHECK(f.touch(Panel::kPointerUp, 4, moved[0].fx * 1920, 432));
   CHECK(f.touch(Panel::kUp, 3, 192, 324));
   CHECK(f.takeTaps().size() == 2);
+  CHECK(f.touch(Panel::kDown, 0, 192, 324) && !f.touch(Panel::kCancel, 0, 192, 324)); // the game hears of it too
+  CHECK(!f.touch(Panel::kUp, 0, 192, 324) && f.takeTaps().empty());
 }
 
 static void testCanvas(const std::filesystem::path &) {
@@ -3201,6 +3204,15 @@ static void testPanel() {
   };
   CHECK(!p.touch(Panel::kDown, 0, 2, 2)); // beside the panel: the game's
   p.touch(Panel::kUp, 0, 2, 2);
+  { // A finger that went down in the game stays the game's when it slides onto the panel: it must hear it lifted.
+    const auto boxes = p.hitBoxes();
+    CHECK(!boxes.empty());
+    const float x = boxes[0].x + boxes[0].w / 2, y = boxes[0].y + boxes[0].h / 2;
+    CHECK(!p.touch(Panel::kDown, 0, 2, 2) && !p.touch(Panel::kMove, 0, x, y));
+    CHECK(p.touch(Panel::kPointerDown, 1, x, y) && p.touch(Panel::kMove, 1, 2, 2) && !p.touch(Panel::kMove, 0, x, y));
+    CHECK(!p.touch(Panel::kPointerUp, 0, x, y) && p.touch(Panel::kUp, 1, 2, 2) && !p.touch(Panel::kUp, 1, 2, 2));
+    CHECK(p.touch(Panel::kDown, 0, x, y) && !p.touch(Panel::kCancel, 0, x, y) && !p.touch(Panel::kMove, 0, x, y));
+  }
   CHECK(!box("slider", "detail")); // hidden while "on" is off
   tap(box("toggle", "on"));
   auto ch = p.takeChanges();
@@ -3575,6 +3587,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
 #ifdef LAMIUM_TEST_JSON
   TEST(testEntityGeometry());
   TEST(gFailures += testSettingsEntities());
+  TEST(gFailures += testBadJson());
 #else
   std::printf("(entity models not tested: no nlohmann/json)\n");
 #endif

@@ -38,9 +38,10 @@ namespace {
 
 using techki::itemflat::Build;
 
-constexpr const char *kVersion = "1.4.0";
+constexpr const char *kVersion = "1.4.1";
 constexpr const char *kModuleId = "techki.itemflat";
 constexpr std::size_t kItemBlockSlot = 7;  // Item 虚表：对应方块（1.21.130 返回 WeakPtr<BlockLegacy> const&）
+constexpr std::size_t kStackItem = 8;      // ItemStack：指向 Item 的 WeakPtr
 
 const Build *gB = nullptr;
 std::uintptr_t gBase = 0;
@@ -77,6 +78,9 @@ thread_local const std::uint8_t *tItem = nullptr;  // 正在画、还没转圈�
 
 // ---- 每个掉落物的翻滚状态（按 actor 地址，几秒没画到就删）----
 struct State {
+    // 是哪个掉落物、什么物品：捡起一个又掉一个时，新的常常用上旧的那块内存
+    std::uint32_t bob = 0;
+    std::uintptr_t item = 0;
     float lastY = 0;
     double changedAt = 0;  // 位置上次变化
     double movingAt = -1;  // 上次竖直速度够快（在空中）
@@ -102,12 +106,12 @@ void *weakGet(const void *weak) {
 
 void *stackItem(std::uint8_t *stack) {
     if (gB->stackItem) return call<void *>(gB->stackItem, stack);
-    return weakGet(stack + 8);
+    return weakGet(stack + kStackItem);
 }
 
 void *stackBlock(std::uint8_t *stack) {
     if (gB->stackBlock) return call<void *>(gB->stackBlock, stack);
-    void *item = weakGet(stack + 8);
+    void *item = weakGet(stack + kStackItem);
     if (!item) return nullptr;
     auto *vt = *reinterpret_cast<std::uintptr_t *const *>(item);
     return weakGet(reinterpret_cast<const void *(*)(void *)>(vt[kItemBlockSlot])(item));
@@ -145,6 +149,10 @@ float tumbleOf(const std::uint8_t *actor, bool &solid) {
     float y = 0;
     const auto *pos = *reinterpret_cast<const float *const *>(actor + gB->posPtr);
     if (pos) y = pos[1];
+    std::uint32_t bob;
+    std::uintptr_t what;
+    std::memcpy(&bob, actor + gB->bobOffset, sizeof bob);
+    std::memcpy(&what, actor + gB->stack + kStackItem, sizeof what);
 
     std::lock_guard lock(gStateMutex);
     if (now - gSweepAt > 2.0) {
@@ -153,7 +161,10 @@ float tumbleOf(const std::uint8_t *actor, bool &solid) {
     }
     auto [it, fresh] = gStates.try_emplace(actor);
     State &st = it->second;
-    if (fresh) {
+    if (fresh || st.bob != bob || st.item != what) {
+        st = State{};
+        st.bob = bob;
+        st.item = what;
         st.lastY = y;
         st.changedAt = st.frameAt = now;
         st.solid = rendersSolid(actor);
@@ -218,6 +229,12 @@ std::uint32_t readInsn(std::uintptr_t va) {
 
 /** 两处 sin 调用：开时改成 fmov s0, #-1.0（不再浮动），关时还原。 */
 void setBobPatch(bool on) {
+    // 已经改过就不再写：同一个名字写第二次，记下的「原来的字节」会变成改过的，关掉时就还原不了。
+    static std::mutex mutex;
+    static bool patched = false;
+    std::lock_guard lock(mutex);
+    if (patched == on) return;
+    patched = on;
     for (int i = 0; i < 2; ++i) {
         const std::string name = "techki.itemflat.sin" + std::to_string(i);
         if (on) {
@@ -264,8 +281,6 @@ public:
             if (!a || !b) {
                 mStatus = "函数没挂上，没有启用";
                 gB = nullptr;
-            } else {
-                setBobPatch(true);
             }
         }
         mSelf.getLogger().info("ItemFlat {}: {}", kVersion, mStatus.empty() ? "ok" : mStatus);
@@ -273,6 +288,7 @@ public:
     }
 
     bool enable() {
+        if (gB) setBobPatch(gOn.load());
         const bool registered =
             pl::modmenu::ModuleBuilder(kModuleId, "TechKi 平躺掉落物")
                 .modId(mSelf.getId())
@@ -303,6 +319,8 @@ public:
 
     bool disable() {
         pl::modmenu::unregisterModule(kModuleId);
+        gOn.store(false);
+        if (gB) setBobPatch(false);
         return true;
     }
 

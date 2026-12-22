@@ -141,22 +141,28 @@ int GeometryLibrary::add(std::string_view text) {
     mResolved.clear();
     added++;
   };
-  if (const auto list = j.find("minecraft:geometry"); list != j.end() && list->is_array()) {
-    for (const auto &g : *list) {
-      if (!g.is_object()) continue;
-      const auto d = g.find("description");
-      if (d == g.end() || !d->is_object()) continue;
-      const auto id = d->value("identifier", std::string());
-      if (id.empty()) continue;
-      put(id, g, int(number(*d, "texture_width", 64)), int(number(*d, "texture_height", 64)),
-          d->contains("texture_width"));
+  auto each = [&] {
+    if (const auto list = j.find("minecraft:geometry"); list != j.end() && list->is_array()) {
+      for (const auto &g : *list) {
+        if (!g.is_object()) continue;
+        const auto d = g.find("description");
+        if (d == g.end() || !d->is_object()) continue;
+        const auto id = d->value("identifier", std::string());
+        if (id.empty()) continue;
+        put(id, g, int(number(*d, "texture_width", 64)), int(number(*d, "texture_height", 64)),
+            d->contains("texture_width"));
+      }
+      return;
     }
-    return added;
+    for (auto it = j.begin(); it != j.end(); ++it)
+      if (it.key().rfind("geometry.", 0) == 0 && it->is_object())
+        put(it.key(), *it, int(number(*it, "texturewidth", 64)), int(number(*it, "textureheight", 64)),
+            it->contains("texturewidth"));
+  };
+  try {
+    each();
+  } catch (const json::exception &) { // text where a number belongs, say: the rest of the file is left out
   }
-  for (auto it = j.begin(); it != j.end(); ++it)
-    if (it.key().rfind("geometry.", 0) == 0 && it->is_object())
-      put(it.key(), *it, int(number(*it, "texturewidth", 64)), int(number(*it, "textureheight", 64)),
-          it->contains("texturewidth"));
   return added;
 }
 

@@ -75,7 +75,10 @@ void indexPacks() {
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
     if (text.find("minecraft:client_entity") != std::string_view::npos) {
       const auto j = json::parse(text.begin(), text.end(), nullptr, false, true);
-      if (!j.is_discarded() && j.is_object()) readDefinition(j);
+      if (!j.is_discarded() && j.is_object()) try {
+          readDefinition(j);
+        } catch (const json::exception &) { // a text where a number belongs, say: that one is left out
+        }
     } else {
       gGeo.add(text);
     }

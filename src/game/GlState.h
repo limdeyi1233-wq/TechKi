@@ -7,6 +7,14 @@
 
 namespace lamium::game {
 
+/**
+ * Whether what was made in this context is still there: after the game was away in the background a new context can
+ * have the old one's address. Asked by a program of ours: `at` is where it has `uniform`.
+ */
+inline bool stillThere(GLuint program, const char *uniform, GLint at) {
+  return glIsProgram(program) && glGetUniformLocation(program, uniform) == at;
+}
+
 struct SavedState {
   GLint program, vao, arrayBuf, activeTex, tex0, sampler0, drawFbo, readFbo, rbo, viewport[4];
   GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA, depthFunc, unpackAlign, unpackBuf,

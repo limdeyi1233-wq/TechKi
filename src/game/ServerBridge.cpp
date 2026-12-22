@@ -3041,8 +3041,12 @@ bool install(std::string &status) {
         c.stackDtor = pairs[1];
       }
     }
-    const auto send = slotOf(c.playerVt, gSlots.sendArmor);
-    c.sendArmor = mod->isCode(send) && hasWord(*mod, send, 12, 0xF240103Fu); // tst x1, #0x1f
+    // sendArmorDamage(std::bitset<5>), then this one: both start with tst x1, #0x1f, the slot after them does not
+    const auto takesSlots = [&](std::size_t i) {
+      const auto fn = slotOf(c.playerVt, i);
+      return mod->isCode(fn) && hasWord(*mod, fn, 12, 0xF240103Fu);
+    };
+    c.sendArmor = takesSlots(gSlots.sendArmor - 1) && takesSlots(gSlots.sendArmor) && !takesSlots(gSlots.sendArmor + 1);
   }
   if (const auto contVt = mod->findVtable("Container"); contVt && mod->isCode(slotOf(contVt, kSlotContainerInit)))
     c.containerInit = slotOf(contVt, kSlotContainerInit);

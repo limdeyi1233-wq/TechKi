@@ -58,6 +58,7 @@ struct PrintOp {
   bool fix = false;  // a rail turned the wrong way: set it again, no item taken
   bool keep = false; // the item is needed but not used up (flint and steel for fire)
   BlockData data;    // creative: loaded into the block once it is down
+  std::uintptr_t from = 0; // the block there now, a part of this one: it may be replaced (`count` more make it whole)
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */

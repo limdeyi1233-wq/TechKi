@@ -2934,9 +2934,11 @@ static void testEasyPlace() {
     WorldFn wet = [&](int, int y, int) -> const std::string * { return y < 0 ? &stone : &water; };
     ExpectedFn wexp = [](int x, int y, int z) { return y == 0 && z == 0 ? (x == 5 ? 1 : 0) : -1; };
     Vec3i t;
-    CHECK((findTarget({{4, 0, 0}, {5, 0, 0}, {5, -1, 0}}, wpal, wexp, wet, t) == 1 && t == Vec3i{5, 0, 0}));
-    CHECK((findTarget({{4, 0, 0}, {4, -1, 0}}, wpal, wexp, wet, t) == -1));
     Query wq;
+    wq.ray = {{4, 0, 0}, {5, 0, 0}, {5, -1, 0}};
+    CHECK((findTarget(wq, wpal, wexp, wet, t) == 1 && t == Vec3i{5, 0, 0}));
+    wq.ray = {{4, 0, 0}, {4, -1, 0}};
+    CHECK((findTarget(wq, wpal, wexp, wet, t) == -1));
     wq.ray = {{4, 0, 0}, {4, -1, 0}};
     wq.hitBlock = true;
     wq.hit = {4, -1, 0};
@@ -3483,6 +3485,7 @@ static void testComparatorCode() {
 int testVersions(); // tests/VersionsTest.cpp: failures
 int testTurning(int part, int parts); // tests/TurnTest.cpp: failures
 int testBlockStates(); // tests/StatesTest.cpp: failures
+int testPieces(); // tests/PiecesTest.cpp: failures
 int testShapesTurning(int part, int parts);
 int testGameObjects(); // tests/GameObjectsTest.cpp: failures
 int testDamagedFiles(const std::string &dir, int part, int runs); // tests/DamagedTest.cpp: failures, 6 parts
@@ -3556,6 +3559,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testLibFile());
   TEST(gFailures += testVersions());
   TEST(gFailures += testBlockStates());
+  TEST(gFailures += testPieces());
   TEST(gFailures += testGameObjects());
   TEST(testWriteSgpk());
   TEST(testMips());

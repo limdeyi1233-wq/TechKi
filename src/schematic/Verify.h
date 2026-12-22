@@ -12,14 +12,23 @@ namespace lamium::schematic {
 enum class CellStatus {
   Unknown,    // not read yet
   Correct,    // right block, right states
-  Missing,    // nothing there yet (air, water, grass and other blocks you can build over)
+  Missing,    // nothing there yet (air, water, grass and other blocks you can build over), or only a part of it
   WrongBlock, // a different block
   WrongState, // right block, wrong direction / half / other state
   Extra,      // the structure wants air here, the world has a block
 };
 
-/** Blocks that count as "nothing placed yet": air, liquids, short plants, snow layers. */
-bool isReplaceable(std::string_view name);
+/**
+ * Blocks one places another right into, as the game does it: air, liquids, grass, vines, lichen, fire, a first layer of
+ * snow (states: null when not known)… They count as "nothing placed yet".
+ */
+bool isReplaceable(std::string_view name, const StateMap *states = nullptr);
+
+/**
+ * What grows, falls or flows there by itself: grass, ferns, snow, water… (and air). Where the projection has it, nothing
+ * is missing without it; where it wants air, it is not in the way.
+ */
+bool isWild(std::string_view name);
 
 /** Rails: the game turns them toward their neighbours when it places them, so they may need setting again. */
 bool isRail(std::string_view name);
@@ -60,7 +69,10 @@ std::string_view runningName(std::string_view name);
  */
 std::vector<std::string> wrongStates(const BlockSpec &expected, const StateMap &actualStates);
 
-/** expected must already carry the placement's transformed states. Which states count: wrongStates. */
+/**
+ * expected must already carry the placement's transformed states. Which states count: wrongStates. A block that is only
+ * begun (one slab of a double slab, one of three candles) is Missing: piecesLeft in Materials.h says how much of it.
+ */
 CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates);
 
 } // namespace lamium::schematic

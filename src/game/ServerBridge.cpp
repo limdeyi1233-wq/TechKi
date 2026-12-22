@@ -1193,7 +1193,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       PlaceOp main = op.place;
       main.extra = false;
       if (replaceable->count(reinterpret_cast<std::uintptr_t>(getBlock(src, main)))) continue;
-    } else if (!replaceable->count(reinterpret_cast<std::uintptr_t>(now))) {
+    } else if (const auto there = reinterpret_cast<std::uintptr_t>(now); op.from ? there != op.from : !replaceable->count(there)) {
       continue;
     }
     const int slot = free ? -1 : findItem(inv, op.item, op.count, selected);

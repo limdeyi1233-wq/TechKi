@@ -777,6 +777,8 @@ private:
     std::int32_t water = -1; // palette index of the water in the block (waterlogged), else -1
     bool needWater = false;  // the block is right but its water is not there yet
     float sight = 1;         // how high the world's block stands in the way of the view (easy::sightHeight)
+    // Missing, but some of it is there (one slab of a double slab): the world's block
+    const game::BlockInfo *part = nullptr;
   };
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
@@ -815,6 +817,7 @@ private:
     schematic::CellStatus status;
     bool solid;  // Check::worldSolid
     float sight; // Check::sight
+    bool part;   // Check::part
   };
   std::unordered_map<std::uint64_t, Compared> mCompared;
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
@@ -3504,6 +3507,7 @@ private:
           case schematic::easy::Why::Turned: t = "轻松放置：" + where + "旁边没有合适的面，方向可能和投影不一样"; break;
           case schematic::easy::Why::InBody: t = "轻松放置：" + where + "你站在这一格里，走开一点就能放"; break;
           case schematic::easy::Why::Refused: t = "轻松放置：" + where + "游戏不让放（有生物挡着，或者够不着）"; break;
+          case schematic::easy::Why::Full: t += "这一格已经放够了，再点就多了"; break;
           default: break;
           }
           std::lock_guard lock(mMutex);
@@ -5254,6 +5258,7 @@ private:
       }
       cells.push_back(&c);
       mix(game::packPos(c.x, c.y, c.z) * 31 + std::uint64_t(c.palette));
+      if (c.part) mix(reinterpret_cast<std::uintptr_t>(c.part));
     }
     // 完整结构 of a structure too big to read all of: past the cells checked, its outer blocks (not known: drawn).
     std::vector<MeshCell> far;
@@ -5299,7 +5304,16 @@ private:
     };
     auto mesh = render::ghostMesh(
         p.origin, meshCells, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
-        [&](const MeshCell &c, render::Shape &out) { return joinedShape(s, st, c.x, c.y, c.z, c.palette, out); },
+        [&](const MeshCell &c, render::Shape &out) {
+          if (const auto it = byPos.find(game::packPos(c.x, c.y, c.z)); it != byPos.end() && it->second->part) {
+            const auto &have = *it->second->part;
+            if (const auto rest = schematic::restOf(mExpected[std::size_t(c.palette)], have.name, have.states)) {
+              out = render::blockShape(*rest); // its states are as placed already
+              return true;
+            }
+          }
+          return joinedShape(s, st, c.x, c.y, c.z, c.palette, out);
+        },
         &world);
     mScene = mesh;
     game::ghostgl::setScene(mesh, view);
@@ -6438,8 +6452,11 @@ private:
       const auto k = std::uint64_t(reinterpret_cast<std::uintptr_t>(&have)) << 16 ^ std::uint64_t(palette);
       if (palette < 0xFFFF)
         if (auto it = mCompared.find(k); it != mCompared.end()) return it->second;
-      const Compared r{schematic::compareBlock(mExpected[std::size_t(palette)], have.name, have.states),
-                       !schematic::isReplaceable(have.name), schematic::easy::sightHeight(have.name)};
+      const auto &want = mExpected[std::size_t(palette)];
+      const Compared r{schematic::compareBlock(want, have.name, have.states),
+                       !schematic::isReplaceable(have.name, &have.states),
+                       schematic::easy::sightHeight(have.name, &have.states),
+                       schematic::piecesLeft(want, have.name, have.states) > 0};
       if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
       return r;
     };
@@ -6452,6 +6469,9 @@ private:
     const bool alertPass = s.errorAlert && snap && snap != mAlertSnap;
     if (alertPass) mAlertSnap = snap;
     std::vector<std::int64_t> missing(mExpected.size(), 0); // by palette: blocks (and water) still to place
+    auto lack = [&](const std::string &item, std::int64_t n) {
+      if (n) mMissingNear[item] = schematic::keptItem(item) ? 1 : mMissingNear[item] + n;
+    };
     for (auto &c : mChecks) {
       const auto &want = mExpected[std::size_t(c.palette)];
       const auto pos = game::packPos(c.x, c.y, c.z);
@@ -6467,6 +6487,7 @@ private:
         c.status = seen.status;
         c.worldSolid = seen.solid;
         c.sight = seen.sight;
+        if (seen.part && c.status == schematic::CellStatus::Missing) c.part = have;
         if (alertPass && passHave) {
           const auto passStatus = passHave == have ? c.status : compare(c.palette, *passHave).status;
           auto [last, fresh] = mLastStatus.try_emplace(pos, passStatus);
@@ -6483,7 +6504,8 @@ private:
           !want.isAir() && placed.count(pos)) { // just placed: taken as done until a read says otherwise
         c.status = schematic::CellStatus::Correct;
         c.worldSolid = true;
-        c.sight = schematic::easy::sightHeight(want.name);
+        c.sight = schematic::easy::sightHeight(want.name, &want.states);
+        c.part = nullptr;
       }
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
         if (auto it = waterSnap->find(pos); it != waterSnap->end()) {
@@ -6500,13 +6522,25 @@ private:
         continue;
       }
       mCounts[std::size_t(c.status)]++;
-      if (c.status == schematic::CellStatus::Missing || c.status == schematic::CellStatus::WrongBlock)
+      if (c.part) {
+        const auto [item, n] = itemsLeft(c);
+        lack(item, n);
+      } else if (c.status == schematic::CellStatus::Missing || c.status == schematic::CellStatus::WrongBlock) {
         missing[std::size_t(c.palette)]++;
+      }
     }
+    const bool creative = game::server::creativeMode();
     for (std::size_t i = 0; i < missing.size(); i++)
       if (missing[i])
-        if (auto [item, n] = schematic::itemFor(mExpected[i]); n)
-          mMissingNear[item] = schematic::keptItem(item) ? 1 : mMissingNear[item] + n * missing[i];
+        for (const auto &[item, n] : schematic::itemsFor(mExpected[i], creative)) lack(item, n * missing[i]);
+  }
+
+  /** What to put into a cell that is missing next, and how many of it still go in ("" nothing: a door's upper half…). */
+  [[nodiscard]] std::pair<std::string, int> itemsLeft(const Check &c) const {
+    const auto &want = mExpected[std::size_t(c.palette)];
+    const bool creative = game::server::creativeMode();
+    return c.part ? schematic::nextItemFor(want, c.part->name, c.part->states, creative)
+                  : schematic::heldItemFor(want, creative);
   }
 
   /** 报错模式: a cell that just went wrong (it was empty, or air that should stay air, in the last pass). */
@@ -6514,6 +6548,9 @@ private:
                     schematic::CellStatus before) {
     using schematic::CellStatus;
     std::string what;
+    // Farmland and paths are made of the dirt put there first.
+    if (schematic::heldItemFor(want, false).first == "minecraft:dirt" && (have.name == "minecraft:dirt" || have.name == "minecraft:grass_block"))
+      return;
     if (before == CellStatus::Missing && c.status == CellStatus::WrongBlock)
       what = "放错了：应放 " + shortName(want.name) + "，这里是 " + shortName(have.name);
     else if (before == CellStatus::Missing && c.status == CellStatus::WrongState && !schematic::isRail(want.name))
@@ -6771,14 +6808,18 @@ private:
           wanted = "minecraft:water_bucket";
           break;
         }
-        if (info && !schematic::isReplaceable(info->name)) break; // the crosshair stops on a block
         const auto &want = mExpected[std::size_t(idx)];
-        if (want.isAir() || want.isVoid()) continue;
-        if (info && schematic::isLiquidSource(want) &&
-            schematic::compareBlock(want, info->name, info->states) == schematic::CellStatus::Correct)
-          continue; // the water is there already: look on through it
-        wanted = schematic::heldItemFor(want).first;
-        break;
+        static const std::string kAir = "minecraft:air";
+        const auto there = info ? schematic::easy::WorldBlock(&info->name, &info->states) : schematic::easy::WorldBlock(&kAir);
+        if (schematic::isLiquidSource(want)) {
+          if (info && schematic::compareBlock(want, info->name, info->states) == schematic::CellStatus::Correct)
+            continue; // the water is there already: look on through it
+          if (schematic::isReplaceable(*there, there.states)) wanted = schematic::heldItemFor(want).first;
+          break;
+        }
+        // Grass, snow and the like do not matter, whatever the structure has there; one slab of a double one wants more.
+        wanted = schematic::easy::needAt(want, there, {}, game::server::creativeMode()).item;
+        if (!wanted.empty() || !schematic::isReplaceable(*there, there.states)) break;
       }
       game::server::setWantedItem(wanted);
     }
@@ -6825,19 +6866,22 @@ private:
         if (c.x + 1 > ex - 0.3 && c.x < ex + 0.3 && c.z + 1 > ez - 0.3 && c.z < ez + 0.3 && c.y + 1 > feet &&
             c.y < feet + 1.8)
           continue;
-        auto [item, n] = schematic::heldItemFor(want);
+        auto [item, n] = itemsLeft(c);
         if (item.empty()) continue; // upper halves come with their lower half
         Cand cand{{{c.x, c.y, c.z, handleOf(c.palette)}, item, n, false, {}, fix, false, {}}, c.y, d2,
                   schematic::isLiquidSource(want)};
         cand.op.keep = schematic::keptItem(item);
+        if (c.part) // the slab there may be taken for the double one
+          if (const auto pal = game::server::palette())
+            if (const auto is = pal->find({c.part->name, c.part->states}); is && is->exact) cand.op.from = is->handle;
         if (isBubbleColumn(want)) { // the game refuses the column itself: pour still water, it makes the column
           if (!mWaterHandle) continue;
           cand.op.place.block = mWaterHandle;
         }
-        // Tapped in by hand: one item, one block. Double slabs, beds (turning one moves its head), liquids and rails
-        // turned back are still set directly.
+        // Tapped in by hand, one item after the other. Beds (turning one moves its head), liquids and rails turned back
+        // are still set directly.
         cand.palette = c.palette;
-        cand.hand = hand && !handGaveUp.count({c.x, c.y, c.z}) && !fix && n == 1 && !cand.liquid && !isBubbleColumn(want) &&
+        cand.hand = hand && !handGaveUp.count({c.x, c.y, c.z}) && !fix && !cand.liquid && !isBubbleColumn(want) &&
                     !want.states.count("head_piece_bit") && item.find("bucket") == std::string::npos;
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
@@ -6853,7 +6897,7 @@ private:
         if (stateIs(want, "head_piece_bit", 0))
           pair(c.x + 1, c.y, c.z, "head_piece_bit") || pair(c.x - 1, c.y, c.z, "head_piece_bit") ||
               pair(c.x, c.y, c.z + 1, "head_piece_bit") || pair(c.x, c.y, c.z - 1, "head_piece_bit");
-        if (!handles && !cand.hand) continue; // 联机：直接放的（水、双层台阶、床……）做不了
+        if (!handles && !cand.hand) continue; // 联机：直接放的（水、床……）做不了
         cands.push_back(std::move(cand));
       }
       std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
@@ -6964,19 +7008,22 @@ private:
     const auto nearSnap = game::nearSnapshot(); // newer: a block just placed is there at once
     static const std::string kAir = "minecraft:air";
     schematic::Vec3i at;
-    const float dir[3] = {float(cam.forward[0] * flip), float(cam.forward[1] * flip), float(cam.forward[2] * flip)};
+    schematic::easy::Query q;
+    q.ray = std::move(ray);
+    for (int k = 0; k < 3; k++) q.from[k] = cam.position[k], q.dir[k] = float(cam.forward[k] * flip);
+    q.creative = game::server::creativeMode();
+    q.held = game::server::heldItem();
     const int idx = schematic::easy::findTarget(
-        ray, mExpected, [&](int x, int y, int z) { return expectedAt(s, st, x, y, z); },
-        [&](int x, int y, int z) -> const std::string * {
+        q, mExpected, [&](int x, int y, int z) { return expectedAt(s, st, x, y, z); },
+        [&](int x, int y, int z) -> schematic::easy::WorldBlock {
           const int i = expectedAt(s, st, x, y, z);
           if (i < 0 || mExpected[std::size_t(i)].isVoid()) return &kAir; // 没读：当作空的
-          if (nearSnap)
-            if (auto it = nearSnap->find(game::packPos(x, y, z)); it != nearSnap->end()) return &it->second->name;
-          if (snap)
-            if (auto it = snap->find(game::packPos(x, y, z)); it != snap->end()) return &it->second->name;
-          return nullptr;
+          for (const auto *sn : {nearSnap.get(), snap.get()})
+            if (sn)
+              if (auto it = sn->find(game::packPos(x, y, z)); it != sn->end()) return {&it->second->name, &it->second->states};
+          return {};
         },
-        at, cam.position, dir);
+        at);
     if (idx < 0) return std::nullopt;
     return std::make_pair(at, idx);
   }
@@ -7024,7 +7071,7 @@ private:
         continue;
       const auto &want = mExpected[std::size_t(c.palette)];
       if (want.isAir() || want.isVoid() || schematic::comesByItself(want.name) || !nearCam(c)) continue;
-      if (schematic::heldItemFor(want).first.empty()) continue; // 门的上半这类：跟着下半来
+      if (itemsLeft(c).first.empty() || !schematic::liquidFamily(want.name).empty()) continue; // 门的上半这类跟着下半来；水用桶倒
       if (schematic::easy::needsFloor(want) && checked.count(game::packPos(c.x, c.y - 1, c.z)) &&
           !solid.count(game::packPos(c.x, c.y - 1, c.z)))
         continue; // 下面那格还没放
@@ -7048,7 +7095,8 @@ private:
     if (!mStockBuilding || mStockKey != mExpectedKey) {
       auto building = std::make_shared<std::unordered_set<std::string>>();
       for (const auto &spec : mExpected)
-        if (auto item = schematic::heldItemFor(spec).first; !item.empty()) building->insert(std::move(item));
+        for (const bool creative : {true, false})
+          for (auto &[item, n] : schematic::itemsFor(spec, creative)) building->insert(std::move(item));
       mStockBuilding = std::move(building);
       mStockKey = mExpectedKey;
     }
@@ -7065,7 +7113,7 @@ private:
       const double vx = c.x + 0.5 - ex, vy = c.y + 0.5 - ey, vz = c.z + 0.5 - ez;
       const double d2 = vx * vx + vy * vy + vz * vz;
       if (d2 > reach2) continue;
-      auto item = schematic::heldItemFor(want).first;
+      auto item = itemsLeft(c).first;
       if (item.empty()) continue;
       const double t = vx * fx + vy * fy + vz * fz;
       const double score = t <= 0 ? d2 + 100 : d2 - t * t + 0.05 * t * t; // off the line of sight, then distance
@@ -7197,9 +7245,14 @@ private:
       const auto idx = st.at(local->x, local->y, local->z);
       const game::BlockInfo *info = nullptr;
       if (const auto *read = readAt(c.x, c.y, c.z)) info = read;
-      const bool expects = idx >= 0 && std::size_t(idx) < mExpected.size() && !mExpected[std::size_t(idx)].isAir() &&
-                           !mExpected[std::size_t(idx)].isVoid();
-      const bool worldSolid = info && !schematic::isReplaceable(info->name);
+      bool expects = idx >= 0 && std::size_t(idx) < mExpected.size() && !mExpected[std::size_t(idx)].isAir() &&
+                     !mExpected[std::size_t(idx)].isVoid();
+      const bool worldSolid = info && !schematic::isReplaceable(info->name, &info->states);
+      if (expects && !worldSolid) { // grass that may be there or not, water already there: look on through it
+        const auto &here = mExpected[std::size_t(idx)];
+        expects = info ? schematic::compareBlock(here, info->name, info->states) != schematic::CellStatus::Correct
+                       : !schematic::isWild(here.name) || schematic::isLiquidSource(here);
+      }
       if (!expects && !worldSolid) continue;
       want = idx >= 0 && std::size_t(idx) < mExpected.size() ? &mExpected[std::size_t(idx)] : nullptr;
       have = info;
@@ -7258,7 +7311,13 @@ private:
       const auto st2 = want ? schematic::compareBlock(*want, have->name, have->states) : CellStatus::Extra;
       switch (st2) {
       case CellStatus::Correct: line = "✓ 已放对", color = kGreen; break;
-      case CellStatus::Missing: line = "还没放", color = kCyan; break;
+      case CellStatus::Missing:
+        if (const int n = schematic::piecesLeft(*want, have->name, have->states))
+          line = "还差 " + std::to_string(n) + " 个 " +
+                 shortName(schematic::nextItemFor(*want, have->name, have->states).first) + "（已经放了一部分）";
+        else line = "还没放";
+        color = kCyan;
+        break;
       case CellStatus::WrongBlock: line = "✗ 放错了：现在是 " + shortName(have->name), color = kWrong; break;
       case CellStatus::Extra: line = "多余：现在是 " + shortName(have->name) + "，应是空的", color = kExtra; break;
       case CellStatus::WrongState: {
@@ -7347,10 +7406,11 @@ private:
     const auto &st = *lf.structure;
     const auto [y0, y1] = shownLayers(s, st);
     ensureExpected(s, lf);
-    const std::string key = lf.id() + "|" + std::to_string(y0) + "|" + std::to_string(y1) + "|" + mExpectedKey;
+    const bool creative = game::server::creativeMode();
+    const std::string key = lf.id() + "|" + std::to_string(y0) + "|" + std::to_string(y1) + (creative ? "|c|" : "|") + mExpectedKey;
     if (key != mMatKey) {
       mMatKey = key;
-      mMaterials = schematic::countMaterials(st, y0, y1, mReplaced ? &mPalette : nullptr);
+      mMaterials = schematic::countMaterials(st, y0, y1, mReplaced ? &mPalette : nullptr, creative);
       mMatTotal = 0;
       for (const auto &m : mMaterials) mMatTotal += m.count;
     }
@@ -7376,11 +7436,10 @@ private:
     else if (y0 != 0 || y1 != st.size.y - 1) title += "（第 0–" + std::to_string(y1) + " 层）";
     title += "  共 " + std::to_string(mMatTotal) + " 个，" + std::to_string(mMaterials.size()) + " 种";
     // What the player carries (survival): enough of an item turns its line green.
-    const auto carried = game::server::creativeMode() ? nullptr : game::server::inventoryCounts();
+    const auto carried = creative ? nullptr : game::server::inventoryCounts();
     auto haveOf = [&](const schematic::MaterialLine &m) -> std::int64_t {
       if (!carried) return 0;
-      const auto item = schematic::heldItemFor(schematic::BlockSpec{m.name, {}}).first;
-      const auto it = carried->find(item.empty() ? m.name : item);
+      const auto it = carried->find(m.name);
       return it == carried->end() ? 0 : it->second;
     };
     if (carried) {
@@ -7406,7 +7465,7 @@ private:
       else if (have > 0) line += "  还差 " + schematic::stacksText(m.count - have, stack);
       if (auto it = mMissingNear.find(m.name); it != mMissingNear.end()) line += "  附近缺 " + std::to_string(it->second);
       const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;
-      if (auto id = iconFor(m.name); !id.empty()) image(out, lx, ly - 15, 18, id);
+      if (auto id = iconFor(m.block.empty() ? m.name : m.block); !id.empty()) image(out, lx, ly - 15, 18, id);
       // Survival: green collected, red not yet; creative (nothing to collect): yellow where blocks are missing nearby.
       const auto color = carried ? (collected ? kGreen : kRed) : mMissingNear.count(m.name) ? kYellow : kWhite;
       text(out, lx + 22, ly, line, color, 17);

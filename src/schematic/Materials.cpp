@@ -4,55 +4,135 @@
 #include "schematic/Verify.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace lamium::schematic {
 
 namespace {
 
-bool stateIs(const BlockSpec &b, const char *key, std::int32_t value) {
-  auto it = b.states.find(key);
-  if (it == b.states.end()) return false;
-  const auto *v = std::get_if<std::int32_t>(&it->second);
+constexpr std::string_view kNs = "minecraft:";
+
+std::string_view shortName(std::string_view n) { return n.starts_with(kNs) ? n.substr(kNs.size()) : n; }
+
+const std::int32_t *number(const StateMap &states, std::string_view key) {
+  const auto it = states.find(key);
+  return it == states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+}
+
+bool stateIs(const BlockSpec &b, std::string_view key, std::int32_t value) {
+  const auto *v = number(b.states, key);
   return v && *v == value;
+}
+
+/** One more than a state that counts from 0, at most `most`. */
+int counted(const StateMap &states, std::string_view key, int most) {
+  const auto *v = number(states, key);
+  return v ? std::clamp(*v, 0, most - 1) + 1 : 1;
+}
+
+/** Vines, lichen, sculk veins, resin: the sides of their cell they are on, one bit each. */
+std::optional<std::uint32_t> sidesOf(std::string_view n, const StateMap &states) {
+  const bool vine = n == "vine";
+  if (!vine && n != "glow_lichen" && n != "sculk_vein" && n != "resin_clump") return std::nullopt;
+  const auto *v = number(states, vine ? "vine_direction_bits" : "multi_face_direction_bits");
+  return v ? std::uint32_t(*v) & (vine ? 15u : 63u) : 0;
+}
+
+/** Where "double_" stands in a double slab's name (oak_double_slab, double_cut_copper_slab), or npos. */
+std::size_t doubleAt(std::string_view n) {
+  return n.find("slab") == std::string_view::npos ? std::string_view::npos : n.find("double_");
+}
+constexpr std::size_t kDouble = 7; // letters in "double_"
+
+/** The candle of a cake with a candle on it: "white_candle" of white_candle_cake; "" for other blocks. */
+std::string_view candleOfCake(std::string_view n) {
+  constexpr std::string_view kCake = "candle_cake";
+  return n.ends_with(kCake) ? n.substr(0, n.size() - 5) : std::string_view();
 }
 
 } // namespace
 
-std::pair<std::string, int> itemFor(const BlockSpec &b) {
+int piecesOf(std::string_view name, const StateMap &states) {
+  const auto n = shortName(name);
+  if (doubleAt(n) != std::string_view::npos) return 2;
+  if (n.ends_with("candle")) return counted(states, "candles", 4);
+  if (n == "sea_pickle") return counted(states, "cluster_count", 4);
+  if (n == "snow_layer") return counted(states, "height", 8);
+  if (n == "pink_petals" || n == "wildflowers" || n == "leaf_litter") return counted(states, "growth", 4);
+  if (n == "turtle_egg") {
+    const auto it = states.find("turtle_egg_count");
+    const auto *v = it == states.end() ? nullptr : std::get_if<std::string>(&it->second);
+    return !v ? 1 : *v == "two_egg" ? 2 : *v == "three_egg" ? 3 : *v == "four_egg" ? 4 : 1;
+  }
+  if (const auto sides = sidesOf(n, states)) return std::max(1, std::popcount(*sides));
+  return 1;
+}
+
+int piecesLeft(const BlockSpec &want, std::string_view have, const StateMap &haveStates) {
+  const auto w = shortName(want.name), h = shortName(have);
+  if (w == h) {
+    if (const auto wanted = sidesOf(w, want.states)) {
+      const auto there = sidesOf(h, haveStates).value_or(0);
+      return there & ~*wanted ? 0 : std::popcount(*wanted & ~there);
+    }
+    return std::max(0, piecesOf(w, want.states) - piecesOf(h, haveStates));
+  }
+  if (const auto at = doubleAt(w); at != std::string_view::npos)
+    return h.size() + kDouble == w.size() && h.substr(0, at) == w.substr(0, at) && h.substr(at) == w.substr(at + kDouble);
+  if (h == "cake" && !candleOfCake(w).empty()) {
+    const auto *eaten = number(haveStates, "bite_counter");
+    return !eaten || *eaten == 0;
+  }
+  return 0;
+}
+
+std::optional<BlockSpec> restOf(const BlockSpec &want, std::string_view have, const StateMap &haveStates) {
+  if (!piecesLeft(want, have, haveStates)) return std::nullopt;
+  const auto w = shortName(want.name);
+  if (doubleAt(w) != std::string_view::npos) {
+    BlockSpec half{std::string(have), haveStates};
+    for (auto &[key, value] : half.states) {
+      if (auto *v = std::get_if<std::string>(&value); v && key == "minecraft:vertical_half") *v = *v == "top" ? "bottom" : "top";
+      if (auto *v = std::get_if<std::int32_t>(&value); v && key == "top_slot_bit") *v = !*v;
+    }
+    return half;
+  }
+  if (const auto wanted = sidesOf(w, want.states)) {
+    auto rest = want;
+    rest.states[w == "vine" ? "vine_direction_bits" : "multi_face_direction_bits"] =
+        std::int32_t(*wanted & ~sidesOf(w, haveStates).value_or(0));
+    return rest;
+  }
+  return std::nullopt;
+}
+
+std::pair<std::string, int> nextItemFor(const BlockSpec &want, std::string_view have, const StateMap &haveStates,
+                                        bool creative) {
+  const int left = piecesLeft(want, have, haveStates);
+  if (!left) return {{}, 0};
+  if (const auto candle = candleOfCake(shortName(want.name)); !candle.empty()) return {std::string(kNs) + std::string(candle), left};
+  return {heldItemFor(want, creative).first, left};
+}
+
+std::pair<std::string, int> heldItemFor(const BlockSpec &b, bool creative) {
   if (b.isAir() || b.isVoid() || comesByItself(b.name)) return {{}, 0};
   if (stateIs(b, "upper_block_bit", 1) || stateIs(b, "head_piece_bit", 1)) return {{}, 0};
   if (const auto liquid = liquidFamily(b.name); !liquid.empty()) { // a bucket for still liquid; flowing comes by itself
     if (!isLiquidSource(b)) return {{}, 0};
-    return {"minecraft:" + std::string(liquid) + "_bucket", 1};
+    return {std::string(kNs) + std::string(liquid) + "_bucket", 1};
   }
-  std::string name = b.name;
-  // Fire: lit with flint and steel on the block under it (on soul sand or soul soil it is soul fire)
-  if (name == "minecraft:fire" || name == "minecraft:soul_fire") return {"minecraft:flint_and_steel", 1};
-  // minecraft:double_stone_block_slab -> minecraft:stone_block_slab, minecraft:oak_double_slab -> minecraft:oak_slab
-  if (auto p = name.find("double_stone_block_slab"); p != std::string::npos) {
-    name.erase(p, 7);
-    return {name, 2};
-  }
-  if (auto p = name.find("_double_slab"); p != std::string::npos) {
-    name.replace(p, 12, "_slab");
-    return {name, 2};
-  }
-  if (auto p = name.find("double_slab"); p != std::string::npos) {
-    name.replace(p, 11, "slab");
-    return {name, 2};
-  }
-  return {name, 1};
-}
-
-std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
-  auto [name, n] = itemFor(b);
-  if (name.empty()) return {name, n};
-  constexpr std::string_view kNs = "minecraft:";
-  if (name.compare(0, kNs.size(), kNs) != 0) return {name, n};
-  std::string id = name.substr(kNs.size());
+  if (!b.name.starts_with(kNs)) return {b.name, 1}; // an add-on's
+  const auto n = shortName(b.name);
+  static constexpr std::array<std::string_view, 5> kNone = {"portal", "end_portal", "end_gateway", "frosted_ice", "barrier"};
+  if (std::find(kNone.begin(), kNone.end(), n) != kNone.end() || n.starts_with("light_block")) return {{}, 0};
   static const std::unordered_map<std::string_view, std::string_view> kItems = {
+      {"fire", "flint_and_steel"}, // lit on the block under it; on soul sand or soul soil it is soul fire
+      {"soul_fire", "flint_and_steel"},
       {"redstone_wire", "redstone"},
       {"unpowered_repeater", "repeater"},
       {"powered_repeater", "repeater"},
@@ -85,28 +165,45 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
       {"torchflower_crop", "torchflower_seeds"},
       {"standing_sign", "oak_sign"},
       {"wall_sign", "oak_sign"},
+      {"darkoak_standing_sign", "dark_oak_sign"},
+      {"darkoak_wall_sign", "dark_oak_sign"},
       {"standing_banner", "banner"},
       {"wall_banner", "banner"},
       {"lava_cauldron", "cauldron"},
       {"powder_snow", "powder_snow_bucket"},
   };
-  if (!liquidFamily(b.name).empty()) return {name, n}; // the bucket
-  static const std::string_view kNone[] = {
-      "portal", "end_portal",
-      "end_gateway", "piston_arm_collision", "sticky_piston_arm_collision", "moving_block",
-      "frosted_ice", "light_block", "barrier", "structure_void", "air"};
-  for (auto k : kNone)
-    if (id == k) return {{}, 0};
-  if (auto it = kItems.find(id); it != kItems.end()) return {std::string(kNs) + std::string(it->second), n};
+  const int count = piecesOf(n, b.states);
+  auto named = [&](std::string item) { return std::pair{std::string(kNs) + std::move(item), count}; };
+  if (auto it = kItems.find(n); it != kItems.end()) return named(std::string(it->second));
+  if (!creative && (n == "farmland" || n == "grass_path")) return named("dirt");
+  std::string id(n);
+  if (const auto at = doubleAt(n); at != std::string_view::npos) return named(id.erase(at, kDouble));
+  if (!candleOfCake(n).empty()) return named("cake"); // and the candle, once it stands
+  if (const auto at = n.find("coral_wall_fan"); at != std::string_view::npos) return named(id.erase(at + 6, 5));
   // spruce_standing_sign / spruce_wall_sign -> spruce_sign (hanging signs keep their name)
-  for (std::string_view suffix : {std::string_view("_standing_sign"), std::string_view("_wall_sign")})
-    if (id.size() > suffix.size() && id.compare(id.size() - suffix.size(), suffix.size(), suffix) == 0 &&
-        id.find("hanging") == std::string::npos)
-      return {std::string(kNs) + id.substr(0, id.size() - suffix.size()) + "_sign", n};
-  return {name, n};
+  if (n.find("hanging") == std::string_view::npos)
+    for (const std::string_view suffix : {"_standing_sign", "_wall_sign"})
+      if (n.ends_with(suffix)) return named(id.substr(0, id.size() - suffix.size()) + "_sign");
+  return named(std::move(id));
 }
 
-std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax, const std::vector<BlockSpec> *palette) {
+std::pair<std::string, int> itemFor(const BlockSpec &b, bool creative) {
+  if (auto held = heldItemFor(b, creative); held.second) return held;
+  const auto n = shortName(b.name);
+  if (n == "barrier" || n.starts_with("light_block")) return {b.name, 1};
+  return {{}, 0};
+}
+
+std::vector<std::pair<std::string, int>> itemsFor(const BlockSpec &b, bool creative) {
+  std::vector<std::pair<std::string, int>> out;
+  if (auto item = itemFor(b, creative); item.second) out.push_back(std::move(item));
+  if (const auto candle = candleOfCake(shortName(b.name)); !candle.empty() && b.name.starts_with(kNs))
+    out.emplace_back(std::string(kNs) + std::string(candle), 1);
+  return out;
+}
+
+std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax, const std::vector<BlockSpec> *palette,
+                                        bool creative) {
   if (!palette || palette->size() != s.palette.size()) palette = &s.palette;
   yMin = std::max(yMin, 0);
   yMax = std::min(yMax, s.size.y - 1);
@@ -117,50 +214,68 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
         const auto i = s.at(x, y, z);
         if (i >= 0 && std::size_t(i) < perPalette.size()) perPalette[std::size_t(i)]++;
       }
-  std::unordered_map<std::string, std::int64_t> byName;
+  struct Line {
+    std::int64_t count = 0;
+    std::string block;
+  };
+  std::unordered_map<std::string, Line> byName;
+  auto add = [&](const std::string &item, std::int64_t n, const std::string &block) {
+    auto &line = byName[item];
+    line.count += n;
+    if (line.block.empty()) line.block = block;
+  };
   for (std::size_t i = 0; i < perPalette.size(); i++) {
     if (!perPalette[i]) continue;
-    auto [name, n] = itemFor((*palette)[i]);
-    if (n) byName[name] += perPalette[i] * n;
+    const auto &block = (*palette)[i];
+    for (const auto &[item, n] : itemsFor(block, creative))
+      add(item, perPalette[i] * n, item.ends_with("candle") ? item : block.name);
   }
-  for (auto &[name, count] : byName)
-    if (keptItem(name)) count = 1; // one flint and steel lights them all
+  for (auto &[name, line] : byName)
+    if (keptItem(name)) line.count = 1; // one flint and steel lights them all
   // The water of waterlogged blocks: a bucket each.
   if (!s.waterLayer.empty())
     for (int x = 0; x < s.size.x; x++)
       for (int y = yMin; y <= yMax; y++)
-        for (int z = 0; z < s.size.z; z++) {
-          if (waterIn(s, x, y, z) >= 0) byName["minecraft:water_bucket"]++;
-        }
+        for (int z = 0; z < s.size.z; z++)
+          if (waterIn(s, x, y, z) >= 0) add("minecraft:water_bucket", 1, "minecraft:water");
   // Entities put down with an item (minecarts, armour stands, end crystals): one each.
   for (const auto &e : s.entities) {
     const int y = std::clamp(entityCell(e)[1], 0, s.size.y - 1);
     if (y < yMin || y > yMax) continue;
-    if (const auto place = entityPlacement(e.id)) byName[place->item]++;
+    if (const auto place = entityPlacement(e.id)) add(place->item, 1, {});
   }
   // What containers in those layers hold (and the boxes inside them).
   for (const auto &[cell, extra] : s.blockExtras) {
     const int y = s.position(cell)[1];
     if (y < yMin || y > yMax) continue;
-    for (const auto &[item, n] : extra.items) byName[item] += n;
+    for (const auto &[item, n] : extra.items) add(item, n, {});
   }
   std::vector<MaterialLine> out;
   out.reserve(byName.size());
-  for (auto &[name, count] : byName) out.push_back({name, count});
+  for (auto &[name, line] : byName) out.push_back({name, line.count, std::move(line.block)});
   std::sort(out.begin(), out.end(), [](const MaterialLine &a, const MaterialLine &b) {
     return a.count != b.count ? a.count > b.count : a.name < b.name;
   });
   return out;
 }
 
-bool keptItem(std::string_view item) { return item == "minecraft:flint_and_steel" || item == "flint_and_steel"; }
+bool keptItem(std::string_view item) { return shortName(item) == "flint_and_steel"; }
 
 int stackSize(std::string_view item) {
-  auto ends = [&](std::string_view s) { return item.size() >= s.size() && item.substr(item.size() - s.size()) == s; };
-  if (ends("_bucket") || ends(":bed") || ends("_bed") || ends(":cake") || ends("minecart")) return 1;
-  if (ends(":armor_stand")) return 16;
-  if (ends("_sign") || ends(":banner") || ends("_banner")) return 16;
-  return 64;
+  const auto n = shortName(item);
+  static constexpr std::string_view kOne[] = {
+      "_bucket",    "bed",      "cake",       "minecart",     "shulker_box", "potion",   "_boat",       "_raft",
+      "_sword",     "_pickaxe", "_axe",       "_shovel",      "_hoe",        "_spear",   "_helmet",     "_chestplate",
+      "_leggings",  "_boots",   "_horse_armor", "_nautilus_armor", "elytra", "bow",      "trident",     "mace",
+      "shield",     "shears",   "fishing_rod", "flint_and_steel", "brush",   "_on_a_stick", "spyglass", "totem_of_undying",
+      "saddle",     "_harness", "writable_book", "enchanted_book", "_banner_pattern", "mushroom_stew", "beetroot_soup",
+      "rabbit_stew", "suspicious_stew", "bundle", "goat_horn", "wolf_armor"};
+  for (const auto end : kOne)
+    if (n.ends_with(end)) return 1;
+  if (n.starts_with("music_disc_")) return 1;
+  static const std::unordered_set<std::string_view> kSixteen = {"armor_stand", "banner", "bucket",       "snowball",    "egg",
+                                                                "blue_egg",    "brown_egg", "ender_pearl", "honey_bottle", "written_book"};
+  return n.ends_with("_sign") || n.ends_with("_banner") || kSixteen.contains(n) ? 16 : 64;
 }
 
 std::string stacksText(std::int64_t count, int stack) {

@@ -3,6 +3,8 @@
 #include <array>
 #include <utility>
 
+#include "schematic/Materials.h"
+
 namespace lamium::schematic {
 
 namespace {
@@ -14,15 +16,32 @@ std::string_view shortName(std::string_view n) {
 
 } // namespace
 
-bool isReplaceable(std::string_view name) {
-  static constexpr std::array<std::string_view, 17> kNames = {
-      "air",         "cave_air",  "void_air",   "water", "flowing_water", "lava",       "flowing_lava",
-      "bubble_column", "short_grass", "tallgrass", "tall_grass", "fern", "large_fern",  "snow_layer",
-      "deadbush",    "seagrass",  "structure_void"};
+bool isWild(std::string_view name) {
+  static constexpr std::array<std::string_view, 24> kNames = {
+      "air",           "cave_air",        "void_air",       "structure_void", "water",       "flowing_water",
+      "lava",          "flowing_lava",    "bubble_column",  "short_grass",    "tallgrass",   "tall_grass",
+      "fern",          "large_fern",      "deadbush",       "seagrass",       "snow_layer",  "short_dry_grass",
+      "tall_dry_grass", "bush",           "red_shrub",      "crimson_roots",  "warped_roots", "nether_sprouts"};
   const auto n = shortName(name);
   for (auto k : kNames)
     if (n == k) return true;
   return false;
+}
+
+bool isReplaceable(std::string_view name, const StateMap *states) {
+  const auto n = shortName(name);
+  if (n == "snow_layer" && states) { // only the first layer
+    const auto it = states->find("height");
+    const auto *height = it == states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+    return !height || *height == 0;
+  }
+  if (isWild(name)) return true;
+  // The rest of the blocks the game's own list (1.26.66) marks so.
+  static constexpr std::array<std::string_view, 7> kNames = {"vine", "glow_lichen", "sculk_vein", "resin_clump",
+                                                             "leaf_litter", "fire", "soul_fire"};
+  for (auto k : kNames)
+    if (n == k) return true;
+  return n.starts_with("light_block");
 }
 
 bool comesByItself(std::string_view name) {
@@ -183,10 +202,10 @@ std::vector<std::string> wrongStates(const BlockSpec &expected, const StateMap &
 }
 
 CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates) {
-  const bool wantAir = expected.isAir();
-  const bool haveNothing = isReplaceable(actualName);
-  if (wantAir) // a piston pushed out by redstone is not an extra block
-    return haveNothing || comesByItself(actualName) ? CellStatus::Correct : CellStatus::Extra;
+  if (expected.isAir()) // a piston pushed out by redstone is not an extra block, nor are leaves on the ground
+    return isWild(actualName) || comesByItself(actualName) || shortName(actualName) == "leaf_litter" ? CellStatus::Correct
+                                                                                                    : CellStatus::Extra;
+  const bool haveNothing = isReplaceable(actualName, &actualStates);
   if (comesByItself(expected.name) && haveNothing) return CellStatus::Correct; // the piston is not out
   // Still water / lava: placed with a bucket. A bubble column is still water over soul sand or magma: the game
   // turns the water into the column by itself, so either counts.
@@ -197,10 +216,12 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
   }
   if (expected.name == actualName || runningName(expected.name) == runningName(actualName)) {
     for (const auto &[key, value] : expected.states)
-      if (differs(expected, key, value, actualStates)) return CellStatus::WrongState;
+      if (differs(expected, key, value, actualStates))
+        return piecesLeft(expected, actualName, actualStates) > 0 ? CellStatus::Missing : CellStatus::WrongState;
     return CellStatus::Correct;
   }
-  if (isReplaceable(expected.name) && haveNothing) return CellStatus::Correct;
+  if (piecesLeft(expected, actualName, actualStates) > 0) return CellStatus::Missing; // one slab of a double slab
+  if (isWild(expected.name) && haveNothing) return CellStatus::Correct;
   // An inverted daylight detector is the same block clicked once: its state, not another block.
   auto plainDetector = [](std::string_view n) {
     n = shortName(n);

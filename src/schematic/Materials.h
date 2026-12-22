@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -11,29 +12,53 @@
 namespace lamium::schematic {
 
 struct MaterialLine {
-  std::string name;     // "minecraft:stone"
+  std::string name;       // the item: "minecraft:redstone"
   std::int64_t count = 0;
+  std::string block;      // a block it is for, "" for what containers hold
 };
 
 /**
- * Counts the blocks in structure layers yMin..yMax (inclusive, local y), the way they are placed as items:
- * the upper half of doors and tall plants and the head of beds are not counted, a double slab counts as
- * two slabs. Air, structure_void and empty cells are skipped. What containers hold is added (boxes in them
- * too). Sorted by count, most first.
+ * Counts the blocks in structure layers yMin..yMax (inclusive, local y) as the items they are placed with (itemFor):
+ * the upper half of doors and tall plants and the head of beds are not counted, a double slab counts as two slabs,
+ * three candles as three. Air, structure_void and empty cells are skipped. What containers hold is added (boxes in
+ * them too). Sorted by count, most first. creative: see heldItemFor.
  */
 std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax,
-                                        const std::vector<BlockSpec> *palette = nullptr);
-
-/** Item a block is placed with and how many it takes ({"", 0} for air, upper halves, bed heads). */
-std::pair<std::string, int> itemFor(const BlockSpec &block);
+                                        const std::vector<BlockSpec> *palette = nullptr, bool creative = true);
 
 /**
- * Item the player holds to place a block, by game id: like itemFor, but with the item's own id where it
- * differs from the block's ("minecraft:redstone" for redstone_wire). {"", 0} also for blocks no item places
- * (flowing liquids, portals, piston heads). Still water and lava: their buckets. Fire and soul fire: flint and
- * steel (on the block under them).
+ * Item the player holds to place a block, by game id ("minecraft:redstone" for redstone_wire), and how many it takes.
+ * {"", 0} for air, upper halves, bed heads and blocks no item places (flowing liquids, portals, piston heads). Still
+ * water and lava: their buckets. Fire and soul fire: flint and steel (on the block under them).
+ * creative: farmland and dirt paths are items of their own; in survival they are made of dirt, with a hoe or a shovel.
  */
-std::pair<std::string, int> heldItemFor(const BlockSpec &block);
+std::pair<std::string, int> heldItemFor(const BlockSpec &block, bool creative = true);
+
+/** Item to gather for a block and how many: heldItemFor, and the block's own name for barriers and light blocks. */
+std::pair<std::string, int> itemFor(const BlockSpec &block, bool creative = true);
+
+/** All the items a block takes: itemFor's, and the candle for a cake with a candle on it. */
+std::vector<std::pair<std::string, int>> itemsFor(const BlockSpec &block, bool creative = true);
+
+/** How many of its item a block is made of: a double slab two, candles, eggs and pickles up to four, snow up to eight… */
+int piecesOf(std::string_view name, const StateMap &states);
+
+/**
+ * How many more pieces the world's block needs to become `want`: the second slab, more candles, eggs, layers of snow,
+ * petals, the other sides of a vine, the candle on a cake. 0 when it is not a part of it: another block, whole already,
+ * or with more than that.
+ */
+int piecesLeft(const BlockSpec &want, std::string_view have, const StateMap &haveStates);
+
+/**
+ * What of `want` is not there yet, to draw it: the other half of a double slab, the other sides of a vine. nullopt when
+ * all of `want` may be drawn (more candles stand where the first ones do).
+ */
+std::optional<BlockSpec> restOf(const BlockSpec &want, std::string_view have, const StateMap &haveStates);
+
+/** The item which those pieces are (piecesLeft), and how many. */
+std::pair<std::string, int> nextItemFor(const BlockSpec &want, std::string_view have, const StateMap &haveStates,
+                                        bool creative = true);
 
 /**
  * Items used to place a block but not used up (flint and steel lights fire and soul fire): one is enough, however
@@ -41,7 +66,7 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &block);
  */
 bool keptItem(std::string_view item);
 
-/** How many of an item make a stack: 64, 16 for signs and banners, 1 for buckets and beds. */
+/** How many of an item make a stack: 64, 16 for signs, banners and eggs, 1 for full buckets, beds, boxes and tools. */
 int stackSize(std::string_view item);
 
 /**

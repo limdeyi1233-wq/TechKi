@@ -1,0 +1,402 @@
+// 要好几个叠成一格的方块（双层半砖、蜡烛、雪层、藤蔓……）：材料数量和物品名、放了一半算什么、轻松放置点哪里、什么时候算放够了；
+// 投影里自己会长的草、雪不挡着放方块。
+#include <cstdio>
+#include <functional>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "schematic/EasyPlace.h"
+#include "schematic/Materials.h"
+#include "schematic/Verify.h"
+
+namespace {
+
+using namespace lamium::schematic;
+using namespace lamium::schematic::easy;
+using std::string_literals::operator""s;
+
+int failures = 0;
+#define CHECK(...)                                                                                                     \
+  do {                                                                                                                 \
+    if (!(__VA_ARGS__)) {                                                                                              \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #__VA_ARGS__);                                               \
+      failures++;                                                                                                      \
+    }                                                                                                                  \
+  } while (0)
+
+BlockSpec block(const char *name, StateMap states = {}) { return {"minecraft:"s + name, std::move(states)}; }
+using Item = std::pair<std::string, int>;
+Item item(const char *name, int n = 1) { return {"minecraft:"s + name, n}; }
+
+void items() {
+  const std::pair<BlockSpec, Item> kItems[] = {
+      {block("oak_double_slab"), item("oak_slab", 2)},
+      {block("double_cut_copper_slab"), item("cut_copper_slab", 2)},
+      {block("waxed_weathered_double_cut_copper_slab"), item("waxed_weathered_cut_copper_slab", 2)},
+      {block("double_stone_block_slab"), item("stone_block_slab", 2)},
+      {block("oak_slab"), item("oak_slab")},
+      {block("candle", {{"candles", 0}}), item("candle")},
+      {block("red_candle", {{"candles", 3}, {"lit", 1}}), item("red_candle", 4)},
+      {block("sea_pickle", {{"cluster_count", 2}, {"dead_bit", 0}}), item("sea_pickle", 3)},
+      {block("turtle_egg", {{"turtle_egg_count", "four_egg"s}}), item("turtle_egg", 4)},
+      {block("turtle_egg", {{"turtle_egg_count", "one_egg"s}}), item("turtle_egg")},
+      {block("snow_layer", {{"height", 6}, {"covered_bit", 0}}), item("snow_layer", 7)},
+      {block("snow_layer", {{"height", 99}}), item("snow_layer", 8)},
+      {block("pink_petals", {{"growth", 3}}), item("pink_petals", 4)},
+      {block("pink_petals", {{"growth", 7}}), item("pink_petals", 4)},
+      {block("leaf_litter", {{"growth", 1}}), item("leaf_litter", 2)},
+      {block("vine", {{"vine_direction_bits", 5}}), item("vine", 2)},
+      {block("vine", {{"vine_direction_bits", 0}}), item("vine")},
+      {block("glow_lichen", {{"multi_face_direction_bits", 63}}), item("glow_lichen", 6)},
+      {block("tube_coral_wall_fan"), item("tube_coral_fan")},
+      {block("dead_fire_coral_wall_fan"), item("dead_fire_coral_fan")},
+      {block("darkoak_standing_sign"), item("dark_oak_sign")},
+      {block("darkoak_wall_sign"), item("dark_oak_sign")},
+      {block("spruce_wall_sign"), item("spruce_sign")},
+      {block("dark_oak_hanging_sign"), item("dark_oak_hanging_sign")},
+      {block("candle_cake"), item("cake")},
+      {block("light_blue_candle_cake"), item("cake")},
+      {block("cake"), item("cake")},
+      {block("farmland", {{"moisturized_amount", 7}}), item("farmland")},
+      {block("light_block_15"), {{}, 0}},
+      {block("portal"), {{}, 0}},
+      {block("powered_repeater"), item("repeater")},
+      {{"addon:oak_double_slab", {}}, {"addon:oak_double_slab", 1}},
+  };
+  for (const auto &[b, want] : kItems) {
+    const auto got = heldItemFor(b);
+    if (got != want) std::printf("  %s -> %s x%d\n", b.name.c_str(), got.first.c_str(), got.second), failures++;
+  }
+  CHECK(heldItemFor(block("farmland"), false) == item("dirt") && heldItemFor(block("grass_path"), false) == item("dirt"));
+  CHECK(itemFor(block("light_block_15")) == item("light_block_15") && itemFor(block("barrier")) == item("barrier"));
+  CHECK(itemFor(block("portal")).second == 0 && itemFor(block("piston_arm_collision")).second == 0);
+
+  struct Case {
+    BlockSpec want, have;
+    int left;
+  };
+  const Case kLeft[] = {
+      {block("oak_double_slab"), block("oak_slab", {{"minecraft:vertical_half", "top"s}}), 1},
+      {block("oak_double_slab"), block("spruce_slab"), 0},
+      {block("oak_double_slab"), block("oak_double_slab"), 0},
+      {block("oak_slab"), block("oak_double_slab"), 0},
+      {block("exposed_double_cut_copper_slab"), block("exposed_cut_copper_slab"), 1},
+      {block("exposed_double_cut_copper_slab"), block("cut_copper_slab"), 0},
+      {block("double_stone_block_slab"), block("stone_block_slab"), 1},
+      {block("candle", {{"candles", 3}}), block("candle", {{"candles", 0}}), 3},
+      {block("candle", {{"candles", 1}}), block("candle", {{"candles", 3}}), 0},
+      {block("red_candle", {{"candles", 3}}), block("candle", {{"candles", 0}}), 0},
+      {block("turtle_egg", {{"turtle_egg_count", "three_egg"s}}), block("turtle_egg", {{"turtle_egg_count", "one_egg"s}}), 2},
+      {block("snow_layer", {{"height", 7}}), block("snow_layer", {{"height", 2}}), 5},
+      {block("vine", {{"vine_direction_bits", 7}}), block("vine", {{"vine_direction_bits", 2}}), 2},
+      {block("vine", {{"vine_direction_bits", 3}}), block("vine", {{"vine_direction_bits", 6}}), 0}, // one too many
+      {block("glow_lichen", {{"multi_face_direction_bits", 33}}), block("glow_lichen", {{"multi_face_direction_bits", 1}}), 1},
+      {block("red_candle_cake"), block("cake", {{"bite_counter", 0}}), 1},
+      {block("red_candle_cake"), block("cake", {{"bite_counter", 2}}), 0},
+      {block("cake"), block("cake"), 0},
+      {block("stone"), block("air"), 0},
+  };
+  for (const auto &[want, have, left] : kLeft)
+    if (const int n = piecesLeft(want, have.name, have.states); n != left)
+      std::printf("  %s <- %s: %d\n", want.name.c_str(), have.name.c_str(), n), failures++;
+  CHECK(nextItemFor(block("red_candle_cake"), "minecraft:cake", {}) == item("red_candle"));
+  CHECK(nextItemFor(block("oak_double_slab"), "minecraft:oak_slab", {}) == item("oak_slab"));
+
+  // What is still to draw of it.
+  const auto up = "top"s, low = "bottom"s;
+  const auto half = [&](const std::string &h) { return block("oak_slab", {{"minecraft:vertical_half", h}}); };
+  auto rest = restOf(block("oak_double_slab"), half(low).name, half(low).states);
+  CHECK(rest && rest->name == "minecraft:oak_slab" && rest->states == half(up).states);
+  rest = restOf(block("oak_double_slab"), half(up).name, half(up).states);
+  CHECK(rest && rest->states == half(low).states);
+  rest = restOf(block("vine", {{"vine_direction_bits", 7}}), "minecraft:vine", {{"vine_direction_bits", 2}});
+  CHECK(rest && rest->states == StateMap{{"vine_direction_bits", 5}});
+  CHECK(!restOf(block("candle", {{"candles", 3}}), "minecraft:candle", {{"candles", 1}}));
+  CHECK(!restOf(block("oak_double_slab"), "minecraft:air", {}) && !restOf(block("stone"), "minecraft:stone", {}));
+  CHECK(itemsFor(block("red_candle_cake")) == std::vector<Item>{item("cake"), item("red_candle")});
+  CHECK(itemsFor(block("oak_double_slab")) == std::vector<Item>{item("oak_slab", 2)} && itemsFor(block("air")).empty());
+
+  CHECK(stackSize("minecraft:bucket") == 16 && stackSize("minecraft:lava_bucket") == 1 && stackSize("minecraft:cake") == 1);
+  CHECK(stackSize("minecraft:red_shulker_box") == 1 && stackSize("minecraft:diamond_pickaxe") == 1);
+  CHECK(stackSize("minecraft:red_banner") == 16 && stackSize("minecraft:bedrock") == 64 && stackSize("minecraft:shovel_x") == 64);
+  CHECK(stackSize("minecraft:oak_chest_boat") == 1 && stackSize("minecraft:bamboo_raft") == 1 && stackSize("minecraft:egg") == 16);
+}
+
+/** One line per item, whatever its blocks are called; a candle for a cake with a candle. */
+void materials() {
+  McStructure s;
+  s.size = {7, 1, 1};
+  s.palette = {block("powered_repeater"), block("unpowered_repeater"), block("candle", {{"candles", 2}}),
+               block("candle_cake"),      block("farmland"),           block("dirt"),
+               block("light_block_3")};
+  s.blocks = {0, 1, 2, 3, 4, 5, 6};
+  std::map<std::string, std::int64_t> n;
+  for (const auto &l : countMaterials(s, 0, 0)) {
+    CHECK(n.emplace(l.name, l.count).second);
+    CHECK(!l.block.empty());
+  }
+  CHECK(n["minecraft:repeater"] == 2 && n["minecraft:candle"] == 4 && n["minecraft:cake"] == 1);
+  CHECK(n["minecraft:farmland"] == 1 && n["minecraft:dirt"] == 1 && n["minecraft:light_block_3"] == 1);
+  n.clear();
+  for (const auto &l : countMaterials(s, 0, 0, nullptr, false)) n[l.name] = l.count;
+  CHECK(n["minecraft:dirt"] == 2 && !n.contains("minecraft:farmland")); // survival: hoe the dirt
+}
+
+/** What a cell with only some of its pieces counts as, and what may be there without harm. */
+void status() {
+  auto is = [](const BlockSpec &want, const BlockSpec &have) { return compareBlock(want, have.name, have.states); };
+  using enum CellStatus;
+  const auto low = "bottom"s;
+  CHECK(is(block("oak_double_slab"), block("oak_slab", {{"minecraft:vertical_half", low}})) == Missing);
+  CHECK(is(block("oak_double_slab"), block("spruce_slab", {{"minecraft:vertical_half", low}})) == WrongBlock);
+  CHECK(is(block("oak_slab", {{"minecraft:vertical_half", low}}), block("oak_double_slab")) == WrongBlock);
+  CHECK(is(block("candle", {{"candles", 2}}), block("candle", {{"candles", 1}})) == Missing);
+  CHECK(is(block("candle", {{"candles", 2}}), block("candle", {{"candles", 3}})) == WrongState);
+  CHECK(is(block("candle", {{"candles", 2}}), block("candle", {{"candles", 2}})) == Correct);
+  CHECK(is(block("vine", {{"vine_direction_bits", 3}}), block("vine", {{"vine_direction_bits", 1}})) == Missing);
+  CHECK(is(block("vine", {{"vine_direction_bits", 3}}), block("vine", {{"vine_direction_bits", 4}})) == WrongState);
+  CHECK(is(block("vine", {{"vine_direction_bits", 3}}), block("air")) == Missing);
+  CHECK(is(block("candle_cake"), block("cake", {{"bite_counter", 0}})) == Missing);
+  CHECK(is(block("stone"), block("snow_layer", {{"height", 0}})) == Missing);    // one places right into it
+  CHECK(is(block("stone"), block("snow_layer", {{"height", 4}})) == WrongBlock); // not into a deep one
+  for (const char *wild : {"short_grass", "fern", "snow_layer", "tall_dry_grass", "crimson_roots", "water"}) {
+    CHECK(is(block(wild), block("air")) == (wild == "water"s ? Missing : Correct)); // water comes with a bucket
+    CHECK(is(block("air"), block(wild)) == Correct);
+    CHECK(is(block("stone"), block(wild)) == Missing);
+    CHECK(is(block(wild), block("stone")) == WrongBlock);
+  }
+  for (const char *grown : {"vine", "glow_lichen", "sculk_vein", "resin_clump", "fire"}) {
+    CHECK(is(block(grown), block("air")) == Missing); // built on purpose
+    CHECK(is(block("air"), block(grown)) == Extra);
+    CHECK(is(block("stone"), block(grown)) == Missing); // but no need to break it first
+  }
+  CHECK(is(block("air"), block("leaf_litter")) == Correct && is(block("leaf_litter"), block("air")) == Missing);
+}
+
+/** A small world: air unless put there. */
+struct World {
+  std::map<std::vector<int>, BlockSpec> cells;
+  BlockSpec air = block("air");
+  WorldFn fn() const {
+    return [this](int x, int y, int z) {
+      const auto it = cells.find({x, y, z});
+      const auto &b = it == cells.end() ? air : it->second;
+      return WorldBlock(&b.name, &b.states);
+    };
+  }
+  BlockSpec &operator[](Vec3i c) { return cells[{c.x, c.y, c.z}]; }
+};
+
+/** The projection wants `want` at (0,0,0) and nothing around it; the player looks through that cell onto the floor. */
+struct Scene {
+  std::vector<BlockSpec> palette;
+  World world;
+  Query q;
+  ExpectedFn expected = [](int x, int y, int z) { return x == 0 && y == 0 && z == 0 ? 0 : -1; };
+  Scene(BlockSpec want, const char *held) : palette{std::move(want)} {
+    world[{0, -1, 0}] = block("stone");
+    q.ray = {{0, 1, 0}, {0, 0, 0}, {0, -1, 0}};
+    q.hitBlock = true;
+    q.hit = {0, -1, 0};
+    q.hitFace = 1;
+    q.held = "minecraft:"s + held;
+  }
+  Decision run() { return decide(q, palette, expected, world.fn()); }
+};
+
+bool onto(const Decision &d, int face, int rest) {
+  return d.action == Action::Redirect && d.click.onto && d.click.support == Vec3i{0, 0, 0} && d.click.face == face &&
+         d.click.rest == rest;
+}
+
+void placing() {
+  const auto low = "bottom"s, high = "top"s;
+  { // 双层半砖：先贴着地放一块，再点它空着的那一面
+    Scene s(block("oak_double_slab", {{"minecraft:vertical_half", low}}), "oak_slab");
+    auto d = s.run();
+    CHECK(d.action == Action::Redirect && !d.click.onto && d.click.support == Vec3i{0, -1, 0} && d.click.rest == 1);
+    s.world[{0, 0, 0}] = block("oak_slab", {{"minecraft:vertical_half", low}});
+    CHECK(onto(s.run(), 1, 0) && s.run().item == "minecraft:oak_slab");
+    s.world[{0, 0, 0}] = block("oak_slab", {{"minecraft:vertical_half", high}});
+    CHECK(onto(s.run(), 0, 0));
+    s.q.held = "minecraft:stone"; // 手上不对：说清楚要什么
+    d = s.run();
+    CHECK(d.action == Action::Block && d.why == Why::WrongItem && d.item == "minecraft:oak_slab");
+    s.world[{0, 0, 0}] = block("oak_double_slab");
+    s.q.held = "minecraft:oak_slab";
+    CHECK(s.run().action == Action::Vanilla); // 放好了，点的是投影外面的
+    s.world[{0, 0, 0}] = block("spruce_slab", {{"minecraft:vertical_half", low}});
+    CHECK(s.run().palette < 0); // 别的半砖：不往上叠
+  }
+  { // 单层的放好了，再点会变成双层：拦下；拿别的方块放到它上面（投影外面）不拦
+    Scene s(block("oak_slab", {{"minecraft:vertical_half", low}}), "oak_slab");
+    s.world[{0, 0, 0}] = block("oak_slab", {{"minecraft:vertical_half", low}});
+    s.q.hit = {0, 0, 0};
+    auto d = s.run();
+    CHECK(d.action == Action::Block && d.why == Why::Full);
+    s.q.held = "minecraft:stone";
+    CHECK(s.run().action == Action::Vanilla);
+    s.q.held = "minecraft:oak_slab";
+    s.q.protect = false;
+    CHECK(s.run().action == Action::Vanilla);
+    s.q.protect = true;
+    s.world[{0, 0, 1}] = block("stone"); // 点后面的墙，外面那格就是这块半砖：一样会并进去
+    s.q.hit = {0, 0, 1};
+    s.q.hitFace = 2;
+    CHECK(s.run().why == Why::Full);
+  }
+  { // 上下叠着的半砖：不点下面那块的顶（会并进去），换一面；没有别的面就不放，也不对着空气放
+    Scene s(block("oak_slab", {{"minecraft:vertical_half", low}}), "oak_slab");
+    s.world[{0, -1, 0}] = block("oak_slab", {{"minecraft:vertical_half", low}});
+    s.q.airPlace = true;
+    CHECK(s.run().why == Why::NoSupport);
+    s.world[{1, 0, 0}] = block("stone");
+    auto d = s.run();
+    CHECK(d.action == Action::Redirect && d.click.support == Vec3i{1, 0, 0} && d.click.face == 4);
+    s.world[{0, -1, 0}] = block("spruce_slab", {{"minecraft:vertical_half", low}}); // 别的半砖不会并
+    s.world.cells.erase({1, 0, 0});
+    CHECK(s.run().click.support == Vec3i{0, -1, 0});
+    s.world[{0, -1, 0}] = block("air");
+    s.world[{0, 1, 0}] = block("oak_slab", {{"minecraft:vertical_half", high}}); // 上面那块上半砖的底也一样
+    s.q.airPlace = false;
+    s.q.ray = {{0, 0, 0}};
+    s.q.hitBlock = false;
+    CHECK(s.run().why == Why::NoSupport);
+  }
+  { // 蜡烛：点它自己，一根一根加；够了再点就拦下
+    Scene s(block("red_candle", {{"candles", 2}, {"lit", 0}}), "red_candle");
+    CHECK(s.run().click.rest == 2);
+    s.world[{0, 0, 0}] = block("red_candle", {{"candles", 0}});
+    CHECK(onto(s.run(), 1, 1));
+    s.world[{0, 0, 0}] = block("red_candle", {{"candles", 1}});
+    CHECK(onto(s.run(), 1, 0));
+    s.q.skip = [](int, int, int) { return true; }; // 刚点过、还没看到结果：照原样，不拦
+    s.q.hit = {0, 0, 0};
+    CHECK(s.run().action == Action::Vanilla);
+    s.q.skip = {};
+    s.world[{0, 0, 0}] = block("red_candle", {{"candles", 2}});
+    CHECK(s.run().why == Why::Full);
+    s.q.avoid = {{0, 0, 0}};
+    s.world[{0, 0, 0}] = block("red_candle", {{"candles", 1}});
+    CHECK(s.run().why == Why::NoSupport); // 点过几次都没加上
+  }
+  { // 有蜡烛的蛋糕：先蛋糕，再要蜡烛
+    Scene s(block("white_candle_cake", {{"lit", 0}}), "cake");
+    CHECK(s.run().action == Action::Redirect && s.run().click.rest == 1);
+    s.world[{0, 0, 0}] = block("cake", {{"bite_counter", 0}});
+    CHECK(s.run().why == Why::WrongItem && s.run().item == "minecraft:white_candle");
+    s.q.held = "minecraft:white_candle";
+    CHECK(onto(s.run(), 1, 0));
+  }
+  { // 藤蔓：一边一边贴，点那边的墙
+    Scene s(block("vine", {{"vine_direction_bits", 1 | 8}}), "vine"); // 南、东
+    s.world[{0, 0, 1}] = block("stone");
+    s.world[{1, 0, 0}] = block("stone");
+    auto d = s.run();
+    CHECK(d.action == Action::Redirect && d.click.exact && d.click.rest == 1 &&
+          (d.click.face == 2 || d.click.face == 4));
+    s.world[{0, 0, 0}] = block("vine", {{"vine_direction_bits", 1}});
+    d = s.run();
+    CHECK(d.action == Action::Redirect && d.click.support == Vec3i{1, 0, 0} && d.click.face == 4 && d.click.rest == 0);
+    s.world[{1, 0, 0}] = block("air"); // 东边没墙：不乱贴
+    CHECK(s.run().why == Why::NoSupport);
+  }
+  { // 藤蔓要贴的墙投影里有、还没放：先放那格；只有别的面能贴时不贴
+    Scene s(block("vine", {{"vine_direction_bits", 8}}), "vine"); // 东
+    s.palette.push_back(block("stone"));
+    s.expected = [](int x, int y, int z) { return y || z ? -1 : x == 0 ? 0 : x == 1 ? 1 : -1; };
+    s.q.airPlace = true;
+    auto d = s.run();
+    CHECK(d.action == Action::Block && d.why == Why::WaitSupport && d.hasFirst && d.first == Vec3i{1, 0, 0});
+    s.expected = [](int x, int y, int z) { return y || z || x ? -1 : 0; };
+    CHECK(s.run().why == Why::NoSupport);
+    CHECK(attaches(s.palette[0]) && !attaches(s.palette[1]));
+  }
+  { // 火把旁边什么都没有、不许空中放：要贴的那格投影里有，先放它
+    Scene s(block("torch", {{"torch_facing_direction", "west"s}}), "torch");
+    s.palette.push_back(block("stone"));
+    s.expected = [](int x, int y, int z) { return y || z ? -1 : x == 0 ? 0 : x == -1 ? 1 : -1; };
+    s.world[{0, -1, 0}] = block("air");
+    s.q.ray = {{0, 0, 0}};
+    s.q.hitBlock = false;
+    CHECK(s.run().why == Why::WaitSupport && s.run().first == Vec3i{-1, 0, 0});
+  }
+  { // 荧光地衣贴在底下和顶上
+    Scene s(block("glow_lichen", {{"multi_face_direction_bits", 1 | 2}}), "glow_lichen");
+    CHECK(s.run().click.face == 1);
+    s.world[{0, 0, 0}] = block("glow_lichen", {{"multi_face_direction_bits", 1}});
+    s.world[{0, 1, 0}] = block("stone");
+    s.q.ray = {{0, 0, 0}, {0, -1, 0}};
+    auto d = s.run();
+    CHECK(d.action == Action::Redirect && d.click.support == Vec3i{0, 1, 0} && d.click.face == 0 && d.click.rest == 0);
+  }
+  { // 雪：手上拿着雪才放，一层层加，够了就不再加
+    Scene s(block("snow_layer", {{"height", 2}}), "snow_layer");
+    CHECK(s.run().action == Action::Redirect && s.run().click.rest == 2);
+    s.world[{0, 0, 0}] = block("snow_layer", {{"height", 0}});
+    CHECK(onto(s.run(), 1, 1));
+    s.world[{0, 0, 0}] = block("snow_layer", {{"height", 2}});
+    CHECK(s.run().why == Why::Full);
+    s.q.hit = {0, 0, 0};
+    CHECK(s.run().why == Why::Full);
+  }
+  { // 投影里存下的草：看得穿、不要物品、不拦后面的；往那里放别的方块要拦
+    Scene s(block("short_grass"), "stone");
+    s.palette.push_back(block("stone"));
+    s.expected = [](int x, int y, int z) { return x || z ? -1 : y == 0 ? 0 : y == -1 ? 1 : -1; };
+    s.world[{0, -1, 0}] = block("air");
+    s.world[{0, -2, 0}] = block("stone");
+    s.q.ray = {{0, 1, 0}, {0, 0, 0}, {0, -1, 0}, {0, -2, 0}};
+    s.q.hit = {0, -2, 0};
+    auto d = s.run();
+    CHECK(d.action == Action::Redirect && d.target == Vec3i{0, -1, 0});
+    s.world[{0, -1, 0}] = block("stone");
+    s.q.ray.pop_back();
+    s.q.hit = {0, -1, 0};
+    d = s.run();
+    CHECK(d.action == Action::Block && d.why == Why::WantsAir && d.target == Vec3i{0, 0, 0});
+    s.q.held = "minecraft:short_grass"; // 就是要种草：照放
+    CHECK(s.run().action == Action::Redirect);
+  }
+  { // 耕地：生存里放泥土（草方块也行），放好就不再管它
+    Scene s(block("farmland", {{"moisturized_amount", 0}}), "dirt");
+    s.q.creative = false;
+    CHECK(s.run().action == Action::Redirect);
+    s.q.held = "minecraft:grass_block";
+    CHECK(s.run().action == Action::Redirect);
+    s.q.held = "minecraft:stone";
+    CHECK(s.run().item == "minecraft:dirt" && s.run().action == Action::Block);
+    s.world[{0, 0, 0}] = block("dirt");
+    CHECK(s.run().palette < 0);
+  }
+  { // 点歪了：旁边那格只放了一半
+    Scene s(block("oak_double_slab"), "oak_slab");
+    s.world[{0, 0, 0}] = block("oak_slab", {{"minecraft:vertical_half", low}});
+    s.q.ray = {{1, 1, 0}, {1, 0, 0}, {1, -1, 0}};
+    s.q.from[0] = 1.1f, s.q.from[1] = 2.5f, s.q.from[2] = 0.5f;
+    s.q.dir[1] = -1;
+    s.world[{1, -1, 0}] = block("stone");
+    s.expected = [](int x, int y, int z) { return x == 0 && y == 0 && z == 0 ? 0 : -1; };
+    s.q.hitBlock = false;
+    s.q.tolerance = 0.9f;
+    auto d = s.run();
+    CHECK(onto(d, 1, 0) && d.near);
+  }
+  { // 下半砖只挡下半格：从它上面过去，后面的格子照样对得着
+    const auto half = StateMap{{"minecraft:vertical_half", low}};
+    CHECK(sightHeight("minecraft:oak_slab", &half) == 0.5f && sightHeight("minecraft:oak_slab") == 1);
+    const auto snow = StateMap{{"height", 3}};
+    CHECK(sightHeight("minecraft:snow_layer", &snow) == 0.5f);
+  }
+}
+
+} // namespace
+
+int testPieces() {
+  items();
+  materials();
+  status();
+  placing();
+  return failures;
+}

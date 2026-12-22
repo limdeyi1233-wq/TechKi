@@ -38,7 +38,14 @@ std::optional<PaletteIndex::Match> PaletteIndex::find(const BlockSpec &want) con
   return Match{best->handle, bestMissing == 0};
 }
 
-std::vector<std::uintptr_t> PaletteIndex::replaceable() const { return handlesWhere(&isReplaceable); }
+std::vector<std::uintptr_t> PaletteIndex::replaceable() const {
+  std::vector<std::uintptr_t> out;
+  for (const auto &[name, entries] : mByName)
+    if (isReplaceable(name))
+      for (const auto &e : entries)
+        if (isReplaceable(name, &e.states)) out.push_back(e.handle);
+  return out;
+}
 
 std::vector<std::uintptr_t> PaletteIndex::handlesWhere(bool (*keep)(std::string_view name)) const {
   std::vector<std::uintptr_t> out;

@@ -85,7 +85,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.87.0";
+constexpr const char *kVersion = "0.87.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -3161,7 +3161,7 @@ private:
 
   [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }
 
-  /** "0.87.0 · 1.26.66": this version, and the game version this package is for. */
+  /** "0.87.1 · 1.26.66": this version, and the game version this package is for. */
   static std::string versionLabel() {
     const auto game = game::packageFor();
     return kVersion + (game.empty() ? std::string() : " · " + std::string(game));
@@ -3227,26 +3227,31 @@ private:
     if (mExportThread.joinable()) mExportThread.join(); // 上一次的已经结束了
     notice("正在导出游戏文件（三百多 MB，要十几秒）…");
     mExportThread = std::thread([this] {
-      std::string why, msg;
-      if (const auto lib = game::findLoadedLib("libminecraftpe.so", why)) {
-        std::string tag;
-        if (const auto mods = mSelf.getModDir().parent_path(); mods.filename() == "mods")
-          for (const char c : mods.parent_path().filename().string())
-            tag += std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_' ? c : '_';
-        if (!lib->buildId.empty()) tag += (tag.empty() ? "" : "-") + lib->buildId.substr(0, 8);
-        const auto to = mHome / "game" / ("libminecraftpe" + (tag.empty() ? std::string() : "-" + tag) + ".so");
-        mSelf.getLogger().info("Game library {} (offset {}, {} bytes, build-id {}) -> {}", lib->path, lib->offset,
-                               lib->size, lib->buildId, to.string());
-        if (game::copyLoadedLib(*lib, to, why))
-          msg = "已导出：" + to.string() + "（" + std::to_string((lib->size + (1u << 19)) >> 20) + " MB）";
-        else
-          msg = "导出失败：" + why;
-      } else {
-        msg = "导出失败：" + why;
+      std::string msg;
+      try {
+        msg = copyGameLib();
+      } catch (const std::exception &e) { // 没空间、没权限、没内存：说一声，游戏照常
+        msg = std::string("导出失败：") + e.what();
       }
       notice(msg);
       mExporting = false;
     });
+  }
+
+  /** exportGameLib 的那条线程：复制，返回给玩家看的话。 */
+  std::string copyGameLib() {
+    std::string why, tag;
+    const auto lib = game::findLoadedLib("libminecraftpe.so", why);
+    if (!lib) return "导出失败：" + why;
+    if (const auto mods = mSelf.getModDir().parent_path(); mods.filename() == "mods")
+      for (const char c : mods.parent_path().filename().string())
+        tag += std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_' ? c : '_';
+    if (!lib->buildId.empty()) tag += (tag.empty() ? "" : "-") + lib->buildId.substr(0, 8);
+    const auto to = mHome / "game" / ("libminecraftpe" + (tag.empty() ? std::string() : "-" + tag) + ".so");
+    mSelf.getLogger().info("Game library {} (offset {}, {} bytes, build-id {}) -> {}", lib->path, lib->offset, lib->size,
+                           lib->buildId, to.string());
+    if (!game::copyLoadedLib(*lib, to, why)) return "导出失败：" + why;
+    return "已导出：" + to.string() + "（" + std::to_string((lib->size + (1u << 19)) >> 20) + " MB）";
   }
 
   /** Writes the debug file by itself, once when the camera is not found and once when it is. */
@@ -4171,7 +4176,6 @@ private:
     return lines;
   }
 
-  /** Lines in a dark box; x is its left edge, or its right edge when alignRight. Returns its bottom. */
   /** Container preview: the block under the crosshair and what it holds, right of the crosshair. */
   void drawContainer(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
     const auto view = game::server::containerView();
@@ -4211,6 +4215,7 @@ private:
     drawLinesBox(out, lines, W * 0.5f + 40, H * 0.5f - 20, 20, false, W);
   }
 
+  /** Lines in a dark box; x is its left edge, or its right edge when alignRight. Returns its bottom. */
   float drawLinesBox(std::vector<DrawCommand> &out, const std::vector<HudLine> &lines, float x, float y, float size,
                      bool alignRight, float W) {
     if (lines.empty()) return y;
@@ -4507,7 +4512,11 @@ private:
     if (mEntityLoader.joinable()) mEntityLoader.join();
     mEntityLoading = true;
     mEntityLoader = std::thread([this, ids = mEntityIds] {
-      game::loadEntityModels(ids);
+      try {
+        game::loadEntityModels(ids);
+      } catch (const std::exception &e) { // tried again in a few seconds
+        mSelf.getLogger().error("Entity models: {}", e.what());
+      }
       mEntityLoading = false;
     });
   }

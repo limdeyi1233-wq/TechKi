@@ -64,6 +64,13 @@ std::vector<std::uintptr_t> PaletteIndex::handlesWithState(bool (*keep)(std::str
   return out;
 }
 
+std::vector<std::string> PaletteIndex::allNames() const {
+  std::vector<std::string> out;
+  out.reserve(mByName.size());
+  for (const auto &[name, entries] : mByName) out.push_back(name);
+  return out;
+}
+
 const std::string &PaletteIndex::nameOf(std::uintptr_t handle) const {
   static const std::string kNone;
   const auto it = mByHandle.find(handle);

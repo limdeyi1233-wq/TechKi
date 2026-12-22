@@ -144,7 +144,8 @@ void requestSelect(const std::string &item);
 /**
  * Single player: keeps these items (most wanted first) in the hotbar so the client can switch to them at once: each
  * missing one comes from the backpack (creative: is given) into an empty slot, or one holding something of `building`
- * (the structure's items) that is not wanted now, out of the hand longest. Tools and the hand's slot stay. Empty: off.
+ * (the structure's items) that is not wanted now, out of the hand longest, or else wanted clearly less than it. Tools
+ * and the hand's slot stay. Empty: off.
  */
 void setHotbarStock(std::vector<std::string> items, std::shared_ptr<const std::unordered_set<std::string>> building);
 /** How many items setHotbarStock put in the hotbar so far. */
@@ -216,6 +217,8 @@ void setActive(bool active);
 
 /** Whether the local server ticked in the last two seconds. */
 bool inLocalWorld();
+/** Whether this player, on the server side of this game, is the one who plays on this device (not a friend or a bot). */
+bool isOwnPlayer(const void *player);
 
 /** One or two short lines for the overlay. */
 std::vector<std::string> statusLines();
@@ -232,6 +235,8 @@ void setTools(bool autoSwitch, bool guard, int guardLeft);
  */
 void setNoBreakCooldown(bool on);
 std::string cooldownStatus();
+/** Why those of these that are on cannot work in this game: a line each; none when they can. */
+std::vector<std::string> problems(bool tools, bool cooldown, bool elytra);
 /**
  * Auto elytra (survival; single player / hosted worlds): a worn elytra with `durability` or less left is traded
  * for the inventory's freshest one; at 0, an elytra goes on whenever the chest slot holds something else.

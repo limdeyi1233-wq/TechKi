@@ -34,6 +34,13 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
  */
 std::pair<std::string, int> heldItemFor(const BlockSpec &block, bool creative = true);
 
+/**
+ * The block (one of `blocks`, all the game has) that an item puts down, "" when it is none's. Where several are placed
+ * with it: the kind like `from`, the block it is to stand in for (a double slab for a double slab, a wall sign for a
+ * wall sign), and not one that only comes of it later (a powered repeater, flowing water).
+ */
+std::string blockForItem(const std::string &item, std::string_view from, const std::vector<std::string> &blocks);
+
 /** Item to gather for a block and how many: heldItemFor, and the block's own name for barriers and light blocks. */
 std::pair<std::string, int> itemFor(const BlockSpec &block, bool creative = true);
 

@@ -250,6 +250,12 @@ int main(int argc, char **argv) {
     }
     check(report.starts_with("server: ") && missing.empty(), "服务器那边每一项" + (missing.empty() ? std::string() : "，没对上的：" + missing));
   }
+  {
+    // 假人每刻也走玩家的那个函数：靠虚表认出来，不然会把它当成玩家
+    const auto player = mod->findVtable("ServerPlayer"), bot = mod->findVtable("SimulatedPlayer");
+    const auto tick = [](std::uintptr_t vt) { return vt ? *reinterpret_cast<const std::uintptr_t *>(vt + 25 * 8) : 0; };
+    check(player && bot && player != bot && tick(player) == tick(bot), "认得出假人");
+  }
   install("camera", "世界相机", 1, [](std::string &s) { return installCameraProbe(s); });
   install("shulker", "潜影盒内容", 1, [](std::string &s) { return shulkertip::install(s); });
   install("night", "夜视", 2, [](std::string &s) { return nightvision::install(s); });

@@ -61,6 +61,7 @@ add_library(lamium_core STATIC
     src/schematic/Verify.cpp
     src/schematic/EasyPlace.cpp
     src/render/Projection.cpp
+    src/render/Preview.cpp
     src/render/Shapes.cpp
     src/render/Mips.cpp
     src/render/GhostMesh.cpp

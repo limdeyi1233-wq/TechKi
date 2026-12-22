@@ -44,6 +44,8 @@ public:
   /** Handles of every state of the blocks that have a state whose name passes keep. */
   [[nodiscard]] std::vector<std::uintptr_t> handlesWithState(bool (*keep)(std::string_view key)) const;
   [[nodiscard]] bool contains(std::uintptr_t handle) const { return mByHandle.contains(handle); }
+  /** The names of all blocks, in no order. */
+  [[nodiscard]] std::vector<std::string> allNames() const;
   /** The name of the block with this handle ("" if not one of them). */
   [[nodiscard]] const std::string &nameOf(std::uintptr_t handle) const;
   /** The block with this handle, as a spec; nullopt if not one of them. */

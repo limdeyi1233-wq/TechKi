@@ -26,6 +26,13 @@ bool installCameraProbe(std::string &status);
 /** Latest camera; valid == false until a camera has been found. */
 CameraState latestCamera();
 
+/**
+ * How far a place is from the eyes of the one who plays on this device (the body's, wherever the soul is), in blocks.
+ * Negative: not known at the moment, no picture was drawn for a second (a world or dimension is being loaded). 0: this
+ * device's player could not be found at all so far, there is no telling. Any thread.
+ */
+float fromOwnEyes(const float (&place)[3]);
+
 /** The camera of n frames before the latest (the latest when that one is not kept): frames are prepared ahead. */
 CameraState cameraFramesAgo(int n);
 

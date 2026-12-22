@@ -549,12 +549,12 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
   return r;
 }
 
-// ---- 实体：矿车放在它那格的铁轨上，盔甲架、末影水晶放在它脚下方块的顶上（和手动放一样点那一面） ----
+// ---- 实体：矿车放在它的铁轨上，盔甲架、末影水晶放在它脚下方块的顶上（和手动放一样点那一面） ----
 
 struct EntityTarget {
   std::size_t index = 0; // 结构里的第几个实体
   bool onRail = false;
-  schematic::Vec3i cell; // 实体站的格子（世界坐标）
+  schematic::Vec3i on;   // 点它的顶面：铁轨、脚下的方块（世界坐标）
   double centre[3]{};    // 实体中间（世界坐标）
 };
 
@@ -563,10 +563,10 @@ std::unordered_map<std::string, std::vector<EntityTarget>> gTargets;
 std::shared_ptr<const Plan> gTargetsFor;
 
 /** 实体现在放得下：铁轨放好了；别的脚下有方块（点它不会打开、切换），那格也没被占。拿着 gReadMutex。 */
-bool entityFits(const Ctx &c, const schematic::Vec3i &cell, bool onRail) {
-  const auto in = blockAt(c, cell.x, cell.y, cell.z);
-  if (onRail) return in && schematic::isRail(*in);
-  const auto under = blockAt(c, cell.x, cell.y - 1, cell.z);
+bool entityFits(const Ctx &c, const schematic::Vec3i &on, bool onRail) {
+  const auto under = blockAt(c, on.x, on.y, on.z);
+  if (onRail) return under && schematic::isRail(*under);
+  const auto in = blockAt(c, on.x, on.y + 1, on.z);
   return under && !schematic::isReplaceable(*under, under.states) && !se::isInteractive(*under) &&
          (!in || schematic::isReplaceable(*in, in.states));
 }
@@ -581,17 +581,14 @@ const std::vector<EntityTarget> *entityTargets(const std::shared_ptr<const Plan>
       const auto &e = st.entities[i];
       const auto place = schematic::entityPlacement(e.id);
       if (!place) continue;
-      auto cell = schematic::entityCell(e);
-      cell[0] = std::clamp(cell[0], 0, st.size.x - 1);
-      cell[1] = std::clamp(cell[1], 0, st.size.y - 1);
-      cell[2] = std::clamp(cell[2], 0, st.size.z - 1);
-      if (!schematic::layerShown(pl, cell[1])) continue;
-      const auto w = schematic::toPlaced(cell[0], cell[1], cell[2], st.size, pl.transform);
+      if (!schematic::layerShown(pl, std::clamp(schematic::entityCell(e)[1], 0, st.size.y - 1))) continue;
+      const auto on = schematic::entitySupport(st, e, place->onRail);
+      const auto w = schematic::toPlaced(on[0], on[1], on[2], st.size, pl.transform);
       const auto c = schematic::toPlacedPoint(e.x, e.y + 0.4, e.z, st.size, pl.transform);
       EntityTarget t;
       t.index = i;
       t.onRail = place->onRail;
-      t.cell = {pl.origin.x + w.x, pl.origin.y + w.y, pl.origin.z + w.z};
+      t.on = {pl.origin.x + w.x, pl.origin.y + w.y, pl.origin.z + w.z};
       t.centre[0] = pl.origin.x + c[0], t.centre[1] = pl.origin.y + c[1], t.centre[2] = pl.origin.z + c[2];
       gTargets[place->item].push_back(t);
     }
@@ -624,7 +621,7 @@ std::optional<EntityTarget> findEntityTarget(const Ctx &c, const std::shared_ptr
     if (along < 0 || along > reach + 2) continue;
     const double d2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] - along * along;
     if (d2 >= bestD2) continue;
-    if (!entityFits(c, t.cell, t.onRail)) continue;
+    if (!entityFits(c, t.on, t.onRail)) continue;
     best = t;
     bestD2 = d2;
   }
@@ -635,7 +632,7 @@ std::optional<EntityTarget> findEntityTarget(const Ctx &c, const std::shared_ptr
 bool placeEntity(void *gm, const Ctx &c, const EntityTarget &t, std::uint8_t hand, bool sim) {
   std::uint8_t saved[kHrPatched];
   std::memcpy(saved, c.hr, kHrPatched);
-  const BlockPos pos = t.onRail ? BlockPos{t.cell.x, t.cell.y, t.cell.z} : BlockPos{t.cell.x, t.cell.y - 1, t.cell.z};
+  const BlockPos pos{t.on.x, t.on.y, t.on.z};
   const std::int32_t tile = 0;
   const float hit[3] = {float(pos.x) + 0.5f, float(pos.y) + (t.onRail ? 0.125f : 1.0f), float(pos.z) + 0.5f};
   std::memcpy(c.hr + kHrType, &tile, sizeof(tile));
@@ -646,12 +643,13 @@ bool placeEntity(void *gm, const Ctx &c, const EntityTarget &t, std::uint8_t han
   std::memcpy(c.hr, saved, kHrPatched);
   std::lock_guard lock(gMutex);
   gRedirects++;
-  gLast = "实体 " + std::to_string(t.cell.x) + "," + std::to_string(t.cell.y) + "," + std::to_string(t.cell.z) +
+  const schematic::Vec3i cell{t.on.x, t.on.y + (t.onRail ? 0 : 1), t.on.z}; // 放下以后在这格
+  gLast = "实体 " + std::to_string(cell.x) + "," + std::to_string(cell.y) + "," + std::to_string(cell.z) +
           (r ? "" : "（游戏没放）");
   if (r) {
     gDone.insert(t.index);
     if (gNewlyPlaced.size() < 4096) gNewlyPlaced.push_back(t.index);
-    gMark = {t.cell, true};
+    gMark = {cell, true};
     gMarkAt = Clock::now();
   }
   return r;
@@ -1569,7 +1567,7 @@ HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bo
     EntityTarget t;
     t.index = pick->entity;
     t.onRail = pick->onRail;
-    t.cell = pick->cell;
+    t.on = pick->cell;
     t.centre[0] = pick->cell.x + 0.5, t.centre[1] = pick->cell.y + 0.5, t.centre[2] = pick->cell.z + 0.5;
     r = placeEntity(gm, c, t, hand, sim);
   } else {
@@ -1884,9 +1882,11 @@ bool sneakInputDetour(void *ctx) { return tSneakAs || reinterpret_cast<SneakInpu
 template <class Call> std::uint32_t useItemOnCommon(void *gm, void *stack, const BlockPos *pos, Call call) {
   if (!gNoInteract.load(std::memory_order_relaxed) || tSneakAs || !gm || !stack || !pos || !server::inLocalWorld())
     return call();
-  bool as = false, client = false;
+  bool as = false;
   void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
-  if (player)
+  const bool client = player && clientSide(player);
+  // 服务器那边只管自己的这个玩家：来玩的朋友、假人点箱子照常打开
+  if (player && (client || server::isOwnPlayer(player)))
     if (void *region = reinterpret_cast<PtrFn>(at(gB->region))(player)) {
       std::lock_guard lock(gReadMutex);
       ensureMap();
@@ -1897,7 +1897,6 @@ template <class Call> std::uint32_t useItemOnCommon(void *gm, void *stack, const
         const auto *name = blockName(block);
         as = name && noInteractBlock(*name);
       }
-      client = as && clientSide(player);
     }
   if (!as) return call();
   if (gB->sneakInput) { // useItemOn 问的那个小函数挂上了：这一下里答「按着」

@@ -54,5 +54,7 @@ World world();
 
 /** One line for the overlay. */
 std::string status();
+/** Why keys cannot be pressed for the player in this game; empty when they can, or when it is not known yet. */
+std::string problem();
 
 } // namespace lamium::game::input

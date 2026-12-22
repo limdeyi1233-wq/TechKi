@@ -925,13 +925,24 @@ std::vector<Draw> Panel::frame(float W, float H, double now) {
       a = std::min({d.y, d.h, d.y3});
       b = std::max({d.y, d.h, d.y3});
     }
-    if (d.type == Shape::RectFilled && d.h > 120 * u && b > top && a < bottom) { // a card: cut at the edges
-      d.y = std::max(a, top);
-      d.h = std::min(b, bottom) - d.y;
-      out.push_back(std::move(d));
-    } else if (a >= top - 0.5f && b <= bottom + 0.5f) {
-      out.push_back(std::move(d));
+    if (a < top - 0.5f || b > bottom + 0.5f) { // over the edge: boxes and lines are cut there, words are whole or not at all
+      const float lo = std::max(a, top), hi = std::min(b, bottom);
+      if (hi - lo < 1) continue;
+      if (d.type == Shape::RectFilled) {
+        d.y = lo;
+        d.h = hi - lo;
+        d.x3 = std::min(d.x3, d.h / 2);
+      } else if (d.type == Shape::Line) {
+        const float slope = d.w / d.h, from = d.h > 0 ? lo : hi, to = d.h > 0 ? hi : lo;
+        d.x += (from - d.y) * slope;
+        d.w = (to - from) * slope;
+        d.y = from;
+        d.h = to - from;
+      } else {
+        continue;
+      }
     }
+    out.push_back(std::move(d));
   }
   for (auto &ar : areas) {
     const float a = std::max(ar.y, top), b = std::min(ar.y + ar.h, bottom);

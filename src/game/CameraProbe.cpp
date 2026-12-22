@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -73,6 +75,11 @@ std::uint64_t gScans = 0;
 std::vector<std::string> gDiagnostics;
 std::string gPointerReport; // for the dump file
 ReadableMap gMap;
+
+// Where this device's player is, for the server thread, which must not wait for a search under gMutex.
+std::mutex gOwnMutex;
+float gOwnEyes[3]{};
+std::chrono::steady_clock::time_point gOwnAt{}; // none: never found
 
 void buildDiagnostics(const std::uint8_t *mem, std::size_t len, std::size_t pointers, std::size_t pointerBytes,
                       std::size_t pointerTriples) {
@@ -272,6 +279,12 @@ void scan() {
 }
 
 void onFrame(void *self) {
+  const auto me = soulcam::body();
+  if (me) {
+    std::lock_guard own(gOwnMutex);
+    std::memcpy(gOwnEyes, me->eyes, 12);
+    gOwnAt = std::chrono::steady_clock::now();
+  }
   std::lock_guard lock(gMutex);
   gFrames++;
   if (self != gSelf) {
@@ -317,15 +330,14 @@ void onFrame(void *self) {
   gCamera.frame = gFrames;
   std::memcpy(gCamera.eyes, b.position, 12);
   gCamera.feet = b.position[1] - 1.62f;
-  if (!soulcam::out())
-    if (const auto me = soulcam::body()) {
-      const float dx = me->eyes[0] - b.position[0], dy = me->eyes[1] - b.position[1], dz = me->eyes[2] - b.position[2];
-      const float d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 < 64 * 64) { // else it is not this camera's player
-        if (d2 > 0.75f * 0.75f) std::memcpy(gCamera.eyes, me->eyes, 12);
-        gCamera.feet = me->feet;
-      }
+  if (me && !soulcam::out()) {
+    const float dx = me->eyes[0] - b.position[0], dy = me->eyes[1] - b.position[1], dz = me->eyes[2] - b.position[2];
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < 64 * 64) { // else it is not this camera's player
+      if (d2 > 0.75f * 0.75f) std::memcpy(gCamera.eyes, me->eyes, 12);
+      gCamera.feet = me->feet;
     }
+  }
   gHistory[gFrames % gHistory.size()] = gCamera;
   if (gFrames % 600 == 0) requestMap(); // new allocations since the last scan; read on the worker thread, not in a frame
   if (gMap.takeNewer()) gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(self), kScanBytes);
@@ -394,6 +406,14 @@ bool installCameraProbe(std::string &status) {
 CameraState latestCamera() {
   std::lock_guard lock(gMutex);
   return gCamera;
+}
+
+float fromOwnEyes(const float (&place)[3]) {
+  std::lock_guard lock(gOwnMutex);
+  if (gOwnAt == std::chrono::steady_clock::time_point{}) return 0;
+  if (std::chrono::steady_clock::now() - gOwnAt > std::chrono::seconds(1)) return -1;
+  const float d = std::hypot(place[0] - gOwnEyes[0], place[1] - gOwnEyes[1], place[2] - gOwnEyes[2]);
+  return std::isfinite(d) ? d : -1;
 }
 
 CameraState cameraFramesAgo(int n) {

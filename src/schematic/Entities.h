@@ -31,8 +31,8 @@ std::string bedrockEntityId(std::string_view id);
 float placedYaw(float yaw, bool mirrorX, bool mirrorZ, int rot);
 
 /**
- * How Easy Place puts an entity down, as a player would: with this item, clicking the rail in the entity's own cell
- * (minecarts) or the top of the block under it (armour stands, end crystals). nullopt for the rest.
+ * How Easy Place puts an entity down, as a player would: with this item, clicking the rail it is on (minecarts) or the
+ * top of the block under it (armour stands, end crystals), see entitySupport. nullopt for the rest.
  */
 struct EntityPlace {
   std::string item; // "minecraft:hopper_minecart"
@@ -47,6 +47,13 @@ bool isEntityItem(std::string_view item);
 inline std::array<int, 3> entityCell(const EntityInfo &e) {
   return {int(std::floor(e.x)), int(std::floor(e.y + 0.01)), int(std::floor(e.z))};
 }
+
+/**
+ * What an entity (one that entityPlacement knows) is put on, as a cell of the structure: the rail a minecart is on, or
+ * the block a stand or a crystal stands on. That is the one below its cell, or the one in it when that does not fill
+ * it: a slab, a carpet, a chest.
+ */
+std::array<int, 3> entitySupport(const McStructure &s, const EntityInfo &e, bool onRail);
 
 /** Width and height of an entity's box, in blocks. */
 std::pair<double, double> entitySize(std::string_view id);

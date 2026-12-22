@@ -48,6 +48,7 @@
 #include "game/VillageLogic.h"
 #include "game/LibFile.h"
 #include "game/Textures.h"
+#include "render/Preview.h"
 #include "render/Projection.h"
 #include "schematic/Entities.h"
 #include "render/Shapes.h"
@@ -85,7 +86,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.87.1";
+constexpr const char *kVersion = "0.87.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -117,6 +118,7 @@ constexpr std::uint32_t kGreen = 0xFF60FF80u;
 constexpr float kBlueTint = 0.3f; // how far 染成浅蓝 turns the ghost blocks' colours light blue (GL shader and overlay)
 constexpr std::uint32_t kOtherBox = 0xFF9AA8FFu; // the other projections' outlines and names
 constexpr std::size_t kMaxCommands = 4000; // the overlay accepts 4096 per module
+constexpr std::size_t kMaxPreviewCells = 200'000; // of a structure, that the small model at the top right is made of
 
 /** A file's modification time and size: a change means it was written again. */
 struct FileStamp {
@@ -144,6 +146,7 @@ struct LoadedFile {
   std::string error;
   // Cells with at least one open side, for the preview: x, y, z.
   std::vector<std::array<int, 3>> shell;
+  std::vector<std::array<int, 3>> spread; // for the preview when shell does not hold them all: some of them, from everywhere
   // Same, as one bit per structure cell (McStructure::index); empty = treat every block as exposed.
   std::vector<bool> exposed;
 };
@@ -800,6 +803,13 @@ private:
   static constexpr std::size_t kMaxFarCells = 60'000;
   std::vector<render::MeshCell> mFarCells;
   std::string mFarKey;
+  std::array<std::pair<std::string, render::PreviewModel>, 3> mPreviewModels; // of what, for how much room (see drawPreview)
+  // Where the boxes on the screen were in the last frame, so that those of the next keep clear of each other.
+  float mLeftBottom = 0;      // the end of those at the left edge
+  float mRightFrom = 0;       // where those at the right edge begin (0: none there)
+  float mBelowErrors = 0;     // how much of the right edge comes below the error list
+  bool mRightCrowded = false; // more there than fits: the preview is smaller
+  std::vector<DrawCommand> mWorldMarks; // what the boxes of this frame point at in the world
   std::string mCellsKey, mCompareKey;
   bool mClassified = false;
   std::uint64_t mChecksGen = 0; // counts the times mChecks was redone
@@ -2347,14 +2357,21 @@ private:
   }
 
   static void computeShell(const schematic::McStructure &s, LoadedFile &lf) {
-    constexpr std::size_t kMaxPreviewCells = 200'000;
     auto &out = lf.shell;
     const bool mask = s.size.volume() <= 32'000'000;
     if (mask) lf.exposed.assign(std::size_t(s.size.volume()), false);
+    std::size_t n = 0, every = 1;
     render::eachExposed(s, [&](int x, int y, int z) {
       if (mask) lf.exposed[s.index(x, y, z)] = true;
       if (out.size() < kMaxPreviewCells) out.push_back({x, y, z});
+      if (n++ % every) return;
+      lf.spread.push_back({x, y, z});
+      if (lf.spread.size() < kMaxPreviewCells) return;
+      for (std::size_t i = 0; i * 2 < lf.spread.size(); i++) lf.spread[i] = lf.spread[i * 2]; // from here on half as many
+      lf.spread.resize(lf.spread.size() / 2);
+      every *= 2;
     });
+    if (n <= out.size()) lf.spread = {};
   }
 
   static void applyFovSource(const Settings &s) {
@@ -3726,10 +3743,11 @@ private:
     const auto [W, H] = hudSize();
 
     // Status panel, top-left.
-    float x = 24, y = 90;
+    const float edge = leftEdge(s, W, H), x = edge + 12;
+    float y = 90;
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
-    bg.x = 12;
+    bg.x = edge;
     bg.y = 56;
     bg.w = bg.h = 0; // set once the text is laid out
     bg.color = kPanelBg;
@@ -3832,11 +3850,16 @@ private:
       y += 26;
       text(out, x, y, soulLine, kCyan, 22);
     }
-    if (s.printer || s.autoSelect || mPasteShown || s.debugText) {
+    for (const auto &l : game::server::problems(s.toolSwitch || s.toolGuard, s.noBreakCooldown, s.autoElytra)) {
+      y += 22;
+      text(out, x, y, l, kYellow, 18);
+    }
+    if (s.printer || s.autoSelect || mPasteShown || s.debugText)
       for (const auto &l : game::server::statusLines()) {
         y += 22;
         text(out, x, y, l, kGreen, 18);
       }
+    if (s.debugText) {
       if (s.toolSwitch || s.toolGuard) {
         y += 22;
         text(out, x, y, game::server::toolStatus(), kGreen, 18);
@@ -3849,11 +3872,11 @@ private:
         y += 22;
         text(out, x, y, game::server::elytraStatus(), kGreen, 18);
       }
-      if (s.soul && s.debugText) {
+      if (s.soul) {
         y += 22;
         text(out, x, y, game::soulcam::debugLine(), kGreen, 18);
       }
-      if (s.shulkerTip && s.debugText) {
+      if (s.shulkerTip) {
         y += 22;
         text(out, x, y, "潜影盒内容：已改写 " + std::to_string(game::shulkertip::written()) + " 次", kGreen, 18);
       }
@@ -3867,19 +3890,27 @@ private:
                               : ""),
              kGreen, 18);
       }
-      // Waterlogged blocks near the camera: how many, how many still dry, whether their water layer was read.
+    } else if (s.autoSprint || s.edgeGuard || mAutoAttack || mHoldAttack || mAutoUse) {
+      if (const auto line = game::input::problem(); !line.empty()) {
+        y += 22;
+        text(out, x, y, line, kYellow, 18);
+      }
+    }
+    if (s.printer || s.autoSelect || mPasteShown || s.debugText) {
+      // Waterlogged blocks near the camera: how many still dry (debugging: how many, whether their water layer was read).
       std::size_t wet = 0, dry = 0;
       for (const auto &c : mChecks) {
         wet += c.water >= 0;
         dry += c.needWater;
       }
-      if (wet || (s.debugText && lf.structure && !lf.structure->waterLayer.empty())) {
+      if (dry || (s.debugText && lf.structure && !lf.structure->waterLayer.empty())) {
         y += 22;
-        const auto layer = game::extraSnapshot();
-        text(out, x, y,
-             "含水方块：附近 " + std::to_string(wet) + " 格，还没水 " + std::to_string(dry) + " 格（第二层已读 " +
-                 std::to_string(layer ? layer->size() : 0) + " 格）",
-             dry ? kYellow : kGreen, 18);
+        std::string line = "含水方块：附近还有 " + std::to_string(dry) + " 格没水";
+        if (s.debugText) {
+          const auto layer = game::extraSnapshot();
+          line += "，共 " + std::to_string(wet) + " 格（第二层已读 " + std::to_string(layer ? layer->size() : 0) + " 格）";
+        }
+        text(out, x, y, line, dry ? kYellow : kGreen, 18);
       }
     }
     if (mInexact && (s.printer || mPasteShown || s.easyPlace)) {
@@ -3948,11 +3979,11 @@ private:
       text(out, x, y, game::nightvision::status(), kGrey, 18);
     }
     if (s.gl3d && (s.ghostStyle == 1 || s.redstonePower || s.chunkBorders) &&
-        (s.debugText || !game::ghostgl::active())) {
+        (s.debugText || game::ghostgl::stuck())) {
       y += 22;
       const auto verts = mScene ? mScene->indices.size() / 6 : 0;
       text(out, x, y, game::ghostgl::status() + "  面 " + std::to_string(verts),
-           game::ghostgl::active() ? kGrey : kYellow, 18);
+           game::ghostgl::stuck() ? kYellow : kGrey, 18);
     }
     if (s.debugText && mUi == Ui::Own) {
       y += 22;
@@ -3988,6 +4019,14 @@ private:
         text(out, x, y, "调试文件：" + mLastDump, kGrey, 16);
       }
     }
+    const bool preview = s.preview && lf.structure;
+    const float fullPreview = preview ? std::min(std::min(W, H) * 0.42f, W < 1400 ? W * 0.24f : W) : 0;
+    const float previewSize = fullPreview * (mRightCrowded ? 0.6f : 1.0f);
+    const float freeTo = std::min({preview ? W - previewSize - 34 : W - 12, mRightFrom > 0 ? mRightFrom - 10 : W, W - 12});
+    const float targetTo = preview ? W - previewSize - 24 : s.infoHud && s.hudCorner == 1 && mRightFrom > 0 ? mRightFrom : W;
+    const float textTo = s.showTarget && lf.structure ? std::min(freeTo, targetTo - kTargetWidth - 20) : freeTo;
+    mRightFrom = 0; // set again by the boxes drawn there now
+    y += wrapLines(out, std::max(textTo - 12 - x, 360.0f));
     float widest = 0; // only as wide as its text: the rest of the screen stays free
     for (const auto &c : out)
       if (c.type == DrawCommandType::Text) widest = std::max(widest, c.x + textWidth(c.text, c.size));
@@ -3999,37 +4038,54 @@ private:
       bottom = 56;
       panelRight = 0;
       if (!activeNotice.empty()) {
-        text(out, 24, 90, activeNotice, kYellow, 22);
+        text(out, x, 90, activeNotice, kYellow, 22);
         bottom = 100;
       }
     }
     game::setHudReads(s.infoHud);
-    const bool preview = s.preview && lf.structure;
-    float rightBottom = preview ? 56 + previewSize(W, H) + 2 : 46; // of what is drawn at the right edge, top down
+    float rightBottom = preview ? 56 + previewSize + 2 : 46; // of what is drawn at the right edge, top down
+    float matEdge = edge, matTop = 0;
     if (s.infoHud) {
       const auto lines = infoHudLines(s, cam);
       const float size = float(s.hudSize);
-      if (s.hudCorner == 0) {
-        bottom = drawLinesBox(out, lines, 12, bottom + 10, size, false, W);
-      } else if (s.hudCorner == 1) {
+      if (s.hudCorner == 1) {
         rightBottom = drawLinesBox(out, lines, W - 12, rightBottom + 10, size, true, W);
       } else {
-        drawLinesBox(out, lines, 12, H * 0.35f, size, false, W);
+        const auto box = out.size();
+        const float top = std::max(bottom + 10, s.hudCorner == 2 ? H * 0.35f : 0.0f);
+        bottom = drawLinesBox(out, lines, edge, top, size, false, W);
+        if (bottom + 10 + 107 > H && box < out.size()) matEdge = out[box].x + out[box].w + 10, matTop = top; // no room below it
       }
     }
     mIconBudget = 6;
-    if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
+    if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure)
+      bottom = std::max(bottom, drawMaterials(out, s, lf, matEdge, matTop > 0 ? matTop : bottom + 10, freeTo, H));
+    mLeftBottom = bottom;
+    for (const auto &c : out) // what of the left side is as high up as the target box
+      if (c.type == DrawCommandType::RectFilled && c.x < W / 2 && c.y < kTargetTop + 112 && c.y + c.h > kTargetTop)
+        panelRight = std::max(panelRight, c.x + c.w);
     mEasyPreview.reset();
     if (s.easyPlace && cam.valid && lf.structure && projectionShown()) mEasyPreview = easyPreview(s, *lf.structure, cam);
+    float targetBottom = 0;
     if (s.showTarget && cam.valid && lf.structure)
-      drawTarget(out, s, lf, cam, W, panelRight, preview ? W - previewSize(W, H) - 24 : W);
-    if (s.errorAlert) drawAlerts(out, W, H);
-    if (s.containerPreview) drawContainer(out, s, W, H);
+      targetBottom = drawTarget(out, s, lf, cam, W, panelRight,
+                                preview          ? W - previewSize - 24
+                                : mRightFrom > 0 ? mRightFrom
+                                                 : W);
     rightBottom = std::max(rightBottom, H * 0.36f - 10);
     if (s.errorList && lf.structure) rightBottom = drawErrorList(out, s, cam, rightBottom + 10, W, H);
+    const float belowErrors = rightBottom;
     if (s.hopperCounter) rightBottom = drawHoppers(out, s, cam, rightBottom + 10, W, H);
-    if (s.villages) drawVillagePanel(out, s, cam, rightBottom + 10, W);
+    if (s.villages) rightBottom = drawVillagePanel(out, s, cam, rightBottom + 10, W, H);
+    mBelowErrors = rightBottom - belowErrors;
+    mRightCrowded = preview && rightBottom + fullPreview - previewSize > H - 8;
+    if (s.containerPreview) drawContainer(out, s, W, H);
+    if (s.errorAlert) drawAlerts(out, W, H, targetBottom);
 
+    // What is drawn in the world lies under the boxes, or their text could not be read.
+    const auto boxes = std::ptrdiff_t(out.size());
+    std::move(mWorldMarks.begin(), mWorldMarks.end(), std::back_inserter(out));
+    mWorldMarks.clear();
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.entities) drawEntities(out, s, *lf.structure, cam, W, H);
     if (cam.valid && lf.structure && projectionShown() && s.signText) drawSigns(out, s, lf, cam, W, H);
@@ -4039,7 +4095,8 @@ private:
     updateFigureScene(s, cam, W, H);
     if (s.redstonePower || s.chunkBorders || mFiguresWanted) drawHelperNotes(out, s, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
-    if (preview) drawPreview(out, s, lf, t, W, H);
+    std::rotate(out.begin(), out.begin() + boxes, out.end());
+    if (preview) drawPreview(out, s, lf, t, W, previewSize);
     return out;
   }
 
@@ -4218,18 +4275,82 @@ private:
       if (v.size() > shown) lines.push_back({"还有 " + std::to_string(v.size() - shown) + " 种…", kGrey});
       if (v.empty()) lines.push_back({"空的", kGrey});
     }
-    drawLinesBox(out, lines, W * 0.5f + 40, H * 0.5f - 20, 20, false, W);
+    const float size = 20;
+    const auto [w, h] = linesBoxSize(lines, size, W);
+    const float y = std::max(8.0f, std::min(H * 0.5f - 20, H - 8 - h));
+    const auto [x, top] = freePlace(out, w, h, W, H,
+                                    {{W * 0.5f + 40, y}, {W * 0.5f - 40 - w, y}, {W * 0.5f - w / 2, H * 0.5f + 40}});
+    drawLinesBox(out, lines, x, top, size, false, W);
+  }
+
+  /** The first of these places where a box of this size lies on none of the boxes in out, else the first. */
+  static std::pair<float, float> freePlace(const std::vector<DrawCommand> &out, float w, float h, float W, float H,
+                                           std::initializer_list<std::pair<float, float>> places) {
+    for (const auto &[x, y] : places) {
+      if (x < 8 || y < 8 || x + w > W - 8 || y + h > H - 8) continue;
+      if (std::none_of(out.begin(), out.end(), [&, x = x, y = y](const DrawCommand &c) {
+            return c.type == DrawCommandType::RectFilled && c.x < x + w && x < c.x + c.w && c.y < y + h && y < c.y + c.h;
+          }))
+        return {x, y};
+    }
+    return *places.begin();
+  }
+
+  /** Lines of text wider than width go on in the next line and what is below moves down; returns how far. */
+  static float wrapLines(std::vector<DrawCommand> &out, float width) {
+    std::vector<DrawCommand> lines;
+    lines.reserve(out.size() + 8);
+    float down = 0;
+    for (auto &c : out) {
+      c.y += c.type == DrawCommandType::Text ? down : 0;
+      if (c.type != DrawCommandType::Text || textWidth(c.text, c.size) <= width) {
+        lines.push_back(std::move(c));
+        continue;
+      }
+      const float step = c.size + 4;
+      auto parts = ui::wrapText(c.text, c.size, width, 6);
+      for (std::size_t i = 0; i < parts.size(); i++) {
+        auto part = c;
+        part.text = std::move(parts[i]);
+        part.y = c.y + step * float(i);
+        lines.push_back(std::move(part));
+      }
+      if (parts.size() > 1) down += step * float(parts.size() - 1);
+    }
+    out = std::move(lines);
+    return down;
+  }
+
+  /** Where the boxes at the left edge begin: right of the floating ball when it would lie on them. */
+  float leftEdge(const Settings &s, float W, float H) {
+    constexpr float kEdge = 12;
+    if (mUi != Ui::Own || !(W > 0)) return kEdge;
+    const float k = mHudScale;
+    float d;
+    {
+      std::lock_guard lock(mPanelMutex);
+      d = mFloaters.ballSize(W * k, H * k) / k;
+    }
+    const float right = std::max(s.ballX * W, d / 2) + d / 2, top = s.ballY * H - d / 2;
+    return right < W * 0.15f && top + d > 56 && top < std::max(mLeftBottom, 200.0f) ? right + 8 : kEdge;
+  }
+
+  static constexpr float kBoxPad = 10;
+
+  static std::pair<float, float> linesBoxSize(const std::vector<HudLine> &lines, float size, float W) {
+    float w = 0;
+    for (const auto &[t, c] : lines) w = std::max(w, textWidth(t, size));
+    return {std::min(w + kBoxPad * 2, W - 24), (size + 6) * float(lines.size()) + kBoxPad * 2 - 6};
   }
 
   /** Lines in a dark box; x is its left edge, or its right edge when alignRight. Returns its bottom. */
   float drawLinesBox(std::vector<DrawCommand> &out, const std::vector<HudLine> &lines, float x, float y, float size,
                      bool alignRight, float W) {
     if (lines.empty()) return y;
-    float w = 0;
-    for (const auto &[t, c] : lines) w = std::max(w, textWidth(t, size));
-    const float pad = 10, lineH = size + 6, h = lineH * float(lines.size()) + pad * 2 - 6;
-    w = std::min(w + pad * 2, W - 24);
+    const float pad = kBoxPad, lineH = size + 6;
+    const auto [w, h] = linesBoxSize(lines, size, W);
     const float left = alignRight ? x - w : x;
+    if (alignRight) mRightFrom = mRightFrom > 0 ? std::min(mRightFrom, left) : left;
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
     bg.x = left;
@@ -5699,7 +5820,10 @@ private:
           c.have = it->second.have;
         }
       const int sel = mErrorNear.empty() ? 0 : int(unsigned(mErrorSel.load()) % mErrorNear.size());
-      for (std::size_t i = 0; i < mErrorNear.size(); i++) {
+      const int room = int((H - 8 - mBelowErrors - top - 14) / (size + 6)) - int(lines.size());
+      const std::size_t rows = std::min(mErrorNear.size(), std::size_t(std::clamp(room, 3, 8)));
+      for (std::size_t k = 0; k < rows; k++) {
+        const std::size_t i = sel < int(rows) ? k : k + std::size_t(sel) + 1 - rows; // the chosen one is among them
         const auto &c = mErrorNear[i];
         const char *what = c.status == schematic::CellStatus::Missing      ? "缺"
                            : c.status == schematic::CellStatus::WrongBlock ? "放错"
@@ -5720,7 +5844,7 @@ private:
       }
       if (!mErrorNear.empty() && cam.valid) {
         const auto &c = mErrorNear[std::size_t(sel)];
-        drawCellMarker(out, s, cam, W, H, c.x, c.y, c.z, kRed);
+        drawCellMarker(mWorldMarks, s, cam, W, H, c.x, c.y, c.z, kRed);
       }
     }
     return drawLinesBox(out, lines, W - 12, top, size, true, W);
@@ -5735,8 +5859,10 @@ private:
     return kWords[i];
   }
 
-  /** A box around the cell with a beam up, or an arrow at the screen edge toward it when it is not in view. */
-  /** Where the box's top is on screen, when it is drawn (off screen: an arrow if offScreenArrow, else nothing). */
+  /**
+   * A box around the cell with a beam up, or an arrow at the screen edge toward it when it is not in view.
+   * Returns where the box's top is on screen, when it is drawn (off screen: an arrow if offScreenArrow, else nothing).
+   */
   std::optional<std::array<float, 2>> drawCellMarker(std::vector<DrawCommand> &out, const Settings &s,
                                                      const game::CameraState &cam, float W, float H, int x, int y,
                                                      int z, std::uint32_t color, bool offScreenArrow = true) {
@@ -6135,9 +6261,9 @@ private:
       if (h.items.size() > 4) lines.emplace_back("   还有 " + std::to_string(h.items.size() - 4) + " 种", kGrey);
       // In the world: a box around the hopper with its number, when it is on screen.
       if (h.found && cam.valid)
-        if (const auto at = drawCellMarker(out, s, cam, W, H, h.x, h.y, h.z, kYellow, false)) {
+        if (const auto at = drawCellMarker(mWorldMarks, s, cam, W, H, h.x, h.y, h.z, kYellow, false)) {
           const std::string label = "漏斗 " + std::to_string(i + 1);
-          text(out, (*at)[0] - textWidth(label, 18) / 2, (*at)[1] - 22, label, kYellow, 18);
+          text(mWorldMarks, (*at)[0] - textWidth(label, 18) / 2, (*at)[1] - 22, label, kYellow, 18);
         }
     }
     return drawLinesBox(out, lines, W - 12, top, 19, true, W);
@@ -6159,8 +6285,8 @@ private:
   }
 
   /** 村庄：右边的文字（最近的 3 个）。 */
-  void drawVillagePanel(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top,
-                        float W) {
+  float drawVillagePanel(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top,
+                         float W, float H) {
     std::vector<HudLine> lines;
     const auto scan = game::server::villageScan();
     if (!game::server::inLocalWorld()) lines.emplace_back("村庄：只在单人或本机开的世界", kGrey);
@@ -6168,10 +6294,11 @@ private:
     else if (!scan->error.empty()) lines.emplace_back("村庄：" + scan->error, kGrey);
     else if (scan->villages.empty()) lines.emplace_back("村庄：这个维度没有村庄（已加载的区块里）", kGrey);
     if (scan && scan->error.empty() && cam.valid) {
-      const auto list = nearVillages(*scan, cam, 3);
+      const float each = (s.villageGolem ? 4 : 3) * 25.0f; // as many as there is room for, three at most
+      const auto list = nearVillages(*scan, cam, std::size_t(std::clamp(int((H - 8 - top - 14 - 25) / each), 1, 3)));
       char buf[200];
       std::snprintf(buf, sizeof(buf), "村庄 %zu 个%s%s", scan->villages.size(),
-                    list.size() < scan->villages.size() ? "（列出最近 3 个）" : "",
+                    list.size() < scan->villages.size() ? ("（列出最近 " + std::to_string(list.size()) + " 个）").c_str() : "",
                     scan->confirmed ? "" : "（这个游戏版本没适配过，可能不准）");
       if (!list.empty()) lines.emplace_back(buf, kGreen);
       if (scan->skipped > 0) lines.emplace_back("另有 " + std::to_string(scan->skipped) + " 个村庄数据不对，没显示", kGrey);
@@ -6198,7 +6325,7 @@ private:
         }
       }
     }
-    drawLinesBox(out, lines, W - 12, top, 19, true, W);
+    return drawLinesBox(out, lines, W - 12, top, 19, true, W);
   }
 
   /** 村庄：世界里的范围、中心、铁傀儡生成区、村民到 POI 的连线。 */
@@ -6281,18 +6408,6 @@ private:
     return -1;
   }
 
-  /** The block the held item puts down ("" not a block), by the game's block list. */
-  static std::string blockForItem(const std::string &item, const schematic::PaletteIndex &pal) {
-    if (item.empty()) return {};
-    if (pal.find(schematic::BlockSpec{item, {}})) return item;
-    std::unordered_set<std::string> names;
-    for (const auto h : pal.handlesWhere([](std::string_view) { return true; })) names.insert(pal.nameOf(h));
-    std::string best;
-    for (const auto &n : names)
-      if (schematic::heldItemFor(schematic::BlockSpec{n, {}}).first == item && (best.empty() || n < best)) best = n;
-    return best;
-  }
-
   /** The replace buttons: 1 the aimed block's kind with the held block, 2 undo the last one, 3 undo all. */
   void replaceBlocks(const Settings &s, const LoadedFile &lf, int ask) {
     std::string from, to;
@@ -6303,11 +6418,11 @@ private:
       if (!pal || !game::server::inLocalWorld())
         return notice("替换：要在单人或本机开的世界里（读手上拿的方块），方块表读好后再试");
       const auto held = game::server::heldItem();
-      to = blockForItem(held, *pal);
+      from = lf.structure->palette[std::size_t(idx)].name;
+      to = schematic::blockForItem(held, from, pal->allNames());
       if (to.empty())
         return notice(held.empty() ? "替换：手上要拿着要换成的方块"
                                    : "替换：手上的 " + schematic::displayName(held, s.chineseNames) + " 不是方块");
-      from = lf.structure->palette[std::size_t(idx)].name;
     }
     std::string text;
     {
@@ -6702,7 +6817,7 @@ private:
   static float textWidth(std::string_view text, float size) { return ui::textWidth(text, size); }
 
   /** 报错模式: the latest mistakes in the middle of the screen, for five seconds. */
-  void drawAlerts(std::vector<DrawCommand> &out, float W, float H) {
+  void drawAlerts(std::vector<DrawCommand> &out, float W, float H, float below) {
     const auto now = std::chrono::steady_clock::now();
     std::erase_if(mAlerts, [&](const Alert &a) { return now - a.at > std::chrono::seconds(5); });
     if (mAlerts.empty()) return;
@@ -6710,7 +6825,7 @@ private:
     const float size = 26;
     std::string more = mAlerts.size() > 1 ? "还有 " + std::to_string(mAlerts.size() - 1) + " 处放错" : "";
     const float w = std::max(textWidth(last.text, size), textWidth(more, 20)) + 40;
-    const float x = std::max(12.0f, (W - w) / 2), y = H * 0.30f;
+    const float x = std::max(12.0f, (W - w) / 2), y = std::min(std::max(H * 0.30f, below + 8), H * 0.5f - 96);
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
     bg.x = x;
@@ -7028,7 +7143,7 @@ private:
       if (hand) {
         for (auto &e : entities) {
           game::easy::HandOp op;
-          op.cell = {e.x, e.y + (e.onRail ? 0 : 1), e.z}; // the rail, or the cell the stand stands in
+          op.cell = {e.x, e.y, e.z};
           op.item = std::move(e.item);
           op.entity = e.index;
           op.onRail = e.onRail;
@@ -7058,15 +7173,12 @@ private:
       const auto &e = st.entities[i];
       const auto place = schematic::entityPlacement(e.id);
       if (!place) continue;
-      auto cell = schematic::entityCell(e);
-      cell[0] = std::clamp(cell[0], 0, st.size.x - 1);
-      cell[1] = std::clamp(cell[1], 0, st.size.y - 1);
-      cell[2] = std::clamp(cell[2], 0, st.size.z - 1);
-      if (!schematic::layerShown(pl, cell[1])) continue;
-      const auto w = schematic::toPlaced(cell[0], cell[1], cell[2], st.size, pl.transform);
+      if (!schematic::layerShown(pl, std::clamp(schematic::entityCell(e)[1], 0, st.size.y - 1))) continue;
+      const auto on = schematic::entitySupport(st, e, place->onRail);
+      const auto w = schematic::toPlaced(on[0], on[1], on[2], st.size, pl.transform);
       game::server::EntityPrintOp op;
       op.x = pl.origin.x + w.x;
-      op.y = pl.origin.y + w.y - (place->onRail ? 0 : 1); // the rail itself, or the block under the stand
+      op.y = pl.origin.y + w.y;
       op.z = pl.origin.z + w.z;
       op.onRail = place->onRail;
       op.item = place->item;
@@ -7075,10 +7187,15 @@ private:
       const double d2 = dx * dx + dy * dy + dz * dz;
       if (d2 > r2) continue;
       // Using an item on a chest, door or lever opens or flips it first: a stand on one is left to the player.
-      if (!op.onRail && snap)
-        if (auto it = snap->find(game::packPos(op.x, op.y, op.z));
-            it != snap->end() && schematic::easy::isInteractive(it->second->name))
+      if (!op.onRail) {
+        const auto i = on[1] >= 0 ? st.at(on[0], on[1], on[2]) : -1; // it may come after this look at the world
+        if (i >= 0 && std::size_t(i) < mExpected.size() && schematic::easy::isInteractive(mExpected[std::size_t(i)].name))
           continue;
+        if (snap)
+          if (auto it = snap->find(game::packPos(op.x, op.y, op.z));
+              it != snap->end() && schematic::easy::isInteractive(it->second->name))
+            continue;
+      }
       found.emplace_back(d2, std::move(op));
     }
     std::sort(found.begin(), found.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -7334,10 +7451,13 @@ private:
   }
 
   /** The structure cell under the crosshair: what goes there, its texture, and what the world has. */
-  /** The block looked at, in the middle; further right where the status panel (up to left) needs the place and the
-   *  preview (from right on) leaves some. */
-  void drawTarget(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf,
-                  const game::CameraState &cam, float W, float left, float right) {
+  static constexpr float kTargetTop = 124;   // below the game's top buttons
+  static constexpr float kTargetWidth = 340; // at least
+
+  /** The block looked at: what belongs there and what is there. In the middle, or wherever the status panel (up to left)
+   *  and the preview (from right on) leave room for it. Returns where it ends. */
+  float drawTarget(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf,
+                   const game::CameraState &cam, float W, float left, float right) {
     const auto &st = *lf.structure;
     const auto &p = s.placement;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
@@ -7397,10 +7517,12 @@ private:
       if (auto local = schematic::toLocal(c.x - o.x, c.y - o.y, c.z - o.z, st.size, p.transform))
         cell = st.index(local->x, local->y, local->z);
     }
-    if (!want && !have) return;
+    if (!want && !have) return 0;
 
-    const float panelW = std::min(W * 0.46f, 640.0f), y0 = 124; // below the game's top buttons
-    const float x0 = std::max((W - panelW) / 2, std::min(left + 10, right - panelW - 10));
+    const float most = std::min(W * 0.46f, 640.0f), y0 = kTargetTop;
+    const float panelW = std::clamp(right - left - 20, std::min(kTargetWidth, most), most);
+    const float x0 = std::max(12.0f, std::min(std::max((W - panelW) / 2, left + 10), right - panelW - 10));
+    const auto box = out.size();
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
     bg.x = x0;
@@ -7414,31 +7536,51 @@ private:
     const bool wantBlock = want && !want->isAir() && !want->isVoid();
     if (wantBlock)
       if (auto id = iconFor(want->name); !id.empty()) image(out, x0 + 12, y0 + 12, 64, id);
-    const float tx = x0 + 88;
-    text(out, tx, y0 + 30,
-         (mEasyPreview ? "轻松放置会放：" : "应放：") + (wantBlock ? shortName(want->name) : std::string("空气")),
-         mEasyPreview ? kGreen : kWhite, 22);
-    std::string states;
-    if (wantBlock)
-      for (const auto &[k, v] : want->states) {
-        if (!schematic::isPlacedState(*want, k)) continue;
-        if (!states.empty()) states += "  ";
-        states += k + "=" + stateText(v);
-      }
-    if (wantBlock)
-      if (const auto more = onlyInData(*want, cell ? &st : nullptr, cell.value_or(0), s.chineseNames); !more.empty())
-        states = states.empty() ? more : more + "  " + states;
-    states = clip(states, 90);
-    text(out, tx, y0 + 52, states.empty() ? "（没有方向/状态）" : states, kGrey, 15);
-
     using schematic::CellStatus;
+    const auto status = !have  ? CellStatus::Missing
+                        : want ? schematic::compareBlock(*want, have->name, have->states)
+                               : CellStatus::Extra;
+    // The world block's texture on the right when it is something else.
+    std::string other;
+    if (status == CellStatus::WrongBlock || status == CellStatus::Extra) other = iconFor(have->name);
+    const float tx = x0 + 88, textW = panelW - 88 - 12 - (other.empty() ? 0 : 56);
+    float y = y0 + 30;
+    const auto lines = [&](const std::string &t, std::uint32_t color, float size, float step, std::size_t atMost) {
+      const auto parts = ui::wrapText(t, size, textW, atMost);
+      for (std::size_t i = 0; i < parts.size(); i++) {
+        if (i) y += step;
+        text(out, tx, y, parts[i], color, size);
+      }
+    };
+    lines((mEasyPreview ? "轻松放置会放：" : "应放：") + (wantBlock ? shortName(want->name) : std::string("空气")),
+          mEasyPreview ? kGreen : kWhite, 22, 26, 2);
+    std::vector<std::string> states; // lines of them, none broken in two when it fits in one
+    const auto add = [&](const std::string &state) {
+      if (!states.empty() && textWidth(states.back() + "  " + state, 15) <= textW) states.back() += "  " + state;
+      else states.push_back(state);
+    };
+    if (wantBlock) {
+      if (const auto more = onlyInData(*want, cell ? &st : nullptr, cell.value_or(0), s.chineseNames); !more.empty()) add(more);
+      for (const auto &[k, v] : want->states)
+        if (schematic::isPlacedState(*want, k)) add(k + "=" + stateText(v));
+    }
+    if (states.empty()) states.emplace_back("（没有方向/状态）");
+    y += 22;
+    if (states.size() > 4) {
+      states.resize(4);
+      states.back() += "…";
+    }
+    for (std::size_t i = 0; i < states.size(); i++) {
+      if (i) y += 18;
+      lines(states[i], kGrey, 15, 18, 2);
+    }
+
     std::string line;
     std::uint32_t color = kGrey;
     if (!have) {
       line = "世界：还没读到";
     } else {
-      const auto st2 = want ? schematic::compareBlock(*want, have->name, have->states) : CellStatus::Extra;
-      switch (st2) {
+      switch (status) {
       case CellStatus::Correct: line = "✓ 已放对", color = kGreen; break;
       case CellStatus::Missing:
         if (const int n = schematic::piecesLeft(*want, have->name, have->states))
@@ -7458,22 +7600,24 @@ private:
       }
       default: break;
       }
-      // The world block's texture on the right when it is something else.
-      if (st2 == CellStatus::WrongBlock || st2 == CellStatus::Extra)
-        if (auto id = iconFor(have->name); !id.empty()) {
-          image(out, x0 + panelW - 56, y0 + 12, 44, id);
-          text(out, x0 + panelW - 52, y0 + 74, "现在", kGrey, 14);
-        }
     }
-    line = clip(line, 110);
-    text(out, tx, y0 + 78, line, color, 18);
-    text(out, tx, y0 + 100,
+    if (!other.empty()) {
+      image(out, x0 + panelW - 56, y0 + 12, 44, other);
+      text(out, x0 + panelW - 52, y0 + 74, "现在", kGrey, 14);
+    }
+    y += 26;
+    lines(line, color, 18, 22, 3);
+    y += 22;
+    text(out, tx, y,
          "坐标 " + std::to_string(at.x) + ", " + std::to_string(at.y) + ", " + std::to_string(at.z) + "   第 " +
              std::to_string(layer) + " 层",
          kGrey, 14);
+    const float bottom = y + 12;
+    out[box].h = bottom - y0;
     if (cell)
       if (auto it = st.blockExtras.find(*cell); it != st.blockExtras.end() && !it->second.slots.empty())
-        drawStructureContents(out, s, it->second, wantBlock ? want->name : std::string(), at, x0, y0 + 120, W);
+        drawStructureContents(out, s, it->second, wantBlock ? want->name : std::string(), at, x0, bottom + 8, W);
+    return bottom;
   }
 
   /**
@@ -7530,8 +7674,9 @@ private:
     }
   }
 
-  void drawMaterials(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, float top, float W,
-                     float H) {
+  /** Returns where it ends. */
+  float drawMaterials(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, float edge, float top,
+                      float right, float H) {
     const auto &st = *lf.structure;
     const auto [y0, y1] = shownLayers(s, st);
     ensureExpected(s, lf);
@@ -7543,23 +7688,8 @@ private:
       mMatTotal = 0;
       for (const auto &m : mMaterials) mMatTotal += m.count;
     }
-    const float lineH = 21, colW = std::min(W * 0.24f, 470.0f);
+    const float lineH = 21, x = edge + 12;
     const int rows = std::clamp(int((H * 0.62f - top) / lineH), 3, 14);
-    const int shownCols = mMaterials.size() > std::size_t(rows) ? 2 : 1;
-    const std::size_t capacity = std::size_t(rows * shownCols);
-    const std::size_t shown = std::min(mMaterials.size(), capacity);
-    const int usedRows = int(std::min<std::size_t>(shown, std::size_t(rows)));
-
-    DrawCommand bg;
-    bg.type = DrawCommandType::RectFilled;
-    bg.x = 12;
-    bg.y = top;
-    bg.w = 24 + colW * float(shownCols);
-    bg.h = 36 + lineH * float(usedRows + (mMaterials.size() > shown ? 1 : 0)) + 8;
-    bg.color = kPanelBg;
-    bg.x3 = 10;
-    out.push_back(bg);
-
     std::string title = "材料清单";
     if (y0 == y1) title += "（第 " + std::to_string(y0) + " 层）";
     else if (y0 != 0 || y1 != st.size.y - 1) title += "（第 0–" + std::to_string(y1) + " 层）";
@@ -7574,19 +7704,24 @@ private:
     if (carried) {
       std::size_t done = 0;
       for (const auto &m : mMaterials) done += haveOf(m) >= m.count;
-      title += "，已收集 " + std::to_string(done) + " 种（绿：已收集 红：未收集）";
+      title += "，已收集 " + std::to_string(done) + " 种";
+      if (const std::string colours = "（绿：已收集 红：未收集）"; x + textWidth(title + colours, 20) + 12 <= right) title += colours;
     }
-    out.back().w = std::min(std::max(out.back().w, textWidth(title, 20) + 24), W - 24);
-    text(out, 24, top + 26, title, kCyan, 20);
     // Survival: what is still to collect first, so a long list hides what is done.
     std::vector<std::size_t> order(mMaterials.size());
     for (std::size_t i = 0; i < order.size(); i++) order[i] = i;
     if (carried)
       std::stable_partition(order.begin(), order.end(),
                             [&](std::size_t i) { return haveOf(mMaterials[i]) < mMaterials[i].count; });
-    for (std::size_t i = 0; i < shown; i++) {
+    struct Line {
+      const schematic::MaterialLine *m;
+      std::string text;
+      std::uint32_t color;
+    };
+    std::vector<Line> list; // two columns of them at most
+    float colW[2] = {};
+    for (std::size_t i = 0; i < order.size() && i < std::size_t(rows) * 2; i++) {
       const auto &m = mMaterials[order[i]];
-      const int col = int(i) / rows, row = int(i) % rows;
       const int stack = schematic::stackSize(m.name);
       std::string line = shortName(m.name) + "  " + schematic::stacksText(m.count, stack);
       const auto have = haveOf(m);
@@ -7594,25 +7729,41 @@ private:
       if (collected) line += "  已收集";
       else if (have > 0) line += "  还差 " + schematic::stacksText(m.count - have, stack);
       if (auto it = mMissingNear.find(m.name); it != mMissingNear.end()) line += "  附近缺 " + std::to_string(it->second);
-      const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;
-      if (auto id = iconFor(m.block.empty() ? m.name : m.block); !id.empty()) image(out, lx, ly - 15, 18, id);
       // Survival: green collected, red not yet; creative (nothing to collect): yellow where blocks are missing nearby.
       const auto color = carried ? (collected ? kGreen : kRed) : mMissingNear.count(m.name) ? kYellow : kWhite;
-      text(out, lx + 22, ly, line, color, 17);
+      auto &w = colW[i / std::size_t(rows)];
+      w = std::max(w, 22 + textWidth(line, 17));
+      list.push_back({&m, std::move(line), color});
     }
-    if (mMaterials.size() > shown)
-      text(out, 24, top + 36 + lineH * float(usedRows + 1) - 4,
-           "……还有 " + std::to_string(mMaterials.size() - shown) + " 种" + (carried ? "（已收集的排在后面）" : "") +
-               "（用分层只看一层）",
-           kGrey, 16);
+    if (list.size() > std::size_t(rows) && x + colW[0] + 20 + colW[1] + 12 > right) list.resize(std::size_t(rows)); // no room for two
+    const bool two = list.size() > std::size_t(rows);
+    const int usedRows = int(std::min(list.size(), std::size_t(rows)));
+    const std::size_t more = mMaterials.size() - list.size();
+    const auto rest = "……还有 " + std::to_string(more) + " 种" + (carried ? "（已收集的排在后面）" : "") + "（用分层只看一层）";
+
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = edge;
+    bg.y = top;
+    bg.w = std::max({textWidth(title, 20), colW[0] + (two ? 20 + colW[1] : 0), more ? textWidth(rest, 16) : 0.0f}) + 24;
+    bg.h = 36 + lineH * float(usedRows + (more ? 1 : 0)) + 8;
+    bg.color = kPanelBg;
+    bg.x3 = 10;
+    out.push_back(bg);
+    text(out, x, top + 26, title, kCyan, 20);
+    for (std::size_t i = 0; i < list.size(); i++) {
+      const auto &l = list[i];
+      const float lx = i < std::size_t(rows) ? x : x + colW[0] + 20, ly = top + 36 + lineH * float(int(i) % rows + 1) - 4;
+      if (auto id = iconFor(l.m->block.empty() ? l.m->name : l.m->block); !id.empty()) image(out, lx, ly - 15, 18, id);
+      text(out, lx + 22, ly, l.text, l.color, 17);
+    }
+    if (more) text(out, x, top + 36 + lineH * float(usedRows + 1) - 4, rest, kGrey, 16);
+    return bg.y + bg.h;
   }
 
-  static float previewSize(float W, float H) { return std::min(W, H) * 0.42f; }
-
   void drawPreview(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, double t, float W,
-                   float H) {
+                   float size) {
     const auto &st = *lf.structure;
-    const float size = previewSize(W, H);
     const float px = W - size - 24, py = 56;
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
@@ -7652,39 +7803,41 @@ private:
     for (const auto &e : render::boxEdges({0, 0, 0}, {double(fp.x), double(fp.y), double(fp.z)}))
       emit(e[0], e[1], kCyan, 2.0f);
 
-    // Unique edges of the outer blocks, nearest first, within the overlay's budget.
-    struct Edge {
-      render::Vec3 a, b;
-      double d;
-    };
-    std::vector<Edge> edges;
-    std::unordered_set<std::uint64_t> seen;
-    const std::size_t budget = out.size() + 40 < kMaxCommands ? kMaxCommands - out.size() - 40 : 0;
-    const std::size_t step = std::max<std::size_t>(1, lf.shell.size() / 4000);
-    for (std::size_t i = 0; i < lf.shell.size(); i += step) {
-      const auto &c = lf.shell[i];
-      if (!schematic::layerShown(s.placement, c[1])) continue;
-      const auto pc = schematic::toPlaced(c[0], c[1], c[2], st.size, s.placement.transform);
-      for (const auto &e : render::boxEdges({double(pc.x), double(pc.y), double(pc.z)},
-                                            {pc.x + 1.0, pc.y + 1.0, pc.z + 1.0})) {
-        auto key = [](const render::Vec3 &v) {
-          return (std::uint64_t(std::int64_t(v.x) & 0xFFFFF) << 40) | (std::uint64_t(std::int64_t(v.y) & 0xFFFFF) << 20) |
-                 std::uint64_t(std::int64_t(v.z) & 0xFFFFF);
-        };
-        std::uint64_t ka = key(e[0]), kb = key(e[1]);
-        std::uint64_t k = (ka < kb ? ka : kb) * 1000003u ^ (ka < kb ? kb : ka);
-        if (!seen.insert(k).second) continue;
-        render::Vec3 mid{(e[0].x + e[1].x) / 2, (e[0].y + e[1].y) / 2, (e[0].z + e[1].z) / 2};
-        edges.push_back({e[0], e[1], proj.depth(mid)});
-      }
-    }
-    if (edges.size() > budget) {
-      std::nth_element(edges.begin(), edges.begin() + long(budget), edges.end(),
-                       [](const Edge &a, const Edge &b) { return a.d < b.d; });
-      edges.resize(budget);
-    }
-    for (const auto &e : edges) emit(e.a, e.b, 0xCCFFFFFFu, 1.0f);
     text(out, px + 12, py + size - 14, "预览（自动旋转）", kGrey, 18);
+
+    // As many lines as there is room for: the ghost blocks drawn with lines leave little.
+    static constexpr std::array<std::size_t, 3> kMost{2500, 900, 250};
+    const std::size_t budget = out.size() + 40 < kMaxCommands ? kMaxCommands - out.size() - 40 : 0;
+    const auto fits = std::find_if(kMost.begin(), kMost.end(), [&](std::size_t n) { return n <= budget; });
+    if (fits == kMost.end()) return;
+    const std::size_t most = *fits;
+    auto &[madeFor, model] = mPreviewModels[std::size_t(fits - kMost.begin())];
+    const auto &p = s.placement;
+    const std::string key = lf.id() + "|" + std::to_string(p.transform.rot) + (p.transform.mirrorX ? "x" : "") +
+                            (p.transform.mirrorZ ? "z" : "") + "|" + std::to_string(int(p.layerMode)) + ":" +
+                            std::to_string(p.layer);
+    if (key != madeFor) {
+      madeFor = key;
+      std::vector<std::array<int, 3>> cells;
+      const auto add = [&](int x, int y, int z) {
+        const auto w = schematic::toPlaced(x, y, z, st.size, p.transform);
+        cells.push_back({w.x, w.y, w.z});
+      };
+      for (const auto &c : lf.spread.empty() ? lf.shell : lf.spread)
+        if (schematic::layerShown(p, c[1])) add(c[0], c[1], c[2]);
+      if (p.layerMode != schematic::LayerMode::All && p.layer >= 0 && p.layer < st.size.y) { // cut open there
+        const int every = std::max(1, int(std::ceil(std::sqrt(double(st.size.x) * st.size.z / double(kMaxPreviewCells)))));
+        for (int x = 0; x < st.size.x; x += every)
+          for (int z = 0; z < st.size.z; z += every)
+            if (st.expectsBlock(x, p.layer, z)) add(x, p.layer, z);
+      }
+      model = render::previewModel(cells, {fp.x, fp.y, fp.z}, [&](int x, int y, int z) {
+        const auto c = schematic::toLocal(x, y, z, st.size, p.transform);
+        return c && schematic::layerShown(p, c->y) && st.expectsBlock(c->x, c->y, c->z);
+      }, most);
+    }
+    for (const auto &e : model.edges)
+      if (e.seenFrom(cam.eye)) emit(e.a, e.b, 0xCCFFFFFFu, 1.0f);
   }
 };
 

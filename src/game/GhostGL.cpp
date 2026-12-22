@@ -52,6 +52,7 @@ std::vector<std::shared_ptr<const Mesh>> gExtras;
 View gExtraView;
 std::string gStatus = "3D：未启动";
 std::atomic<std::int64_t> gLastDrawMs{0};
+std::atomic<std::int64_t> gLastIdleMs{0}; // a frame with nothing to draw
 std::atomic<std::uint64_t> gFrames{0};
 
 std::int64_t nowMs() {
@@ -897,7 +898,8 @@ thread_local bool tInSwap = false;
 
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (tInSwap) return; // one swap calling the other
-  if (screen::hideHud()) return; // a chest, the inventory, the pause menu… is over the world
+  const auto idle = [] { gLastIdleMs = nowMs(); };
+  if (screen::hideHud()) return idle(); // a chest, the inventory, the pause menu… is over the world
   std::shared_ptr<const Mesh> mesh;
   std::shared_ptr<const HelperMesh> helpers;
   std::shared_ptr<const ShapeMesh> shapes;
@@ -928,9 +930,9 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     return !m || m->indices.size() <= m->occluderIndexCount || !m->atlas || m->atlas->rgba.empty();
   });
   if (extras.size() > kMaxExtraMeshes) extras.resize(kMaxExtraMeshes);
-  const auto idle = [&](const MeshSlot &slot, bool shown) { return slot.mesh && !shown; };
-  bool leftover = idle(gGL.ghosts, bool(mesh)) || idle(gGL.entities, bool(entities));
-  for (std::size_t i = 0; i < gGL.extras.size(); i++) leftover |= idle(gGL.extras[i], i < extras.size());
+  const auto unused = [&](const MeshSlot &slot, bool shown) { return slot.mesh && !shown; };
+  bool leftover = unused(gGL.ghosts, bool(mesh)) || unused(gGL.entities, bool(entities));
+  for (std::size_t i = 0; i < gGL.extras.size(); i++) leftover |= unused(gGL.extras[i], i < extras.size());
   if (leftover)
     if (const EGLContext ctx = eglGetCurrentContext(); ctx != EGL_NO_CONTEXT) {
       if (enterContext(ctx)) {
@@ -942,10 +944,10 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
         saved.restore();
       }
     }
-  if (!mesh && !helpers && !shapes && !entities && extras.empty()) return;
+  if (!mesh && !helpers && !shapes && !entities && extras.empty()) return idle();
   if (!mesh) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entityView;
   const auto cam = cameraFramesAgo(view.lagFrames);
-  if (!cam.valid) return;
+  if (!cam.valid) return idle();
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
   static std::uint64_t lastCamFrame = 0;
   static Clock::time_point lastCamChange{};
@@ -954,7 +956,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     lastCamFrame = cam.frame;
     lastCamChange = now;
   }
-  if (now - lastCamChange > std::chrono::milliseconds(300)) return;
+  if (now - lastCamChange > std::chrono::milliseconds(300)) return idle();
   const EGLContext ctx = eglGetCurrentContext();
   if (ctx == EGL_NO_CONTEXT) return;
   EGLint w = 0, h = 0;
@@ -1162,6 +1164,8 @@ void setScene(std::shared_ptr<const Mesh> mesh, const View &view) {
 std::uint64_t frames() { return gFrames.load(); }
 
 bool active() { return gInstalled && nowMs() - gLastDrawMs.load() < 1000; }
+
+bool stuck() { return !active() && nowMs() - gLastIdleMs.load() > 1000; }
 
 std::string status() {
   std::lock_guard lock(gMutex);

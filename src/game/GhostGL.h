@@ -120,6 +120,8 @@ bool swapHooked();
 
 /** Whether frames were drawn in the last second (else the overlay draws the blocks). */
 bool active();
+/** Whether something should have been drawn in the last second and was not: status() says why. */
+bool stuck();
 
 /** Frames drawn so far. */
 std::uint64_t frames();

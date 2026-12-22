@@ -28,6 +28,7 @@
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
+#include "game/OwnPlayer.h"
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
@@ -183,6 +184,7 @@ using RemoveItemFn = void (*)(void *container, int slot, int count);
 struct Code {
   std::uintptr_t moduleLo = 0, moduleHi = 0; // where the game library is: every vtable is in there
   std::uintptr_t playerVt = 0, sourceVt = 0, invVt = 0, stackVt = 0; // first function slot of each vtable
+  std::uintptr_t botVt = 0; // SimulatedPlayer: the bots of the 假人 module, which tick through ServerPlayer's function
   std::size_t suppliesOff = 0;   // ServerPlayer -> PlayerInventory*
   std::size_t selectedOff = 0;   // PlayerInventory::mSelected
   std::size_t containerOff = 0;  // PlayerInventory::mSelectedContainerId
@@ -449,6 +451,7 @@ struct InvSlot {
 
 struct Server {
   void *player = nullptr;
+  OwnPlayer own; // finds it among all who tick
   // The printer's entities: put down for gEntityKey, tries per entity, next tick one may go.
   std::string entityKey;
   std::unordered_set<std::size_t> entityDone;
@@ -498,7 +501,7 @@ struct Server {
   std::vector<UndoRecord> undo; // oldest first
   bool undoing = false;         // the paste going on is an undo: nothing recorded
   // tick stats
-  std::int64_t statWall = 0, statCpu = 0, lastCpu = 0;
+  std::int64_t statWall = 0, statCpu = 0, lastWall = 0, lastCpu = 0;
   int statTicks = 0;
   double statMax = 0;
   // printer: rails set again, by position, to stop if the game keeps turning one
@@ -1440,9 +1443,13 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
   const int selected = selectedSlot();
   if (inv.size() < std::size_t(kInventorySlots) || selected < 0 || selected >= kHotbarSlots) return;
   const bool free = creative() && gCode.reinit;
-  const std::unordered_set<std::string> wanted(stock.begin(), stock.end());
+  const auto rank = [&](const std::string &item) { // 0: nearest the crosshair; -1: not wanted
+    const auto it = std::find(stock.begin(), stock.end(), item);
+    return it == stock.end() ? -1 : int(it - stock.begin());
+  };
   bool changed = false;
-  for (const auto &item : stock) {
+  for (int k = 0; k < int(stock.size()); k++) {
+    const auto &item = stock[std::size_t(k)];
     bool there = false;
     for (int i = 0; i < kHotbarSlots && !there; i++) there = inv[std::size_t(i)].item == item;
     if (there) continue;
@@ -1450,15 +1457,20 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
     for (int i = kHotbarSlots; i < kInventorySlots && from < 0; i++)
       if (inv[std::size_t(i)].item == item) from = i;
     if (from < 0 && (!free || S.noSuchItem.count(item))) continue; // survival and not carried
-    int target = -1;
+    int target = -1, farther = -1, fartherRank = k + 2; // wanted too, but clearly less than this one: the last way out
     for (int i = 0; i < kHotbarSlots; i++) {
       if (i == selected) continue;
       const auto &have = inv[std::size_t(i)];
-      if (have.taken && (wanted.count(have.item) || !building.count(have.item))) continue; // wanted too, or no building item
+      if (const int r = have.taken ? rank(have.item) : -1; r >= 0) {
+        if (r > fartherRank) farther = i, fartherRank = r;
+        continue;
+      }
+      if (have.taken && !building.count(have.item)) continue; // the player's own
       if (target < 0 || (!have.taken && inv[std::size_t(target)].taken) ||
           (have.taken == inv[std::size_t(target)].taken && S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(target)]))
         target = i;
     }
+    if (target < 0) target = farther;
     if (target < 0) break; // no slot to spare
     if (from >= 0) {
       if (!swapStacks(inv[std::size_t(from)], inv[std::size_t(target)])) return;
@@ -2657,7 +2669,9 @@ void countTick(Clock::time_point now) {
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
   const std::int64_t cpu = std::int64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec;
   const std::int64_t wall = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-  if (S.lastCpu && wall - S.statWall < 3000000000LL) {
+  // Half a second in which this thread did next to nothing: the game was paused, which is not lag.
+  const bool paused = wall - S.lastWall > 500000000 && (cpu - S.lastCpu) * 5 < wall - S.lastWall;
+  if (S.lastCpu && !paused && wall - S.statWall < 3000000000LL) {
     S.statMax = std::max(S.statMax, double(cpu - S.lastCpu) / 1e6);
     S.statTicks++;
   } else { // the first tick, or after a pause: start again
@@ -2666,6 +2680,7 @@ void countTick(Clock::time_point now) {
     S.statTicks = 0;
     S.statMax = 0;
   }
+  S.lastWall = wall;
   S.lastCpu = cpu;
   if (S.statTicks >= 20 || (S.statTicks > 0 && wall - S.statWall >= 1000000000)) {
     TickStats t;
@@ -2684,11 +2699,20 @@ void countTick(Clock::time_point now) {
   }
 }
 
+/** How far a player of this world is from where the one who plays on this device stands (as game::fromOwnEyes). */
+float fromOwnPlace(void *self) {
+  const auto *game = gameData();
+  if (!game) return 0;
+  const auto at = rd(reinterpret_cast<std::uintptr_t>(self) + game->easy.pos); // into an array of floats: by 4 bytes
+  return untag(at) >= 0x10000 && (at & 3) == 0 ? fromOwnEyes(*reinterpret_cast<const float(*)[3]>(at)) : 0;
+}
+
 void serverTick(void *self) {
   const auto now = Clock::now();
-  if (self == S.player || !S.player || now - S.lastTick >= std::chrono::seconds(2)) countTick(now);
+  if (gCode.botVt && rd(reinterpret_cast<std::uintptr_t>(self)) == gCode.botVt) return;
+  if (!S.own.tick(self, fromOwnPlace(self), now)) return; // a friend in this world
+  countTick(now);
   if (self != S.player) {
-    if (S.player && now - S.lastTick < std::chrono::seconds(2)) return; // another player on this host: keep the first
     S.player = self;
     gServerPlayer = self;
     S.worldAsked = now;
@@ -2958,6 +2982,7 @@ bool install(std::string &status) {
   gSlots = gameDataOrNearest().server;
   Code c;
   c.playerVt = mod->findVtable("ServerPlayer");
+  c.botVt = mod->findVtable("SimulatedPlayer");
   c.sourceVt = mod->findVtable("BlockSource");
   c.invVt = mod->findVtable("PlayerInventory");
   c.stackVt = mod->findVtable("ItemStack");
@@ -3501,6 +3526,8 @@ void requestSelect(const std::string &item) {
   gReselect = true;
 }
 
+bool isOwnPlayer(const void *player) { return player && player == gServerPlayer.load(); }
+
 bool inLocalWorld() {
   std::lock_guard lock(gMutex);
   return gLastTick != Clock::time_point{} && Clock::now() - gLastTick < std::chrono::seconds(2);
@@ -3602,6 +3629,22 @@ std::string elytraStatus() {
     return "鞘翅：只能在单人世界或本机开的世界里用";
   return "鞘翅（≤" + std::to_string(gElytraLeft) + " 换，查 " + std::to_string(gElytraChecks) + " 次）：" +
          (gElytraSeen.empty() ? std::string("还没查") : gElytraSeen);
+}
+
+std::vector<std::string> problems(bool tools, bool cooldown, bool elytra) {
+  std::vector<std::string> out;
+  if (!tools && !cooldown && !elytra) return out;
+  std::lock_guard lock(gMutex);
+  if (!gInstallDone) return out; // not known yet
+  if (!gCode.playerVt) {
+    out.push_back(gInstallStatus);
+    return out;
+  }
+  if (tools && gToolSwitch && !gCode.startDestroy) out.push_back("自动切换工具不能用：没找到挖方块的函数（" + gHookNote + "）");
+  if (tools && !gCode.items) out.emplace_back("工具：物品函数和预期不一致，不能用");
+  if (cooldown && !gCode.startDestroy && !gCode.continueDestroy) out.push_back("去掉挖掘冷却不能用：没找到挖方块的函数（" + gHookNote + "）");
+  if (elytra && (!gCode.equipment || !gCode.items)) out.emplace_back("鞘翅自动切换不能用：读装备的函数和预期不一致");
+  return out;
 }
 
 std::string cooldownStatus() {

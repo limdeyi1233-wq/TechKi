@@ -71,7 +71,7 @@ void addPlacedEntities(const std::vector<int> &indices);
  * 方向不对的放下后改（单人，同轻松放置的改方向）。
  */
 struct HandOp {
-  schematic::Vec3i cell;  // 方块：放进去的格子；实体：矿车那格（铁轨）、盔甲架站的那格
+  schematic::Vec3i cell;  // 方块：放进去的格子；实体：点它顶面的那格（矿车的铁轨、盔甲架站在上面的方块）
   int palette = -1;       // 方块：调色板序号；-1 是实体
   std::string item;       // 要拿在手上的
   std::size_t entity = 0; // 实体：结构里的序号

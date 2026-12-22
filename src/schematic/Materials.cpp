@@ -8,6 +8,7 @@
 #include <bit>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -185,6 +186,26 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b, bool creative) {
     for (const std::string_view suffix : {"_standing_sign", "_wall_sign"})
       if (n.ends_with(suffix)) return named(id.substr(0, id.size() - suffix.size()) + "_sign");
   return named(std::move(id));
+}
+
+std::string blockForItem(const std::string &item, std::string_view from, const std::vector<std::string> &blocks) {
+  if (item.empty()) return {};
+  const auto form = [](std::string_view n) -> std::string_view {
+    for (const std::string_view f : {"double_slab", "wall_sign", "standing_sign", "wall_banner", "standing_banner", "wall_fan"})
+      if (n.ends_with(f)) return f;
+    return {};
+  };
+  const auto rank = [&](std::string_view n) {
+    const auto bare = n.substr(std::min(n.size(), n.find(':') + 1));
+    const bool later = bare.starts_with("powered_") || bare.starts_with("flowing_") || bare == "bubble_column";
+    return std::tuple(form(n) != form(from), n != item, later, n);
+  };
+  const std::string *best = nullptr;
+  for (const auto &n : blocks) {
+    const auto by = heldItemFor(BlockSpec{n, {}}).first; // "": of its own name (a barrier); the item wheat plants no wheat
+    if ((by == item || (by.empty() && n == item)) && (!best || rank(n) < rank(*best))) best = &n;
+  }
+  return best ? *best : std::string();
 }
 
 std::pair<std::string, int> itemFor(const BlockSpec &b, bool creative) {

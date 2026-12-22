@@ -111,6 +111,7 @@ std::mutex gMutex; // gStatus, gInstallDone
 bool gInstallDone = false;
 int gInstallTries = 0;
 std::string gStatus = "自动按键：等待游戏加载";
+bool gBroken = false; // gStatus says why it cannot work here
 void *gOriginal = nullptr, *gMoveOriginal = nullptr;
 std::atomic_bool gMoveHooked{false};
 std::atomic_bool gMoveSeen{false}; // the game did come through the hook, on the client's thread
@@ -273,6 +274,7 @@ void afterTick(void *self, void *client) {
                   st.counts[0], st.counts[1], st.counts[2], st.counts[3],
                   st.useDelayOff ? "" : "  对着空中每 0.2 秒只能放一次");
     gStatus = buf;
+    gBroken = !st.usable;
   }
 
   // Only while the world is drawn: menus and loading screens pause everything.
@@ -488,6 +490,7 @@ bool install(std::string &status) {
   }
   const auto giveUp = [&](const char *why) {
     gInstallDone = true;
+    gBroken = true;
     gStatus = std::string("自动按键：") + why;
     status = gStatus;
     return true;
@@ -560,6 +563,11 @@ std::string status() {
   return gStatus + (gSneakGuard.load()  ? "  防掉边：用潜行"
                     : !gMoveSeen.load() ? "  防掉边：改移动（等你走动）"
                                         : "  防掉边：改移动");
+}
+
+std::string problem() {
+  std::lock_guard lock(gMutex);
+  return gBroken ? gStatus : std::string();
 }
 
 World world() { return gWorld.load(std::memory_order_relaxed); }

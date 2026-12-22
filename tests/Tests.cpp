@@ -29,6 +29,7 @@
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
 #include "game/LibFile.h"
+#include "game/OwnPlayer.h"
 #include "game/VillageLogic.h"
 #include "bot/BotCommand.h"
 #include "game/CameraScan.h"
@@ -38,6 +39,7 @@
 #include "game/BlockReader.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
+#include "render/Preview.h"
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "render/Figures.h"
@@ -236,6 +238,26 @@ static void testParse() {
     CHECK(!schematic::entityPlacement("minecraft:allay"));
     CHECK((schematic::isEntityItem("minecraft:chest_minecart") && !schematic::isEntityItem("minecraft:rail")));
     CHECK((schematic::entityCell(cart)[0] == 1 && schematic::entityCell(cart)[1] == 0 && schematic::entityCell(cart)[2] == 2));
+    { // what it is put on: the block below, or the one in its own cell that it stands on
+      schematic::McStructure on;
+      on.size = {1, 4, 1};
+      const auto blockOf = [](const char *name, std::map<std::string, std::int32_t> st = {}) {
+        schematic::BlockSpec b{name, {}};
+        for (const auto &[k, v] : st) b.states[k] = v;
+        return b;
+      };
+      on.palette = {blockOf("minecraft:stone"), blockOf("minecraft:air"), blockOf("minecraft:chest"), blockOf("minecraft:rail", {{"rail_direction", 2}}),
+                    blockOf("minecraft:water", {{"liquid_depth", 0}}), blockOf("minecraft:stone_pressure_plate", {{"redstone_signal", 0}})};
+      const auto support = [&](int second, double y, bool onRail = false) {
+        on.blocks = {0, second, 1, 1};
+        schematic::EntityInfo e;
+        e.x = e.z = 0.5, e.y = y;
+        return schematic::entitySupport(on, e, onRail)[1];
+      };
+      CHECK(support(1, 1.0) == 0 && support(2, 1.875) == 1 && support(1, 0.0) == -1); // on the stone; on the chest; on the ground
+      CHECK(support(4, 1.3) == 0 && support(5, 1.0) == 0);   // floating; the plate comes after the stand
+      CHECK(support(3, 1.35, true) == 1 && support(3, 2.1, true) == 1); // up the slope
+    }
     bool listed = false;
     for (const auto &m : schematic::countMaterials(s, 0, s.size.y - 1))
       if (m.name == "minecraft:hopper_minecart") listed = m.count == 1;
@@ -603,6 +625,70 @@ static void testCameraScan() {
     CHECK(qa.has_value() == qb.has_value());
     if (qa && qb) CHECK(std::fabs((*qa)[0] - (*qb)[0]) < 1e-3 && std::fabs((*qa)[1] - (*qb)[1]) < 1e-3);
   }
+}
+
+/** The preview in the corner: all of the structure, whatever its size, in no more lines than there is room for. */
+static void testPreviewModel() {
+  using Cells = std::vector<std::array<int, 3>>;
+  const auto model = [](std::array<int, 3> size, const std::function<bool(int, int, int)> &block, std::size_t most) {
+    const auto at = [&](int x, int y, int z) {
+      return x >= 0 && y >= 0 && z >= 0 && x < size[0] && y < size[1] && z < size[2] && block(x, y, z);
+    };
+    Cells free; // with a side that is open, as the mod keeps them
+    for (int x = 0; x < size[0]; x++)
+      for (int y = 0; y < size[1]; y++)
+        for (int z = 0; z < size[2]; z++)
+          if (at(x, y, z) && !(at(x - 1, y, z) && at(x + 1, y, z) && at(x, y - 1, z) && at(x, y + 1, z) && at(x, y, z - 1) && at(x, y, z + 1)))
+            free.push_back({x, y, z});
+    return render::previewModel(free, size, at, most);
+  };
+  const auto seen = [](const render::PreviewModel &m, render::Vec3 eye) {
+    return std::count_if(m.edges.begin(), m.edges.end(), [&](const auto &e) { return e.seenFrom(eye); });
+  };
+  const auto all = [](int, int, int) { return true; };
+  const auto one = model({1, 1, 1}, all, 100);
+  CHECK((one.lump == 1 && one.edges.size() == 12 && seen(one, {5, 5, 5}) == 9 && seen(one, {5, 0.5, 0.5}) == 4));
+  CHECK(model({2, 2, 2}, all, 100).edges.size() == 24); // every block to be seen: a line across each side both ways
+  const auto big = model({40, 30, 50}, all, 100);
+  CHECK((big.lump == 1 && big.edges.size() == 12)); // no block of a bigger one
+  CHECK(model({40, 40, 40}, [](int x, int y, int) { return x < 20 || y < 20; }, 100).edges.size() == 18); // where it bends
+  const auto holes = [](int x, int y, int z) { return (x * 7 + y * 3 + z * 5) % 4 != 0; };
+  const auto rough = model({60, 45, 50}, holes, 2500);
+  double hi[3] = {}, lo[3] = {99, 99, 99};
+  for (const auto &e : rough.edges)
+    for (const auto &v : {e.a, e.b}) {
+      const double p[3] = {v.x, v.y, v.z};
+      for (int i = 0; i < 3; i++) hi[i] = std::max(hi[i], p[i]), lo[i] = std::min(lo[i], p[i]);
+    }
+  CHECK((rough.lump > 1 && rough.edges.size() <= 2500 && rough.edges.size() >= 12));
+  CHECK((lo[0] == 0 && lo[1] == 0 && lo[2] == 0 && hi[0] == 60 && hi[1] == 45 && hi[2] == 50)); // to its last block
+  const auto scattered = model({300, 60, 300}, [](int x, int y, int z) { return (x * 31 + y * 17 + z * 7) % 40 == 0; }, 2500);
+  CHECK((scattered.lump > 1 && !scattered.edges.empty() && scattered.edges.size() <= 2500));
+  CHECK(model({3, 3, 3}, [](int, int, int) { return false; }, 100).edges.empty());
+}
+
+static void testBlockForItem() {
+  const std::vector<std::string> all{
+      "minecraft:oak_planks", "minecraft:oak_slab", "minecraft:oak_double_slab", "minecraft:birch_slab",
+      "minecraft:birch_double_slab", "minecraft:water", "minecraft:flowing_water", "minecraft:bubble_column",
+      "minecraft:lava", "minecraft:flowing_lava", "minecraft:powered_repeater", "minecraft:unpowered_repeater",
+      "minecraft:powered_comparator", "minecraft:unpowered_comparator", "minecraft:redstone_lamp",
+      "minecraft:lit_redstone_lamp", "minecraft:redstone_wire", "minecraft:standing_sign", "minecraft:wall_sign",
+      "minecraft:acacia_standing_sign", "minecraft:acacia_wall_sign", "minecraft:standing_banner", "minecraft:wall_banner",
+      "minecraft:wheat", "minecraft:barrier", "minecraft:powered_rail", "minecraft:golden_rail", "addon:thing"};
+  const auto to = [&](const char *item, const char *from = "minecraft:oak_planks") {
+    return schematic::blockForItem(std::string(item).find(':') == std::string::npos ? "minecraft:" + std::string(item) : item, from, all);
+  };
+  CHECK(to("oak_slab") == "minecraft:oak_slab" && to("birch_slab", "minecraft:oak_double_slab") == "minecraft:birch_double_slab");
+  CHECK(to("birch_slab", "minecraft:oak_slab") == "minecraft:birch_slab");
+  CHECK(to("water_bucket") == "minecraft:water" && to("lava_bucket") == "minecraft:lava");
+  CHECK(to("repeater") == "minecraft:unpowered_repeater" && to("comparator") == "minecraft:unpowered_comparator");
+  CHECK(to("redstone_lamp") == "minecraft:redstone_lamp" && to("redstone") == "minecraft:redstone_wire");
+  CHECK(to("oak_sign") == "minecraft:standing_sign" && to("oak_sign", "minecraft:acacia_wall_sign") == "minecraft:wall_sign");
+  CHECK(to("acacia_sign", "minecraft:wall_sign") == "minecraft:acacia_wall_sign" && to("banner") == "minecraft:standing_banner");
+  CHECK(to("wheat").empty() && to("wheat_seeds") == "minecraft:wheat" && to("barrier") == "minecraft:barrier");
+  CHECK(to("golden_rail") == "minecraft:golden_rail" && to("addon:thing") == "addon:thing" && to("diamond").empty());
+  CHECK(schematic::blockForItem("", "minecraft:stone", all).empty());
 }
 
 static void testMaterials() {
@@ -3326,6 +3412,76 @@ static void testPanel() {
   CHECK(!p.isOpen());
 }
 
+// Which player of a hosted world is the one who plays here: friends and the host's way through a portal.
+static void testOwnPlayer() {
+  using game::OwnPlayer;
+  using namespace std::chrono_literals;
+  const int host = 0, again = 0, friend1 = 0, friend2 = 0;
+  const auto t0 = OwnPlayer::Clock::time_point{} + 1h;
+  { // The first to tick, before a picture was drawn; friends next to and far from the host are none of it.
+    OwnPlayer own;
+    CHECK(own.tick(&host, -1, t0));
+    for (int i = 1; i < 400; i++) {
+      const auto t = t0 + i * 50ms;
+      CHECK(own.tick(&host, 0.1f, t));
+      CHECK(!own.tick(&friend1, 1.5f, t));
+      CHECK(!own.tick(&friend2, 900, t));
+    }
+    CHECK(own.player() == &host);
+  }
+  { // The host goes to the nether: nothing drawn meanwhile, or the old place still.
+    OwnPlayer own;
+    CHECK(own.tick(&host, 0, t0));
+    for (int i = 1; i < 300; i++) {
+      const auto t = t0 + i * 50ms;
+      CHECK(!own.tick(&friend1, i < 20 ? 300.f : -1.f, t));
+    }
+    CHECK(own.tick(&host, -1, t0 + 15s));
+    CHECK(own.player() == &host);
+  }
+  { // A friend stood right beside the portal and was taken for the host: put right three seconds after it is back.
+    OwnPlayer own;
+    CHECK(own.tick(&host, 0, t0));
+    CHECK(!own.tick(&friend1, 3, t0 + 1900ms));
+    CHECK(own.tick(&friend1, 3, t0 + 2100ms));
+    int until = 0;
+    for (int i = 0; i < 100 && own.player() != &host; i++, until++) {
+      const auto t = t0 + 2150ms + i * 50ms;
+      if (own.player() == &friend1) own.tick(&friend1, 2000, t);
+      own.tick(&host, 0.5f, t);
+    }
+    CHECK(until >= 59 && until <= 62);
+    CHECK(!own.tick(&friend1, 2000, t0 + 6s));
+  }
+  { // Nearer for a moment only (a teleport the device has not shown yet): no change.
+    OwnPlayer own;
+    CHECK(own.tick(&host, 0, t0));
+    for (int i = 1; i < 400; i++) {
+      const auto t = t0 + i * 50ms;
+      const bool away = i % 60 < 40; // two seconds of three
+      CHECK(own.tick(&host, away ? 500.f : 0.f, t));
+      CHECK(!own.tick(&friend1, 4, t));
+    }
+  }
+  { // Another world: the new host once the first picture is drawn, and without a picture after a minute.
+    OwnPlayer own;
+    CHECK(own.tick(&host, 0, t0));
+    CHECK(!own.tick(&again, -1, t0 + 3s));
+    CHECK(!own.tick(&again, -1, t0 + 5s));
+    CHECK(own.tick(&again, 0, t0 + 5050ms));
+    CHECK(!own.tick(&host, -1, t0 + 60s));
+    CHECK(own.tick(&host, -1, t0 + 66s));
+  }
+  { // No telling how far anyone is (0 for all): the first, and after two seconds without it the next, as ever.
+    OwnPlayer own;
+    CHECK(own.tick(&host, 0, t0));
+    CHECK(!own.tick(&friend1, 0, t0 + 1s));
+    CHECK(own.tick(&friend1, 0, t0 + 2s));
+    CHECK(!own.tick(&host, 0, t0 + 3s));
+    CHECK(own.player() == &friend1);
+  }
+}
+
 static void testVillage() {
   using namespace lamium::game::village;
   const float b[6] = {-40.0f, 50.0f, 10.0f, 25.0f, 90.0f, 75.0f};
@@ -3587,6 +3743,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
     TEST(gFailures += testBlockUpgrade(dir));
   }
   TEST(testWriteStructure());
+  TEST(testOwnPlayer());
   TEST(testVillage());
   TEST(testVillageRead(0x80));
   TEST(testVillageRead(0x98)); // 1.26.71
@@ -3616,6 +3773,8 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   std::printf("(entity models not tested: no nlohmann/json)\n");
 #endif
   TEST(testMaterials());
+  TEST(testPreviewModel());
+  TEST(testBlockForItem());
   TEST(testPaletteIndex());
   TEST(testHeldItem());
   TEST(testShapes());

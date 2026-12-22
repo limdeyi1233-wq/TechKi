@@ -1,10 +1,12 @@
 #include "schematic/Entities.h"
 
+#include <algorithm>
 #include <cmath>
 #include <unordered_map>
 
 #include "schematic/BlockEntities.h"
 #include "schematic/Names.h"
+#include "schematic/Verify.h"
 
 namespace lamium::schematic {
 
@@ -120,6 +122,24 @@ std::optional<EntityPlace> entityPlacement(std::string_view id) {
 bool isEntityItem(std::string_view item) {
   const auto kind = shortOf(item);
   return kind.ends_with("minecart") || kind == "armor_stand" || kind == "end_crystal";
+}
+
+std::array<int, 3> entitySupport(const McStructure &s, const EntityInfo &e, bool onRail) {
+  auto c = entityCell(e);
+  c[0] = std::clamp(c[0], 0, s.size.x - 1);
+  c[1] = std::clamp(c[1], 0, s.size.y - 1);
+  c[2] = std::clamp(c[2], 0, s.size.z - 1);
+  const auto blockAt = [&](int y) -> const BlockSpec * {
+    const auto i = y >= 0 ? s.at(c[0], y, c[2]) : -1;
+    return i >= 0 && std::size_t(i) < s.palette.size() ? &s.palette[std::size_t(i)] : nullptr;
+  };
+  const auto *in = blockAt(c[1]), *below = blockAt(c[1] - 1);
+  if (onRail) { // on a slope it is up to a block higher than its rail
+    if (!(in && isRail(in->name)) && below && isRail(below->name)) c[1]--;
+  } else if (e.y - c[1] < 0.04 || !in || isReplaceable(in->name, &in->states)) {
+    c[1]--;
+  }
+  return c;
 }
 
 std::string bedrockEntityId(std::string_view id) {

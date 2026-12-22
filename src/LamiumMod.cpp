@@ -714,7 +714,7 @@ private:
   std::atomic<std::int64_t> mPasteArmedUntil{0}; // steady clock ms: a second press before this pastes
   std::atomic_bool mPasteShown{false};           // show the paste progress in the panel
   // Block objects for mExpected (worker thread): 0 = the game has no such block.
-  std::shared_ptr<const schematic::PaletteIndex> mHandlesFrom;
+  game::server::Blocks mHandlesFrom;
   std::string mHandlesKey;
   std::vector<std::uintptr_t> mHandles;
   std::uintptr_t mWaterHandle = 0; // the game's still water: the second layer of bubble columns
@@ -3731,8 +3731,7 @@ private:
     bg.type = DrawCommandType::RectFilled;
     bg.x = 12;
     bg.y = 56;
-    bg.w = std::min(W * 0.6f, 1000.0f);
-    bg.h = 0; // set once the text is laid out
+    bg.w = bg.h = 0; // set once the text is laid out
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
@@ -3989,25 +3988,31 @@ private:
         text(out, x, y, "调试文件：" + mLastDump, kGrey, 16);
       }
     }
+    float widest = 0; // only as wide as its text: the rest of the screen stays free
+    for (const auto &c : out)
+      if (c.type == DrawCommandType::Text) widest = std::max(widest, c.x + textWidth(c.text, c.size));
+    out.front().w = std::min(widest + 12, W - 12) - out.front().x;
     out.front().h = y + 18 - out.front().y;
-    float bottom = out.front().y + out.front().h;
+    float bottom = out.front().y + out.front().h, panelRight = out.front().x + out.front().w;
     if (!s.showPanel) { // keep only a short notice
       out.clear();
       bottom = 56;
+      panelRight = 0;
       if (!activeNotice.empty()) {
         text(out, 24, 90, activeNotice, kYellow, 22);
         bottom = 100;
       }
     }
     game::setHudReads(s.infoHud);
+    const bool preview = s.preview && lf.structure;
+    float rightBottom = preview ? 56 + previewSize(W, H) + 2 : 46; // of what is drawn at the right edge, top down
     if (s.infoHud) {
       const auto lines = infoHudLines(s, cam);
       const float size = float(s.hudSize);
       if (s.hudCorner == 0) {
         bottom = drawLinesBox(out, lines, 12, bottom + 10, size, false, W);
       } else if (s.hudCorner == 1) {
-        const float top = s.preview && lf.structure ? 56 + std::min(W, H) * 0.42f + 12 : 56;
-        drawLinesBox(out, lines, W - 12, top, size, true, W);
+        rightBottom = drawLinesBox(out, lines, W - 12, rightBottom + 10, size, true, W);
       } else {
         drawLinesBox(out, lines, 12, H * 0.35f, size, false, W);
       }
@@ -4016,11 +4021,12 @@ private:
     if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
     mEasyPreview.reset();
     if (s.easyPlace && cam.valid && lf.structure && projectionShown()) mEasyPreview = easyPreview(s, *lf.structure, cam);
-    if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
+    if (s.showTarget && cam.valid && lf.structure)
+      drawTarget(out, s, lf, cam, W, panelRight, preview ? W - previewSize(W, H) - 24 : W);
     if (s.errorAlert) drawAlerts(out, W, H);
     if (s.containerPreview) drawContainer(out, s, W, H);
-    float rightBottom = H * 0.36f - 10;
-    if (s.errorList && lf.structure) rightBottom = drawErrorList(out, s, cam, W, H);
+    rightBottom = std::max(rightBottom, H * 0.36f - 10);
+    if (s.errorList && lf.structure) rightBottom = drawErrorList(out, s, cam, rightBottom + 10, W, H);
     if (s.hopperCounter) rightBottom = drawHoppers(out, s, cam, rightBottom + 10, W, H);
     if (s.villages) drawVillagePanel(out, s, cam, rightBottom + 10, W);
 
@@ -4033,7 +4039,7 @@ private:
     updateFigureScene(s, cam, W, H);
     if (s.redstonePower || s.chunkBorders || mFiguresWanted) drawHelperNotes(out, s, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
-    if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
+    if (preview) drawPreview(out, s, lf, t, W, H);
     return out;
   }
 
@@ -5612,7 +5618,8 @@ private:
   }
 
   /** The error list: totals, the nearest problems, and a marker on the chosen one. */
-  float drawErrorList(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H) {
+  float drawErrorList(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float top, float W,
+                      float H) {
     const float size = 19;
     std::vector<HudLine> lines;
     const auto report = game::server::errorReport();
@@ -5716,7 +5723,7 @@ private:
         drawCellMarker(out, s, cam, W, H, c.x, c.y, c.z, kRed);
       }
     }
-    return drawLinesBox(out, lines, W - 12, H * 0.36f, size, true, W);
+    return drawLinesBox(out, lines, W - 12, top, size, true, W);
   }
 
   /** "东北" for the horizontal way dx, dz points (east +x, south +z). */
@@ -6829,15 +6836,24 @@ private:
               data.push_back(std::move(d));
               ops.back().data = std::uint32_t(data.size());
             }
-          if (const auto w = schematic::waterIn(st, local->x, local->y, local->z); w >= 0 && mHandles[std::size_t(w)])
-            waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(w)], true});
+          // The second layer as the file has it: water in a stair, the flower under the snow.
+          if (const auto e = st.extraAt(local->x, local->y, local->z);
+              e >= 0 && std::size_t(e) < mExpected.size() && !want.isAir() && schematic::liquidFamily(want.name).empty() &&
+              !mExpected[std::size_t(e)].isVoid() && !mExpected[std::size_t(e)].isAir()) {
+            ops.back().wet = true;
+            if (mHandles[std::size_t(e)])
+              waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(e)], true});
+          }
           if (ops.size() >= 8'000'000) break;
         }
     }
     const auto n = ops.size();
     ops.insert(ops.end(), waterOps.begin(), waterOps.end()); // the water once the blocks that hold it are in
     const auto filled = data.size();
-    game::server::startPaste(std::move(ops), std::move(data));
+    if (!game::server::startPaste(mHandlesFrom, std::move(ops), std::move(data))) { // another world since
+      notice("还在读取游戏的方块表，过几秒再试");
+      return;
+    }
     mPasteShown = true;
     notice("开始粘贴 " + std::to_string(n) + " 个方块" +
            (unknown ? "（" + std::to_string(unknown) + " 个游戏里没有对应方块，跳过）" : std::string()) +
@@ -6853,7 +6869,7 @@ private:
     const auto now = std::chrono::steady_clock::now();
     if (!(s.printer || s.autoSelect) || !lf.structure || !cam.valid || !projectionShown()) {
       if (mPlanned) {
-        game::server::setPrinterPlan({});
+        game::server::clearPrinterPlan();
         game::server::setPrinterEntities("", {});
         game::easy::setHandOps({});
         game::server::setWantedItem("");
@@ -6954,9 +6970,8 @@ private:
         Cand cand{{{c.x, c.y, c.z, handleOf(c.palette)}, item, n, false, {}, fix, false, {}}, c.y, d2,
                   schematic::isLiquidSource(want)};
         cand.op.keep = schematic::keptItem(item);
-        if (c.part) // the slab there may be taken for the double one
-          if (const auto pal = game::server::palette())
-            if (const auto is = pal->find({c.part->name, c.part->states}); is && is->exact) cand.op.from = is->handle;
+        if (c.part && mHandlesFrom) // the slab there may be taken for the double one
+          if (const auto is = mHandlesFrom->find({c.part->name, c.part->states}); is && is->exact) cand.op.from = is->handle;
         if (isBubbleColumn(want)) { // the game refuses the column itself: pour still water, it makes the column
           if (!mWaterHandle) continue;
           cand.op.place.block = mWaterHandle;
@@ -7008,7 +7023,7 @@ private:
         op.item = std::move(c.op.item);
         handOps.push_back(std::move(op));
       }
-      game::server::setPrinterPlan(std::move(plan));
+      game::server::setPrinterPlan(mHandlesFrom, std::move(plan));
       auto entities = planPrinterEntities(s, st, snap.get(), ex, ey, ez);
       if (hand) {
         for (auto &e : entities) {
@@ -7024,7 +7039,7 @@ private:
       game::server::setPrinterEntities(s.placedEntitiesFor, std::move(entities));
       game::easy::setHandOps(std::move(handOps));
     } else {
-      game::server::setPrinterPlan({});
+      game::server::clearPrinterPlan();
       game::server::setPrinterEntities("", {});
       game::easy::setHandOps({});
     }
@@ -7319,8 +7334,10 @@ private:
   }
 
   /** The structure cell under the crosshair: what goes there, its texture, and what the world has. */
+  /** The block looked at, in the middle; further right where the status panel (up to left) needs the place and the
+   *  preview (from right on) leaves some. */
   void drawTarget(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf,
-                  const game::CameraState &cam, float W) {
+                  const game::CameraState &cam, float W, float left, float right) {
     const auto &st = *lf.structure;
     const auto &p = s.placement;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
@@ -7382,7 +7399,8 @@ private:
     }
     if (!want && !have) return;
 
-    const float panelW = std::min(W * 0.46f, 640.0f), x0 = (W - panelW) / 2, y0 = 124; // below the game's top buttons
+    const float panelW = std::min(W * 0.46f, 640.0f), y0 = 124; // below the game's top buttons
+    const float x0 = std::max((W - panelW) / 2, std::min(left + 10, right - panelW - 10));
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
     bg.x = x0;
@@ -7558,6 +7576,7 @@ private:
       for (const auto &m : mMaterials) done += haveOf(m) >= m.count;
       title += "，已收集 " + std::to_string(done) + " 种（绿：已收集 红：未收集）";
     }
+    out.back().w = std::min(std::max(out.back().w, textWidth(title, 20) + 24), W - 24);
     text(out, 24, top + 26, title, kCyan, 20);
     // Survival: what is still to collect first, so a long list hides what is done.
     std::vector<std::size_t> order(mMaterials.size());
@@ -7588,10 +7607,12 @@ private:
            kGrey, 16);
   }
 
+  static float previewSize(float W, float H) { return std::min(W, H) * 0.42f; }
+
   void drawPreview(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, double t, float W,
                    float H) {
     const auto &st = *lf.structure;
-    const float size = std::min({W, H}) * 0.42f;
+    const float size = previewSize(W, H);
     const float px = W - size - 24, py = 56;
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;

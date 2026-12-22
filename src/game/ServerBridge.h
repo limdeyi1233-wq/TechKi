@@ -29,6 +29,8 @@ struct PlaceOp {
   std::uintptr_t block = 0; // the game's Block, from palette()
   bool extra = false;       // the second layer: the water of a waterlogged block
   bool update = false;      // paste with neighbour updates (water that the game turns into a bubble column)
+  bool wet = false;         // paste: what the second layer there holds has an op of its own; else it is emptied
+  std::uint8_t tries = 0;   // paste: how often the game has refused it though its chunk is loaded
   std::uint32_t data = 0;   // paste: 1 + index of its block entity in the list startPaste got; 0 = none
 };
 
@@ -67,7 +69,8 @@ struct PrintOp {
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */
-std::shared_ptr<const schematic::PaletteIndex> palette();
+using Blocks = std::shared_ptr<const schematic::PaletteIndex>;
+Blocks palette();
 
 /** Worker thread, every frame: reads the game's block list once the server side has found it. */
 void workerUpdate();
@@ -81,10 +84,12 @@ void workerUpdate();
 void setWorld(const std::string &world, std::chrono::steady_clock::time_point read);
 
 /**
- * A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet. An op with data gets
- * that block entity right after its block (also when the block was there already).
+ * A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet; one the game refuses
+ * where the chunk is loaded is given up after a few tries. An op with data gets that block entity right after its block
+ * (also when the block was there already). from: the palette() the ops' blocks are of. False, and nothing is begun, when
+ * it is no longer the one of the world being played: another was entered since, and those blocks are gone.
  */
-void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data = {});
+bool startPaste(const Blocks &from, std::vector<PlaceOp> ops, std::vector<BlockData> data = {});
 void stopPaste();
 
 /**
@@ -111,7 +116,9 @@ TickStats tickStats();
 
 /** B: places planned cells near the player with items from the inventory. */
 void setPrinter(bool on, int blocksPerSecond);
-void setPrinterPlan(std::vector<PrintOp> ops);
+/** from: as for startPaste (a plan of blocks that are gone is dropped). */
+void setPrinterPlan(const Blocks &from, std::vector<PrintOp> ops);
+void clearPrinterPlan();
 
 /**
  * B, entities: a minecart, armour stand or end crystal the printer puts down as the player would, by using the item on

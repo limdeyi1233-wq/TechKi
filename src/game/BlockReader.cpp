@@ -1,13 +1,15 @@
 #include "game/BlockReader.h"
 
 #include <algorithm>
-#include <chrono>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <unordered_set>
+#include <vector>
 
 #include "game/BlockTag.h"
 #include "game/GameNames.h"
@@ -65,6 +67,7 @@ std::vector<std::pair<std::uint64_t, const BlockInfo *>> gNearRead;
 std::shared_ptr<const BlockSnapshot> gNearLast;     // render thread's copy of gNearSnapshot
 std::shared_ptr<const BlockSnapshot> gNearSnapshot; // under gMutex
 std::uint64_t gFramesSinceSearch = 0;
+unsigned gSearches = 0; // since the source was lost
 std::uint64_t gFramesSinceMap = 0; // since a new map was asked for
 std::string gFeetName;
 
@@ -93,13 +96,13 @@ bool isBlockSource(const ReadableMap &map, std::uintptr_t p, std::uintptr_t lo, 
   return fn && inModule(*fn, lo, hi);
 }
 
-std::uintptr_t readPath(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, const SourcePath &sp) {
+std::uintptr_t readPath(const std::uint8_t *renderer, std::size_t len, const SourcePath &sp) {
   if (sp.off + 8 > len) return 0;
   std::uintptr_t p;
   std::memcpy(&p, renderer + sp.off, 8);
   if (sp.inner == std::string::npos) return p;
-  if (untag(p) < 0x10000 || (p & 7)) return 0;
-  return map.read<std::uintptr_t>(p + sp.inner).value_or(0);
+  if (untag(p) < 0x10000 || (p & 7) || !copyMemory(&p, p + sp.inner, 8)) return 0;
+  return p;
 }
 
 /** Blocks other than air in a small box under the feet, through source p. */
@@ -124,8 +127,9 @@ void pickSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap
   SourcePath pick;
   std::string counts;
   for (auto &c : gSourceCands) {
-    c.p = readPath(renderer, len, map, c);
-    if (!c.p || map.read<std::uintptr_t>(c.p).value_or(0) != gSourceVtable) continue; // gone since
+    c.p = readPath(renderer, len, c);
+    std::uintptr_t vptr = 0;
+    if (!c.p || !copyMemory(&vptr, c.p, 8) || vptr != gSourceVtable) continue; // gone since
     const int n = solidAround(map, c.p, pos);
     counts += " " + std::to_string(n);
     if (n > best || (n == best && c.p == gSource)) best = n, pick = c;
@@ -147,29 +151,29 @@ void pickSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap
 bool findSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, std::uintptr_t lo,
                 std::uintptr_t hi, const float *pos) {
   gSourceCands.clear();
-  std::uintptr_t vtable = 0;
+  ReadableMap safe = map; // many of these words are no pointers, or to what is gone by now
+  safe.careful(true);
+  std::vector<std::uintptr_t> fields; // of the renderer, 0 where the same came before
+  std::unordered_set<std::uintptr_t> seen;
   for (std::size_t off = 0; off + 8 <= len; off += 8) {
-    std::uintptr_t p;
-    std::memcpy(&p, renderer + off, 8);
-    if (!isBlockSource(map, p, lo, hi, 0)) continue;
-    gSourceCands.push_back({off, std::string::npos, p});
-    if (!vtable) vtable = *map.read<std::uintptr_t>(p);
+    const auto p = safe.read<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(renderer) + off).value_or(0);
+    fields.push_back(seen.insert(p).second ? p : 0);
+  }
+  std::uintptr_t vtable = 0;
+  for (std::size_t i = 0; i < fields.size(); i++) {
+    if (!isBlockSource(safe, fields[i], lo, hi, 0)) continue;
+    gSourceCands.push_back({i * 8, std::string::npos, fields[i]});
+    if (!vtable) vtable = safe.read<std::uintptr_t>(fields[i]).value_or(0);
   }
   gSourceVtable = vtable;
   // One level further, by the same vtable (cheap to compare).
-  if (vtable) {
-    for (std::size_t off = 0; off + 8 <= len && gSourceCands.size() < 16; off += 8) {
-      std::uintptr_t obj;
-      std::memcpy(&obj, renderer + off, 8);
-      if (untag(obj) < 0x10000 || (obj & 7)) continue;
-      const std::size_t olen = map.span(obj, 0x800);
-      for (std::size_t in = 0; in + 8 <= olen && gSourceCands.size() < 16; in += 8) {
-        const auto p = map.read<std::uintptr_t>(obj + in);
-        if (!p || !isBlockSource(map, *p, lo, hi, vtable)) continue;
-        bool dup = false;
-        for (const auto &c : gSourceCands) dup |= c.p == *p;
-        if (!dup) gSourceCands.push_back({off, in, *p});
-      }
+  for (std::size_t i = 0; vtable && i < fields.size() && gSourceCands.size() < 16; i++) {
+    if (untag(fields[i]) < 0x10000 || (fields[i] & 7)) continue;
+    const std::size_t olen = safe.span(fields[i], 0x800);
+    for (std::size_t in = 0; in + 8 <= olen && gSourceCands.size() < 16; in += 8) {
+      const auto p = safe.read<std::uintptr_t>(fields[i] + in);
+      if (!p) break; // gone
+      if (seen.insert(*p).second && isBlockSource(safe, *p, lo, hi, vtable)) gSourceCands.push_back({i * 8, in, *p});
     }
   }
   if (gSourceCands.empty()) return false;
@@ -720,24 +724,29 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gLastRenderer = renderer;
     gSource = 0;
     gFramesSinceSearch = 1000;
+    gSearches = 0;
     gRawSearched = false;
     gRawBrightness = nullptr;
     forgetReads();
   }
   if (!gSource) {
     gEdge = -1;
-    if (++gFramesSinceSearch < 60) return;
+    if (++gFramesSinceSearch < (gSearches < 10 ? 60u : 600u)) return;
     gFramesSinceSearch = 0;
+    gSearches++;
     if (!findSource(renderer, rendererLen, map, moduleLo, moduleHi, cameraPos)) {
+      requestMap(); // it may be in memory newer than this one
       std::lock_guard lock(gMutex);
       gStatus = "方块读取：没找到 BlockSource";
       return;
     }
   }
   // The field may be replaced (dimension change): check it still points at the source.
-  if (readPath(renderer, rendererLen, map, gSourcePath) != gSource) {
+  if (readPath(renderer, rendererLen, gSourcePath) != gSource) {
     gSource = 0;
     gEdge = -1;
+    gSearches = 0;
+    requestMap();
     forgetReads();
     return;
   }

@@ -3,12 +3,15 @@
 #include "game/KnownVtables.h"
 
 #include <fcntl.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -105,6 +108,68 @@ std::size_t ReadableMap::span(std::uintptr_t addr, std::size_t want) const {
   return std::min<std::size_t>(it->second - addr, want);
 }
 
+struct ReadableMap::Pages {
+  static constexpr std::size_t kSize = 4096; // a part of a page where those are larger
+  struct Page {
+    std::uintptr_t start = 1; // none
+    bool there = false;
+    std::array<std::uint8_t, kSize> bytes;
+  };
+  std::array<Page, 128> pages;
+};
+
+void ReadableMap::careful(bool on) { mPages = on ? std::make_shared<Pages>() : nullptr; }
+
+bool ReadableMap::get(void *to, std::uintptr_t addr, std::size_t n) const {
+  if (!mPages) {
+    std::memcpy(to, reinterpret_cast<const void *>(addr), n);
+    return true;
+  }
+  auto *out = static_cast<std::uint8_t *>(to);
+  for (addr = untag(addr); n;) {
+    const std::size_t at = addr % Pages::kSize, part = std::min(n, Pages::kSize - at);
+    auto &page = mPages->pages[addr / Pages::kSize % mPages->pages.size()];
+    if (page.start != addr - at) {
+      page.start = addr - at;
+      page.there = copyMemory(page.bytes.data(), page.start, Pages::kSize);
+    }
+    if (!page.there) return false;
+    std::memcpy(out, page.bytes.data() + at, part);
+    out += part, addr += part, n -= part;
+  }
+  return true;
+}
+
+std::string ReadableMap::text(std::uintptr_t addr, std::size_t max) const {
+  std::string out;
+  for (std::size_t n = span(addr, max); n; n--, addr++) {
+    char c;
+    if (!get(&c, addr, 1)) return {};
+    if (!c) return out;
+    if (c < 0x20 || c > 0x7e) return {};
+    out += c;
+  }
+  return {};
+}
+
+bool copyMemory(void *to, std::uintptr_t from, std::size_t n) {
+  from = untag(from);
+  const iovec here{to, n}, game{reinterpret_cast<void *>(from), n};
+  const auto got = ::process_vm_readv(::getpid(), &here, 1, &game, 1, 0);
+  if (got >= 0 || errno == EFAULT) return got == ssize_t(n);
+  // A phone whose kernel does not have it: through a pipe, a part at a time that it holds in any case.
+  static std::mutex mutex;
+  static int fds[2] = {-1, -1};
+  std::lock_guard lock(mutex);
+  if (fds[0] < 0 && ::pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+  for (std::size_t at = 0; at < n;) {
+    const auto in = ::write(fds[1], reinterpret_cast<const void *>(from + at), std::min<std::size_t>(n - at, 4096));
+    if (in <= 0 || ::read(fds[0], static_cast<std::uint8_t *>(to) + at, std::size_t(in)) != in) return false;
+    at += std::size_t(in);
+  }
+  return true;
+}
+
 std::string typeNameOf(const ReadableMap &map, std::uintptr_t object) {
   auto vptr = map.read<std::uintptr_t>(object);
   if (!vptr || (*vptr & 7)) return {};
@@ -113,43 +178,31 @@ std::string typeNameOf(const ReadableMap &map, std::uintptr_t object) {
   if (!typeinfo || (*typeinfo & 7)) return {};
   auto name = map.read<std::uintptr_t>(*typeinfo + 8);
   if (!name) return {};
-  const std::uintptr_t p = *name & ~(std::uintptr_t(1) << 63); // non-unique RTTI flag on some ABIs
-  const std::size_t n = map.span(p, 128);
-  std::string out;
-  for (std::size_t i = 0; i < n; i++) {
-    const char c = reinterpret_cast<const char *>(p)[i];
-    if (!c) return out;
-    if (c < 0x20 || c > 0x7e) return {};
-    out += c;
-  }
-  return {};
+  return map.text(*name & ~(std::uintptr_t(1) << 63), 128); // the bit: non-unique RTTI flag on some ABIs
 }
 
 std::optional<std::string> readCxxString(const ReadableMap &map, std::uintptr_t addr) {
-  if (!map.readable(addr, 24)) return std::nullopt;
-  const auto *b = reinterpret_cast<const std::uint8_t *>(addr);
-  auto printable = [](const char *s, std::size_t n) {
+  std::array<std::uint8_t, 24> b;
+  if (!map.copy(b.data(), addr, b.size())) return std::nullopt;
+  const auto text = [](const char *s, std::size_t n) -> std::optional<std::string> {
+    if (s[n] != 0) return std::nullopt;
     for (std::size_t i = 0; i < n; i++)
-      if (s[i] < 0x20 || s[i] > 0x7e) return false;
-    return true;
+      if (s[i] < 0x20 || s[i] > 0x7e) return std::nullopt;
+    return std::string(s, n);
   };
   if ((b[0] & 1) == 0) { // short: size << 1 in the first byte, characters follow
     const std::size_t n = b[0] >> 1;
     if (n > 22) return std::nullopt;
-    const char *s = reinterpret_cast<const char *>(b + 1);
-    if (s[n] != 0 || !printable(s, n)) return std::nullopt;
-    return std::string(s, n);
+    return text(reinterpret_cast<const char *>(b.data() + 1), n);
   }
-  std::uint64_t cap, size;
+  // Long: capacity (its encoding differs between libc++ versions), size, where the characters are.
+  std::uint64_t size;
   std::uintptr_t data;
-  std::memcpy(&cap, b, 8);
-  std::memcpy(&size, b + 8, 8);
-  std::memcpy(&data, b + 16, 8);
-  (void)cap; // its encoding differs between libc++ versions
-  if (size > 256 || size < 23 || !map.readable(data, size + 1)) return std::nullopt;
-  const char *s = reinterpret_cast<const char *>(data);
-  if (s[size] != 0 || !printable(s, size)) return std::nullopt;
-  return std::string(s, size);
+  std::memcpy(&size, b.data() + 8, 8);
+  std::memcpy(&data, b.data() + 16, 8);
+  std::array<char, 257> s;
+  if (size > 256 || size < 23 || !map.copy(s.data(), data, size + 1)) return std::nullopt;
+  return text(s.data(), size);
 }
 
 } // namespace lamium::game

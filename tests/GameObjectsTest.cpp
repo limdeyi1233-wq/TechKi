@@ -11,6 +11,8 @@
 #include <variant>
 #include <vector>
 
+#include <sys/mman.h>
+
 #include "OpenWorld.h"
 #include "game/GameNames.h"
 #include "game/Memory.h"
@@ -174,6 +176,35 @@ void testBlocks() {
   CHECK(names.get(map, i) == "minecraft:torch");
 }
 
+/** 读过内存表以后才还给系统的内存（退出世界、换维度时常有）：旧指针还指着它，读的时候不能崩。 */
+void testGoneMemory() {
+  constexpr std::size_t kPage = 0x10000; // 哪种页大小都够
+  auto *m = static_cast<std::uint8_t *>(::mmap(nullptr, 4 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  CHECK(m != MAP_FAILED);
+  if (m == MAP_FAILED) return;
+  for (std::size_t i = 0; i < 4 * kPage; i++) m[i] = std::uint8_t(i * 7 + i / 256);
+  std::strcpy(reinterpret_cast<char *>(m + kPage - 4), "5Block"); // 跨页
+  game::ReadableMap map;
+  map.load();
+  ::munmap(m + 2 * kPage, kPage);
+  const auto at = reinterpret_cast<std::uintptr_t>(m);
+  std::vector<std::uint8_t> to(4 * kPage);
+  CHECK(game::copyMemory(to.data(), at + 3, 2 * kPage - 3) && !std::memcmp(to.data(), m + 3, 2 * kPage - 3));
+  CHECK(!game::copyMemory(to.data(), at + 2 * kPage - 4, 8) && !game::copyMemory(to.data(), at, 4 * kPage));
+  auto safe = map;
+  safe.careful(true);
+  CHECK(safe.readable(at + 2 * kPage, 8) && !safe.read<std::uint64_t>(at + 2 * kPage)); // 旧表里有，其实没了
+  CHECK(!safe.copy(to.data(), at + 2 * kPage - 100, 200) && !safe.read<std::uint64_t>(at + 2 * kPage - 4));
+  CHECK(safe.copy(to.data(), at + 100, kPage + 5000) && !std::memcmp(to.data(), m + 100, kPage + 5000));
+  CHECK(safe.text(at + kPage - 4, 7) == "5Block" && map.text(at + kPage - 4, 7) == "5Block" && safe.text(at + kPage - 4, 6).empty());
+  m[kPage] = 1; // 抄来的那一页不会变；不小心的时候读的是现在的
+  CHECK(safe.read<std::uint8_t>(at + kPage) == std::uint8_t('c') && map.read<std::uint8_t>(at + kPage) == 1);
+  safe.careful(false);
+  CHECK(safe.read<std::uint8_t>(at + kPage) == 1);
+  ::munmap(m, 2 * kPage);
+  ::munmap(m + 3 * kPage, kPage);
+}
+
 void testOpenWorld() {
   const std::string w = "/data/user/0/org.levimc.launcher/games/com.mojang/minecraftWorlds/";
   std::vector<std::string> files{"/dev/null", "/system/fonts/Roboto.ttf"};
@@ -197,6 +228,7 @@ int testGameObjects() {
   std::printf("  game objects\n");
   gFailed = 0;
   testBlocks();
+  testGoneMemory();
   testOpenWorld();
   return gFailed;
 }

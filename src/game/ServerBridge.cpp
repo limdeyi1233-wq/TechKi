@@ -181,6 +181,7 @@ using RemoveItemFn = void (*)(void *container, int slot, int count);
 
 /** What the game code told us at install; fixed afterwards. */
 struct Code {
+  std::uintptr_t moduleLo = 0, moduleHi = 0; // where the game library is: every vtable is in there
   std::uintptr_t playerVt = 0, sourceVt = 0, invVt = 0, stackVt = 0; // first function slot of each vtable
   std::size_t suppliesOff = 0;   // ServerPlayer -> PlayerInventory*
   std::size_t selectedOff = 0;   // PlayerInventory::mSelected
@@ -279,7 +280,7 @@ struct PasteStatus {
   bool active = false, finished = false;
   bool undo = false; // putting back what a paste changed
   bool away = false; // the player is in another dimension: waits
-  std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0;
+  std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0, refused = 0;
   std::size_t filled = 0; // block entities loaded (chests' contents…)
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
@@ -799,6 +800,7 @@ bool findInventory(std::uintptr_t player, std::string &rep) {
 
 void discover(void *player) {
   S.map.load();
+  S.map.careful(true); // many of the words looked at are no pointers, or old ones
   std::string rep;
   const auto p = reinterpret_cast<std::uintptr_t>(player);
   S.levelOff = 0;
@@ -821,6 +823,7 @@ void discover(void *player) {
       break;
     }
   }
+  S.map.careful(false);
   S.found = source && palette;
   std::string problem;
   if (!gCode.place) problem = "放方块的函数和预期不一致";
@@ -1099,6 +1102,35 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     else if (again) S.pasteFillLater.push_back(op);
   };
   for (const auto &op : std::exchange(S.pasteFillLater, {})) fill(op, false);
+  const auto airBlock = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt;
+  const std::uintptr_t air = airBlock ? airBlock->handle : 0;
+  const auto remember = [](const PlaceOp &op, std::uintptr_t old) { // for the undo
+    if (S.undoing || !old || S.undo.empty()) return;
+    while (S.undo.size() > 1 && undoBlocks() >= kUndoMax) S.undo.erase(S.undo.begin()); // older pastes go first
+    auto &rec = S.undo.back();
+    if (rec.old.size() < kUndoMax) rec.old.push_back({old, op.x, op.y, op.z, op.extra});
+    else rec.partial = true;
+  };
+  // The second layer of a block's cell: what it holds (the water in a stair), 0 for nothing. LevelChunk::setBlock leaves
+  // it, moves water the block goes into there, and lets it out into the first layer where air comes in.
+  const auto second = [&](const PlaceOp &op) {
+    PlaceOp in = op;
+    in.extra = true;
+    in.data = 0;
+    in.block = op.extra || !gCode.extra || !air ? 0 : reinterpret_cast<std::uintptr_t>(getBlock(src, in));
+    if (in.block == air) in.block = 0;
+    return in;
+  };
+  const auto dry = [&](PlaceOp in) {
+    in.block = air;
+    return setBlock(src, in, kFlagsPaste);
+  };
+  const auto retry = [&](PlaceOp op) { // its chunk is not loaded yet, or the game does not want the block there
+    if (gCode.chunks && virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, op.x >> 4, op.z >> 4) && ++op.tries > 3)
+      S.paste.refused++;
+    else
+      S.pasteRetry.push_back(op);
+  };
   const auto &list = *S.pasteOps;
   for (int n = 0; S.pasteCursor < list.size() && n < 4096; n++) {
     if ((n & 63) == 63 && Clock::now() > deadline) break;
@@ -1108,19 +1140,20 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       S.paste.outside++;
       continue;
     }
+    const auto held = second(op);
+    const bool dried = held.block && !op.wet && dry(held);
+    if (dried) remember(held, held.block);
     const void *before = getBlock(src, op);
     if (before == reinterpret_cast<const void *>(op.block)) {
-      S.paste.same++;
+      (dried ? S.paste.placed : S.paste.same)++;
       // Players are told what a block entity holds only when its block changes: a sign or head that is there already
       // comes in anew.
-      if (op.data && S.pasteData && op.data <= S.pasteData->size() && (*S.pasteData)[op.data - 1].visible) {
-        if (const auto air = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt; air && air->handle) {
-          PlaceOp gone = op;
-          gone.block = air->handle;
-          if (setBlock(src, gone, kFlagsPaste) && !setBlock(src, op, kFlagsPaste)) {
-            S.pasteRetry.push_back(op);
-            continue;
-          }
+      if (air && op.data && S.pasteData && op.data <= S.pasteData->size() && (*S.pasteData)[op.data - 1].visible) {
+        PlaceOp gone = op;
+        gone.block = air;
+        if (setBlock(src, gone, kFlagsPaste) && !setBlock(src, op, kFlagsPaste)) {
+          retry(op);
+          continue;
         }
       }
       fill(op, true);
@@ -1129,27 +1162,28 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     }
     if (setBlock(src, op, op.update ? kFlagsPrint : kFlagsPaste)) {
       S.paste.placed++;
-      if (!S.undoing && before && !S.undo.empty()) {
-        while (S.undo.size() > 1 && undoBlocks() >= kUndoMax) S.undo.erase(S.undo.begin()); // older pastes go first
-        auto &rec = S.undo.back();
-        if (rec.old.size() < kUndoMax) rec.old.push_back({reinterpret_cast<std::uintptr_t>(before), op.x, op.y, op.z, op.extra});
-        else rec.partial = true;
-      }
+      if (held.block && !dried) remember(held, held.block); // before the block: the undo goes backwards, and dries it too
+      remember(op, reinterpret_cast<std::uintptr_t>(before));
+      if (!op.wet)
+        if (const auto moved = second(op); moved.block) dry(moved); // the water the block went into
       fill(op, true);
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
     } else if (op.extra) {
-      S.paste.same++; // the block there takes no water (or water cannot be set): not tried again
+      S.paste.same++; // water cannot be set there: not tried again
+    } else if (isOneOf(fitted, op.block) && isOneOf(fitted, reinterpret_cast<std::uintptr_t>(before)) && pal &&
+               pal->nameOf(op.block) == pal->nameOf(reinterpret_cast<std::uintptr_t>(before))) {
+      S.paste.same++; // fitted to the blocks around it, the stair came out as it was
+      S.pasteFitted.push_back(op);
     } else {
-      S.pasteRetry.push_back(op); // chunk not loaded yet
+      retry(op);
     }
   }
   if (S.pasteCursor >= list.size()) {
     if (S.pasteRetry.empty() && S.pasteFitCursor < S.pasteFitted.size()) {
-      const auto air = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt;
-      if (!air) S.pasteFitCursor = S.pasteFitted.size();
+      if (!air) return; // the block list is being read
       for (int n = 0; S.pasteFitCursor < S.pasteFitted.size() && ((n & 63) != 63 || Clock::now() <= deadline); n++)
-        refit(src, S.pasteFitted[S.pasteFitCursor++], air->handle, fitted, *pal);
+        refit(src, S.pasteFitted[S.pasteFitCursor++], air, fitted, *pal);
     } else if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
       for (const auto &op : S.pasteRails) fixRail(src, op, rails, kFlagsPaste);
       S.pasteFixPasses++;
@@ -1811,25 +1845,37 @@ std::vector<std::uintptr_t> equipment(std::size_t slot) {
   return out;
 }
 
-/** The chest armor stack: from a worn piece and the armor slots' order (they lie side by side); 0 if none worn. */
-std::uintptr_t chestStack(std::string &chestItem, std::string &seen) {
+/**
+ * The chest armor stack: from a worn piece and the armor slots' order (they lie side by side); 0 if none worn. unsure:
+ * something is worn, but it does not tell where the chest is (an add-on's armor): nothing may be put on over it.
+ */
+std::uintptr_t chestStack(std::string &chestItem, std::string &seen, bool &unsure) {
   const auto hands = equipment(gSlots.handEquipment);
   const auto all = equipment(gSlots.allEquipment);
   seen = "装备 " + std::to_string(all.size()) + " 件（手上 " + std::to_string(hands.size()) + "）";
+  std::uintptr_t chest = 0;
+  bool unknown = false;
   for (const auto p : all) {
     if (std::find(hands.begin(), hands.end(), p) != hands.end() || rd(p) != gCode.stackVt) continue;
     InvSlot slot;
     if (!readStack(p, slot)) continue;
     const int k = armorSlotOf(slot.item);
-    if (k < 0) continue;
-    const auto chest = p + std::uintptr_t(std::intptr_t(1 - k) * std::intptr_t(S.stride));
-    if (rd(chest) != gCode.stackVt) continue;
-    InvSlot c;
-    readStack(chest, c);
-    chestItem = c.item;
-    return chest;
+    const auto at = p + std::uintptr_t(std::intptr_t(1 - k) * std::intptr_t(S.stride));
+    if (k < 0 || rd(at) != gCode.stackVt) {
+      unknown = true;
+    } else if (chest && chest != at) { // two pieces, and one of them not in its slot
+      unsure = true;
+      return 0;
+    } else {
+      chest = at;
+    }
   }
-  return 0;
+  unsure = !chest && unknown;
+  if (!chest) return 0;
+  InvSlot c;
+  readStack(chest, c);
+  chestItem = c.item;
+  return chest;
 }
 
 /** The inventory stack goes on the chest; what was there takes its place. */
@@ -1867,12 +1913,13 @@ void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
 /** Server thread, every half second: a fresh elytra on when the worn one is worn out (or, at 0, when none is on). */
 void runAutoElytra(int threshold) {
   std::string chestItem, seen;
-  const auto chest = chestStack(chestItem, seen);
+  bool unsure = false;
+  const auto chest = chestStack(chestItem, seen, unsure);
   const bool wearing = chestItem == "minecraft:elytra";
   int maxDamage = 0;
   const int left = wearing ? durabilityLeft(chest, &maxDamage) : -1;
   const int keep = std::max(threshold, 1); // an elytra at 1 durability no longer flies
-  const bool need = wearing ? left >= 0 && left <= keep : threshold == 0;
+  const bool need = wearing ? left >= 0 && left <= keep : threshold == 0 && !unsure;
   auto inv = readInventory();
   int best = -1, bestLeft = keep, spare = 0;
   for (int i = 0; i < kInventorySlots && !inv.empty(); i++)
@@ -1880,7 +1927,7 @@ void runAutoElytra(int threshold) {
       spare++;
       if (const int l = durabilityLeft(inv[std::size_t(i)].stack); l > bestLeft) best = i, bestLeft = l;
     }
-  seen += "，胸甲位置：" + (chest == 0 ? std::string("没找到") : chestItem.empty() ? std::string("空")
+  seen += "，胸甲位置：" + (chest == 0 ? std::string(unsure ? "认不出（身上有不认识的装备，不自动穿）" : "没找到") : chestItem.empty() ? std::string("空")
                                                     : chestItem.substr(chestItem.find(':') + 1));
   if (wearing) seen += "（剩 " + std::to_string(left) + "/" + std::to_string(maxDamage) + "）";
   seen += "，背包鞘翅 " + std::to_string(spare) + " 件" + (best >= 0 ? "（最好的剩 " + std::to_string(bestLeft) + "）" : "");
@@ -1910,7 +1957,7 @@ std::uintptr_t containerOf(std::uintptr_t actor) {
   for (std::size_t o = 8; o < 0x400; o += 8) {
     if (!S.map.readable(actor + o, 8)) return 0;
     const auto v = rd(actor + o);
-    if (!v || (v & 7) || !S.map.readable(v - 16, 16 + 8 * (kSlotContainerSize + 1))) continue;
+    if (v < gCode.moduleLo + 16 || v >= gCode.moduleHi || (v & 7) || !S.map.readable(v - 16, 16 + 8 * (kSlotContainerSize + 1))) continue;
     if (rd(v - 8) != type || std::int64_t(rd(v - 16)) != -std::int64_t(o)) continue; // a base of this object
     if (slotOf(v, kSlotContainerInit) == gCode.containerInit) return actor + o;
   }
@@ -2674,16 +2721,19 @@ void serverTick(void *self) {
     readPlayerInfo(self);
     readVillages(self);
   }
-  if (S.worldAsked != Clock::time_point{}) {
+  {
+    const bool asked = S.worldAsked != Clock::time_point{};
+    bool other;
     std::uint64_t world;
-    bool known;
     {
       std::lock_guard lock(gMutex);
-      if (gWorldRead <= S.worldAsked) return;
+      if (asked && gWorldRead <= S.worldAsked) return;
       world = gWorldGen;
-      known = !gWorld.empty();
+      other = world != S.worldGen;
+      if (asked) other = other || (gWorld.empty() && !S.found);
+      else other = other && !gWorld.empty() && gWorld[0] != '?'; // one that is known, and nothing here told of a change
     }
-    if (world != S.worldGen || (!known && !S.found)) {
+    if (other) {
       forgetWorld();
       S.worldGen = world;
       S.found = false;
@@ -3166,6 +3216,11 @@ bool install(std::string &status) {
 
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
   if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
+  c.moduleLo = UINTPTR_MAX;
+  for (const auto &s : mod->segments()) {
+    c.moduleLo = std::min(c.moduleLo, s.start);
+    c.moduleHi = std::max(c.moduleHi, s.start + s.size);
+  }
   gCode = c;
   if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
@@ -3194,7 +3249,7 @@ bool install(std::string &status) {
   return true;
 }
 
-std::shared_ptr<const schematic::PaletteIndex> palette() {
+Blocks palette() {
   std::lock_guard lock(gMutex);
   return gPalette;
 }
@@ -3208,6 +3263,7 @@ void workerUpdate() {
   }
   ReadableMap map;
   map.load();
+  map.careful(true); // the world may be left while this reads its blocks
   BlockTagReader tags;
   auto index = std::make_shared<schematic::PaletteIndex>();
   BlockInfo info;
@@ -3239,15 +3295,17 @@ void setWorld(const std::string &world, Clock::time_point read) {
   gWorldRead = read;
 }
 
-void startPaste(std::vector<PlaceOp> ops, std::vector<BlockData> data) {
+bool startPaste(const Blocks &from, std::vector<PlaceOp> ops, std::vector<BlockData> data) {
   auto list = std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
   auto entities = std::make_shared<const std::vector<BlockData>>(std::move(data));
   std::lock_guard lock(gMutex);
+  if (!from || from != gPalette) return false;
   gPasteOps = std::move(list);
   gPasteData = std::move(entities);
   gPasteUndo = false;
   gPasteGen++;
   gPasteStop = false;
+  return true;
 }
 
 void stopPaste() {
@@ -3283,10 +3341,16 @@ void setPrinter(bool on, int blocksPerSecond) {
   if (!on) gPrintMissing.clear();
 }
 
-void setPrinterPlan(std::vector<PrintOp> ops) {
+void setPrinterPlan(const Blocks &from, std::vector<PrintOp> ops) {
   auto p = std::make_shared<const std::vector<PrintOp>>(std::move(ops));
   std::lock_guard lock(gMutex);
+  if (!from || from != gPalette) p = nullptr; // worked out for the last world, whose blocks are gone
   gPrintPlan = std::move(p);
+}
+
+void clearPrinterPlan() {
+  std::lock_guard lock(gMutex);
+  gPrintPlan = nullptr;
 }
 
 void setPrinterEntities(std::string key, std::vector<EntityPrintOp> ops) {
@@ -3494,6 +3558,7 @@ std::vector<std::string> statusLines() {
     out.emplace_back(buf);
     if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));
     if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));
+    if (p.refused) out.push_back("  游戏不让放、跳过 " + std::to_string(p.refused));
   }
   if (gPrinterOn) {
     std::string line = "打印机：已放 " + std::to_string(gPrinted) + (gCreative ? "（创造模式，不消耗材料）" : "");

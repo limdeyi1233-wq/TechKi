@@ -80,7 +80,7 @@ void buildDiagnostics(const std::uint8_t *mem, std::size_t len, std::size_t poin
   char buf[256];
   auto triples = scanOrthonormalTriples(mem, len, 6);
   auto mats = scanRotationMatrices(mem, len, 4);
-  std::snprintf(buf, sizeof(buf), "诊断：对象 %p，可读 %zu 字节，正交向量组 %zu 个，旋转矩阵 %zu 个", static_cast<const void *>(mem), len,
+  std::snprintf(buf, sizeof(buf), "诊断：对象 %p，可读 %zu 字节，正交向量组 %zu 个，旋转矩阵 %zu 个", gSelf, len,
                 triples.size(), mats.size());
   gDiagnostics.emplace_back(buf);
   std::snprintf(buf, sizeof(buf), "指针 %zu 个，扫描 %zu KB，其中正交向量组 %zu 个，第 %" PRIu64 " 次扫描", pointers,
@@ -171,7 +171,15 @@ bool readProjection(const std::uint8_t *mem, ProjectionInfo &out) {
   return true;
 }
 
-/** Calls fn(fieldOffset, object, length) for the renderer's distinct pointees, up to the budget. */
+/** A copy of the renderer and what follows it in memory (its size is not known), to search: parts may be gone by now. */
+const std::uint8_t *copyOfSelf() {
+  static std::vector<std::uint8_t> copy; // under gMutex
+  copy.resize(gRegionLen);
+  if (!copyMemory(copy.data(), reinterpret_cast<std::uintptr_t>(gSelf), copy.size())) std::fill(copy.begin(), copy.end(), 0);
+  return copy.data();
+}
+
+/** Calls fn(fieldOffset, object, a copy of it, length) for the renderer's distinct pointees, up to the budget. */
 template <class Fn> void forEachPointee(const std::uint8_t *mem, Fn &&fn) {
   std::unordered_set<std::uintptr_t> seen;
   std::size_t count = 0;
@@ -180,7 +188,9 @@ template <class Fn> void forEachPointee(const std::uint8_t *mem, Fn &&fn) {
     const auto *obj = pointee(mem, gRegionLen, off, plen);
     if (!obj || !seen.insert(untag(reinterpret_cast<std::uintptr_t>(obj))).second) continue;
     count++;
-    if (fn(off, obj, plen)) return;
+    static std::vector<std::uint8_t> copy; // under gMutex
+    copy.resize(plen);
+    if (copyMemory(copy.data(), reinterpret_cast<std::uintptr_t>(obj), plen) && fn(off, obj, copy.data(), plen)) return;
   }
 }
 
@@ -190,7 +200,7 @@ void scanProjection(const std::uint8_t *mem) {
   gProjection = {};
   for (const auto &p : scanProjectionMatrices(mem, gRegionLen, kMaxProjCands))
     gProjCands.push_back({true, false, 0, p.offset, Layout::Projection});
-  forEachPointee(mem, [&](std::size_t off, const std::uint8_t *obj, std::size_t len) {
+  forEachPointee(mem, [&](std::size_t off, const std::uint8_t *, const std::uint8_t *obj, std::size_t len) {
     for (const auto &p : scanProjectionMatrices(obj, len, kMaxProjCands - gProjCands.size()))
       gProjCands.push_back({true, true, off, p.offset, Layout::Projection});
     return gProjCands.size() >= kMaxProjCands;
@@ -198,10 +208,11 @@ void scanProjection(const std::uint8_t *mem) {
 }
 
 /** Full search: the renderer object, then every object one of its fields points to. */
-void scan(const std::uint8_t *mem) {
+void scan() {
   gScans++;
   gMap.load();
-  gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(mem), kScanBytes);
+  gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(gSelf), kScanBytes);
+  const auto *mem = copyOfSelf();
   gCandidates = scanCameraBlocks(mem, gRegionLen);
   gPointerReport.clear();
   if (!gCandidates.empty()) {
@@ -220,7 +231,7 @@ void scan(const std::uint8_t *mem) {
   }
   std::size_t pointers = 0, bytes = 0, triplesTotal = 0;
   char buf[256];
-  forEachPointee(mem, [&](std::size_t off, const std::uint8_t *obj, std::size_t plen) {
+  forEachPointee(mem, [&](std::size_t off, const std::uint8_t *at, const std::uint8_t *obj, std::size_t plen) {
     pointers++;
     bytes += plen;
     auto blocks = scanCameraBlocks(obj, plen);
@@ -228,7 +239,7 @@ void scan(const std::uint8_t *mem) {
     triplesTotal += triples.size();
     if (!triples.empty() || !blocks.empty()) {
       std::snprintf(buf, sizeof(buf), "ptr +0x%zx -> %p (%zu bytes): %zu camera blocks, triples at", off,
-                    static_cast<const void *>(obj), plen, blocks.size());
+                    static_cast<const void *>(at), plen, blocks.size());
       gPointerReport += buf;
       for (auto t : triples) {
         float f[13]{};
@@ -280,7 +291,7 @@ void onFrame(void *self) {
     gCamera.valid = false;
     if (gLastScanFrame != 0 && gFrames - gLastScanFrame < kRescanFrames) return;
     gLastScanFrame = gFrames;
-    scan(mem);
+    scan();
     if (!readSource(mem, b)) return;
   }
   if (gSource.layout != Layout::Block) {
@@ -290,7 +301,7 @@ void onFrame(void *self) {
       b.aspect = p.aspect;
     } else if (gProjectionMisses < 10 && gFrames - gLastProjectionScan >= 4 * kRescanFrames) {
       gLastProjectionScan = gFrames;
-      scanProjection(mem);
+      scanProjection(copyOfSelf());
       if (gProjCands.empty()) gProjectionMisses++;
     }
   }
@@ -317,7 +328,7 @@ void onFrame(void *self) {
     }
   gHistory[gFrames % gHistory.size()] = gCamera;
   if (gFrames % 600 == 0) requestMap(); // new allocations since the last scan; read on the worker thread, not in a frame
-  gMap.takeNewer();
+  if (gMap.takeNewer()) gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(self), kScanBytes);
   blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera);
 }
 
@@ -477,7 +488,11 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
       error = "还没进入世界";
       return false;
     }
-    copy.assign(static_cast<const std::uint8_t *>(gSelf), static_cast<const std::uint8_t *>(gSelf) + gRegionLen);
+    copy.resize(gRegionLen);
+    if (!copyMemory(copy.data(), reinterpret_cast<std::uintptr_t>(gSelf), copy.size())) { // the world was left
+      error = "相机数据已经不在了，进入世界后再试";
+      return false;
+    }
   }
   std::error_code ec;
   std::filesystem::create_directories(file.parent_path(), ec);

@@ -2129,6 +2129,37 @@ static void testGhostMesh() {
     CHECK(m->clearIndexCount == 36 && m->indices.size() == 72);
     CHECK(std::equal(m->indices.begin(), m->indices.begin() + 36, m->indices.begin() + 36));
   }
+  // Stone next to glass: one sees the stone's face through it, not the glass's against the stone. Glass next to glass: neither.
+  {
+    const std::vector<render::Shape> shapes = {stone, render::blockShape({"minecraft:glass", {}}), render::blockShape({"minecraft:oak_leaves", {}})};
+    const auto faces = [&](int left, int right) {
+      const std::vector<render::MeshCell> two = {{0, 0, 0, left}, {1, 0, 0, right}};
+      auto four = std::make_shared<gl::Atlas>(*atlas);
+      four->tileOf.assign(shapes.size() * render::kTexFaces, 0);
+      return render::ghostMesh({0, 0, 0}, two, four, [&](int i) -> const render::Shape & { return shapes[std::size_t(i)]; }, noJoin)->indices.size() / 6;
+    };
+    CHECK(!shapes[0].clear && shapes[1].full && shapes[1].clear && shapes[2].clear);
+    CHECK(faces(0, 0) == 10 && faces(0, 1) == 11 && faces(1, 0) == 11 && faces(1, 1) == 10 && faces(1, 2) == 10);
+  }
+  // Which blocks of a 3 x 3 x 3 cube one can see: the middle one only through something that is not a whole opaque cube.
+  {
+    const auto middle = [](const char *in, const char *around, const char *top) {
+      schematic::McStructure s;
+      s.size = {3, 3, 3};
+      s.palette = {{std::string("minecraft:") + around, {}}, {std::string("minecraft:") + in, {}}, {std::string("minecraft:") + top, {}}};
+      s.blocks.assign(27, 0);
+      s.blocks[s.index(1, 1, 1)] = 1;
+      s.blocks[s.index(1, 2, 1)] = 2;
+      int count = 0;
+      bool seen = false;
+      render::eachExposed(s, [&](int x, int y, int z) { count++, seen = seen || (x == 1 && y == 1 && z == 1); });
+      CHECK(count == (seen ? 27 : 26) - (std::string_view(top) == "air"));
+      return seen;
+    };
+    CHECK(!middle("chest", "stone", "stone") && middle("chest", "stone", "air") && middle("chest", "stone", "unpowered_repeater"));
+    CHECK(middle("stone", "glass", "stone") && middle("chest", "glass", "glass") && !middle("glass", "glass", "stone"));
+    CHECK(!middle("oak_leaves", "oak_leaves", "oak_leaves") && middle("unpowered_repeater", "stone", "redstone_wire"));
+  }
   // A plant: seen from both sides, so each of its quads both ways round.
   const auto grass = render::blockShape({"minecraft:short_grass", {}});
   auto grassOf = [&](int) -> const render::Shape & { return grass; };
@@ -2155,9 +2186,10 @@ static void testGhostMesh() {
     CHECK(render::determinant(both) < 0);
   }
 
-  CHECK(render::seeThrough("minecraft:glass") && render::seeThrough("minecraft:oak_leaves") &&
-        render::seeThrough("minecraft:ice") && !render::seeThrough("minecraft:packed_ice") &&
-        !render::seeThrough("minecraft:stone"));
+  for (const char *n : {"glass", "red_stained_glass", "oak_leaves", "ice", "slime", "honey_block"})
+    CHECK(render::blockShape({std::string("minecraft:") + n, {}}).clear);
+  for (const char *n : {"packed_ice", "blue_ice", "stone", "hay_block", "glass_pane"})
+    CHECK(!render::blockShape({std::string("minecraft:") + n, {}}).clear);
 }
 
 static void testHelpers() {

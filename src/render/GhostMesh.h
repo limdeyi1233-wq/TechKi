@@ -17,8 +17,11 @@ struct MeshCell {
   int x, y, z, palette;
 };
 
-/** Blocks that fill their cell but are seen through (glass, leaves, ice…): they hide nothing behind them. */
-bool seeThrough(std::string_view name);
+/**
+ * Calls seen(x, y, z) for each block of the structure that one can see: not those with a whole cube on all six sides
+ * (glass, leaves and the like only cover each other).
+ */
+void eachExposed(const schematic::McStructure &s, const std::function<void(int, int, int)> &seen);
 
 /** What is around the ghost blocks (ghostMesh). */
 struct MeshWorld {

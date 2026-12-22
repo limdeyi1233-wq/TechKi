@@ -2340,20 +2340,10 @@ private:
     auto &out = lf.shell;
     const bool mask = s.size.volume() <= 32'000'000;
     if (mask) lf.exposed.assign(std::size_t(s.size.volume()), false);
-    auto solid = [&](int x, int y, int z) {
-      if (x < 0 || y < 0 || z < 0 || x >= s.size.x || y >= s.size.y || z >= s.size.z) return false;
-      return s.expectsBlock(x, y, z);
-    };
-    for (int x = 0; x < s.size.x; x++)
-      for (int y = 0; y < s.size.y; y++)
-        for (int z = 0; z < s.size.z; z++) {
-          if (!solid(x, y, z)) continue;
-          if (solid(x + 1, y, z) && solid(x - 1, y, z) && solid(x, y + 1, z) && solid(x, y - 1, z) &&
-              solid(x, y, z + 1) && solid(x, y, z - 1))
-            continue;
-          if (mask) lf.exposed[s.index(x, y, z)] = true;
-          if (out.size() < kMaxPreviewCells) out.push_back({x, y, z});
-        }
+    render::eachExposed(s, [&](int x, int y, int z) {
+      if (mask) lf.exposed[s.index(x, y, z)] = true;
+      if (out.size() < kMaxPreviewCells) out.push_back({x, y, z});
+    });
   }
 
   static void applyFovSource(const Settings &s) {
@@ -5092,7 +5082,7 @@ private:
       std::uint64_t key = 0xcbf29ce484222325ull;
       for (const auto &c : v.cells) {
         if (c.status == CellStatus::Correct || c.status == CellStatus::WrongState) {
-          if (extraShape(v, c.palette).full && !render::seeThrough(v.expected[std::size_t(c.palette)].name)) {
+          if (const auto &shape = extraShape(v, c.palette); shape.full && !shape.clear) {
             v.built.push_back({c.x, c.y, c.z});
             key = (key ^ (game::packPos(c.x, c.y, c.z) * 37 + 5)) * 0x100000001B3ull;
           }
@@ -5131,7 +5121,7 @@ private:
             const int i = expectedAtP(v.placement, st, x, y, z);
             if (i < 0) return false;
             auto &known = solidPalette[std::size_t(i)];
-            if (known < 0) known = extraShape(v, i).full && !render::seeThrough(v.expected[std::size_t(i)].name);
+            if (known < 0) known = extraShape(v, i).full && !extraShape(v, i).clear;
             return known == 1;
           };
           v.mesh = render::ghostMesh(
@@ -5240,8 +5230,7 @@ private:
     auto solid = [&](int i) {
       auto &known = solidPalette[std::size_t(i)];
       if (known < 0)
-        known = std::size_t(i) < mExpected.size() && placedShape(s, st, i).full &&
-                !render::seeThrough(mExpected[std::size_t(i)].name);
+        known = std::size_t(i) < mExpected.size() && placedShape(s, st, i).full && !placedShape(s, st, i).clear;
       return known == 1;
     };
     MeshWorld world;

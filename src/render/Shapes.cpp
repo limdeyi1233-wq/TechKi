@@ -879,8 +879,8 @@ bool joins(Family f, const BlockSpec &neighbour, int dx, int dz) {
   return isFullCube(neighbour);
 }
 
-Fill fillOf(const BlockSpec &b) {
-  const auto n = shortName(b.name);
+/** Kinds whose name says it, whatever they are drawn as; none: their shape does. */
+static std::optional<Fill> fillByName(std::string_view n) {
   const auto is = [n](std::initializer_list<std::string_view> names) {
     return std::find(names.begin(), names.end(), n) != names.end();
   };
@@ -898,6 +898,12 @@ Fill fillOf(const BlockSpec &b) {
           "sculk_vein", "resin_clump", "pink_petals", "wildflowers", "leaf_litter", "spore_blossom", "portal", "end_portal",
           "end_gateway", "frog_spawn", "frame", "glow_frame"}))
     return Fill::None;
+  return std::nullopt;
+}
+
+Fill fillOf(const BlockSpec &b) {
+  const auto n = shortName(b.name);
+  if (const auto known = fillByName(n)) return *known;
   if (n == "snow_layer") return intState(b, "height") > 0 ? Fill::Part : Fill::None; // one layer has nothing to stand on
   return isFullCube(b) ? Fill::Full : Fill::Part;
 }
@@ -924,6 +930,7 @@ Shape blockShape(const BlockSpec &b, const ConnectFn &connects) {
   const auto n = shortName(b.name);
   Shape s = plainShape(b, n, connects);
   orientTextures(s, b, n);
+  s.clear = s.full && fillByName(n);
   return s;
 }
 

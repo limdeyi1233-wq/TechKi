@@ -8,16 +8,37 @@
 
 namespace lamium::render {
 
-bool seeThrough(std::string_view name) {
-  static constexpr std::string_view kParts[] = {"glass", "leaves", "slime", "honey_block", "barrier", "spawner",
-                                                "beacon", "conduit", "grate", "mangrove_roots", "structure_void",
-                                                "light_block", "vault"};
-  for (auto part : kParts)
-    if (name.find(part) != std::string_view::npos) return true;
-  return name.find("ice") != std::string_view::npos && name.find("packed_ice") == std::string_view::npos &&
-         name.find("blue_ice") == std::string_view::npos;
+void eachExposed(const schematic::McStructure &s, const std::function<void(int, int, int)> &seen) {
+  enum : std::uint8_t { kNothing, kOpen, kClear, kSolid }; // no block; not a whole cube; one seen through; one that hides
+  std::vector<std::uint8_t> kinds;
+  kinds.reserve(s.palette.size());
+  for (const auto &b : s.palette) {
+    if (b.isAir() || b.isVoid()) {
+      kinds.push_back(kNothing);
+      continue;
+    }
+    const auto shape = blockShape(b);
+    kinds.push_back(!shape.full ? kOpen : shape.clear ? kClear : kSolid);
+  }
+  const auto kindAt = [&](std::size_t cell) {
+    const auto i = s.blocks[cell];
+    return i >= 0 && std::size_t(i) < kinds.size() ? kinds[std::size_t(i)] : std::uint8_t(kNothing);
+  };
+  if (std::int64_t(s.blocks.size()) < s.size.volume()) return;
+  const std::size_t dy = std::size_t(s.size.z), dx = dy * std::size_t(s.size.y);
+  std::size_t cell = 0;
+  for (int x = 0; x < s.size.x; x++)
+    for (int y = 0; y < s.size.y; y++)
+      for (int z = 0; z < s.size.z; z++, cell++) {
+        const auto me = kindAt(cell);
+        if (me == kNothing) continue;
+        const auto hides = [&](std::size_t n) { return kindAt(n) >= (me == kClear ? kClear : kSolid); };
+        const bool inside = x > 0 && y > 0 && z > 0 && x + 1 < s.size.x && y + 1 < s.size.y && z + 1 < s.size.z;
+        if (!inside || !hides(cell - 1) || !hides(cell + 1) || !hides(cell - dy) || !hides(cell + dy) || !hides(cell - dx) ||
+            !hides(cell + dx))
+          seen(x, y, z);
+      }
 }
-
 
 std::shared_ptr<const game::ghostgl::Mesh>
 ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
@@ -89,7 +110,8 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
       if (q.onSide) {
         const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
         const auto np = game::packPos(c->x + nx, c->y + ny, c->z + nz);
-        if (auto it = ghosts.find(np); it != ghosts.end() && hiddenBy(q, shapeOf(it->second))) continue;
+        if (auto it = ghosts.find(np); it != ghosts.end())
+          if (const auto &next = shapeOf(it->second); hiddenBy(q, next) && (!next.clear || shape->clear)) continue;
         if (built.count(np)) continue; // against a whole block already there
       }
       // Smooth lighting: each corner of a face on the block's side darker for each whole cube touching it in front.

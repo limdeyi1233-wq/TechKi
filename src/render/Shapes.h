@@ -43,7 +43,8 @@ struct Quad {
 
 struct Shape {
   std::vector<Quad> quads;
-  bool full = false; // a whole cube: hides the faces of blocks next to it
+  bool full = false;  // a whole cube: hides the faces of blocks next to it
+  bool clear = false; // …but one sees through it (glass, leaves, ice…): it only hides others of these
 };
 
 /** Blocks joined to their neighbours by arms (fences, panes): their shape depends on the cells around. */

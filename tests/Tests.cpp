@@ -354,6 +354,28 @@ static void testKeepNearest() {
   CHECK(near.empty());
 }
 
+/** 完整结构 is checked wherever the player is: a projection placed in another world may be 100 000 blocks away. */
+static void testFarProjection() {
+  schematic::Placement p;
+  p.origin = {-41542, 64, 100};
+  p.transform.rot = 1; // 3 x 2 x 5 turned: 5 along x, 3 along z
+  const schematic::Size size{3, 2, 5};
+  CHECK(schematic::distanceTo(p, size, -41542, 64, 100) == 0);
+  CHECK(schematic::distanceTo(p, size, -41537, 66, 103) == 0);
+  CHECK(schematic::distanceTo(p, size, -41536, 65, 101) == 1);
+  CHECK(schematic::distanceTo(p, size, -41545, 60, 101) == 5);
+  CHECK(std::abs(schematic::distanceTo(p, size, 0, 65, 101) - 41537) < 0.001);
+  CHECK(schematic::distanceTo(p, size, 3e7, 65, 101) > 3e7);
+
+  CHECK(render::detailLevel(0) == 0 && render::detailLevel(9) == 0);
+  CHECK(render::detailLevel(10) == 1 && render::detailLevel(50) == 2 && render::detailLevel(197) == 3);
+  for (const double far : {32768.0, 32769.0, 46341.0, 41542.33, 3e7}) { // past 32768 it once read past the table
+    const auto level = render::detailLevel(far * far);
+    CHECK(level + 1 == std::size(render::kDetailLevels) && render::kDetailLevels[level] == 1);
+  }
+  CHECK(render::detailLevel(HUGE_VAL) + 1 == std::size(render::kDetailLevels));
+}
+
 static void testTransforms() {
   const schematic::Size size{3, 2, 5};
   for (int rot = 0; rot < 4; rot++)
@@ -3607,6 +3629,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testParse());
   TEST(testTransforms());
   TEST(testKeepNearest());
+  TEST(testFarProjection());
   TEST(testStates());
   TEST(testProjection());
   TEST(testHelpers());

@@ -43,6 +43,9 @@ struct Placement {
 /** Footprint size after turning. */
 Size footprint(const Size &size, int rot);
 
+/** How far a point is from the box of a structure of this size where it is placed: 0 inside it. */
+double distanceTo(const Placement &p, const Size &size, double x, double y, double z);
+
 /** Offset inside the placed footprint -> cell in the structure, if inside. */
 std::optional<Vec3i> toLocal(int u, int y, int v, const Size &size, const Transform &t);
 

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -23,6 +24,12 @@ void keepNearest(std::vector<Vec3i> &cells, std::size_t limit, Vec3i at) {
 
 Size footprint(const Size &size, int rot) {
   return (rot & 1) ? Size{size.z, size.y, size.x} : size;
+}
+
+double distanceTo(const Placement &p, const Size &size, double x, double y, double z) {
+  const auto fp = footprint(size, p.transform.rot);
+  const auto off = [](double v, double from, int length) { return v < from ? from - v : std::max(0.0, v - from - length); };
+  return std::hypot(off(x, p.origin.x, fp.x), off(y, p.origin.y, fp.y), off(z, p.origin.z, fp.z));
 }
 
 std::optional<Vec3i> toLocal(int u, int y, int v, const Size &size, const Transform &t) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace lamium::render {
 
@@ -140,6 +141,14 @@ std::vector<std::array<float, 2>> Projector::polygon(const std::vector<Vec3> &co
   if (poly.size() < 3) return out;
   for (const auto &p : poly) out.push_back({float(p[0]), float(p[1])});
   return out;
+}
+
+std::size_t detailLevel(double d2) {
+  constexpr double kWithin[] = {3 * 3, 7 * 7, 14 * 14}; // for every level but the last
+  std::size_t level = 0;
+  while (level < std::size(kWithin) && d2 > kWithin[level]) level++;
+  static_assert(std::size(kWithin) + 1 == std::size(kDetailLevels));
+  return level;
 }
 
 std::array<std::array<Vec3, 2>, 12> boxEdges(const Vec3 &a, const Vec3 &b) {

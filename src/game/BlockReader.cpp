@@ -665,7 +665,7 @@ static void readNear(const ReadableMap &map, const float *cameraPos) {
     std::copy(at, at + 3, gNearAt);
     gNearWork.clear();
     for (const auto &q : gWork) {
-      const int dx = q.x - at[0], dy = q.y - at[1], dz = q.z - at[2];
+      const std::int64_t dx = q.x - at[0], dy = q.y - at[1], dz = q.z - at[2]; // perhaps from another world
       if (dx * dx + dy * dy + dz * dz <= kNearRadius * kNearRadius) gNearWork.push_back(q);
       if (gNearWork.size() >= kNearMax) break;
     }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <optional>
 #include <vector>
 
@@ -55,6 +56,13 @@ private:
 
   [[nodiscard]] Vec3 toView(const Vec3 &p) const;
 };
+
+/**
+ * Blocks drawn on the overlay with automatic detail: into how many pieces an edge is cut at each level, from fine to
+ * coarse, and the level for a block this far away (squared, in blocks): past the last step always the coarsest.
+ */
+inline constexpr int kDetailLevels[] = {16, 4, 2, 1};
+std::size_t detailLevel(double d2);
 
 /** The 12 edges of an axis-aligned box. */
 std::array<std::array<Vec3, 2>, 12> boxEdges(const Vec3 &min, const Vec3 &max);

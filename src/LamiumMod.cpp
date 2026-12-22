@@ -793,6 +793,9 @@ private:
   // 完整结构 and the structure (its shown layers) no bigger than this: all of it read, not only near the camera
   static constexpr std::int64_t kReadAllCells = 60'000;
   bool mReadAll = false;
+  // Farther from the camera than this (from another world, say) nothing of the structure is read or drawn but its box
+  static constexpr double kSeenWithin = 2000;
+  bool mInSight = true;
   // Otherwise the structure's outer blocks, placed (drawn past the cells read), at most this many
   static constexpr std::size_t kMaxFarCells = 60'000;
   std::vector<render::MeshCell> mFarCells;
@@ -803,8 +806,8 @@ private:
   std::uint64_t mSceneChecks = ~0ull; // mChecksGen the 3D ghost mesh was last looked at with
   struct GhostCell {
     int x, y, z;
-    int d2;
-    int priority; // 0 drawn first
+    std::int64_t d2; // from the camera, squared: a structure shown whole may be anywhere in the world
+    int priority;    // 0 drawn first
     std::uint32_t color;
     int palette;
   };
@@ -3771,10 +3774,19 @@ private:
     }
     y += 30;
     const auto &o = s.placement.origin;
+    const auto cam = game::latestCamera();
+    const double away = lf.structure && cam.valid ? schematic::distanceTo(s.placement, lf.structure->size, cam.position[0],
+                                                                          cam.position[1], cam.position[2])
+                                                  : 0;
     text(out, x, y,
          "位置 " + std::to_string(o.x) + ", " + std::to_string(o.y) + ", " + std::to_string(o.z) + "  旋转 " +
-             std::to_string(s.placement.transform.rot * 90) + "°" + (s.locked ? "  【已锁定】" : ""),
+             std::to_string(s.placement.transform.rot * 90) + "°" + (s.locked ? "  【已锁定】" : "") +
+             (away >= 100 ? "  离你 " + std::to_string(std::llround(away)) + " 格" : ""),
          kGrey, 22);
+    if (away > kSeenWithin && projectionShown()) {
+      y += 26;
+      text(out, x, y, "投影离你太远，看不到：走过去，或者按「投影」页的「把投影移到我脚下」", kYellow, 20);
+    }
     if (lf.structure && !projectionShown()) {
       y += 26;
       text(out, x, y, "投影已隐藏：点屏幕上的「投影」开关显示", kYellow, 20);
@@ -3784,7 +3796,6 @@ private:
       text(out, x, y, "另外显示 " + std::to_string(mExtraViews.size()) + " 个投影（菜单「投影」页最下面）", kOtherBox, 20);
     }
     y += 28;
-    const auto cam = game::latestCamera();
     if (s.debugText || !cam.valid) text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
     else y -= 28; // nothing on this line
     verify(s, lf, cam);
@@ -4818,7 +4829,7 @@ private:
           if (!c.exposed && p.layerMode != schematic::LayerMode::Single) continue;
           break;
         }
-        const int dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
+        const std::int64_t dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
         mCand.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz, priority, color, c.palette});
       }
       std::sort(mCand.begin(), mCand.end(), [](const Cell &a, const Cell &b) {
@@ -5213,7 +5224,8 @@ private:
     };
     const bool glDraws = s.gl3d && s.ghostStyle == 1 && game::ghostgl::active();
     struct Near {
-      int x, y, z, d2;
+      int x, y, z;
+      std::int64_t d2;
     };
     std::vector<Near> cells;
     const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
@@ -5231,7 +5243,7 @@ private:
       }
       if (!glDraws)
         for (const auto &c : v.missing) {
-          const int dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
+          const std::int64_t dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
           if (proj.depth({c.x + 0.5, c.y + 0.5, c.z + 0.5}) >= -1.0) cells.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz});
         }
     }
@@ -5319,7 +5331,7 @@ private:
     }
     // 完整结构 of a structure too big to read all of: past the cells checked, its outer blocks (not known: drawn).
     std::vector<MeshCell> far;
-    if (s.showAll && !mReadAll) {
+    if (s.showAll && !mReadAll && mInSight) {
       const std::string farKey = mExpectedKey + "|" + std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) +
                                  "," + std::to_string(p.origin.z) + "|" + std::to_string(int(p.layerMode)) + ":" +
                                  std::to_string(p.layer);
@@ -5490,9 +5502,6 @@ private:
     std::vector<const CellT *> ghostCells;
     for (const auto &c : cells)
       if (c.priority != 0 && ghostCells.size() < std::size_t(s.maxBoxes)) ghostCells.push_back(&c);
-    // Detail steps for the automatic mode, from fine to coarse, and the distance (squared) each is used within.
-    static constexpr int kLevels[] = {16, 4, 2, 1};
-    static constexpr int kWithin[] = {3 * 3, 7 * 7, 14 * 14, 1 << 30};
     constexpr std::size_t kCheapest = 6; // a block at 1x1: three faces of two triangles
     std::vector<std::vector<DrawCommand>> perCell;
     std::size_t used = out.size();
@@ -5506,11 +5515,9 @@ private:
         // Room is kept for every farther block at 1x1, so the whole range is drawn; this one gets the finest
         // level its distance allows that still fits.
         const std::size_t keep = (ghostCells.size() - n - 1) * kCheapest;
-        std::size_t level = 0;
-        while (cell.d2 > kWithin[level]) level++;
-        for (;; level++) {
-          emit(cell, kLevels[level], tris);
-          if (used + tris.size() + keep <= budget || level == std::size(kLevels) - 1) break;
+        for (auto level = render::detailLevel(double(cell.d2)); level < std::size(render::kDetailLevels); level++) {
+          emit(cell, render::kDetailLevels[level], tris);
+          if (used + tris.size() + keep <= budget) break;
         }
         if (used + tris.size() > budget) break;
       }
@@ -6433,7 +6440,8 @@ private:
     if (s.showAll)
       for (int y = 0; y < fp.y; y++)
         if (schematic::layerShown(p, y)) shownCells += std::int64_t(fp.x) * fp.z;
-    mReadAll = s.showAll && shownCells <= kReadAllCells;
+    mInSight = schematic::distanceTo(p, st.size, cam.position[0], cam.position[1], cam.position[2]) <= kSeenWithin;
+    mReadAll = s.showAll && mInSight && shownCells <= kReadAllCells;
     if (mReadAll) {
       cx = o.x + fp.x / 2, cy = o.y + fp.y / 2, cz = o.z + fp.z / 2;
       R = int(std::ceil(std::sqrt(double(fp.x) * fp.x + double(fp.y) * fp.y + double(fp.z) * fp.z) / 2)) + 2;

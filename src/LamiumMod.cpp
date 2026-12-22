@@ -54,6 +54,7 @@
 #include "render/Figures.h"
 #include "render/GhostMesh.h"
 #include "render/Mips.h"
+#include "game/GameData.h"
 #include "game/GhostGL.h"
 #include "game/Overlay.h"
 #include "game/GameScreen.h"
@@ -84,7 +85,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.86.0";
+constexpr const char *kVersion = "0.87.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -562,7 +563,9 @@ public:
     applyUiSettings(mSettings);
     game::setTextureImportDir(texturesDir());
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
-    if (mSettings.soul) { // 和单独的灵魂出窍模组一样在加载时挂好，游戏还没开始跑这些函数
+    if (const auto wrong = game::wrongPackage(); !wrong.empty()) {
+      mSelf.getLogger().warn("{}", wrong); // 屏幕上也写着（wrongPackageFrame）；一个游戏钩子都不装
+    } else if (mSettings.soul) { // 和单独的灵魂出窍模组一样在加载时挂好，游戏还没开始跑这些函数
       std::string status;
       game::soulcam::install(status);
       mSelf.getLogger().info("Soul: {}", status);
@@ -576,7 +579,7 @@ public:
     // switches itself once the frame swap is hooked, and registers with the launcher only when it cannot.
     {
       std::lock_guard lock(mPanelMutex);
-      mPanel.setTitle("TechKi", kVersion);
+      mPanel.setTitle("TechKi", versionLabel());
     }
     static std::once_flag inputOnce; // the launcher keeps callbacks for good: once, even if enabled again
     std::call_once(inputOnce, [] {
@@ -3113,7 +3116,7 @@ private:
   void registerBall() {
     {
       std::lock_guard lock(mPanelMutex);
-      mPanel.setTitle("TechKi", kVersion);
+      mPanel.setTitle("TechKi", versionLabel());
     }
     const bool module = pl::modmenu::ModuleBuilder(kBallModule, "TechKi · 悬浮球")
                             .modId(mSelf.getId())
@@ -3150,6 +3153,12 @@ private:
   }
 
   [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }
+
+  /** "0.87.0 · 1.26.66": this version, and the game version this package is for. */
+  static std::string versionLabel() {
+    const auto game = game::packageFor();
+    return kVersion + (game.empty() ? std::string() : " · " + std::string(game));
+  }
 
   void notice(std::string text) {
     std::lock_guard lock(mMutex);
@@ -3264,8 +3273,10 @@ private:
     bool hooked = false, serverDone = false, glDone = false, nightDone = false;
     int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
     std::uint64_t glWatchFrom = 0;
+    std::string wrong; // this package is for another game version: says so on the screen, and hooks nothing of the game
     while (mRunning) {
-      if (!hooked && steady_clock::now() >= nextInstall) {
+      if (wrong.empty()) wrong = game::wrongPackage();
+      if (wrong.empty() && !hooked && steady_clock::now() >= nextInstall) { // the other hooks wait for this one
         std::string status;
         hooked = game::installCameraProbe(status);
         mSelf.getLogger().info("Camera probe: {}", status);
@@ -3286,7 +3297,7 @@ private:
           notice("灵魂出窍：单独的「灵魂出窍」或旧的 BedrockHolo 还装着，请在 LeviLauncher 里删掉它；这次先不用内置的");
       }
       // 灵魂出窍：一般在加载时已经挂好（这里只取一次结果）；加载时关着、后来才打开的在这里挂
-      if (!soulDone) {
+      if (wrong.empty() && !soulDone) {
         bool want;
         {
           std::lock_guard lock(mMutex);
@@ -3428,7 +3439,9 @@ private:
         updatePanel();
       else if (mUi == Ui::Own)
         updateOwnUi();
-      if (mModuleOn) {
+      if (!wrong.empty()) {
+        submitHud(mModuleOn ? wrongPackageFrame(wrong) : std::vector<DrawCommand>{});
+      } else if (mModuleOn) {
         Settings s;
         {
           std::lock_guard lock(mMutex);
@@ -3621,6 +3634,39 @@ private:
     out.push_back(std::move(c));
   }
 
+  /** This package is for another game version: which one to get instead, and the last notice (the menu, with 导出游戏文件,
+   *  still works). */
+  std::vector<DrawCommand> wrongPackageFrame(const std::string &why) {
+    std::vector<std::pair<std::string, std::uint32_t>> lines{{"TechKi " + versionLabel(), kCyan}};
+    for (std::size_t from = 0; from <= why.size();) {
+      const auto to = std::min(why.find('\n', from), why.size());
+      lines.push_back({why.substr(from, to - from), kYellow});
+      from = to + 1;
+    }
+    {
+      std::lock_guard lock(mMutex);
+      if (!mNotice.empty() && std::chrono::steady_clock::now() < mNoticeUntil) lines.push_back({mNotice, kWhite});
+    }
+    constexpr float kSize = 26, kStep = 34;
+    std::vector<DrawCommand> out;
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = 12;
+    bg.y = 56;
+    for (const auto &[line, color] : lines) bg.w = std::max(bg.w, textWidth(line, kSize) + 24);
+    bg.w = std::min(bg.w, hudSize().first - 24);
+    bg.h = float(lines.size()) * kStep + 18;
+    bg.color = kPanelBg;
+    bg.x3 = 10;
+    out.push_back(bg);
+    float y = 90;
+    for (auto &[line, color] : lines) {
+      text(out, 24, y, std::move(line), color, kSize);
+      y += kStep;
+    }
+    return out;
+  }
+
   std::vector<DrawCommand> buildFrame(const Settings &s, const LoadedFile &lf, double t) {
     std::vector<DrawCommand> out;
     const auto [W, H] = hudSize();
@@ -3636,7 +3682,10 @@ private:
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
-    text(out, x, y, std::string("TechKi ") + kVersion + "  游戏 " + std::string(game::gameBuildName(game::gameBuild())), kCyan, 28);
+    if (const auto running = game::runningGame(); !running.empty())
+      text(out, x, y, std::string("TechKi ") + kVersion + "  游戏 " + std::string(running), kCyan, 28);
+    else
+      text(out, x, y, "TechKi " + versionLabel() + "  游戏是没适配过的版本，部分功能不能用", kCyan, 28);
     y += 32;
     if (lf.structure) {
       const auto &st = *lf.structure;

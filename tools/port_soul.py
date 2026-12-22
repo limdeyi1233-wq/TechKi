@@ -6,11 +6,12 @@ Usage: tools/port_soul.py path/to/libminecraftpe.so
 Needs pyelftools, capstone and numpy (same as tools/port_bot.py, whose Lib it uses). Everything is found
 from RTTI names (the camera / input systems' StrictTickingSystemFunctionAdapter<...> classes, LocalPlayer,
 GameMode, ClientInstance, CameraAPI, LoopbackPacketSender), option names and constants in the code.
-A build without RTTI class names (1.26.71) gets those vtables from src/game/KnownVtablesData.inc:
-  tools/port_soul.py path/to/libminecraftpe.so --known kVtables12671
+A build without RTTI class names (1.26.71) gets those vtables from the version's own files,
+.vtables in versions/<version>/TechKi.h and the adapters in versions/<version>/SystemAdapters.txt:
+  tools/port_soul.py path/to/libminecraftpe.so --known 1.26.71
 (or one at a time: --vt 11LocalPlayer=0x13bc81f0; an adapter by its class and method,
---vt 15CameraBobSystem4tick=0x139e2070). Prints a kSoulBuilds entry and the checks it made on the
-layouts SoulFreecam.cpp assumes; read them, and test in game.
+--vt 15CameraBobSystem4tick=0x139e2070). Prints the .soul part of versions/<version>/TechKi.h and the checks it
+made on the layouts SoulFreecam.cpp assumes; read them, and test in game.
 """
 import os
 import re
@@ -39,16 +40,23 @@ def fail(what):
     sys.exit(f'FAILED: {what}')
 
 
-def load_known(array):
-    """{mangled name: [vtable, ...]} of one version's table in src/game/KnownVtablesData.inc."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'game', 'KnownVtablesData.inc')
-    text = open(path, encoding='utf-8').read()
-    m = re.search(r'KnownVtable\s+%s\[\]\s*=\s*\{(.*?)\n\};' % re.escape(array), text, re.S)
-    if not m:
-        fail(f'{array} not in {path}')
+def load_known(version):
+    """{mangled name: [vtable, ...]} from versions/<version>/ (a version without RTTI class names)."""
+    folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'versions', version)
     out = {}
-    for name, va in re.findall(r'\{"([^"]+)",\s*(0x[0-9a-fA-F]+)\}', re.sub(r'"\s*\n\s*"', '', m.group(1))):
+    with open(os.path.join(folder, 'TechKi.h'), encoding='utf-8') as f:
+        m = re.search(r'\.vtables = \{(.*?)\n    \},', f.read(), re.S)
+    if not m:
+        fail(f'no .vtables in {folder}/TechKi.h')
+    for name, va in re.findall(r'\{"([^"]+)",\s*(0x[0-9a-fA-F]+)\}', m.group(1)):
         out.setdefault(name, []).append(int(va, 16))
+    adapters = os.path.join(folder, 'SystemAdapters.txt')
+    if os.path.exists(adapters):
+        with open(adapters, encoding='utf-8') as f:
+            for line in f:
+                if line.strip() and not line.startswith('#'):
+                    name, va = line.split()
+                    out.setdefault(name, []).append(int(va, 16))
     return out
 
 
@@ -344,14 +352,25 @@ def main():
     s = Soul(lib)
     r = s.run()
     w = r['writers'] + [0] * (MAX_WRITERS - len(r['writers']))
-    print('\n// ---- kSoulBuilds entry ----')
-    print('    {GameBuild::V<版本>, %#x,' % r['upfc'])
-    print('     {' + ', '.join('%#x' % x for x in w) + '},')
-    print('     %#x, %#x, %#x, %#x, %d,' % (r['input'], r['send'], r['client_update'], r['get_move'], r['ctx_slot']))
-    print('     %#x, %#x, %#x, %#x, %#x,' % (r['hide_hud'], r['hide_hand'], r['vis'], r['push'], r['entity_event']))
-    print('     %#x, %#x,' % (r['gm'], r['surv']))
-    print('     {' + ', '.join('%#x' % x for x in r['gm_slots']) + '},')
-    print('     {' + ', '.join('%#x' % x for x in r['surv_slots']) + '}},')
+    hexes = lambda v: ', '.join('%#x' % x if x else '0' for x in v)  # noqa: E731
+
+    def rows(name, v, first):  # two rows, the second under the first
+        head = '        .%s = {' % name
+        return [head + hexes(v[:first]) + ',', ' ' * len(head) + hexes(v[first:]) + '},']
+    print('\n// ---- in versions/<version>/TechKi.h ----')
+    print('\n'.join([
+        '    .soul = {',
+        '        .upfc = %#x,' % r['upfc'],
+        *rows('writers', w, 5),
+        '        .inputTick = %#x, .send = %#x, .clientUpdate = %#x,' % (r['input'], r['send'], r['client_update']),
+        '        .getMoveInput = %s, .clientEntitySlot = %d,' % (hexes([r['get_move']]), r['ctx_slot']),
+        '        .hideHud = %#x, .hideHand = %#x, .visTick = %#x, .sparsePush = %#x,' % (
+            r['hide_hud'], r['hide_hand'], r['vis'], r['push']),
+        '        .entityEvent = %#x,' % r['entity_event'],
+        '        .gameModeVt = %#x, .survivalVt = %#x,' % (r['gm'], r['surv']),
+        *rows('gameModeSlots', r['gm_slots'], 6),
+        *rows('survivalSlots', r['surv_slots'], 6),
+        '    },']))
     for n in s.notes:
         print(n)
 

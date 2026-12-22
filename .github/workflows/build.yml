@@ -26,15 +26,8 @@ jobs:
           add-to-path: false
       - name: Android build
         run: tools/build.sh "${{ steps.ndk.outputs.ndk-path }}"
+      # one .levipack per mod and game version
       - uses: actions/upload-artifact@v4
         with:
-          name: techki-levipack
-          path: dist/techki.levipack
-      - uses: actions/upload-artifact@v4
-        with:
-          name: techki-bot-levipack
-          path: dist/techki-bot.levipack
-      - uses: actions/upload-artifact@v4
-        with:
-          name: techki-itemflat-levipack
-          path: dist/techki-itemflat.levipack
+          name: levipack
+          path: dist/*.levipack

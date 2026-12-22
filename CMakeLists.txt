@@ -5,6 +5,42 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Each game version has its own addresses in versions/<version>/, and its own packages with only that data in them: a
+# change for one version cannot touch another's. The code is the same in all of them.
+file(GLOB TECHKI_KNOWN_VERSIONS RELATIVE "${CMAKE_CURRENT_LIST_DIR}/versions" CONFIGURE_DEPENDS "versions/*.*.*")
+list(SORT TECHKI_KNOWN_VERSIONS COMPARE NATURAL)
+
+# Writes the source that says which versions a package has. mod: TechKi, Bot or ItemFlat (the header in versions/<v>/).
+function(techki_versions_source file mod versions)
+    if(mod STREQUAL "TechKi")
+        set(ns lamium::game)
+        set(what "GameData;packagedGames;kGame")
+    elseif(mod STREQUAL "Bot")
+        set(ns techki::bot)
+        set(what "Build;packagedBuilds;kBuild")
+    else()
+        set(ns techki::itemflat)
+        set(what "Build;packagedBuilds;kBuild")
+    endif()
+    list(GET what 0 type)
+    list(GET what 1 getter)
+    list(GET what 2 prefix)
+    set(includes "")
+    set(rows "")
+    foreach(v IN LISTS versions)
+        string(REPLACE "." "_" id "${v}")
+        string(APPEND includes "#include \"versions/${v}/${mod}.h\"\n")
+        string(APPEND rows "&${prefix}_${id}, ")
+    endforeach()
+    set(text "// Written by CMakeLists.txt: the game versions in this package.\n${includes}
+namespace ${ns} {
+static constexpr const ${type} *kInPackage[] = {${rows}};
+std::span<const ${type} *const> ${getter}() { return kInPackage; }
+} // namespace ${ns}
+")
+    file(CONFIGURE OUTPUT "${file}" CONTENT "${text}" @ONLY)
+endfunction()
+
 # Game-independent core: structure files, placement maths, projection.
 add_library(lamium_core STATIC
     src/nbt/Nbt.cpp
@@ -34,13 +70,14 @@ add_library(lamium_core STATIC
     src/game/BlockTag.cpp
     src/game/Helpers.cpp
     src/game/LibFile.cpp
+    src/game/GameData.cpp
     src/game/GameModule.cpp
     src/game/KnownVtables.cpp
     src/bot/BotCommand.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp
     src/assets/Image.cpp)
-target_include_directories(lamium_core PUBLIC src)
+target_include_directories(lamium_core PUBLIC src .)
 target_link_libraries(lamium_core PUBLIC z) # zlib: the system's (Android has it)
 target_include_directories(lamium_core SYSTEM PRIVATE third_party/stb)
 set_target_properties(lamium_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -48,7 +85,11 @@ set_target_properties(lamium_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 if(NOT ANDROID)
     # Host build: unit tests only.
     enable_testing()
-    add_executable(lamium_tests tests/Tests.cpp)
+    foreach(mod TechKi Bot ItemFlat)
+        techki_versions_source("${CMAKE_BINARY_DIR}/gen/All${mod}.cpp" ${mod} "${TECHKI_KNOWN_VERSIONS}")
+    endforeach()
+    add_executable(lamium_tests tests/Tests.cpp tests/VersionsTest.cpp "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp"
+        "${CMAKE_BINARY_DIR}/gen/AllBot.cpp" "${CMAKE_BINARY_DIR}/gen/AllItemFlat.cpp")
     target_link_libraries(lamium_tests PRIVATE lamium_core)
     add_test(NAME lamium_tests COMMAND lamium_tests "${CMAKE_CURRENT_LIST_DIR}/tests/data")
     # Entity models need nlohmann/json: the copy the Android build fetched, or the system's.
@@ -82,7 +123,8 @@ add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/_preloader")
 
 find_library(LOG_LIB log)
 
-add_library(techki SHARED
+# The code of a mod is compiled once, then linked for each package with that package's versions.
+add_library(techki_code OBJECT
     src/LamiumMod.cpp
     src/Settings.cpp
     src/Waypoints.cpp
@@ -102,21 +144,36 @@ add_library(techki SHARED
     src/game/SoulFreecam.cpp
     src/game/EasyPlace.cpp
     src/game/Textures.cpp)
-target_include_directories(techki PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
-target_link_libraries(techki PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
-target_compile_options(techki PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
-target_link_options(techki PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+target_link_libraries(techki_code PUBLIC lamium_core nlohmann_json::nlohmann_json EGL GLESv3)
+# TechKi 假人、TechKi 平躺掉落物：各是单独一个模组（自己的 .levipack）
+add_library(techki_bot_code OBJECT bot/BotMod.cpp src/bot/BotCommand.cpp)
+add_library(techki_itemflat_code OBJECT itemflat/ItemFlatMod.cpp)
+foreach(code techki_code techki_bot_code techki_itemflat_code)
+    target_include_directories(${code} PUBLIC . src "${PRELOADER_ANDROID_ROOT}/include")
+    target_link_libraries(${code} PUBLIC preloader fmt::fmt ${LOG_LIB})
+    target_compile_options(${code} PUBLIC -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+    target_link_options(${code} PUBLIC -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+    set_target_properties(${code} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+endforeach()
 
-# TechKi 假人：单独一个模组（自己的 .levipack）
-add_library(techki_bot SHARED bot/BotMod.cpp src/bot/BotCommand.cpp)
-target_include_directories(techki_bot PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
-target_link_libraries(techki_bot PRIVATE preloader fmt::fmt ${LOG_LIB})
-target_compile_options(techki_bot PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
-target_link_options(techki_bot PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
-
-# TechKi 平躺掉落物：单独一个小模组
-add_library(techki_itemflat SHARED itemflat/ItemFlatMod.cpp)
-target_include_directories(techki_itemflat PRIVATE "${PRELOADER_ANDROID_ROOT}/include")
-target_link_libraries(techki_itemflat PRIVATE preloader fmt::fmt ${LOG_LIB})
-target_compile_options(techki_itemflat PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
-target_link_options(techki_itemflat PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+# packages/<version>/libtechki.so, libtechki_bot.so and libtechki_itemflat.so, from the targets techki_<1_26_66>…;
+# packages/all/libtechki.so: every version in one, for the LeviMC listing (lip.toml can only name one file).
+foreach(pack IN LISTS TECHKI_KNOWN_VERSIONS ITEMS all)
+    set(versions "${pack}")
+    set(mods "techki TechKi" "techki_bot Bot" "techki_itemflat ItemFlat")
+    if(pack STREQUAL "all")
+        set(versions "${TECHKI_KNOWN_VERSIONS}")
+        set(mods "techki TechKi")
+    endif()
+    string(REPLACE "." "_" id "${pack}")
+    foreach(entry IN LISTS mods)
+        separate_arguments(entry)
+        list(GET entry 0 name)
+        list(GET entry 1 mod)
+        techki_versions_source("${CMAKE_BINARY_DIR}/gen/${pack}/${mod}.cpp" ${mod} "${versions}")
+        add_library(${name}_${id} SHARED "${CMAKE_BINARY_DIR}/gen/${pack}/${mod}.cpp")
+        target_link_libraries(${name}_${id} PRIVATE ${name}_code)
+        set_target_properties(${name}_${id} PROPERTIES OUTPUT_NAME ${name}
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/${pack}")
+    endforeach()
+endforeach()

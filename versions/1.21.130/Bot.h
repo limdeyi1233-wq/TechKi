@@ -1,0 +1,24 @@
+#pragma once
+// TechKi 假人在 1.21.130 里用到的地址（文件 VA）：tools/port_bot.py 打印的。每一项是什么见 bot/BotData.h。
+// 好几个模拟玩家的函数内联进了脚本绑定（下面是 0 的那些）：见 Inlined。
+
+#include "bot/BotData.h"
+
+namespace techki::bot {
+
+inline constexpr Inlined kInlined_1_21_130 = {
+    0xd20, 0xd48, 0x11758c58, 0x11758c08, 0x180 / 8, 0x9c0, 0x88 / 8, 0x6b0, 0x6f8 / 8,
+    0x570, 0xb0, 0xb8, 0x10, 0x40 / 8, 0x68 / 8, 0x3b0 / 8, 0x11bc92d0,
+    0x5f0 / 8, 0x688, 0x68a, 0xa0c, 0xa78, true,
+};
+
+inline constexpr Build kBuild_1_21_130 = {
+    "1.21.130",
+    "a1d9a1bc8bbbef3a96cb9f28fb050ebc2e137433",
+    0x11cd4098,
+    0xbb10770, 0xbb357d4, 0xbb23d20, 0xddd9720, 0xddf351c, 0x11756fe0, 0xeb63280, 0xe5d7640, 0xdddaa64, 0, 0,
+    0xdddba60, 0xdddc0e4, 0xdddc5b0, 0, 0, 0, 0, 0xddd1878, 0, 0xdddcc4c, 0xddc9a20,
+    0x90, 0xa08, 0x10, 0x10, 0x30, 0x208, 0x218, 22, &kInlined_1_21_130,
+};
+
+}  // namespace techki::bot

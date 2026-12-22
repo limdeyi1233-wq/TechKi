@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Finds the game addresses TechKi 平躺掉落物 (itemflat/ItemFlatMod.cpp) needs in a libminecraftpe.so build.
 
-Usage: tools/port_itemflat.py path/to/libminecraftpe.so [--render 0xVA]
+Usage: tools/port_itemflat.py path/to/libminecraftpe.so [--render 0xVA] [--write <game version>]
 
 Needs pyelftools, capstone and numpy (same as tools/port_bot.py, whose Lib it uses). Everything is read
 from ItemRenderer::render: found from the RTTI name ItemRenderer (vtable slot 3), or on builds without
-RTTI class names (1.26.71) from its shape (`if (!skip) t = (age + a) * 0.05f`). Prints a kBuilds entry
-and the checks it made; read them, and test in game.
+RTTI class names (1.26.71) from its shape (`if (!skip) t = (age + a) * 0.05f`). Prints the checks it made
+and the version's file, versions/<version>/ItemFlat.h (--write 1.26.80 puts it there; the fields are in
+itemflat/ItemFlatData.h); read the checks, and test in game.
 
 What render looks like (all known builds):
   actor = *data; ... distance to the camera (reads the actor's position pointer)
@@ -21,7 +22,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, __file__.rsplit('/', 1)[0])
-from port_bot import Lib, imm  # noqa: E402
+from port_bot import Lib, imm, put_file, take_version  # noqa: E402
 
 FMOV_M1 = 0x1E3E1000  # fmov s0, #-1.0 (| register)
 
@@ -339,6 +340,7 @@ class Port:
 
 def main():
     args = sys.argv[1:]
+    version, write = take_version(args)
     render = None
     if '--render' in args:
         i = args.index('--render')
@@ -350,18 +352,22 @@ def main():
     def patch(w):
         return {FMOV_M1: 'kFmovS0', FMOV_M1 | 1: 'kFmovS1'}.get(w, '%#x' % w)
 
-    print('\n// ---- kBuilds entry (itemflat/ItemFlatMod.cpp) ----')
-    print('    {')
-    print('        "<版本>",')
-    print('        "%s",' % r['build_id'])
-    print('        %#x,' % r['note_va'])
-    print('        %#x, %#x, {%#x, %#x}, %#x, %#x, {%s, %s}, %#x, %#x,' % (
-        r['render'], r['rotate'], r['sin'][0], r['sin'][1], r['sin_insn'][0], r['sin_insn'][1],
-        patch(r['sin_patch'][0]), patch(r['sin_patch'][1]), r['skip'], r['bob']))
-    print('        %#x, %#x, %#x, %#x, %#x, %#x, %#x, %#x, %#x, %#x, %#x,' % (
-        r['pos'], r['stack'], r['stack_block'], r['stack_item'], r['graphics'], r['graphics_arg'], r['shape_off'],
-        r['item_slot'], r['is3d'], r['has_tag'], r['tag']))
-    print('    },')
+    put_file(version, 'ItemFlat.h', [
+        '#pragma once',
+        f'// TechKi 平躺掉落物在 {version} 里用到的地址（文件 VA）：tools/port_itemflat.py 打印的。每一项是什么见 '
+        'itemflat/ItemFlatData.h。',
+        '', '#include "itemflat/ItemFlatData.h"', '', 'namespace techki::itemflat {', '',
+        f'inline constexpr Build kBuild_{version.replace(".", "_")} = {{',
+        f'    "{version}",',
+        '    "%s",' % r['build_id'],
+        '    %#x,' % r['note_va'],
+        '    %#x, %#x, {%#x, %#x}, %#x, %#x, {%s, %s}, %#x, %#x,' % (
+            r['render'], r['rotate'], r['sin'][0], r['sin'][1], r['sin_insn'][0], r['sin_insn'][1],
+            patch(r['sin_patch'][0]), patch(r['sin_patch'][1]), r['skip'], r['bob']),
+        '    ' + ' '.join(('%#x' % v if v else '0') + ',' for v in (
+            r['pos'], r['stack'], r['stack_block'], r['stack_item'], r['graphics'], r['graphics_arg'], r['shape_off'],
+            r['item_slot'], r['is3d'], r['has_tag'], r['tag'])),
+        '};', '', '}  // namespace techki::itemflat'], write)
     for n in p.notes:
         print(n)
 

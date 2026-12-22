@@ -1,18 +1,27 @@
 # TechKi（安卓版）
 
-Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载。支持 **基岩版 1.21.130、1.26.21、1.26.33、1.26.45、1.26.52、1.26.66、1.26.71，安卓 64 位**（主要在 1.26.66 上测试；有几个功能只支持部分版本，见[功能详解 · 游戏版本](docs/功能详解.md#游戏版本)）。
+Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载。支持安卓 64 位的**基岩版 1.21.130、1.26.21、1.26.33、1.26.45、1.26.52、1.26.66、1.26.71**，每个游戏版本有自己的安装包（主要在 1.26.66 上测试）。
 
 ## 下载安装
 
 1. 装好 LeviLauncher，用它装基岩版（需要 Google Play 正版）。
-2. 下载 **[techki-0.86.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.86.0.levipack)**，在 LeviLauncher 里导入。
+2. 按**你的游戏版本**下载，在 LeviLauncher 里导入到那个版本：
+
+| 你的游戏版本 | TechKi 0.87.0 | 假人 1.4.0（可选） | 平躺掉落物 1.4.0（可选） |
+| --- | --- | --- | --- |
+| **1.26.71** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.26.71.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.26.71.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.26.71.levipack) |
+| **1.26.66** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.26.66.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.26.66.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.26.66.levipack) |
+| **1.26.52** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.26.52.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.26.52.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.26.52.levipack) |
+| **1.26.45** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.26.45.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.26.45.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.26.45.levipack) |
+| **1.26.33** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.26.33.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.26.33.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.26.33.levipack) |
+| **1.26.21** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.26.21.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.26.21.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.26.21.levipack) |
+| **1.21.130** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.87.0-mc1.21.130.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.4.0-mc1.21.130.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.0-mc1.21.130.levipack) |
+
 3. 进游戏，点屏幕左边的草方块悬浮球打开菜单。
 
-可选的两个模组（和 TechKi 分开装）：
-- 假人：[techki-bot-1.3.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.3.0.levipack)
-- 平躺掉落物：[techki-itemflat-1.3.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.3.0.levipack)
+下错了版本，屏幕左上角会写着该下哪个，功能不启用。换了游戏版本，要换成那个版本的安装包。
 
-## 功能（0.86.0）
+## 功能（0.87.0）
 
 菜单共 7 页：
 
@@ -40,7 +49,8 @@ Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviL
 ## 自己编译
 
 ```bash
-tools/build.sh /path/to/android-ndk-r27c
+tools/build.sh /path/to/android-ndk-r27c           # 所有游戏版本
+tools/build.sh /path/to/android-ndk-r27c 1.21.130  # 只编一个版本
 ```
 
 更多见 [docs/开发.md](docs/开发.md)。

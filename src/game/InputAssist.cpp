@@ -16,8 +16,8 @@
 
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
+#include "game/GameData.h"
 #include "game/GameModule.h"
-#include "game/LibFile.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
 
@@ -34,17 +34,8 @@ constexpr std::uint32_t kTickHead[] = {0x6DB923E9, 0xA9017BFD, 0xA9026FFC, 0xA90
                                        0xA90557F6, 0xA9064FF4, 0x910043FD, 0xD10703FF};
 constexpr std::uint32_t kTickMarks[] = {0xD53BD048, 0xF9413C13};
 constexpr std::size_t kTickWindow = 15; // words after the head where the marks must be
-// The same function in every supported build (file VAs; matched against 1.26.66 by what it calls). The older and
-// newer ones keep its first 8 instructions but move the member it starts with, so the marks above miss them.
-struct TickAt {
-  GameBuild build;
-  std::uintptr_t va;
-};
-constexpr TickAt kTickAt[] = {
-    {GameBuild::V1_21_130, 0x1020a4ec}, {GameBuild::V1_26_21, 0x120fe1fc}, {GameBuild::V1_26_33, 0x12b220f0},
-    {GameBuild::V1_26_45, 0x109f2a94},  {GameBuild::V1_26_52, 0x1151354c}, {GameBuild::V1_26_66, 0x11ee2904},
-    {GameBuild::V1_26_71, 0x134bdbd4},
-};
+// Each supported version lists the function's address (InputAt::tick, matched against 1.26.66 by what it calls): the older
+// and newer ones keep its first 8 instructions but move the member it starts with, so the marks above miss them.
 constexpr std::size_t kTickSameWords = 8; // stp d9, d8 … add x29, sp, #0x10
 bool isTick(const std::uint32_t *w) {
   if (std::memcmp(w, kTickHead, sizeof kTickHead) != 0) return false;
@@ -56,19 +47,10 @@ bool isTick(const std::uint32_t *w) {
 }
 
 // Two virtual functions of the client (IClientInstance) the game's own use handler asks, read from that handler in
-// each build (the lambda registered for "button.build_or_interact"):
+// each version (the lambda registered for "button.build_or_interact"; InputAt has the slots):
 // - worldInput: the keys go to the world now, no screen that takes them is over it (the handler's first question);
 // - useDelaySet: after using something at the air the game ignores further uses at the air for 200 ms; this sets until
 //   when. str x1, [x0, #off]; ret, with its getter (ldr x0, [x0, #off]; ret) in the slot before it.
-struct ClientSlots {
-  GameBuild build;
-  std::size_t worldInput, useDelaySet;
-};
-constexpr ClientSlots kClientSlots[] = {
-    {GameBuild::V1_21_130, 160, 382}, {GameBuild::V1_26_21, 159, 381}, {GameBuild::V1_26_33, 159, 380},
-    {GameBuild::V1_26_45, 157, 378},  {GameBuild::V1_26_52, 158, 379}, {GameBuild::V1_26_66, 156, 375},
-    {GameBuild::V1_26_71, 133, 337},
-};
 constexpr std::uint32_t kGet64 = 0xF9400000, kSet64 = 0xF9000001, kImm12 = 0xFFFu << 10, kRetWord = 0xD65F03C0;
 /**
  * worldInput's code, near its start in every supported build: if (!client->isX()) return false; the top scene =
@@ -132,7 +114,7 @@ void *gOriginal = nullptr, *gMoveOriginal = nullptr;
 std::atomic_bool gMoveHooked{false};
 std::atomic_bool gMoveSeen{false}; // the game did come through the hook, on the client's thread
 std::atomic_bool gSneakGuard{false}; // the edge guard holds sneak instead
-const ClientSlots *gClientSlots = nullptr; // this build's
+const InputAt *gAt = nullptr; // this version's; null: not in this package
 std::atomic<World> gWorld{World::Unknown};
 std::atomic<std::thread::id> gClientThread{};
 std::atomic<float> gMargin{0.15f};
@@ -248,15 +230,15 @@ void lookAtClient(void *client) {
   st.clientVt = vt;
   st.useDelayOff = 0;
   st.worldInput = 0;
-  if (!gClientSlots || !readable(vt)) return;
+  if (!gAt || !readable(vt)) return;
   const auto code = [&](std::size_t slot) -> std::uintptr_t {
     const auto fn = reinterpret_cast<const std::uintptr_t *>(vt)[slot];
     return fn >= gCodeLo && fn + 8 <= gCodeHi && (fn & 3) == 0 ? fn : 0;
   };
-  if (const auto fn = code(gClientSlots->worldInput);
+  if (const auto fn = code(gAt->worldInput);
       fn && fn + 128 <= gCodeHi && asksTopScene(reinterpret_cast<const std::uint32_t *>(fn)))
     st.worldInput = fn;
-  const auto get = code(gClientSlots->useDelaySet - 1), set = code(gClientSlots->useDelaySet);
+  const auto get = code(gAt->useDelaySet - 1), set = code(gAt->useDelaySet);
   if (!get || !set) return;
   const auto *g = reinterpret_cast<const std::uint32_t *>(get), *s = reinterpret_cast<const std::uint32_t *>(set);
   if ((g[0] & ~kImm12) == kGet64 && g[1] == kRetWord && (s[0] & ~kImm12) == kSet64 && s[1] == kRetWord &&
@@ -514,9 +496,8 @@ bool install(std::string &status) {
     status = gStatus;
     return false;
   }
-  // Every version by its own table and its own form of the move function; none is tried on another version.
-  const GameBuild build = gameBuild();
-  const bool leafMove = build == GameBuild::V1_21_130 || build == GameBuild::V1_26_21 || build == GameBuild::V1_26_33;
+  // This package's version by its own addresses and its own form of the move function.
+  const bool leafMove = gameDataOrNearest().input.moveLeaf;
   const std::uint32_t *moveCode = leafMove ? kMoveLeafCode : kMoveCode;
   const std::size_t moveBytes = leafMove ? sizeof(kMoveLeafCode) : sizeof(kMoveCode);
   std::vector<std::uintptr_t> hits, moveHits;
@@ -533,12 +514,10 @@ bool install(std::string &status) {
         moveHits.push_back(seg.start + i * 4);
     }
   }
-  // Known builds: the listed address, if its first instructions are the expected ones.
-  for (const auto &c : kClientSlots)
-    if (c.build == build) gClientSlots = &c;
-  for (const auto &t : kTickAt) {
-    if (t.build != build) continue;
-    const std::uintptr_t fn = mod->base() + t.va;
+  // The listed address, if its first instructions are the expected ones.
+  if (const auto *game = gameData()) {
+    gAt = &game->input;
+    const std::uintptr_t fn = mod->base() + gAt->tick;
     if (mod->isCode(fn) && std::memcmp(reinterpret_cast<const void *>(fn), kTickHead, kTickSameWords * 4) == 0)
       hits.assign(1, fn);
   }

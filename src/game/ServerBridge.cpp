@@ -22,9 +22,9 @@
 #include "game/BlockReader.h"
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
+#include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
-#include "game/LibFile.h"
 #include "game/Memory.h"
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
@@ -37,60 +37,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-/**
- * Virtual slots that moved between the game versions TechKi knows: ServerPlayer::sendInventory(bool),
- * the hand slot sender, BlockSource::setBlock (pos, block, flags, syncMsg, changeContext) / setExtraBlock /
- * removeBlock (setBlock(pos, air, 3, null, ctx)) / min and max height / getChunk(x, z), the last-death getters,
- * Actor::setArmor, Mob::getAllHandEquipment / getAllEquipment / sendArmor, ItemStack::operator bool (reads mValid
- * and mItem; 1.21.130 inlines it everywhere, so the offsets come from here). 1.26.66 unless gameBuild() says
- * otherwise; chosen at install, and the code at each slot is still checked there.
- */
-struct Slots {
-  std::size_t sendInventory = 164, sendSelected = 226;
-  std::size_t setBlock = 31, setExtraBlock = 32, removeBlock = 33, minHeight = 34, maxHeight = 35, getChunkXZ = 40;
-  std::size_t lastDeathPos = 126, lastDeathDim = 127, hasDiedBefore = 128;
-  std::size_t setArmor = 72, handEquipment = 159, allEquipment = 160, sendArmor = 158;
-  int isValid = 6;                       // -1: not virtual
-  std::size_t validOff = 0, itemOff = 0; // ItemStack::mValid / mItem when isValid is -1
-  // Item: canDestroySpecial(Block const&), getMaxDamage(), getDestroySpeed(ItemStackBase const&, Block const&).
-  std::size_t canDestroySpecial = 34, maxDamage = 37, destroySpeed = 89;
-};
-
-Slots slotsFor(GameBuild b) {
-  // Vtables aligned against 1.26.66 function by function; each build then checked with the install code below.
-  Slots s;
-  switch (b) {
-  case GameBuild::V1_21_130:
-    s.sendInventory = 166, s.sendSelected = 227;
-    s.setBlock = 30, s.setExtraBlock = 31, s.removeBlock = 32, s.minHeight = 33, s.maxHeight = 34, s.getChunkXZ = 39;
-    s.lastDeathPos = 128, s.lastDeathDim = 129, s.hasDiedBefore = 130;
-    s.setArmor = 73, s.handEquipment = 161, s.allEquipment = 162, s.sendArmor = 160;
-    s.isValid = -1, s.validOff = 0x23, s.itemOff = 8;
-    break;
-  case GameBuild::V1_26_21:
-    s.setBlock = 30, s.setExtraBlock = 31, s.removeBlock = 32, s.minHeight = 33, s.maxHeight = 34, s.getChunkXZ = 39;
-    [[fallthrough]];
-  case GameBuild::V1_26_33:
-  case GameBuild::V1_26_45:
-    s.sendInventory = 165;
-    s.lastDeathPos = 127, s.lastDeathDim = 128, s.hasDiedBefore = 129;
-    s.handEquipment = 160, s.allEquipment = 161, s.sendArmor = 159;
-    [[fallthrough]];
-  case GameBuild::V1_26_52:
-    s.isValid = -1, s.validOff = 0x23, s.itemOff = 8;
-    break;
-  case GameBuild::V1_26_71:
-    s.sendInventory = 166;
-    s.setBlock = 32, s.setExtraBlock = 33, s.removeBlock = 34, s.minHeight = 35, s.maxHeight = 36, s.getChunkXZ = 41;
-    s.handEquipment = 161, s.allEquipment = 162, s.sendArmor = 160;
-    s.canDestroySpecial = 33, s.maxDamage = 36, s.destroySpeed = 88;
-    break;
-  default: break;
-  }
-  return s;
-}
-
-Slots gSlots; // set at install, before the hook goes in
+// The virtual slots that moved between the game versions, and what else depends on the version, come from this
+// package's own data (versions/<version>/TechKi.h). Chosen at install, before the hook goes in; the code at each slot is
+// still checked there.
+ServerSlots gSlots{};
 
 // Virtual slots (Itanium ABI: the two destructors come first). Each one used is checked against its code.
 constexpr std::size_t kSlotNormalTick = 25;     // ServerPlayer::normalTick(): hooked
@@ -169,19 +119,7 @@ constexpr std::uint8_t kSaveContextStructure = 2;
 constexpr std::uint32_t kLdrX0X0_8 = 0xF9400400, kLdrX8X8_38 = 0xF9401D08, kMovW2_2 = 0x52800042,
                         kLdrX8X8_50 = 0xF9402908, kMovX19X2 = 0xAA0203F3;
 // Up to 1.26.33 CompoundTag::load / write have the depth level inlined (no mov w2, wzr), and in 1.26.45 and before
-// BlockActor::load / save keep their arguments in other registers: those builds are checked by address instead,
-// each function read against 1.26.66 (load: the result flag at +0x40; write: type, name, the tag, then End;
-// BlockActor::load reads the tag in x2; save before 1.26.45 takes no SaveContext, so it is just ignored).
-struct BlockDataAt {
-  GameBuild build;
-  std::uintptr_t tagLoad, tagWrite, actorLoad, actorSave; // 0: checked by its code
-};
-constexpr BlockDataAt kBlockDataAt[] = {
-    {GameBuild::V1_21_130, 0xbb94484, 0xbb94308, 0xfa31900, 0xfa32538},
-    {GameBuild::V1_26_21, 0x11ac6894, 0x11ac6718, 0x114a4840, 0x114a5478},
-    {GameBuild::V1_26_33, 0x12496590, 0x12496414, 0x11c8e078, 0x11c8e198},
-    {GameBuild::V1_26_45, 0, 0, 0xfdb15b4, 0xfdb161c},
-};
+// BlockActor::load / save keep their arguments in other registers: those versions list the addresses (BlockDataAt).
 // Container::removeItem(int slot, int count) (slot 15): getItem (ldr x8, [x8, #0x40]), then setItem (#0x68).
 constexpr std::size_t kSlotRemoveItem = 15;
 constexpr std::uint32_t kLdrX8X8_40 = 0xF9402108, kLdrX8X8_68 = 0xF9403508;
@@ -1546,33 +1484,17 @@ void readPlayerInfo(void *self) {
 // 读法和检查在 VillageLogic.h（布局按 1.26.66 逆向，推导见 docs/开发.md「村庄」）。这里找到玩家维度的
 // VillageManager（按 RTTI 名，+0x18 指回 Dimension），它 +0x68 是 unordered_map<mce::UUID, shared_ptr<Village>>，
 // 节点 +0x20 是 Village*。全部用安全读：偏移不对也不会崩，数据不像就不显示，所以不核对游戏版本。
-// kVillageCode 只用来认出逆向过的那一版（别的版本面板上写「没测过」）：按 VillageManager 虚表算出库的基址，
+// GameData::village 只用来认出逆向过的那一版（别的版本面板上写「没测过」）：按 VillageManager 虚表算出库的基址，
 // 核对用到每个偏移的那条指令。
-constexpr std::uintptr_t kVillageManagerVt = 0x13cb30a8;
-struct CodeWord {
-  std::uintptr_t va;
-  std::uint32_t word;
-};
-constexpr CodeWord kVillageCode[] = {
-    {0xf99657c, 0xf9403c15}, // ldr x21, [x0, #0x78]      VillageManager 村庄表第一个节点
-    {0xf996588, 0xf94012b4}, // ldr x20, [x21, #0x20]     节点里的 Village*
-    {0xf9915dc, 0xf9403a73}, // ldr x19, [x19, #0x70]     认领表第一个节点
-    {0xf991638, 0xf9400a62}, // ldr x2, [x19, #0x10]      村民 ID
-    {0xf991678, 0xf9401260}, // ldr x0, [x19, #0x20]      weak_ptr 的控制块
-    {0xf990f1c, 0x910222e8}, // add x8, x23, #0x88        住户表
-    {0xf990f70, 0xf9400913}, // ldr x19, [x8, #0x10]      住户表第一个节点
-    {0xf9904d4, 0xbd412aad}, // ldr s13, [x21, #0x128]    村庄范围
-    {0xf98b708, 0xb9408002}, // ldr w2, [x0, #0x80]       POI 的 X
-    {0xf98b8a4, 0xb940ae82}, // ldr w2, [x20, #0xac]      POI 类型
-    {0xf9999ec, 0xa941a788}, // ldp x8, x9, [x28, #0x18]  没人认领的床
-};
-
 bool villageCodeOk(std::uintptr_t vt) {
   if (vt == S.villageVtOk) return true;
   if (vt == S.villageVtBad) return false;
-  const std::uintptr_t base = vt - kVillageManagerVt;
-  bool ok = true;
-  for (const auto &c : kVillageCode) {
+  const auto *game = gameData();
+  const VillageCode known = game ? game->village : VillageCode{};
+  const std::uintptr_t base = vt - known.managerVt;
+  bool ok = known.managerVt != 0;
+  for (const auto &c : known.code) {
+    if (!c.va) break;
     const auto w = S.map.read<std::uint32_t>(base + c.va);
     if (!w || *w != c.word) {
       ok = false;
@@ -2877,7 +2799,7 @@ bool install(std::string &status) {
     status = gInstallStatus = "自动放置不可用：" + why + "（游戏版本不支持？）";
     return true;
   };
-  gSlots = slotsFor(gameBuild());
+  gSlots = gameDataOrNearest().server;
   Code c;
   c.playerVt = mod->findVtable("ServerPlayer");
   c.sourceVt = mod->findVtable("BlockSource");
@@ -3096,11 +3018,10 @@ bool install(std::string &status) {
     const auto tagLoad = code(c.tagVt, kSlotTagLoad), tagId = code(c.tagVt, kSlotTagId), tagDtor = code(c.tagVt, 0);
     const auto left = code(c.inputVt, kSlotInputLeft), helperDtor = code(c.helperVt, 0);
     const auto actorLoad = code(actorVt, kSlotActorLoad);
-    const BlockDataAt *known = nullptr;
-    for (const auto &k : kBlockDataAt)
-      if (k.build == gameBuild()) known = &k;
+    const auto *game = gameData();
+    const BlockDataAt known = game ? game->blockData : BlockDataAt{};
     const auto base = mod->base();
-    auto is = [&](std::uintptr_t fn, std::uintptr_t BlockDataAt::*va) { return known && known->*va && fn - base == known->*va; };
+    auto is = [&](std::uintptr_t fn, std::uintptr_t BlockDataAt::*va) { return known.*va && fn - base == known.*va; };
     bool ok = tagLoad && tagId && tagDtor && left && helperDtor && actorLoad &&
               (word(tagLoad) == kMovW2Zero || is(tagLoad, &BlockDataAt::tagLoad)) && word(tagId) == kMovW0_10 &&
               word(tagId + 4) == kRet && word(helperDtor) == kRet &&

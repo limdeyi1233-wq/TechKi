@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Finds the game addresses the TechKi 假人 mod needs in a libminecraftpe.so build.
 
-Usage: tools/port_bot.py path/to/libminecraftpe.so
+Usage: tools/port_bot.py path/to/libminecraftpe.so [--write <game version>]
 
 Needs pyelftools, capstone and numpy. Prints what it found, how it found it,
-and at the end a C++ entry for kBuilds[] in bot/BotMod.cpp. Every value is
+and at the end the version's file, versions/<version>/Bot.h (--write 1.26.80
+puts it there; the fields are in bot/BotData.h). Every value is
 found from structure that survives recompiles (RTTI names, the packet
 dispatcher, the script API's method names, constants in the code), never from
 a fixed address, so the same script works on other versions. It cannot prove
 the results right: read the "check" lines, and test in game.
 """
 import collections
+import os
 import re
 import struct
 import sys
@@ -184,8 +186,43 @@ def imm(op):
 VT_OVERRIDE = {}
 
 
+def wrap(items, indent='    ', width=118):
+    """The items with commas, as lines no longer than width."""
+    lines = ['']
+    for it in items:
+        if lines[-1] and len(indent) + len(lines[-1]) + len(it) + 2 > width:
+            lines.append('')
+        lines[-1] += (' ' if lines[-1] else '') + it + ','
+    return [indent + x for x in lines]
+
+
+def take_version(args):
+    """--write 1.26.80: the version's name and True; else a placeholder, only printed."""
+    if '--write' not in args:
+        return '<版本>', False
+    i = args.index('--write')
+    version = args[i + 1]
+    del args[i:i + 2]
+    if not re.fullmatch(r'\d+(\.\d+){2,3}', version):
+        sys.exit(f'--write takes a game version like 1.26.80, not {version}')
+    return version, True
+
+
+def put_file(version, name, lines, write):
+    """Prints versions/<version>/<name>, and writes it when asked to."""
+    print(f'\n// ---- versions/{version}/{name} ----')
+    print('\n'.join(lines))
+    if write:
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'versions', version)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+        print('// written; the version also needs a line in versions/Games.h')
+
+
 def main():
     args = sys.argv[1:]
+    version, write = take_version(args)
     while '--vt' in args:  # --vt 12ServerPlayer=0x13dba9a8[,0x...]: vtables of a build without RTTI names
         i = args.index('--vt')
         k, v = args[i + 1].split('=')
@@ -530,31 +567,37 @@ def main():
         except IndexError:
             notes.append('check: could not read the Inlined values from the binding lambdas; read them by hand')
         notes.append('check: Inlined (move/index, isAlive, GameMode release, inventory, respawn) read from the binding '
-                     'lambdas; compare with kInlined130 in bot/BotMod.cpp')
+                     'lambdas; compare with versions/1.21.130/Bot.h')
 
-    # C++ entry
+    # versions/<version>/Bot.h
+    ident = version.replace('.', '_')
+    out = ['#pragma once',
+           f'// TechKi 假人在 {version} 里用到的地址（文件 VA）：tools/port_bot.py 打印的。每一项是什么见 bot/BotData.h。']
     if inl:
-        print('\n// ---- Inlined (in front of kBuilds) ----')
-        print('constexpr Inlined kInlined<版本> = {')
-        print('    %#x, %#x, %#x, %#x, %#x / 8, %#x, %#x / 8, %#x, %#x / 8,' % (*inl[:4], inl[4] * 8, inl[5], inl[6] * 8,
-                                                                         inl[7], inl[8] * 8))
-        print('    %#x, %#x, %#x, %#x, %#x / 8, %#x / 8, %#x / 8, %#x,' % (*inl[9:13], inl[13] * 8, inl[14] * 8,
-                                                                       inl[15] * 8, inl[16]))
-        print('    %#x / 8, %#x, %#x, %#x, %#x, %s,' % (inl[17] * 8, *inl[18:22], 'true' if r.get('dim_ref') else 'false'))
-        print('};')
-    print('\n// ---- kBuilds entry ----')
-    print('    {')
-    print('        "<版本号>",')
-    print('        "%s",' % r['note'][16:].hex())
-    print('        %#x,' % r['note_va'])
+        out.append('// 好几个模拟玩家的函数内联进了脚本绑定（下面是 0 的那些）：见 Inlined。')
+    out += ['', '#include "bot/BotData.h"', '', 'namespace techki::bot {', '']
+    if inl:
+        out += [f'inline constexpr Inlined kInlined_{ident} = {{',
+                '    %#x, %#x, %#x, %#x, %#x / 8, %#x, %#x / 8, %#x, %#x / 8,' % (
+                    *inl[:4], inl[4] * 8, inl[5], inl[6] * 8, inl[7], inl[8] * 8),
+                '    %#x, %#x, %#x, %#x, %#x / 8, %#x / 8, %#x / 8, %#x,' % (
+                    *inl[9:13], inl[13] * 8, inl[14] * 8, inl[15] * 8, inl[16]),
+                '    %#x / 8, %#x, %#x, %#x, %#x, %s,' % (
+                    inl[17] * 8, *inl[18:22], 'true' if r.get('dim_ref') else 'false'),
+                '};', '']
     fields = ['handle', 'get_server_player', 'on_tick', 'create', 'sim_dtor', 'sim_vt', 'set_selected_slot', 'get_dim',
               'jump', 'local_move', 'stop_moving', 'attack', 'use_item_in_slot', 'interact', 'stop_destroying',
               'stop_interacting', 'stop_using_item', 'drop_selected', 'disconnect', 'respawn', 'look_at', 'player_dtor']
-    print('        ' + ', '.join('%#x' % r[f] for f in fields) + ',')
-    print('        %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22,' % (
-        r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot']) +
-          (' &kInlined<版本>,' if inl else ' nullptr,'))
-    print('    },')
+    out += [f'inline constexpr Build kBuild_{ident} = {{',
+            f'    "{version}",',
+            '    "%s",' % r['note'][16:].hex(),
+            '    %#x,' % r['note_va'],
+            *wrap(['%#x' % r[f] if r[f] else '0' for f in fields]),
+            '    %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22, %s,' % (
+                r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot'],
+                f'&kInlined_{ident}' if inl else 'nullptr'),
+            '};', '', '}  // namespace techki::bot']
+    put_file(version, 'Bot.h', out, write)
     if notes:
         print()
         for n in notes:

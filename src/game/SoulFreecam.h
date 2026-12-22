@@ -1,5 +1,5 @@
 // 灵魂出窍（自由视角），并入自 SoulFreecam 0.8.1：/fc 让视角离开身体自由飞，身体留在原地。
-// 只用逆向确认过的接口，地址按 build-id 分表（kSoulBuilds，tools/port_soul.py 找；不在表里的版本一个 hook 都不装），
+// 只用逆向确认过的接口，地址按版本放在 versions/<版本>/TechKi.h（tools/port_soul.py 找；安装包里没有的版本一个 hook 都不装），
 // 推导见 docs/灵魂出窍.md。
 #pragma once
 

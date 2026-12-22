@@ -6,7 +6,7 @@
 //     参数 x0 = 当前激活相机的 Camera，x2 = 玩家
 //     它是 StrictTickingSystemFunctionAdapter<&UpdatePlayerFromCameraSystemUtil::
 //       _tickUpdatePlayerFromCamera> 的 vtable 槽 6（tick，VA 0x8a7adb0）里 3 次 BL 的目标。
-//     地址按版本分表（kSoulBuilds），tools/port_soul.py 照这些结构在每个版本里找。
+//     地址在 versions/<版本>/TechKi.h 的 soul 里，tools/port_soul.py 照这些结构在每个版本里找。
 //   * x0 实际是 MinecraftCamera::CameraComponent（entt 里每个 0x118 字节）
 //   * +0x28：朝向四元数 (x,y,z,w)
 //   * +0x38：位置 vec3 —— 游戏自己的 CameraFlyMoveSystem（0x11e73fec 起）就是
@@ -48,91 +48,17 @@
 #include <pl/memory/Patch.hpp>
 
 #include "game/SoulFreecam.h"
+#include "game/GameData.h"
 #include "game/GameModule.h"
-#include "game/LibFile.h"
 #include "game/SoulLogic.h"
 
 namespace lamium::game::soulcam {
 
 namespace {
 
-// ---- 每个版本的地址（tools/port_soul.py 从 RTTI 类名、选项名和代码里的常量找出来的）----
-// 1.26.66 的推导见 docs/灵魂出窍.md；其他版本按同样的结构找到，布局（CameraComponent 0x118 字节、
-// 位置 +0x38、朝向 +0x28，MoveInputComponent，DirectLook，entt 注册表）脚本都核对过一样。
-constexpr std::size_t kSoulMaxWriters = 9;
-constexpr std::size_t kGuardSlotCount = 11;
 // GameMode / SurvivalMode 里「玩家操作」的槽（见下面「出窍时禁止交互」）
 constexpr std::size_t kGuardSlots[kGuardSlotCount] = {2, 3, 4, 6, 7, 8, 12, 13, 14, 15, 16};
-struct SoulBuild {
-    GameBuild build;
-    std::uintptr_t upfc;                       // UpdatePlayerFromCamera（相机、组件、玩家）
-    std::uintptr_t writers[kSoulMaxWriters];   // 会写相机位置的相机系统 tick，0 = 没有
-    std::uintptr_t inputTick;                  // ClientInputUpdateSystemInternal::tick（槽 6）
-    std::uintptr_t send;                       // LoopbackPacketSender::send（槽 3）
-    std::uintptr_t clientUpdate;               // ClientInstance::update
-    std::uintptr_t getMoveInput;               // getMoveInput(ClientInstance&)；0 = 内联了，自己查
-    std::size_t clientEntitySlot;              // 内联时：ClientInstance 虚表里取本地玩家实体的槽
-    std::uintptr_t hideHud, hideHand;          // OptionRegistry：gfx_hidehud / gfx_hidehand 的读取
-    std::uintptr_t visTick, sparsePush;        // CameraPlayerVisibilitySystem::tick，entt 稀疏集合放入
-    std::uintptr_t entityEvent;                // LocalPlayer::handleEntityEvent
-    std::uintptr_t gameModeVt, survivalVt;     // 虚表地址点
-    std::uintptr_t gameModeSlots[kGuardSlotCount], survivalSlots[kGuardSlotCount];  // 槽里原来的函数
-};
-constexpr SoulBuild kSoulBuilds[] = {
-    {GameBuild::V1_21_130, 0x7a0df94,
-     {0x7a2dc20, 0x101a3aec, 0x101a95f4, 0x101ab240, 0x101b063c, 0x101b5fb8, 0x101df2f4, 0x101e2af8, 0},
-     0x92ec91c, 0xbb7acd0, 0x922995c, 0, 32,
-     0xa64c718, 0xa64c79c, 0xfeb0464, 0x78fe3f8, 0xa4ae34c,
-     0x117e70d8, 0x117e7190,
-     {0xe9c32f8, 0xe9c3b5c, 0xe9c4214, 0xe9c4d9c, 0xe9c4db0, 0xe9c5500, 0xe9c79f8, 0xe9c833c, 0xe9c6160, 0xe9c2448, 0xe9c2cd8},
-     {0xe9c8c00, 0xe9c8be0, 0xe9c4214, 0xe9c8e44, 0xe9c8e74, 0xe9c5500, 0xe9c8e98, 0xe9c8ecc, 0xe9c8eec, 0xe9c8bc0, 0xe9c8b9c}},
-    {GameBuild::V1_26_21, 0x82e8adc,
-     {0x830cf6c, 0x120a378c, 0x120a9240, 0x120aadc4, 0x120b039c, 0x120b65d4, 0x120d264c, 0x120d6078, 0},
-     0x9a28dd4, 0xd00efd0, 0x998ce80, 0, 32,
-     0xb183ffc, 0xb184080, 0x120713f4, 0x81ac3ec, 0xafaa3b0,
-     0x138c35d8, 0x138c3690,
-     {0x102b28bc, 0x102b31fc, 0x102b3800, 0x102b42f0, 0x102b4304, 0x102b4a8c, 0x102b6e68, 0x102b77ac, 0x102b56ec, 0x102b183c, 0x102b229c},
-     {0x102b8930, 0x102b8910, 0x102b3800, 0x102b8b74, 0x102b8ba4, 0x102b4a8c, 0x102b8bc8, 0x102b8bfc, 0x102b8c1c, 0x102b88f0, 0x102b88cc}},
-    {GameBuild::V1_26_33, 0x8718668,
-     {0x873cb1c, 0x12ac81e8, 0x12acdc9c, 0x12acf820, 0x12ad4d94, 0x12adaea0, 0x12af7bf4, 0x12afb5bc, 0},
-     0x9ea3960, 0xd5f02d8, 0x9d6cb54, 0, 32,
-     0xb604a4c, 0xb604ad0, 0x12a964f8, 0x85662e8, 0xb3f1030,
-     0x14459888, 0x14459940,
-     {0x10a097e4, 0x10a0a124, 0x10a0a5dc, 0x10a0b0cc, 0x10a0b0e0, 0x10a0b840, 0x10a0dacc, 0x10a0e410, 0x10a0c4a0, 0x10a08758, 0x10a091b8},
-     {0x10a0f598, 0x10a0f578, 0x10a0a5dc, 0x10a0f7dc, 0x10a0f80c, 0x10a0b840, 0x10a0f830, 0x10a0f864, 0x10a0f884, 0x10a0f558, 0x10a0f530}},
-    {GameBuild::V1_26_45, 0x82feebc,
-     {0x831ab14, 0x1099e49c, 0x109a2be4, 0x109a450c, 0x109a8d88, 0x109ada0c, 0x109c8e68, 0x109cc278, 0},
-     0x94c1d78, 0xc2e26fc, 0x943ec54, 0x9c01d68, 32,
-     0xa79c974, 0xa79c9cc, 0x109732c8, 0x81ba8b0, 0xa64b34c,
-     0x1226edb0, 0x1226eee0,
-     {0xef72684, 0xef72c18, 0xef72f9c, 0xef739c8, 0xef739dc, 0xef7401c, 0xef7590c, 0xef75f40, 0xef749a8, 0xef71b7c, 0xef721d8},
-     {0xef76cc8, 0xef76ca8, 0xef72f9c, 0xef76e70, 0xef76ea0, 0xef7401c, 0xef76ec4, 0xef76ef8, 0xef76f18, 0xef76c88, 0xef76c60}},
-    {GameBuild::V1_26_52, 0x86b28e4,
-     {0x86ce6cc, 0x114bde94, 0x114c25ec, 0x114c3f18, 0x114c878c, 0x114cd410, 0x114e8d7c, 0x114ec18c, 0},
-     0x988d230, 0xc68fad4, 0x98036a4, 0xa015424, 32,
-     0xac09858, 0xac098b0, 0x11492ff0, 0x856b834, 0xaad1bac,
-     0x13016d98, 0x13016ec8,
-     {0xf89fe18, 0xf8a03ac, 0xf8a073c, 0xf8a1168, 0xf8a117c, 0xf8a16ec, 0xf8a2eb0, 0xf8a33ec, 0xf8a2084, 0xf89f57c, 0xf89fa74},
-     {0xf8a4048, 0xf8a4028, 0xf8a073c, 0xf8a41f0, 0xf8a4220, 0xf8a16ec, 0xf8a4244, 0xf8a4278, 0xf8a4298, 0xf8a4008, 0xf8a3fe0}},
-    // 下面这些地址的来历写在各自用到的地方
-    {GameBuild::V1_26_66, 0x8a42900,
-     {0x8a622c4, 0x11e87a38, 0x11e8bda4, 0x11e8d5a8, 0x11e92808, 0x11e975d0, 0x11eb68b0, 0x11eb835c, 0x11ebbb90},
-     0x9c50cd4, 0xcc89f38, 0x9b7b418, 0xa429c68, 31,
-     0xb092264, 0xb0922bc, 0x11e5be28, 0x88dae90, 0xaf68020,
-     0x13d23360, 0x13d23490,
-     {0x1009db70, 0x1009e104, 0x1009e494, 0x1009eec0, 0x1009eed4, 0x1009f440, 0x100a0c94, 0x100a11d0, 0x1009fe48, 0x1009d218, 0x1009d7cc},
-     {0x100a1e64, 0x100a1e44, 0x1009e494, 0x100a200c, 0x100a203c, 0x1009f440, 0x100a2060, 0x100a2094, 0x100a20b4, 0x100a1e24, 0x100a1dfc}},
-    // 1.26.71 没有 RTTI 类名：tools/port_soul.py <so> --known kVtables12671（虚表来自 KnownVtablesData.inc）。
-    // ClientInstance 的虚表重排了：update 在第 11 格，getMoveInput 取实体用第 14 格
-    {GameBuild::V1_26_71, 0x7d6858c,
-     {0x7d8edb0, 0x10d59bc8, 0x10d62b6c, 0x10d65b80, 0x10d6adc4, 0x10d70d00, 0x10d92854, 0x10d97144, 0x10d9903c},
-     0x8f5a964, 0xc3c3290, 0x90d3aec, 0x9973d88, 14,
-     0xa6d4278, 0xa6d42d0, 0x7dda618, 0x7bf98f0, 0xa5028ac,
-     0x13e45e28, 0x13e45f58,
-     {0xf9c2b40, 0xf9c30d4, 0xf9c3464, 0xf9c3d94, 0xf9c3da8, 0xf9c4314, 0xf9c5bac, 0xf9c60fc, 0xf9c4d1c, 0xf9c2230, 0xf9c279c},
-     {0xf9c6d88, 0xf9c6d68, 0xf9c3464, 0xf9c6f30, 0xf9c6f74, 0xf9c4314, 0xf9c6f98, 0xf9c6fcc, 0xf9c6fec, 0xf9c6d48, 0xf9c6d20}},
-};
-const SoulBuild *gB = nullptr;
+const SoulAt *gB = nullptr;  // 正在运行的版本的地址（game/GameData.h）
 
 constexpr std::size_t kCameraPos = 0x38;  // CameraFlyMoveSystem 确认
 constexpr std::size_t kCameraRot = 0x28;  // 已确认
@@ -450,7 +376,7 @@ void restoreLook(const void *camera, const void *player, float frac) {
 
 // =====================================================================
 // v0.8.0 新功能。下面注释里的地址是 1.26.66 的（推导见 docs/灵魂出窍.md 第 13 节），
-// 其他版本的在 kSoulBuilds。版本不在表里时一个 hook 都不装。
+// 其他版本的在各自的 versions/<版本>/TechKi.h。安装包里没有正在运行的版本时一个 hook 都不装。
 // =====================================================================
 std::uintptr_t gBase = 0;
 bool gVersionOk = false;
@@ -475,7 +401,7 @@ std::atomic<bool> gLeaveOnHit{true};
 // GameMode 构造函数 0x1009cf78：stp x8, x1, [x0] → +8 = 玩家。只拦本地玩家的。
 // 返回值都在 w0（SurvivalMode 返回 0 的写法就是 mov w0, wzr），返回 0 = 没成功。
 // 用改 vtable 槽而不是改函数开头：槽 16（0x1009d7cc）只有 12 字节，后面紧跟另一个函数入口。
-// （1.26.66：GameMode vtable 0x13d23360，SurvivalMode 0x13d23490；各版本的在 kSoulBuilds）
+// （1.26.66：GameMode vtable 0x13d23360，SurvivalMode 0x13d23490；各版本的在 SoulAt）
 constexpr std::size_t kGameModePlayer = 0x8;  // 各版本构造函数里都是 stp x8, x1, [x0]
 struct VtPatch {
     std::uintptr_t vt;
@@ -967,16 +893,14 @@ bool install(std::string &status) {
         status = gInstallStatus;
         return true;
     }
-    // 版本保护：不在 kSoulBuilds 里的版本一个 hook 都不装（地址全是按版本逆向的）
-    const GameBuild build = gameBuild();
-    for (const auto &b : kSoulBuilds)
-        if (b.build == build) gB = &b;
+    // 版本保护：不在这个安装包里的版本一个 hook 都不装（地址全是按版本逆向的）
+    const auto *game = gameData();
+    if (game) gB = &game->soul;
     const auto mod = gB ? GameModule::find() : std::nullopt;
     if (mod) gBase = mod->base();
     gVersionOk = mod && mod->isCode(at(gB->upfc)) && looksLikeFunction(at(gB->upfc));
     if (!gVersionOk) {
-        gInstallStatus = std::string("灵魂出窍：不支持 ") + std::string(gameBuildName(build)) +
-                         (gB ? "（游戏代码对不上）" : "") + "，没有启用";
+        gInstallStatus = std::string("灵魂出窍：") + (gB ? "游戏代码对不上" : "还没适配这个游戏版本") + "，没有启用";
         gB = nullptr;
         status = gInstallStatus;
         return true;
@@ -1006,7 +930,7 @@ bool install(std::string &status) {
     char buf[256];
     std::snprintf(buf, sizeof buf,
                   "灵魂出窍：%s  %s  /fc %d  写回 %d/%d  输入 %d%d%d  禁止交互 %d/%d  隐藏 %d%d  身体 %d  事件 %d",
-                  gTarget ? "已挂钩" : "没挂上", std::string(gameBuildName(build)).c_str(), gSendTarget ? 1 : 0,
+                  gTarget ? "已挂钩" : "没挂上", game->name, gSendTarget ? 1 : 0,
                   gWriterHooked, gWriterCount, gClientUpdateTarget ? 1 : 0, gGetMoveInput || gB->clientEntitySlot ? 1 : 0,
                   gInputUpdateTarget ? 1 : 0, gGuardCount, static_cast<int>(kGuardCount), gHideHandTarget ? 1 : 0,
                   gHideHudTarget ? 1 : 0, gVisibilityTarget ? 1 : 0, gEntityEventTarget ? 1 : 0);

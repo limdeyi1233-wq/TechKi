@@ -20,9 +20,9 @@
 
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
+#include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/KnownVtables.h"
-#include "game/LibFile.h"
 #include "game/InputAssist.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
@@ -42,30 +42,9 @@ namespace se = schematic::easy;
 
 // ---- 按版本的地址 ----
 // GameMode 的四个函数从 GameMode 虚表里取（槽 7 buildBlock、8 continueBuildBlock、12 useItem、14 useItemOn），
-// 其余按 build-id 选（和 1.26.66 逐条核对过机器码）。1.26.45 及更早的这几个 GameMode 函数没有「哪只手」参数。
+// 其余在 versions/<版本>/TechKi.h 的 easy 里（和 1.26.66 逐条核对过机器码），这个安装包里没有的版本不启用。
+// 1.26.45 及更早的这几个 GameMode 函数没有「哪只手」参数。
 // 是不是客户端、手上的东西：有包装函数的版本直接调，没有的调 Level / Actor 虚表的那一格（同一段代码）。
-struct EpBuild {
-  GameBuild build;
-  std::size_t levelOff;        // Actor → Level*
-  std::uintptr_t isClientSide; // Actor 包装；0 = 调 Level 虚表 clientSlot
-  std::size_t clientSlot;
-  std::uintptr_t region;  // Actor::getDimensionBlockSourceConst
-  std::uintptr_t carried; // Actor 包装（带 hand）；0 = 调 Actor 虚表 carriedSlot（主手）
-  std::size_t carriedSlot;
-  std::uintptr_t sneakInput; // useItemOn 开头问潜行的小函数；0 = 内联在 useItemOn 里了（直接读移动输入组件）
-  std::size_t hitResultSlot; // Level 虚表：getHitResult
-  std::size_t pos;           // Actor → 位置（玩家是眼睛高度），下一个是碰撞箱
-  bool noHand;
-};
-constexpr EpBuild kEpBuilds[] = {
-    {GameBuild::V1_21_130, 0x1d0, 0, 310, 0xe5bf094, 0, 79, 0, 327, 0x208, true},
-    {GameBuild::V1_26_21, 0x1d0, 0, 316, 0xfe21aa4, 0, 78, 0, 334, 0x208, true},
-    {GameBuild::V1_26_33, 0x1d0, 0, 316, 0x1058a844, 0, 78, 0, 334, 0x208, true},
-    {GameBuild::V1_26_45, 0x1d0, 0, 318, 0xec844cc, 0, 78, 0xf08d60c, 336, 0x208, true},
-    {GameBuild::V1_26_52, 0x1d0, 0xf56af74, 0, 0xf560600, 0xf57a04c, 0, 0xf9bd8b8, 336, 0x208, false},
-    {GameBuild::V1_26_66, 0x1f0, 0xfd8e5d8, 0, 0xfd833d4, 0xfd9d254, 0, 0x10194854, 336, 0x228, false},
-    {GameBuild::V1_26_71, 0x1f0, 0xf590280, 0, 0xf585cfc, 0xf59ebb8, 0, 0xfad32b4, 336, 0x230, false},
-};
 constexpr std::size_t kSlotBuildBlock = 7, kSlotContinueBuild = 8, kSlotUseItem = 12, kSlotUseItemOn = 14;
 // 开头的样子：buildBlock 是 sub sp, sp, #N；useItem 是 stp x29, x30, [sp, #-N]!
 constexpr std::uint32_t kSubSpMask = 0xFFC003FF, kSubSp = 0xD10003FF;
@@ -109,7 +88,7 @@ using CarriedFn = void *(*)(void *, std::uint32_t);
 using GetBlockFn = const void *(*)(const void *, const BlockPos *);
 
 std::uintptr_t gBase = 0;
-const EpBuild *gB = nullptr;
+const EasyPlaceAt *gB = nullptr;
 std::uintptr_t gBuildBlock = 0, gUseItem = 0, gContinueBuild = 0, gUseItemOn = 0; // 运行地址
 void *gBuildOrig = nullptr, *gUseOrig = nullptr, *gContinueOrig = nullptr;
 void *gUseItemOnOrig = nullptr, *gSneakInputOrig = nullptr;
@@ -263,13 +242,12 @@ std::uintptr_t stackItem(const void *stack) {
 }
 
 bool checkVersion(std::string &why) {
-  const GameBuild build = gameBuild();
-  for (const auto &b : kEpBuilds)
-    if (b.build == build) gB = &b;
-  if (!gB) {
-    why = "还没适配这个游戏版本（" + std::string(gameBuildName(build)) + "）";
+  const auto *game = gameData();
+  if (!game) {
+    why = "还没适配这个游戏版本";
     return false;
   }
+  gB = &game->easy;
   const auto mod = GameModule::find();
   const std::uintptr_t vt = mod ? mod->findVtable("GameMode") : 0;
   if (!vt) {

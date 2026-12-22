@@ -41,14 +41,9 @@ bool copyLoadedLib(const LoadedLib &lib, const std::filesystem::path &to, std::s
 std::string loadedBuildId(std::string_view name);
 
 /**
- * 逆向过的游戏版本（按 libminecraftpe.so 的 build-id 认）。它们各有一套地址和虚函数槽位；
- * 其他版本按 1.26.66 的走，装之前照样核对代码，对不上的功能不装。1.26.71 的游戏类没有 RTTI 类名，
- * 虚表地址见 KnownVtables.h。
+ * 正在运行的游戏是哪个版本（"1.26.66"，按 build-id 认，表在 versions/Games.h）。不认得、或者游戏库还没加载时是空的
+ * （没加载的话下次再问会重新看）。每个版本自己的地址和槽位见 game/GameData.h。
  */
-enum class GameBuild { Unknown, V1_21_130, V1_26_21, V1_26_33, V1_26_45, V1_26_52, V1_26_66, V1_26_71 };
-GameBuild buildFromId(std::string_view hexId);
-/** 正在运行的游戏是哪个版本；游戏库还没加载时是 Unknown（下次再问会重新看）。 */
-GameBuild gameBuild();
-std::string_view gameBuildName(GameBuild b);
+std::string_view runningGame();
 
 } // namespace lamium::game

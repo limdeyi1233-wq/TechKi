@@ -1,10 +1,10 @@
 format = 4
 id = "github.com/limdeyi1233-wq/TechKi"
-version = "0.86.0"
+version = "0.87.0"
 
 [info]
 name = "TechKi"
-description = "基岩版安卓的投影、轻松放置、打印机和生电工具（LeviLauncher，Minecraft 1.26.66 arm64）。"
+description = "基岩版安卓的投影、轻松放置、打印机和生电工具（LeviLauncher，Minecraft 1.21.130 到 1.26.71，arm64）。"
 tags = ["utility", "technology"]
 logo = "https://avatars.githubusercontent.com/u/364511341"
 
@@ -12,6 +12,7 @@ logo = "https://avatars.githubusercontent.com/u/364511341"
 side = "client"
 platform = "android-arm64"
 
+# 这里只能写一个文件，所以用的是把所有游戏版本放在一起的安装包（tools/build.sh 的 all）
 [[variants."".assets]]
 type = "mcmod"
 urls = [

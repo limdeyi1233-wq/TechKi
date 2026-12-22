@@ -1,15 +1,21 @@
 #include "game/KnownVtables.h"
 
 #include <atomic>
+#include <span>
 #include <string>
 
+#include "game/GameData.h"
 #include "game/GameModule.h"
 
 namespace lamium::game {
 
 namespace {
 
-#include "game/KnownVtablesData.inc"
+/** 正在运行的版本列出的虚表；有 RTTI 类名的版本是空的。 */
+std::span<const KnownVtable> knownVtables() {
+  const auto *g = gameData();
+  return g ? g->knownVtables() : std::span<const KnownVtable>{};
+}
 
 } // namespace
 
@@ -23,20 +29,13 @@ std::uintptr_t gameLoadBias() {
   return mod->base();
 }
 
-std::span<const KnownVtable> knownVtables(GameBuild b) {
-  switch (b) {
-  case GameBuild::V1_26_71: return kVtables12671;
-  default: return {};
-  }
-}
-
 std::uintptr_t knownVtable(std::string_view className) {
-  if (knownVtables(gameBuild()).empty()) return 0;
+  if (knownVtables().empty()) return 0;
   return knownVtableMangled(std::to_string(className.size()) + std::string(className));
 }
 
 std::uintptr_t knownVtableMangled(std::string_view mangled) {
-  const auto list = knownVtables(gameBuild());
+  const auto list = knownVtables();
   for (const auto &v : list)
     if (v.mangled == mangled && v.va) {
       const auto bias = gameLoadBias();
@@ -46,7 +45,7 @@ std::uintptr_t knownVtableMangled(std::string_view mangled) {
 }
 
 std::string_view knownTypeName(std::uintptr_t vptr) {
-  const auto list = knownVtables(gameBuild());
+  const auto list = knownVtables();
   if (list.empty()) return {};
   const auto bias = gameLoadBias();
   if (!bias || vptr < bias) return {};

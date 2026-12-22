@@ -7,8 +7,11 @@
 #include <elf.h>
 #include <fstream>
 #include <link.h>
+#include <mutex>
 #include <system_error>
 #include <vector>
+
+#include "versions/Games.h"
 
 #ifndef NT_GNU_BUILD_ID
 #define NT_GNU_BUILD_ID 3
@@ -216,45 +219,18 @@ std::string loadedBuildId(std::string_view name) {
   return ctx.buildId;
 }
 
-namespace {
-struct KnownBuild {
-  std::string_view id;
-  GameBuild build;
-  std::string_view name;
-};
-constexpr KnownBuild kBuilds[] = {
-    {"a1d9a1bc8bbbef3a96cb9f28fb050ebc2e137433", GameBuild::V1_21_130, "1.21.130"},
-    {"f63cd9d5270c274bb9422f050a3677ccdeb8b8b5", GameBuild::V1_26_21, "1.26.21"},
-    {"2e318db12824cadb2618754ab7c82fa96fb30659", GameBuild::V1_26_33, "1.26.33"},
-    {"868e275cb295e9a275bb29d2258edc2f7dc48761", GameBuild::V1_26_45, "1.26.45"},
-    {"56de9eed077631e03a31f4f58eb2f0e00071d335", GameBuild::V1_26_52, "1.26.52"},
-    {"e96ddd68541814923c35460f8b99f27a66c51232", GameBuild::V1_26_66, "1.26.66"},
-    {"fe42af0577971740c92ff18cd32978ef4287d824", GameBuild::V1_26_71, "1.26.71"},
-};
-} // namespace
-
-GameBuild buildFromId(std::string_view id) {
-  const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; };
-  for (const auto &b : kBuilds)
-    if (b.id.size() == id.size() && std::equal(id.begin(), id.end(), b.id.begin(), [&](char x, char y) { return lower(x) == y; }))
-      return b.build;
-  return GameBuild::Unknown;
-}
-
-GameBuild gameBuild() {
-  static std::atomic<int> cached{-1};
-  if (const int c = cached.load(std::memory_order_relaxed); c >= 0) return GameBuild(c);
+std::string_view runningGame() {
+  static std::mutex mutex;
+  static std::atomic_bool known{false};
+  static std::string_view name;
+  if (known.load(std::memory_order_acquire)) return name;
+  std::lock_guard lock(mutex);
+  if (known.load(std::memory_order_relaxed)) return name;
   const auto id = loadedBuildId("libminecraftpe.so");
-  if (id.empty()) return GameBuild::Unknown; // 还没加载：下次再看
-  const auto b = buildFromId(id);
-  cached.store(int(b), std::memory_order_relaxed);
-  return b;
-}
-
-std::string_view gameBuildName(GameBuild b) {
-  for (const auto &k : kBuilds)
-    if (k.build == b) return k.name;
-  return "未知版本";
+  if (id.empty()) return {}; // 还没加载：下次再看
+  name = techki::gameNameOf(id);
+  known.store(true, std::memory_order_release);
+  return name;
 }
 
 bool copyLoadedLib(const LoadedLib &lib, const std::filesystem::path &to, std::string &why) {

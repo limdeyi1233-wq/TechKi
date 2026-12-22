@@ -17,7 +17,6 @@
 #include "MenuLimits.h"
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
-#include "game/KnownVtables.h"
 #include "game/LibFile.h"
 #include "game/VillageLogic.h"
 #include "bot/BotCommand.h"
@@ -3366,29 +3365,7 @@ static void testVillageRead() {
   }
 }
 
-static void testGameBuilds() {
-  using namespace lamium::game;
-  CHECK(buildFromId("e96ddd68541814923c35460f8b99f27a66c51232") == GameBuild::V1_26_66);
-  CHECK(buildFromId("FE42AF0577971740C92FF18CD32978EF4287D824") == GameBuild::V1_26_71);
-  CHECK(buildFromId("a1d9a1bc8bbbef3a96cb9f28fb050ebc2e137433") == GameBuild::V1_21_130);
-  CHECK(buildFromId("e96ddd68") == GameBuild::Unknown);
-  CHECK(buildFromId("") == GameBuild::Unknown);
-  CHECK(gameBuildName(GameBuild::V1_26_52) == "1.26.52");
-  // 没 RTTI 的 1.26.71 才有虚表表；表里不能有重复的名字或地址
-  CHECK(knownVtables(GameBuild::V1_26_66).empty());
-  const auto t = knownVtables(GameBuild::V1_26_71);
-  CHECK(t.size() > 40);
-  std::set<std::string_view> names;
-  std::set<std::uintptr_t> vas;
-  for (const auto &k : t) {
-    CHECK(!k.mangled.empty() && k.mangled[0] >= '1' && k.mangled[0] <= '9');
-    CHECK(k.va % 8 == 0 && k.va > 0x10000000);
-    names.insert(k.mangled);
-    vas.insert(k.va);
-  }
-  CHECK(names.size() == t.size() && vas.size() == t.size());
-  CHECK(names.count("12ServerPlayer") && names.count("8GameMode") && names.count("11BlockSource"));
-}
+int testVersions(); // tests/VersionsTest.cpp: failures
 
 static void testLibFile() {
   using namespace lamium::game;
@@ -3445,7 +3422,7 @@ int main(int argc, char **argv) {
   testVillage();
   testVillageRead();
   testLibFile();
-  testGameBuilds();
+  gFailures += testVersions();
   testWriteSgpk();
   testMips();
   testPanel();

@@ -12,9 +12,9 @@
 
 #include <pl/memory/Hook.hpp>
 
+#include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
-#include "game/LibFile.h"
 #include "game/Memory.h"
 #include "schematic/Names.h"
 
@@ -22,8 +22,6 @@ namespace lamium::game::shulkertip {
 
 namespace {
 
-// Item::appendFormattedHovertext(stack, level, text, showCategory); 1.26.71 dropped a slot before it.
-std::size_t hovertextSlot() { return gameBuild() == GameBuild::V1_26_71 ? 54 : 55; }
 constexpr std::uint32_t kRet = 0xD65F03C0;
 constexpr std::uint32_t kLdrX0X0_10 = 0xF9400800; // ldr x0, [x0, #0x10]: the stack's user data
 constexpr std::uint32_t kStpZeroX0 = 0xA9007C1F;  // stp xzr, xzr, [x0]: the output string cleared
@@ -139,7 +137,7 @@ bool install(std::string &status) {
   if (!gNew || !gDelete) return fail("找不到游戏的内存分配函数");
   const auto vt = mod->findVtable("ShulkerBoxBlockItem");
   if (!vt) return fail("找不到潜影盒物品");
-  const auto fn = *reinterpret_cast<const std::uintptr_t *>(vt + hovertextSlot() * 8);
+  const auto fn = *reinterpret_cast<const std::uintptr_t *>(vt + gameDataOrNearest().hovertextSlot * 8);
   if (!mod->isCode(fn)) return fail("提示函数地址无效");
   // Its calls: the base hover text, the user data getter (1.21.130 reads it inline: ldr x1, [xN, #0x10]), then the
   // list, which clears its output string and looks up "Items" (length 5 in w2, or in w8 for a string_view).

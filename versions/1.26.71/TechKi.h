@@ -1,0 +1,90 @@
+#pragma once
+// TechKi 本体在 1.26.71 里用到的虚表槽位和地址（文件 VA）。每一项是什么见 src/game/GameData.h。
+// 游戏自己的类没有 RTTI 类名：用到的虚表列在这里（和 1.26.66 逐个函数配对、再对齐整张虚表得出，每个都核对过表头
+// 和用到的槽位的代码）。ClientInstance 的虚表重排了：update 在第 11 格，getMoveInput 取实体用第 14 格。
+
+#include "game/GameData.h"
+
+namespace lamium::game {
+
+inline constexpr GameData kGame_1_26_71 = {
+    .name = "1.26.71",
+    .server = {
+        .sendInventory = 166, .sendSelected = 226,
+        .setBlock = 32, .setExtraBlock = 33, .removeBlock = 34, .minHeight = 35, .maxHeight = 36, .getChunkXZ = 41,
+        .lastDeathPos = 126, .lastDeathDim = 127, .hasDiedBefore = 128,
+        .setArmor = 72, .handEquipment = 161, .allEquipment = 162, .sendArmor = 160,
+        .isValid = 6, .validOff = 0, .itemOff = 0,
+        .canDestroySpecial = 33, .maxDamage = 36, .destroySpeed = 88,
+    },
+    .blockData = {.tagLoad = 0, .tagWrite = 0, .actorLoad = 0, .actorSave = 0},
+    .input = {.tick = 0x134bdbd4, .moveLeaf = false, .worldInput = 133, .useDelaySet = 337},
+    .easy = {
+        .levelOff = 0x1f0, .isClientSide = 0xf590280, .clientSlot = 0, .region = 0xf585cfc,
+        .carried = 0xf59ebb8, .carriedSlot = 0, .sneakInput = 0xfad32b4, .hitResultSlot = 336, .pos = 0x230,
+        .noHand = false,
+    },
+    .soul = {
+        .upfc = 0x7d6858c,
+        .writers = {0x7d8edb0, 0x10d59bc8, 0x10d62b6c, 0x10d65b80, 0x10d6adc4,
+                    0x10d70d00, 0x10d92854, 0x10d97144, 0x10d9903c},
+        .inputTick = 0x8f5a964, .send = 0xc3c3290, .clientUpdate = 0x90d3aec,
+        .getMoveInput = 0x9973d88, .clientEntitySlot = 14,
+        .hideHud = 0xa6d4278, .hideHand = 0xa6d42d0, .visTick = 0x7dda618, .sparsePush = 0x7bf98f0,
+        .entityEvent = 0xa5028ac,
+        .gameModeVt = 0x13e45e28, .survivalVt = 0x13e45f58,
+        .gameModeSlots = {0xf9c2b40, 0xf9c30d4, 0xf9c3464, 0xf9c3d94, 0xf9c3da8, 0xf9c4314,
+                          0xf9c5bac, 0xf9c60fc, 0xf9c4d1c, 0xf9c2230, 0xf9c279c},
+        .survivalSlots = {0xf9c6d88, 0xf9c6d68, 0xf9c3464, 0xf9c6f30, 0xf9c6f74, 0xf9c4314,
+                          0xf9c6f98, 0xf9c6fcc, 0xf9c6fec, 0xf9c6d48, 0xf9c6d20},
+    },
+    .hovertextSlot = 54,
+    .vtables = {
+        {"12ServerPlayer", 0x13dba9a8},
+        {"6Player", 0x13e7b6a0},
+        {"11LocalPlayer", 0x13bc81f0},
+        {"11BlockSource", 0x13e80988},
+        {"15PlayerInventory", 0x13e5c070},
+        {"9ItemStack", 0x13e9dc48},
+        {"12SurvivalMode", 0x13e45f58},
+        {"8GameMode", 0x13e45e28},
+        {"4Item", 0x13e9b7c8},
+        {"19ShulkerBoxBlockItem", 0x13e913e8},
+        {"9Container", 0x13e00f48},
+        {"11CompoundTag", 0x13fb2b00},
+        {"7ListTag", 0x13fb2da0},
+        {"9StringTag", 0x13fb3048},
+        {"7ByteTag", 0x13fb2a90},
+        {"8ShortTag", 0x13fb2fd8},
+        {"6IntTag", 0x13fb2d30},
+        {"8Int64Tag", 0x13fb2c50},
+        {"8FloatTag", 0x13fb2be0},
+        {"9DoubleTag", 0x13fb2b70},
+        {"12ByteArrayTag", 0x13fb2a20},
+        {"11IntArrayTag", 0x13fb2cc0},
+        {"6EndTag", 0x13cec820},
+        {"15StringByteInput", 0x139e81b0},
+        {"16StringByteOutput", 0x139e8108},
+        {"21DefaultDataLoadHelper", 0x13c55ef8},
+        {"10BlockActor", 0x13f34ba0},
+        {"19LevelRendererPlayer", 0x13c0d4b8},
+        {"28BaseLightTextureImageBuilder", 0x13c0c070},
+        {"30NetherLightTextureImageBuilder", 0x139c1198},
+        {"11ServerLevel", 0x13db9ad8},
+        {"18OverworldDimension", 0x139eff28},
+        {"15NetherDimension", 0x139efc18},
+        {"15TheEndDimension", 0x139f0238},
+        {"5Block", 0x13f03f10},
+        {"12BlockPalette", 0x13e81250},
+        {"16BlockHashPalette", 0x13e80948},
+        {"9Inventory", 0x13e60618},
+        {"14VillageManager", 0x13deeea8},
+        {"9CameraAPI", 0x139e1630},
+        {"31ClientInputUpdateSystemInternal", 0x13a95680},
+        {"20LoopbackPacketSender", 0x13cc0a88},
+        {"15SimulatedPlayer", 0x13db6d08},
+        {"14ClientInstance", 0x13aa5838},
+    },
+};
+
+} // namespace lamium::game

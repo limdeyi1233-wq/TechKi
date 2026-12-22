@@ -69,11 +69,7 @@ void addEntity(McStructure &s, const Compound &c, const std::array<double, 3> &o
       double yaw = 0;
       if (number(*l->items[0], yaw)) e.yaw = float(yaw);
     }
-  if (const Tag *n = data->find("CustomName")) {
-    if (const auto *text = n->asString()) e.customName = plainText(*text);
-    else if (const Compound *cc = n->asCompound())
-      if (const auto *text = stringAt(*cc, "text")) e.customName = *text;
-  }
+  e.customName = textOf(data->find("CustomName"));
   const auto kind = shortOf(e.id);
   if (kind == "item" || kind == "item_frame" || kind == "glow_item_frame") {
     if (const Tag *t = data->find("Item")) e.carries = idIn(t->asCompound());

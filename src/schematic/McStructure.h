@@ -24,6 +24,9 @@ struct BlockSpec {
   StateMap states;
   std::int32_t version = 0;
   std::int8_t color = -1; // beds and banners: dye colour from the block entity (0..15, Java order), -1 = none
+  // Directions only the block entity has, -1 = none. Shulker boxes: the face they open to, as facing_direction (0 down
+  // … 5 east). Heads on the floor: where they look, in sixteenths of a turn clockwise from north.
+  std::int8_t turn = -1;
 
   [[nodiscard]] bool isAir() const { return name == "minecraft:air"; }
   [[nodiscard]] bool isVoid() const { return name == "minecraft:structure_void"; }
@@ -52,15 +55,21 @@ struct BlockExtra {
   std::string text;                                        // sign text: lines joined by '\n', back side after "--"
   int color = -1;                                          // beds and banners: 0..15 in Java dye order
   int head = -1;                                           // heads: SkullType, 0 skeleton … 6 piglin
+  int note = -1;                                           // note blocks: 0..24
+  std::int8_t facing = -1;                                 // shulker boxes: the face they open to, 0 down … 5 east
+  std::optional<float> yaw;                                // heads on the floor: degrees, 0 looks north, 90 east
   std::vector<ItemSlot> slots;                             // the container's own slots, in file order
   /**
    * The block entity as the game loads it: the entries of a Bedrock NBT compound (little-endian, no End), without
-   * x, y, z and a double chest's pairx / pairz, which depend on where it is placed. Null when there is none.
+   * what depends on where and how it is placed: x, y, z, a double chest's pairx / pairz, and facing and yaw above.
+   * Null when there is none.
    */
   std::shared_ptr<const std::string> nbt;
   std::int8_t pairDx = 0, pairDz = 0; // double chest: where the other half is, in the structure's own frame
 
-  [[nodiscard]] bool empty() const { return items.empty() && text.empty() && color < 0 && slots.empty() && !nbt; }
+  [[nodiscard]] bool empty() const {
+    return items.empty() && text.empty() && color < 0 && slots.empty() && note < 0 && facing < 0 && !yaw && !nbt;
+  }
 };
 
 /** An entity saved with the structure (mob, minecart, armour stand…): shown on the projection, never placed. */

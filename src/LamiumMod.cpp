@@ -4994,7 +4994,7 @@ private:
         if (v.expected.empty()) {
           const auto &t = e.transform;
           v.expected = lf->structure->palette;
-          for (auto &b : v.expected) b.states = schematic::transformStates(b.states, t);
+          for (auto &b : v.expected) b = schematic::transformBlock(std::move(b), t);
         }
         next.push_back(std::move(v));
       }
@@ -6303,12 +6303,14 @@ private:
       schematic::BlockSpec next = b;
       next.name = it->second;
       next.color = -1;
+      const auto turn = next.name.ends_with("shulker_box") == b.name.ends_with("shulker_box") ? b.turn : std::int8_t(-1);
       if (pal)
         if (const auto m = pal->find(next))
           if (auto spec = pal->specOf(m->handle)) {
             spec->color = -1;
             next = std::move(*spec);
           }
+      next.turn = turn; // a box in another colour opens to the same side
       b = std::move(next);
     }
   }
@@ -6324,7 +6326,7 @@ private:
     mExpectedKey = key;
     buildPalette(s, *lf.structure, replace.empty() ? nullptr : pal.get());
     mExpected = mPalette;
-    for (auto &b : mExpected) b.states = schematic::transformStates(b.states, t);
+    for (auto &b : mExpected) b = schematic::transformBlock(std::move(b), t);
   }
 
   /**
@@ -7211,6 +7213,27 @@ private:
 
   std::string shortName(const std::string &n) const { return schematic::displayName(n, mSettings.chineseNames); }
 
+  /** What only a block's data tells: where a shulker box opens to, where a head looks, a note's pitch, a pot's plant. */
+  static std::string onlyInData(const schematic::BlockSpec &want, const schematic::McStructure *st, std::size_t cell, bool chinese) {
+    if (want.turn >= 0 && want.name.ends_with("shulker_box")) {
+      static constexpr const char *kTo[6] = {"下", "上", "北", "南", "西", "东"};
+      return std::string("开口朝") + kTo[std::size_t(want.turn) % 6];
+    }
+    if (want.turn >= 0) {
+      static constexpr const char *kTo[16] = {"北", "北偏东", "东北", "东偏北", "东", "东偏南", "东南", "南偏东",
+                                              "南", "南偏西", "西南", "西偏南", "西", "西偏北", "西北", "北偏西"};
+      return std::string("脸朝") + kTo[want.turn & 15];
+    }
+    if (!st) return {};
+    const auto it = st->blockExtras.find(cell);
+    if (it == st->blockExtras.end()) return {};
+    const auto &extra = it->second;
+    if (extra.note >= 0) return "音高 " + std::to_string(extra.note) + "（新放的要点 " + std::to_string(extra.note) + " 下）";
+    if (want.name == "minecraft:flower_pot" && !extra.items.empty())
+      return "种着" + schematic::displayName(extra.items.front().first, chinese);
+    return {};
+  }
+
   /** The structure cell under the crosshair: what goes there, its texture, and what the world has. */
   void drawTarget(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf,
                   const game::CameraState &cam, float W) {
@@ -7296,6 +7319,9 @@ private:
         if (!states.empty()) states += "  ";
         states += k + "=" + stateText(v);
       }
+    if (wantBlock)
+      if (const auto more = onlyInData(*want, cell ? &st : nullptr, cell.value_or(0), s.chineseNames); !more.empty())
+        states = states.empty() ? more : more + "  " + states;
     states = clip(states, 90);
     text(out, tx, y0 + 52, states.empty() ? "（没有方向/状态）" : states, kGrey, 15);
 

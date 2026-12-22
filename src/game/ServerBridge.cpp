@@ -31,6 +31,7 @@
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
+#include "schematic/Entities.h"
 #include "schematic/Neighbours.h"
 #include "schematic/Verify.h"
 
@@ -441,6 +442,7 @@ struct InvSlot {
   std::string item;   // "": nothing in it, or a name that could not be read
   int count = 0;
   bool taken = false; // something is in it
+  bool plain = true;  // no data of its own: not filled (a box), renamed or patterned
 };
 
 struct Server {
@@ -892,6 +894,8 @@ bool readStack(std::uintptr_t stack, InvSlot &slot) {
     slot.item = S.itemNames.get(S.map, item);
     if (slot.item.empty()) requestMap(); // allocated after the map was read
     slot.count = bytes[gCode.stackValidOff - 1];
+    if (gCode.stackValidOff == gCode.stackItemOff + 19) // the layout found checks out: item, user data, …
+      if (const auto user = rd(slot.stack + gCode.stackItemOff + 8); heapPtr(user)) slot.plain = !rd(user + 24); // entries
   }
   return !slot.item.empty();
 }
@@ -947,7 +951,7 @@ void *serverLevel() {
  * save. False when there is no block actor there (yet) or the bytes did not read.
  */
 bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
-  if (!gCode.blockData || !d.nbt) return false;
+  if (!gCode.blockData || !d) return false;
   void *level = serverLevel();
   if (!level) return false;
   const BlockPos pos{x, y, z};
@@ -957,7 +961,9 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
   const auto load = slotOf(rd(a), kSlotActorLoad);
   if (load < gCode.codeLo || load >= gCode.codeHi) return false;
   nbt::Writer w;
-  w.raw(*d.nbt);
+  if (d.nbt) w.raw(*d.nbt);
+  if (d.facing >= 0) w.byteTag("facing", d.facing);
+  if (d.yaw) w.floatTag("Rotation", *d.yaw);
   w.intTag("x", x);
   w.intTag("y", y);
   w.intTag("z", z);
@@ -1104,6 +1110,18 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     const void *before = getBlock(src, op);
     if (before == reinterpret_cast<const void *>(op.block)) {
       S.paste.same++;
+      // Players are told what a block entity holds only when its block changes: a sign or head that is there already
+      // comes in anew.
+      if (op.data && S.pasteData && op.data <= S.pasteData->size() && (*S.pasteData)[op.data - 1].visible) {
+        if (const auto air = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt; air && air->handle) {
+          PlaceOp gone = op;
+          gone.block = air->handle;
+          if (setBlock(src, gone, kFlagsPaste) && !setBlock(src, op, kFlagsPaste)) {
+            S.pasteRetry.push_back(op);
+            continue;
+          }
+        }
+      }
       fill(op, true);
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
       continue;
@@ -1147,11 +1165,12 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
   S.paste.waiting = S.pasteRetry.size() + (S.pasteOps ? S.pasteOps->size() - S.pasteCursor : 0);
 }
 
-/** Index of a slot holding item (at least n), preferring the hand, then the hotbar. */
-int findItem(const std::vector<InvSlot> &inv, const std::string &item, int n, int selected) {
-  if (selected >= 0 && inv[std::size_t(selected)].item == item && inv[std::size_t(selected)].count >= n) return selected;
+/** Index of a slot holding item (at least n), preferring the hand, then the hotbar; plain: with no data of its own. */
+int findItem(const std::vector<InvSlot> &inv, const std::string &item, int n, int selected, bool plain = false) {
+  const auto fits = [&](const InvSlot &s) { return s.item == item && s.count >= n && (s.plain || !plain); };
+  if (selected >= 0 && fits(inv[std::size_t(selected)])) return selected;
   for (int i = 0; i < kInventorySlots; i++)
-    if (inv[std::size_t(i)].item == item && inv[std::size_t(i)].count >= n) return i;
+    if (fits(inv[std::size_t(i)])) return i;
   return -1;
 }
 
@@ -1196,9 +1215,11 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     } else if (const auto there = reinterpret_cast<std::uintptr_t>(now); op.from ? there != op.from : !replaceable->count(there)) {
       continue;
     }
-    const int slot = free ? -1 : findItem(inv, op.item, op.count, selected);
+    // The block goes in as new: a full shulker box or a renamed chest is not used up for it.
+    const int slot = free ? -1 : findItem(inv, op.item, op.count, selected, true);
     if (!free && slot < 0) {
-      if (missing.empty()) missing = op.item;
+      if (missing.empty())
+        missing = op.item + (findItem(inv, op.item, op.count, selected) >= 0 ? "（装着东西的、改过名的不用）" : "");
       continue;
     }
     if (S.placedAt.size() > 4096) std::erase_if(S.placedAt, [](const auto &kv) { return S.ticks - kv.second >= 40; });
@@ -1223,7 +1244,14 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     }
     printed++;
     S.printBudget -= 1;
-    if (free && op.data && !op.place.extra) loadBlockData(src, op.place.x, op.place.y, op.place.z, op.data);
+    if (op.data && !op.place.extra) {
+      BlockData data = op.data;
+      if (!free && !data.onlyTurns()) { // survival: the new, empty box is only turned
+        data = {};
+        data.facing = op.data.facing;
+      }
+      if (data) loadBlockData(src, op.place.x, op.place.y, op.place.z, data);
+    }
     if (op.hasCompanion) {
       const auto *there = getBlock(src, op.companion);
       if (blockExists(op.companion) && replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
@@ -2524,61 +2552,53 @@ void forgetWorld() {
 }
 
 /**
- * Easy place: the player placed these by hand (the game turned them by where the player looked); once the block
- * is in, the same block in the structure's state goes in its place. Something else there: left alone.
- */
-/**
  * Easy place: once the block is there and is the structure's block turned another way (by where the player
  * looked), its turn states (facing, axis, half, repeater delay…) become the structure's; powered/lit and the like
- * stay. Watched for two seconds, so it is also turned when the game places it late or turns it back.
+ * stay. Watched for two seconds, so it is also turned when the game places it late or turns it back. In creative the
+ * structure's contents go in too; in survival only what turns a head.
  */
 void runFixes(void *src, const schematic::PaletteIndex &pal) {
   std::erase_if(S.fixes, [&](Server::Fix &f) {
     if (S.ticks > f.until) return true;
     const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.op));
-    if (f.data && !f.filled && have && creative()) { // its contents once it is the structure's block
-      bool same = have == f.op.block;
-      if (!same) {
-        const auto h = pal.specOf(have), w = pal.specOf(f.op.block);
-        same = h && w && h->name == w->name;
+    if (!have) return false;
+    const bool fill = f.data && !f.filled && (creative() || f.data.onlyTurns());
+    const bool look = f.turn && have != f.seen && f.sets < 3;
+    if (f.turn) f.seen = have;
+    bool same = have == f.op.block; // it is the structure's block, turned right or not
+    if (!same && (fill || look)) {
+      const auto haveSpec = pal.specOf(have), wantSpec = pal.specOf(f.op.block);
+      same = haveSpec && wantSpec && haveSpec->name == wantSpec->name;
+      const auto turned = look && haveSpec && wantSpec ? schematic::easy::turnedLike(*haveSpec, *wantSpec) : std::nullopt;
+      // None: not there yet, another block, or nothing to turn.
+      if (const auto m = turned ? pal.find(*turned) : std::nullopt; m && m->handle != have) {
+        PlaceOp op = f.op;
+        op.block = m->handle;
+        // 红石元件：先拿掉（不通知旁边，不掉东西）再放，游戏才按新方向把它接进红石电路
+        if (!op.extra && schematic::easy::rewireOnTurn(haveSpec->name)) {
+          const auto air = pal.find(schematic::BlockSpec{"minecraft:air", {}});
+          if (air && air->handle) {
+            PlaceOp gone = op;
+            gone.block = air->handle;
+            setBlock(src, gone, kFlagsPaste);
+          }
+        }
+        if (setBlock(src, op, kFlagsPrint)) {
+          f.sets++;
+          f.seen = m->handle;
+          same = true;
+          gFixesDone.fetch_add(1, std::memory_order_relaxed);
+        } else {
+          PlaceOp back = op;
+          back.block = have;
+          setBlock(src, back, kFlagsPrint);
+        }
       }
-      if (same && f.turn && f.sets < 3 && have != f.op.block) { // 箱子还要改方向（拿掉再放）：改完再放东西进去
-        const auto h = pal.specOf(have), w = pal.specOf(f.op.block);
-        if (h && w && schematic::easy::rewireOnTurn(h->name) && schematic::easy::turnedLike(*h, *w)) same = false;
-      }
-      if (same) f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
     }
-    if (!f.turn) return f.filled; // only the contents: done once they are in
-    if (!have || have == f.seen) return false;
-    f.seen = have;
-    if (have == f.op.block || f.sets >= 3) return false;
-    const auto haveSpec = pal.specOf(have), wantSpec = pal.specOf(f.op.block);
-    if (!haveSpec || !wantSpec) return false;
-    const auto turned = schematic::easy::turnedLike(*haveSpec, *wantSpec);
-    if (!turned) return false; // not there yet, another block, or nothing to turn
-    const auto m = pal.find(*turned);
-    if (!m || m->handle == have) return false;
-    PlaceOp op = f.op;
-    op.block = m->handle;
-    // 红石元件：先拿掉（不通知旁边，不掉东西）再放，游戏才按新方向把它接进红石电路
-    if (!op.extra && schematic::easy::rewireOnTurn(haveSpec->name)) {
-      const auto air = pal.find(schematic::BlockSpec{"minecraft:air", {}});
-      if (air && air->handle) {
-        PlaceOp gone = op;
-        gone.block = air->handle;
-        setBlock(src, gone, kFlagsPaste);
-      }
-    }
-    if (!setBlock(src, op, kFlagsPrint)) {
-      PlaceOp back = op;
-      back.block = have;
-      setBlock(src, back, kFlagsPrint);
-      return false;
-    }
-    f.sets++;
-    f.seen = m->handle;
-    gFixesDone.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    // After the turn, which may take the block out, and in the same tick: the game tells the players what a block
+    // entity holds only along with a change of its block.
+    if (fill && same) f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
+    return !f.turn && f.filled; // only the contents: done once they are in
   });
 }
 
@@ -3284,9 +3304,13 @@ BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placeme
   const auto local = schematic::toLocal(x - p.origin.x, y - p.origin.y, z - p.origin.z, st.size, p.transform);
   if (!local) return {};
   const auto it = st.blockExtras.find(st.index(local->x, local->y, local->z));
-  if (it == st.blockExtras.end() || !it->second.nbt) return {};
+  if (it == st.blockExtras.end()) return {};
   BlockData d;
   d.nbt = it->second.nbt;
+  const auto &t = p.transform;
+  if (it->second.facing >= 0) d.facing = std::int8_t(schematic::turnedFace(it->second.facing, t));
+  if (it->second.yaw) d.yaw = std::remainder(schematic::placedYaw(*it->second.yaw, t.mirrorX, t.mirrorZ, t.rot), 360.0f);
+  d.visible = d.yaw || !it->second.text.empty() || it->second.color >= 0;
   if (it->second.pairDx || it->second.pairDz) { // the other half, turned with the placement
     const auto a = schematic::toPlaced(local->x, local->y, local->z, st.size, p.transform);
     const auto b = schematic::toPlaced(local->x + it->second.pairDx, local->y, local->z + it->second.pairDz, st.size,

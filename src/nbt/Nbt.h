@@ -90,6 +90,7 @@ public:
   void byteTag(std::string_view name, std::int8_t v);
   void shortTag(std::string_view name, std::int16_t v);
   void intTag(std::string_view name, std::int32_t v);
+  void floatTag(std::string_view name, float v);
   void stringTag(std::string_view name, std::string_view v);
   /** Any tag, copied as it is. */
   void tag(std::string_view name, const Tag &t);

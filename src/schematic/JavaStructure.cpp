@@ -89,6 +89,7 @@ public:
           }
       }
     }
+    if (mChestPair.count(index) || stateInBlockEntity(java)) mJava.emplace(index, java);
     return index;
   }
 
@@ -113,16 +114,31 @@ public:
   /** Keeps what a block entity at a cell has to show. */
   void blockEntity(std::size_t cell, const Compound &c) {
     if (cell >= mS.blocks.size()) return;
-    const auto index = mS.blocks[cell];
-    static const BlockSpec kNone;
-    const BlockSpec &block = index >= 0 && std::size_t(index) < mS.palette.size() ? mS.palette[std::size_t(index)] : kNone;
-    const auto pair = mChestPair.find(index);
-    auto extra = mS.javaFormat.empty() ? readBlockEntity(c) // a Bedrock .sgpk
-                 : pair == mChestPair.end()
-                     ? readJavaBlockEntity(c, block)
-                     : readJavaBlockEntity(c, block, pair->second.dx, pair->second.dz, pair->second.lead);
+    auto extra = mS.javaFormat.empty() ? readBlockEntity(c) : readJava(mS.blocks[cell], c); // empty: a Bedrock .sgpk
     if (extra.empty()) return;
     mS.blockExtras[cell] = std::move(extra);
+  }
+
+  /**
+   * Once all is read: Java blocks without a block entity in the file (it has none for a note block or a plant in a pot,
+   * or was saved without them) whose Bedrock form keeps part of its state there.
+   */
+  void finish() {
+    if (mJava.empty()) return;
+    static constexpr std::size_t kMost = 200'000; // about 40 MB
+    const Compound none;
+    std::vector<BlockExtra> made(mS.palette.size()); // by palette index: the same for all of them
+    std::vector<bool> has(mS.palette.size());
+    for (const auto &[index, java] : mJava) {
+      made[std::size_t(index)] = readJava(index, none);
+      has[std::size_t(index)] = true;
+    }
+    for (std::size_t cell = 0; cell < mS.blocks.size(); cell++) {
+      const auto index = mS.blocks[cell];
+      if (index < 0 || !has[std::size_t(index)]) continue;
+      if (mS.blockExtras.size() >= kMost) break;
+      mS.blockExtras.try_emplace(cell, made[std::size_t(index)]);
+    }
   }
 
   /** Puts a block in the second (liquid) layer. */
@@ -147,6 +163,16 @@ private:
   McStructure &mS;
   std::int32_t mWater = -1;
   std::unordered_map<std::int32_t, Pair> mChestPair; // palette index -> where the other half of the chest is
+  std::unordered_map<std::int32_t, JavaBlock> mJava; // palette index -> a state that goes into the block entity
+
+  BlockExtra readJava(std::int32_t index, const Compound &c) const {
+    static const BlockSpec kNone;
+    const BlockSpec &block = index >= 0 && std::size_t(index) < mS.palette.size() ? mS.palette[std::size_t(index)] : kNone;
+    const auto java = mJava.find(index);
+    const auto pair = mChestPair.find(index);
+    const Pair p = pair == mChestPair.end() ? Pair{} : pair->second;
+    return readJavaBlockEntity(c, block, p.dx, p.dz, p.lead, java == mJava.end() ? nullptr : &java->second);
+  }
 };
 
 /** An int array or int list of three, as x, y, z. */
@@ -316,6 +342,7 @@ McStructure parseLitematic(std::span<const std::uint8_t> data) {
         if (const Compound *c = t->asCompound()) addEntity(s, *c, origin);
     }
   }
+  b.finish();
   return s;
 }
 
@@ -369,6 +396,7 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
           const Compound *d = compoundAt(*c, "Data");
           b.blockEntity(s.index((*pos)[0], (*pos)[1], (*pos)[2]), d ? *d : *c);
         }
+  b.finish();
   // Entities: Pos from the lowest corner.
   if (const List *ents = listAt(*top, "Entities"))
     for (const auto &t : ents->items)
@@ -416,6 +444,7 @@ McStructure parseJavaNbtStructure(std::span<const std::uint8_t> data) {
     b.set(s.index(x, y, z), map[std::size_t(state)], wet[std::size_t(state)]);
     if (const Compound *be = compoundAt(*c, "nbt")) b.blockEntity(s.index(x, y, z), *be);
   }
+  b.finish();
   // Entities: {pos: [x, y, z] from the lowest corner, blockPos, nbt: {id, …}}.
   if (const List *ents = listAt(top, "entities"))
     for (const auto &t : ents->items)
@@ -844,6 +873,7 @@ McStructure parseSgpk(std::span<const std::uint8_t> data) {
       }
     }
   }
+  b.finish();
   return s;
 }
 

@@ -40,7 +40,12 @@ struct BlockData {
   std::shared_ptr<const std::string> nbt; // schematic::BlockExtra::nbt
   bool paired = false;                    // a double chest's half
   int pairX = 0, pairZ = 0;               // the other half, in the world
-  [[nodiscard]] explicit operator bool() const { return nbt != nullptr; }
+  std::int8_t facing = -1;                // a shulker box: the face it opens to (0 down … 5 east), in the world
+  std::optional<float> yaw;               // a head: its Rotation, in the world
+  bool visible = false;                   // seen on a block that holds nothing: a sign's text, a head's direction, a colour
+  [[nodiscard]] explicit operator bool() const { return nbt || facing >= 0 || yaw; }
+  /** Nothing the player would have to own, only the way a head looks: loaded in survival too. */
+  [[nodiscard]] bool onlyTurns() const { return yaw.has_value(); }
 };
 
 /** The block entity of the structure at world cell x, y, z as placed; empty when it has none. */

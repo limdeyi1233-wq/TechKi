@@ -2,10 +2,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <optional>
+#include <tuple>
 
+#include "schematic/BlockUpgrade.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
 
@@ -92,7 +98,7 @@ std::string signSide(const Compound *side) {
   if (const List *m = listAt(*side, "messages"))
     for (std::size_t i = 0; i < m->items.size(); i++) {
       if (i) out += '\n';
-      if (const auto *s = m->items[i]->asString()) out += plainText(*s);
+      out += textOf(m->items[i].get());
     }
   return out;
 }
@@ -105,71 +111,139 @@ std::string trimLines(std::string s) {
   return s.substr(b);
 }
 
-/** A JSON string literal starting at s[i] == '"'; i ends after the closing quote. */
-std::string jsonString(std::string_view s, std::size_t &i) {
-  std::string out;
-  for (i++; i < s.size() && s[i] != '"'; i++) {
-    if (s[i] != '\\' || i + 1 >= s.size()) {
-      out += s[i];
-      continue;
-    }
-    const char e = s[++i];
-    switch (e) {
-    case 'n': out += '\n'; break;
-    case 't': out += ' '; break;
-    case 'u': {
-      if (i + 4 >= s.size()) return out;
-      unsigned cp = 0;
-      for (int k = 1; k <= 4; k++) {
-        const char h = s[i + k];
-        cp = cp * 16 + unsigned(h >= 'a' ? h - 'a' + 10 : h >= 'A' ? h - 'A' + 10 : h - '0');
-      }
-      i += 4;
-      if (cp < 0x80) out += char(cp);
-      else if (cp < 0x800) out += char(0xC0 | (cp >> 6)), out += char(0x80 | (cp & 63));
-      else out += char(0xE0 | (cp >> 12)), out += char(0x80 | ((cp >> 6) & 63)), out += char(0x80 | (cp & 63));
-      break;
-    }
-    default: out += e;
-    }
-  }
-  i++;
-  return out;
+void appendUtf8(std::string &out, unsigned cp) {
+  if (cp < 0x80) out += char(cp);
+  else if (cp < 0x800) out += char(0xC0 | (cp >> 6)), out += char(0x80 | (cp & 63));
+  else if (cp < 0x10000) out += char(0xE0 | (cp >> 12)), out += char(0x80 | ((cp >> 6) & 63)), out += char(0x80 | (cp & 63));
+  else
+    out += char(0xF0 | (cp >> 18)), out += char(0x80 | ((cp >> 12) & 63)), out += char(0x80 | ((cp >> 6) & 63)),
+        out += char(0x80 | (cp & 63));
 }
+
+/** The text of a JSON text component: "…", {"text": …, "extra": […]} or a list of those. */
+class JsonText {
+public:
+  explicit JsonText(std::string_view s) : mS(s) {}
+
+  /** Nothing when it is not JSON: a name that only begins like it ("[Storage]"). */
+  std::optional<std::string> read() {
+    std::string out;
+    if (!value(out, 0)) return std::nullopt;
+    space();
+    return mAt == mS.size() ? std::optional(std::move(out)) : std::nullopt;
+  }
+
+private:
+  std::string_view mS;
+  std::size_t mAt = 0;
+
+  void space() {
+    while (mAt < mS.size() && (mS[mAt] == ' ' || mS[mAt] == '\t' || mS[mAt] == '\n' || mS[mAt] == '\r')) mAt++;
+  }
+  bool take(char c) {
+    space();
+    if (mAt >= mS.size() || mS[mAt] != c) return false;
+    mAt++;
+    return true;
+  }
+
+  std::optional<unsigned> hex4() {
+    if (mAt + 4 > mS.size()) return std::nullopt;
+    unsigned v = 0;
+    const auto r = std::from_chars(mS.data() + mAt, mS.data() + mAt + 4, v, 16);
+    if (r.ptr != mS.data() + mAt + 4) return std::nullopt;
+    mAt += 4;
+    return v;
+  }
+
+  bool string(std::string &out) {
+    if (!take('"')) return false;
+    while (mAt < mS.size()) {
+      const char c = mS[mAt++];
+      if (c == '"') return true;
+      if (c != '\\') {
+        out += c;
+        continue;
+      }
+      if (mAt >= mS.size()) return false;
+      switch (const char e = mS[mAt++]) {
+      case 'n': out += '\n'; break;
+      case 't': out += ' '; break;
+      case 'r':
+      case 'b':
+      case 'f': break;
+      case 'u': {
+        const auto cp = hex4();
+        if (!cp) return false;
+        if (*cp < 0xD800 || *cp > 0xDFFF) {
+          if (*cp) appendUtf8(out, *cp);
+        } else if (*cp < 0xDC00 && mS.substr(mAt, 2) == "\\u") { // two halves of one character
+          const auto back = mAt;
+          mAt += 2;
+          const auto low = hex4();
+          if (!low) return false;
+          if (*low >= 0xDC00 && *low <= 0xDFFF) appendUtf8(out, 0x10000 + ((*cp - 0xD800) << 10) + (*low - 0xDC00));
+          else mAt = back;
+        }
+        break;
+      }
+      default: out += e;
+      }
+    }
+    return false;
+  }
+
+  bool value(std::string &out, int depth) {
+    space();
+    if (depth > 32 || mAt >= mS.size()) return false;
+    const char c = mS[mAt];
+    if (c == '"') return string(out);
+    if (c == '[') {
+      mAt++;
+      space();
+      // Lists of text begin with text: "[1]" is a name.
+      if (mAt >= mS.size() || (depth == 0 && mS[mAt] != '"' && mS[mAt] != '{' && mS[mAt] != '[')) return false;
+      if (take(']')) return true;
+      do {
+        if (!value(out, depth + 1)) return false;
+      } while (take(','));
+      return take(']');
+    }
+    if (c == '{') {
+      mAt++;
+      std::string text, extra;
+      if (!take('}')) {
+        do {
+          std::string key, other;
+          if (!string(key) || !take(':')) return false;
+          if (!value(key == "text" ? text : key == "extra" ? extra : other, depth + 1)) return false;
+        } while (take(','));
+        if (!take('}')) return false;
+      }
+      out += text + extra;
+      return true;
+    }
+    const auto from = mAt;
+    while (mAt < mS.size() && (std::isalnum(static_cast<unsigned char>(mS[mAt])) || mS[mAt] == '-' || mS[mAt] == '+' || mS[mAt] == '.'))
+      mAt++;
+    const auto word = mS.substr(from, mAt - from);
+    if (word.empty() || !(word == "true" || word == "false" || word == "null" || word[0] == '-' || (word[0] >= '0' && word[0] <= '9')))
+      return false;
+    if (word != "null") out += word;
+    return true;
+  }
+};
 
 } // namespace
 
-std::string plainText(std::string_view json) {
-  std::size_t b = 0;
-  while (b < json.size() && json[b] == ' ') b++;
-  if (b >= json.size()) return {};
-  if (json[b] == '"') return jsonString(json, b);
-  if (json[b] != '{' && json[b] != '[') return std::string(json);
-  // Every "text" value, in order (extra parts follow the main one).
-  std::string out;
-  for (std::size_t i = b; i < json.size(); i++) {
-    if (json[i] != '"') continue;
-    const auto key = jsonString(json, i);
-    std::size_t j = i;
-    while (j < json.size() && json[j] == ' ') j++;
-    if (j < json.size() && json[j] == ':') {
-      j++;
-      while (j < json.size() && json[j] == ' ') j++;
-      if (j < json.size() && json[j] == '"') {
-        const auto value = jsonString(json, j);
-        if (key == "text") out += value;
-        i = j - 1;
-        continue;
-      }
-    }
-    i--;
-  }
-  return out;
+std::string plainText(std::string_view s) {
+  const auto b = s.find_first_not_of(' ');
+  if (b == std::string_view::npos || s == "null") return {};
+  if (s[b] == '"' || s[b] == '{' || s[b] == '[')
+    if (auto text = JsonText(s.substr(b)).read()) return std::move(*text);
+  return std::string(s);
 }
 
-namespace {
-
-/** Text of a name or sign line: a JSON string (older Java), a text compound (Java 1.21.5+) or plain text. */
 std::string textOf(const Tag *t) {
   if (!t) return {};
   if (const auto *s = t->asString()) return plainText(*s);
@@ -184,8 +258,15 @@ std::string textOf(const Tag *t) {
   return out;
 }
 
+namespace {
+
 /** The name an item was given (an anvil, a name tag): Bedrock tag.display.Name, Java custom_name / display.Name. */
 std::string itemName(const Compound &item) {
+  if (item.find("Name")) { // Bedrock: the name as it is
+    const Compound *tag = compoundAt(item, "tag");
+    const Compound *display = tag ? compoundAt(*tag, "display") : nullptr;
+    return display ? stringAt(*display, "Name") : std::string();
+  }
   if (const Compound *comp = compoundAt(item, "components"))
     if (const Tag *n = comp->find("minecraft:custom_name")) return textOf(n);
   if (const Compound *tag = compoundAt(item, "tag"))
@@ -194,12 +275,14 @@ std::string itemName(const Compound &item) {
   return {};
 }
 
+/** Blocks whose items' slots are their places in the list (no "Slot"): chiseled bookshelves, shelves. */
+bool byPlace(std::string_view b) { return b == "chiseled_bookshelf" || b.ends_with("_shelf"); }
+
 /** Bedrock blocks whose Java "Items" list converts slot for slot. */
 bool holdsItems(std::string_view b) {
   auto has = [&](std::string_view part) { return b.find(part) != std::string_view::npos; };
   return (has("chest") && !has("ender")) || has("barrel") || b == "hopper" || b == "dispenser" || b == "dropper" ||
-         has("furnace") || has("smoker") || b == "brewing_stand" || has("shulker_box") || b == "chiseled_bookshelf" ||
-         b == "crafter";
+         has("furnace") || has("smoker") || b == "brewing_stand" || has("shulker_box") || b == "crafter" || byPlace(b);
 }
 
 bool javaItemOk(const Compound &item) {
@@ -250,6 +333,39 @@ void writeJavaContents(nbt::Writer &w, const Compound &item, int depth) {
   w.endList();
 }
 
+/** A Java book's own compound: its component (1.20.5+) or tag. */
+const Compound *javaBook(const Compound &item) {
+  if (const Compound *comp = compoundAt(item, "components"))
+    for (const char *key : {"minecraft:written_book_content", "minecraft:writable_book_content"})
+      if (const Compound *book = compoundAt(*comp, key)) return book;
+  return compoundAt(item, "tag");
+}
+
+/** A book's pages, title and author. */
+void writeJavaBook(nbt::Writer &w, const Compound &item) {
+  const Compound *book = javaBook(item);
+  const List *pages = book ? listAt(*book, "pages") : nullptr;
+  if (!pages) return;
+  const auto text = [](const Tag *t) { // the text, or {raw: the text, filtered}
+    const Compound *c = t ? t->asCompound() : nullptr;
+    const Tag *raw = c ? c->find("raw") : nullptr;
+    return textOf(raw ? raw : t);
+  };
+  w.beginList("pages", nbt::TagType::Compound);
+  for (const auto &page : pages->items) {
+    w.beginCompound({});
+    w.stringTag("photoname", "");
+    w.stringTag("text", text(page.get()));
+    w.endCompound();
+  }
+  w.endList();
+  if (const auto title = text(book->find("title")); !title.empty()) {
+    w.stringTag("title", title);
+    w.stringTag("author", stringAt(*book, "author"));
+    w.intTag("generation", std::int32_t(intAt(*book, "generation", 0)));
+  }
+}
+
 /** One item in Bedrock form, into the open compound: Name, Count, Damage (aux), Slot, tag {display, Damage, ench, Items}. */
 void writeJavaItem(nbt::Writer &w, const Compound &item, int slot, int depth) {
   int aux = 0;
@@ -268,6 +384,7 @@ void writeJavaItem(nbt::Writer &w, const Compound &item, int slot, int depth) {
   javaEnchantments(item, ench);
   nbt::Writer inner;
   writeJavaContents(inner, item, depth);
+  if (id == "minecraft:written_book" || id == "minecraft:writable_book") writeJavaBook(inner, item);
   if (name.empty() && damage <= 0 && ench.empty() && inner.bytes().empty()) return;
   w.beginCompound("tag");
   if (!name.empty()) {
@@ -334,7 +451,7 @@ void writeJavaSign(nbt::Writer &w, const Compound &c) {
 BlockExtra readShown(const Compound &c, bool java) {
   BlockExtra out;
   readItems(out, listAt(c, "Items"), 0, java);
-  for (const char *one : {"RecordItem", "book", "Book", "item"}) // jukebox, lectern, decorated pot
+  for (const char *one : {"RecordItem", "book", "Book", "item", "Item"}) // jukebox, lectern, decorated pot, item frame
     if (const Compound *item = compoundAt(c, one)) readItem(out, *item, 0, java);
   if (const List *items = listAt(c, "Items"))
     for (const auto &t : items->items)
@@ -370,16 +487,53 @@ BlockExtra readShown(const Compound &c, bool java) {
   return out;
 }
 
+/** A plant that stands in a pot, as the one item it is. */
+void addPlant(BlockExtra &out, BlockSpec plant) {
+  upgradeBedrockBlock(plant);
+  if (const auto item = heldItemFor(plant).first; !item.empty()) addItem(out, item, 1, false);
+}
+
+/** Where a head on the floor looks: "Rotation" in degrees, or "Rot" in sixteenths (old files). */
+float headYaw(const Compound &c) {
+  if (const Tag *t = c.find("Rot")) return float(t->asInt(0)) * 22.5f;
+  const Tag *t = c.find("Rotation");
+  const auto *yaw = t ? std::get_if<float>(&t->value) : nullptr;
+  return yaw && std::isfinite(*yaw) ? *yaw : 0;
+}
+
 } // namespace
 
 BlockExtra readBlockEntity(const Compound &c) {
   BlockExtra out = readShown(c, false);
   const auto id = stringAt(c, "id");
-  if (id == "Skull") out.head = int(intAt(c, "SkullType", -1));
-  if (id != "PistonArm" && id != "MovingBlock") {
+  const bool box = id == "ShulkerBox", head = id == "Skull", piston = id == "PistonArm";
+  if (box) out.facing = std::int8_t(std::clamp<std::int64_t>(intAt(c, "facing", 0), 0, 5));
+  if (head) {
+    out.head = int(intAt(c, "SkullType", -1));
+    out.yaw = headYaw(c);
+  }
+  if (id == "Music") out.note = int(std::clamp<std::int64_t>(intAt(c, "note", 0), 0, 24));
+  if (const Compound *plant = compoundAt(c, "PlantBlock")) {
+    BlockSpec b;
+    b.name = stringAt(*plant, "name");
+    b.version = std::int32_t(intAt(*plant, "version", 0));
+    if (const Compound *states = compoundAt(*plant, "states"))
+      for (const auto &[k, v] : states->entries) {
+        if (const auto *str = v->asString()) b.states.emplace(k, *str);
+        else b.states.emplace(k, std::int32_t(v->asInt()));
+      }
+    if (!b.name.empty()) addPlant(out, std::move(b));
+  }
+  // A block on its way holds places in the world; a piston all the way out only the names of what it pushed there.
+  const bool still = piston && intAt(c, "State", 0) == 2 && intAt(c, "NewState", 0) == 2;
+  if (id != "MovingBlock" && (!piston || still)) {
     nbt::Writer w;
-    for (const auto &[k, t] : c.entries)
-      if (k != "x" && k != "y" && k != "z" && k != "pairx" && k != "pairz") w.tag(k, *t);
+    for (const auto &[k, t] : c.entries) {
+      if (k == "x" || k == "y" || k == "z" || k == "pairx" || k == "pairz") continue;
+      if ((box && k == "facing") || (head && (k == "Rotation" || k == "Rot"))) continue; // turned with the placement
+      if (piston && (k == "AttachedBlocks" || k == "BreakBlocks")) continue;
+      w.tag(k, *t);
+    }
     out.nbt = std::make_shared<const std::string>(w.bytes());
   }
   if (c.find("pairx") && c.find("pairz") && c.find("x") && c.find("z")) {
@@ -392,24 +546,203 @@ BlockExtra readBlockEntity(const Compound &c) {
   return out;
 }
 
-BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pairDx, int pairDz, bool lead) {
+namespace {
+
+std::string_view shortOf(std::string_view name) {
+  if (const auto p = name.find(':'); p != std::string_view::npos) name.remove_prefix(p + 1);
+  return name;
+}
+
+std::string_view propOf(const JavaBlock &java, std::string_view key) {
+  const auto it = java.props.find(key);
+  return it == java.props.end() ? std::string_view() : std::string_view(it->second);
+}
+
+int numberOf(std::string_view s) {
+  int v = 0;
+  return std::from_chars(s.data(), s.data() + s.size(), v).ec == std::errc() ? v : 0;
+}
+
+/** Heads and skulls, on the floor (rotation) or a wall. */
+bool isJavaHead(std::string_view n) { return (n.ends_with("_head") || n.ends_with("_skull")) && n != "piston_head"; }
+
+/** The plant of a "potted_oak_sapling", as a block of its own. */
+std::optional<BlockSpec> pottedPlant(std::string_view javaName) {
+  constexpr std::string_view kPotted = "potted_";
+  if (!javaName.starts_with(kPotted)) return std::nullopt;
+  std::string plant(javaName.substr(kPotted.size()));
+  if (plant.ends_with("azalea_bush")) plant.resize(plant.size() - 5);
+  // As in the hand: a sapling not grown yet, bamboo without leaves.
+  const auto c = javaToBedrock({"minecraft:" + plant,
+                                {{"age", "0"}, {"stage", "0"}, {"leaves", "none"}, {"hanging", "false"}, {"waterlogged", "false"}}});
+  return c ? std::optional(c->block) : std::nullopt;
+}
+
+/** The game version the names and states of Java blocks are converted to (1.21.60), as blocks in NBT say it. */
+constexpr std::int32_t kStatesVersion = 18168865;
+
+/** The code Bedrock (and Java until 1.20.4) has for a banner pattern's name. */
+std::string_view patternCode(std::string_view name) {
+  static const std::map<std::string_view, std::string_view> kCodes = {
+      {"border", "bo"},           {"bricks", "bri"},           {"circle", "mc"},
+      {"creeper", "cre"},         {"skull", "sku"},            {"cross", "cr"},
+      {"curly_border", "cbo"},    {"diagonal_left", "ld"},     {"diagonal_up_right", "rd"},
+      {"diagonal_up_left", "lud"}, {"diagonal_right", "rud"},  {"flower", "flo"},
+      {"gradient", "gra"},        {"gradient_up", "gru"},      {"half_horizontal", "hh"},
+      {"half_horizontal_bottom", "hhb"}, {"half_vertical", "vh"}, {"half_vertical_right", "vhr"},
+      {"mojang", "moj"},          {"rhombus", "mr"},           {"small_stripes", "ss"},
+      {"square_bottom_left", "bl"}, {"square_bottom_right", "br"}, {"square_top_left", "tl"},
+      {"square_top_right", "tr"}, {"straight_cross", "sc"},    {"stripe_bottom", "bs"},
+      {"stripe_center", "cs"},    {"stripe_downleft", "dls"},  {"stripe_downright", "drs"},
+      {"stripe_left", "ls"},      {"stripe_middle", "ms"},     {"stripe_right", "rs"},
+      {"stripe_top", "ts"},       {"triangle_bottom", "bt"},   {"triangle_top", "tt"},
+      {"triangles_bottom", "bts"}, {"triangles_top", "tts"},   {"piglin", "pig"},
+      {"globe", "glb"},           {"flow", "flw"},             {"guster", "gus"}};
+  const auto it = kCodes.find(shortOf(name));
+  return it == kCodes.end() ? std::string_view() : it->second;
+}
+
+/** A banner's patterns: patterns [{pattern: name, color: "red"}] (1.20.5+) or Patterns [{Pattern: code, Color: 14}]. */
+void writeJavaPatterns(nbt::Writer &w, const Compound &c) {
+  std::vector<std::pair<std::string, int>> found; // code, colour in Java order
+  if (const List *l = listAt(c, "patterns")) {
+    for (const auto &t : l->items)
+      if (const Compound *p = t->asCompound()) {
+        const auto color = stringAt(*p, "color");
+        const auto dye = std::find(kDyes.begin(), kDyes.end(), color);
+        if (const auto code = patternCode(stringAt(*p, "pattern")); !code.empty() && dye != kDyes.end())
+          found.emplace_back(code, int(dye - kDyes.begin()));
+      }
+  } else if (const List *old = listAt(c, "Patterns")) {
+    for (const auto &t : old->items)
+      if (const Compound *p = t->asCompound())
+        if (const auto code = stringAt(*p, "Pattern"); !code.empty() && code != "b")
+          found.emplace_back(code, int(std::clamp<std::int64_t>(intAt(*p, "Color", 0), 0, 15)));
+  }
+  if (found.empty()) return;
+  w.beginList("Patterns", nbt::TagType::Compound);
+  for (const auto &[code, dye] : found) {
+    w.beginCompound({});
+    w.stringTag("Pattern", code);
+    w.intTag("Color", 15 - dye);
+    w.endCompound();
+  }
+  w.endList();
+}
+
+/** What Java has in the block's state and Bedrock in the block entity. */
+void writeJavaState(nbt::Writer &w, BlockExtra &out, const JavaBlock &java) {
+  const auto n = shortOf(java.name);
+  if (n.ends_with("shulker_box")) {
+    static constexpr std::array<std::string_view, 6> kFaces = {"down", "up", "north", "south", "west", "east"};
+    const auto face = std::find(kFaces.begin(), kFaces.end(), propOf(java, "facing"));
+    out.facing = std::int8_t(face == kFaces.end() ? 1 : face - kFaces.begin());
+  } else if (isJavaHead(n)) {
+    if (n.find("wall_") == std::string_view::npos) out.yaw = float(numberOf(propOf(java, "rotation")) & 15) * 22.5f;
+  } else if (n == "note_block") {
+    out.note = std::clamp(numberOf(propOf(java, "note")), 0, 24);
+    w.byteTag("note", std::int8_t(out.note));
+  } else if (const auto plant = pottedPlant(n)) {
+    w.beginCompound("PlantBlock");
+    w.stringTag("name", plant->name);
+    w.beginCompound("states");
+    for (const auto &[k, v] : plant->states) {
+      if (const auto *str = std::get_if<std::string>(&v)) w.stringTag(k, *str);
+      else if (k.ends_with("_bit") || k == "hanging") w.byteTag(k, std::int8_t(std::get<std::int32_t>(v)));
+      else w.intTag(k, std::get<std::int32_t>(v));
+    }
+    w.endCompound();
+    w.intTag("version", kStatesVersion);
+    w.endCompound();
+    addPlant(out, *plant);
+  } else if ((n == "piston" || n == "sticky_piston") && propOf(java, "extended") == "true") {
+    w.floatTag("Progress", 1);
+    w.floatTag("LastProgress", 1);
+    w.byteTag("State", 2); // out
+    w.byteTag("NewState", 2);
+    w.byteTag("Sticky", n == "sticky_piston" ? 1 : 0);
+  }
+}
+
+} // namespace
+
+bool stateInBlockEntity(const JavaBlock &java) {
+  const auto n = shortOf(java.name);
+  return n.ends_with("shulker_box") || n.ends_with("_bed") || n.ends_with("_banner") || n.starts_with("potted_") ||
+         (isJavaHead(n) && n.find("wall_") == std::string_view::npos) ||
+         (n == "note_block" && numberOf(propOf(java, "note"))) ||
+         ((n == "piston" || n == "sticky_piston") && propOf(java, "extended") == "true");
+}
+
+BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pairDx, int pairDz, bool lead,
+                               const JavaBlock *java) {
   BlockExtra out = readShown(c, true);
-  std::string_view b = block.name;
-  if (b.substr(0, 10) == "minecraft:") b.remove_prefix(10);
+  const auto b = shortOf(block.name);
   nbt::Writer w;
-  const bool brewing = b == "brewing_stand";
+  if (java) writeJavaState(w, out, *java);
+  // Java counts a brewing stand's slots from the bottles, Bedrock from the ingredient.
+  const auto slotOf = [brewing = b == "brewing_stand"](int slot) {
+    return brewing && slot >= 0 && slot <= 4 ? std::array{1, 2, 3, 0, 4}[std::size_t(slot)] : slot;
+  };
+  for (auto &slot : out.slots) slot.slot = slotOf(slot.slot);
   if (holdsItems(b)) {
-    w.beginList("Items", nbt::TagType::Compound);
+    std::map<int, const Compound *> at;
     if (const List *items = listAt(c, "Items"))
       for (const auto &t : items->items)
-        if (const Compound *item = t->asCompound(); item && javaItemOk(*item)) {
-          int slot = int(intAt(*item, "Slot", 0));
-          if (brewing && slot >= 0 && slot <= 4) slot = std::array{1, 2, 3, 0, 4}[std::size_t(slot)];
+        if (const Compound *item = t->asCompound(); item && javaItemOk(*item)) at[slotOf(int(intAt(*item, "Slot", 0)))] = item;
+    w.beginList("Items", nbt::TagType::Compound);
+    int next = 0;
+    for (const auto &[slot, item] : at) {
+      if (byPlace(b)) {
+        if (slot < next || slot >= 6) continue;
+        for (; next < slot; next++) { // an empty place
           w.beginCompound({});
-          writeJavaItem(w, *item, slot, 0);
+          w.stringTag("Name", "");
+          w.byteTag("Count", 0);
+          w.shortTag("Damage", 0);
+          w.byteTag("WasPickedUp", 0);
           w.endCompound();
         }
+        next++;
+      }
+      w.beginCompound({});
+      writeJavaItem(w, *item, byPlace(b) ? -1 : slot, 0);
+      w.endCompound();
+    }
     w.endList();
+  }
+  if (b == "chiseled_bookshelf") w.intTag("LastInteractedSlot", std::int32_t(intAt(c, "last_interacted_slot", -1)) + 1);
+  if (b == "crafter")
+    if (const Tag *t = c.find("disabled_slots"))
+      if (const auto *slots = std::get_if<std::vector<std::int32_t>>(&t->value)) {
+        int off = 0;
+        for (const auto slot : *slots)
+          if (slot >= 0 && slot < 9) off |= 1 << slot;
+        w.shortTag("disabled_slots", std::int16_t(off));
+      }
+  if (b == "lectern")
+    if (const Compound *book = compoundAt(c, "Book"); book && javaItemOk(*book)) {
+      const Compound *inside = javaBook(*book);
+      const List *pages = inside ? listAt(*inside, "pages") : nullptr;
+      w.byteTag("hasBook", 1);
+      w.beginCompound("book");
+      writeJavaItem(w, *book, -1, 0);
+      w.endCompound();
+      w.intTag("page", std::int32_t(intAt(c, "Page", 0)));
+      w.intTag("totalPages", std::int32_t(pages ? std::max<std::size_t>(pages->size(), 1) : 1));
+    }
+  if (b == "decorated_pot") {
+    if (const List *sherds = listAt(c, "sherds"); sherds && !sherds->items.empty()) {
+      w.beginList("sherds", nbt::TagType::String);
+      for (const auto &t : sherds->items)
+        if (const auto *name = t->asString()) w.stringTag({}, *name);
+      w.endList();
+    }
+    if (const Compound *item = compoundAt(c, "item"); item && javaItemOk(*item)) {
+      w.beginCompound("item");
+      writeJavaItem(w, *item, -1, 0);
+      w.endCompound();
+    }
   }
   if (b == "jukebox")
     if (const Compound *record = compoundAt(c, "RecordItem"); record && javaItemOk(*record)) {
@@ -426,12 +759,15 @@ BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pa
   if ((b == "standing_banner" || b == "wall_banner") && block.color >= 0) {
     w.intTag("Base", 15 - block.color);
     w.intTag("Type", 0);
+    writeJavaPatterns(w, c);
   }
   if (std::abs(pairDx) + std::abs(pairDz) == 1 && (b == "chest" || b == "trapped_chest")) {
     out.pairDx = std::int8_t(pairDx);
     out.pairDz = std::int8_t(pairDz);
     w.byteTag("pairlead", lead ? 1 : 0);
   }
+  // As the block says: without it the game takes a skeleton's.
+  if ((b.ends_with("_head") || b.ends_with("_skull")) && (out.yaw || !w.bytes().empty())) w.byteTag("SkullType", -1);
   if (!w.bytes().empty()) out.nbt = std::make_shared<const std::string>(w.bytes());
   return out;
 }
@@ -463,19 +799,27 @@ bool takesColor(std::string_view name) {
 void splitByBlockEntity(McStructure &s) {
   static constexpr std::array<const char *, 7> kHeads = {"skeleton_skull", "wither_skeleton_skull", "zombie_head", "player_head",
                                                          "creeper_head",   "dragon_head",           "piglin_head"};
-  std::map<std::pair<std::int32_t, int>, std::int32_t> split; // (palette, colour or head) -> palette entry
+  std::map<std::tuple<std::int32_t, int, int, int>, std::int32_t> split; // (palette, colour, head, turn) -> palette entry
   for (const auto &[cell, extra] : s.blockExtras) {
     if (cell >= s.blocks.size()) continue;
     const auto i = s.blocks[cell];
     if (i < 0 || std::size_t(i) >= s.palette.size()) continue;
     const auto &spec = s.palette[std::size_t(i)];
-    const bool head = extra.head > 0 && extra.head < int(kHeads.size()) && spec.name == "minecraft:skeleton_skull";
-    if (!head && (extra.color < 0 || !takesColor(spec.name) || spec.color == extra.color)) continue;
-    auto [it, fresh] = split.try_emplace({i, head ? extra.head : extra.color}, 0);
+    const int head = extra.head > 0 && extra.head < int(kHeads.size()) && spec.name == "minecraft:skeleton_skull" ? extra.head : -1;
+    const int color = extra.color >= 0 && takesColor(spec.name) && spec.color != extra.color ? extra.color : -1;
+    int turn = -1;
+    if (extra.facing >= 0 && spec.name.ends_with("shulker_box")) turn = extra.facing;
+    if (extra.yaw)
+      if (const auto it = spec.states.find("facing_direction"); it != spec.states.end())
+        if (const auto *up = std::get_if<std::int32_t>(&it->second); up && *up == 1) // on the floor
+          turn = int(std::lround(std::remainder(*extra.yaw, 360.0f) / 22.5f)) & 15;
+    if (head < 0 && color < 0 && turn < 0) continue;
+    auto [it, fresh] = split.try_emplace({i, color, head, turn}, 0);
     if (fresh) {
       BlockSpec copy = spec;
-      if (head) copy.name = std::string("minecraft:") + kHeads[std::size_t(extra.head)];
-      else copy.color = std::int8_t(extra.color);
+      if (head >= 0) copy.name = std::string("minecraft:") + kHeads[std::size_t(head)];
+      if (color >= 0) copy.color = std::int8_t(color);
+      copy.turn = std::int8_t(turn);
       s.palette.push_back(std::move(copy));
       it->second = std::int32_t(s.palette.size() - 1);
     }

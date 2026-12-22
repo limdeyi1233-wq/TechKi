@@ -1182,7 +1182,7 @@ static void testBlockEntities(const char *dir) {
   };
   // Java: chest with a box inside, a sign with JSON text on both sides, a red bed (colour from the name).
   const auto j = schematic::loadStructure(std::string(dir) + "/sgpk_java_be.sgpk");
-  CHECK(j.blockExtras.size() == 2);
+  CHECK(j.blockExtras.size() == 3); // the chest, the sign, and the bed's colour, which its state has in Java
   const auto &chest = j.blockExtras.at(j.index(0, 0, 0));
   CHECK(chest.items.size() == 3);
   const auto jm = schematic::countMaterials(j, 0, 0);
@@ -1598,8 +1598,8 @@ static void testBlockEntityData(const char *dir) {
   const auto j = schematic::loadStructure(std::string(dir) + "/sgpk_java_be.sgpk");
   const auto &chest = j.blockExtras.at(j.index(0, 0, 0));
   CHECK(chest.nbt && chest.slots.size() >= 2);
-  if (const auto *bedExtra = j.blockExtras.count(j.index(2, 0, 0)) ? &j.blockExtras.at(j.index(2, 0, 0)) : nullptr) {
-    const auto r = itemsOf(*bedExtra);
+  {
+    const auto r = itemsOf(j.blockExtras.at(j.index(2, 0, 0)));
     CHECK(r.tag && r.tag->asCompound()->find("color") && r.tag->asCompound()->find("color")->asInt() == 14);
   }
   const auto b = schematic::loadStructure(std::string(dir) + "/sgpk_bedrock_be.sgpk");
@@ -3498,6 +3498,7 @@ int testVersions(); // tests/VersionsTest.cpp: failures
 int testTurning(int part, int parts); // tests/TurnTest.cpp: failures
 int testBlockStates(); // tests/StatesTest.cpp: failures
 int testPieces(); // tests/PiecesTest.cpp: failures
+int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testShapesTurning(int part, int parts);
 int testGameObjects(); // tests/GameObjectsTest.cpp: failures
 int testDamagedFiles(const std::string &dir, int part, int runs); // tests/DamagedTest.cpp: failures, 6 parts
@@ -3572,6 +3573,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testVersions());
   TEST(gFailures += testBlockStates());
   TEST(gFailures += testPieces());
+  TEST(gFailures += testBlockData());
   TEST(gFailures += testGameObjects());
   TEST(testWriteSgpk());
   TEST(testMips());

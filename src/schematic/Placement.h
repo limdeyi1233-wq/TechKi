@@ -58,4 +58,10 @@ bool layerShown(const Placement &p, int y);
 /** Block states as they must look in the world after the transform. */
 StateMap transformStates(const StateMap &states, const Transform &t);
 
+/** A side as facing_direction counts them (0 down, 1 up, 2 north, 3 south, 4 west, 5 east) after the transform. */
+int turnedFace(int face, const Transform &t);
+
+/** The block as it must look in the world after the transform: its states, and what only its block entity has (turn). */
+BlockSpec transformBlock(BlockSpec b, const Transform &t);
+
 } // namespace lamium::schematic

@@ -84,6 +84,7 @@ Rule ruleFor(const BlockSpec &want) {
     if (attached) r.faces = bit(*fd);
     else if (into) r.faces = bit(oppositeFace(*fd));
   }
+  if (want.turn >= 0 && want.turn < 6 && n.ends_with("shulker_box")) r.faces = bit(want.turn); // 盖子朝点的那一面
   if (n.find("amethyst") != std::string_view::npos)
     if (const auto *bf = strState(want, "minecraft:block_face"))
       if (const int f = faceByName(*bf); f >= 0) r.faces = bit(f);
@@ -120,6 +121,10 @@ Rule ruleFor(const BlockSpec &want) {
     if (const auto *a = strState(want, "attachment"))
       r.faces = *a == "standing" ? bit(1) : *a == "hanging" ? bit(0) : kSides;
   return r;
+}
+
+bool turnsLater(const BlockSpec &want, bool creative) {
+  return creative || want.turn < 0 || !shortOf(want.name).ends_with("shulker_box");
 }
 
 bool isInteractive(std::string_view name) {
@@ -513,6 +518,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   auto supportPending = [&](const BlockSpec &w, const Vec3i &t) {
     return q.attachLast && attaches(w) ? pending(w, t, false) : std::nullopt;
   };
+  auto fixable = [&](const BlockSpec &w) { return q.canFix && turnsLater(w, q.creative); };
   auto wrongFacing = [&](const BlockSpec &w) {
     const int need = bedFacing(w);
     return need >= 0 && q.facing >= 0 && q.facing != need;
@@ -535,7 +541,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
         if (beyond(q.hit, f) == d.target) prefer = f;
     const auto c = clickInto(q, w, d.target, world, prefer);
     if (!c || !c->exact) {
-      auto first = c && (q.patient || !q.canFix) ? exactSoon(w, d.target) : std::nullopt;
+      auto first = c && (q.patient || !fixable(w)) ? exactSoon(w, d.target) : std::nullopt;
       if (!first) first = supportPending(w, d.target);
       if (first) {
         d.why = Why::WaitSupport;
@@ -623,7 +629,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   auto direct = q;
   direct.airPlace = false;
   if (const auto c = clickInto(direct, pw, p, world, q.hitFace)) {
-    if (!c->exact && !q.canFix && exactSoon(pw, p)) return block(Why::WaitSupport);
+    if (!c->exact && !fixable(pw) && exactSoon(pw, p)) return block(Why::WaitSupport);
     d.action = Action::Redirect;
     d.click = *c;
   } else if (noFloor(pw, p)) {

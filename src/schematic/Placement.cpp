@@ -187,6 +187,13 @@ int turnRail(int v, const Transform &t) {
   return v;
 }
 
+/** A direction in sixteenths of a turn, clockwise from north. */
+int turnSixteenth(int q, const Transform &t) {
+  if (t.mirrorX) q = -q;
+  if (t.mirrorZ) q = 8 - q;
+  return (q + 4 * t.rot) & 15;
+}
+
 /** The value of a state after the turn; states is the whole block (some names mean different things by block). */
 StateValue turnValue(const StateMap &states, std::string_view name, const StateValue &value, const Transform &t) {
   const bool flipped = t.mirrorX != t.mirrorZ, quarter = t.rot & 1; // left and right change places; x and z do
@@ -219,10 +226,7 @@ StateValue turnValue(const StateMap &states, std::string_view name, const StateV
     return value;
   }
   const int v = std::get<std::int32_t>(value);
-  if (name == "facing_direction") {
-    const int c = facingToCard(v);
-    return c < 0 ? v : kCardToFacing[std::size_t(mapCard(c, t))];
-  }
+  if (name == "facing_direction") return turnedFace(v, t);
   if (name == "direction" && v >= 0 && v < 4) {
     if (has(states, "upside_down_bit") && has(states, "open_bit")) { // trapdoors count like stairs
       return kCardToWeirdo[std::size_t(mapCard(kWeirdoToCard[std::size_t(v)], t))];
@@ -234,12 +238,7 @@ StateValue turnValue(const StateMap &states, std::string_view name, const StateV
   if (name == "weirdo_direction" && v >= 0 && v < 4)
     return kCardToWeirdo[std::size_t(mapCard(kWeirdoToCard[std::size_t(v)], t))];
   if (name == "ground_sign_direction" && v >= 0 && v < 16) {
-    // 0 south, 4 west, 8 north, 12 east -> sixteenths clockwise from north.
-    int q = (v - 8 + 16) % 16;
-    if (t.mirrorX) q = (16 - q) % 16;
-    if (t.mirrorZ) q = (8 - q + 16) % 16;
-    q = (q + 4 * t.rot) % 16;
-    return (q + 8) % 16;
+    return (turnSixteenth(v - 8, t) + 8) & 15; // 0 south, 4 west, 8 north, 12 east
   }
   if (name == "door_hinge_bit") return flipped ? (v ? 0 : 1) : v;
   if (name == "powered_shelf_type") return flipped && (v == 1 || v == 3) ? 4 - v : v; // 1 right, 2 middle, 3 left
@@ -260,6 +259,17 @@ StateValue turnValue(const StateMap &states, std::string_view name, const StateV
 }
 
 } // namespace
+
+int turnedFace(int face, const Transform &t) {
+  const int c = facingToCard(face);
+  return c < 0 ? face : kCardToFacing[std::size_t(mapCard(c, t))];
+}
+
+BlockSpec transformBlock(BlockSpec b, const Transform &t) {
+  b.states = transformStates(b.states, t);
+  if (b.turn >= 0) b.turn = std::int8_t(b.name.ends_with("shulker_box") ? turnedFace(b.turn, t) : turnSixteenth(b.turn, t));
+  return b;
+}
 
 StateMap transformStates(const StateMap &states, const Transform &t) {
   if (t.isIdentity()) return states;

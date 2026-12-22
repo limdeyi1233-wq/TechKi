@@ -488,6 +488,7 @@ bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette, bool 
   }
   const auto &want = plan.expected[std::size_t(palette)];
   if (want.states.count("head_piece_bit")) return false; // 床：转方向就是换一格放床头，不动
+  if (!se::turnsLater(want, server::creativeMode())) return false; // 生存里的潜影盒
   if (auto half = want.states.find("upper_block_bit"); half != want.states.end()) {
     // 门：两半都存着朝向和合页，一起改；高的植物没有方向，不用管
     const auto *upper = std::get_if<std::int32_t>(&half->second);

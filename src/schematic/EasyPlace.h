@@ -28,6 +28,11 @@ struct Rule {
 };
 Rule ruleFor(const BlockSpec &want);
 
+/**
+ * 放歪了以后单人世界里能不能改成投影的方向。潜影盒的方向在它的附加数据里，生存里不去动（里面可能装着东西），要一次点对。
+ */
+bool turnsLater(const BlockSpec &want, bool creative);
+
 /** 点了会打开、切换的方块（箱子、门、按钮……）：不拿来贴着放，也不拦对它们的点击。 */
 bool isInteractive(std::string_view name);
 /**

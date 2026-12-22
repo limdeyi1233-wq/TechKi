@@ -591,6 +591,26 @@ Shape turned(Shape s, int sixteenths) {
   return s;
 }
 
+/** The second box of these darker: seen as another part, where both have one texture. */
+Shape twoParts(const Box &main, const Box &other) {
+  Shape s = boxes({main, other});
+  const auto n = boxes({main}).quads.size() - 1; // the side they touch on is left out
+  for (std::size_t i = s.quads.size() - n; i < s.quads.size(); i++) s.quads[i].shade *= 0.6f;
+  return s;
+}
+
+/** A shulker box: the lid, and under it a stripe of the box, darker, so that one sees where it opens to. */
+Shape shulkerBox(int opensTo) {
+  static constexpr Box kLid[6] = {{0, 0, 0, 16, 12, 16}, {0, 4, 0, 16, 16, 16}, {0, 0, 0, 16, 16, 12},
+                                  {0, 0, 4, 16, 16, 16}, {0, 0, 0, 12, 16, 16}, {4, 0, 0, 16, 16, 16}};
+  static constexpr Box kBox[6] = {{0, 12, 0, 16, 16, 16}, {0, 0, 0, 16, 4, 16}, {0, 0, 12, 16, 16, 16},
+                                  {0, 0, 0, 16, 16, 4},   {12, 0, 0, 16, 16, 16}, {0, 0, 0, 4, 16, 16}};
+  if (opensTo < 0 || opensTo > 5) return cube();
+  Shape s = twoParts(kLid[opensTo], kBox[opensTo]);
+  s.full = true;
+  return s;
+}
+
 /** Pressed against the block it is on; facing_direction is where it sticks out to. */
 Shape button(const BlockSpec &b) {
   const int deep = intState(b, "button_pressed_bit") ? 1 : 2, f = intState(b, "facing_direction", 1);
@@ -981,8 +1001,11 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   if (n == "decorated_pot") return boxes({{1, 0, 1, 15, 16, 15}});
   if (n.ends_with("skull") || n.ends_with("_head")) {
     const int f = intState(b, "facing_direction", 1);
-    return f < 2 ? boxes({{4, 0, 4, 12, 8, 12}}) : facing(boxes({{4, 4, 8, 12, 12, 16}}), f); // on a wall
+    if (f >= 2) return facing(boxes({{4, 4, 8, 12, 12, 16}}), f); // on a wall
+    if (b.turn < 0) return boxes({{4, 0, 4, 12, 8, 12}});
+    return turned(twoParts({4, 0, 4, 12, 8, 12}, {7, 2, 12, 9, 4, 13}), (b.turn + 8) & 15); // with a nose, to the south
   }
+  if (n.ends_with("shulker_box")) return shulkerBox(b.turn);
   if (n == "chain" || n.ends_with("_chain")) {
     const auto axis = strState(b, "pillar_axis");
     return post(1, axis.empty() ? 'y' : axis[0]);

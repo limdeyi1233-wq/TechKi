@@ -53,7 +53,30 @@ public:
     need(len);
     std::string s(reinterpret_cast<const char *>(mData.data() + mPos), len);
     mPos += len;
-    return s;
+    return mBig ? fromModified(std::move(s)) : s;
+  }
+
+  /** Java's "modified UTF-8" as plain UTF-8: there an emoji is two surrogates of three bytes each, NUL is C0 80. */
+  static std::string fromModified(std::string s) {
+    if (s.find_first_of("\xED\xC0") == std::string::npos) return s;
+    std::string out;
+    out.reserve(s.size());
+    const auto at = [&s](std::size_t i) { return i < s.size() ? unsigned(static_cast<unsigned char>(s[i])) : 0u; };
+    for (std::size_t i = 0; i < s.size();) {
+      if (at(i) == 0xC0 && at(i + 1) == 0x80) {
+        i += 2;
+      } else if (at(i) == 0xED && (at(i + 1) & 0xF0) == 0xA0 && (at(i + 2) & 0xC0) == 0x80 && at(i + 3) == 0xED &&
+                 (at(i + 4) & 0xF0) == 0xB0 && (at(i + 5) & 0xC0) == 0x80) {
+        const unsigned cp = 0x10000 + (((at(i + 1) & 0x0F) << 6 | (at(i + 2) & 0x3F)) << 10) +
+                            ((at(i + 4) & 0x0F) << 6 | (at(i + 5) & 0x3F));
+        out += char(0xF0 | (cp >> 18)), out += char(0x80 | ((cp >> 12) & 63)), out += char(0x80 | ((cp >> 6) & 63)),
+            out += char(0x80 | (cp & 63));
+        i += 6;
+      } else {
+        out += s[i++];
+      }
+    }
+    return out;
   }
 
   std::int32_t readLength() {
@@ -190,6 +213,11 @@ void Writer::shortTag(std::string_view name, std::int16_t v) {
 
 void Writer::intTag(std::string_view name, std::int32_t v) {
   header(TagType::Int, name);
+  put(v);
+}
+
+void Writer::floatTag(std::string_view name, float v) {
+  header(TagType::Float, name);
   put(v);
 }
 

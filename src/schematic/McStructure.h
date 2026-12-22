@@ -31,7 +31,11 @@ struct BlockSpec {
 
 struct Size {
   int x = 0, y = 0, z = 0;
-  [[nodiscard]] std::int64_t volume() const { return std::int64_t(x) * y * z; }
+  /** The cells in it; the greatest number there is when they are more (a damaged file's size). */
+  [[nodiscard]] std::int64_t volume() const {
+    std::int64_t v = 0;
+    return __builtin_mul_overflow(std::int64_t(x) * y, std::int64_t(z), &v) ? INT64_MAX : v;
+  }
 };
 
 /** One slot of a container, as the structure has it. */
@@ -47,6 +51,7 @@ struct BlockExtra {
   std::vector<std::pair<std::string, std::int64_t>> items; // container contents (and boxes' contents), item ids
   std::string text;                                        // sign text: lines joined by '\n', back side after "--"
   int color = -1;                                          // beds and banners: 0..15 in Java dye order
+  int head = -1;                                           // heads: SkullType, 0 skeleton … 6 piglin
   std::vector<ItemSlot> slots;                             // the container's own slots, in file order
   /**
    * The block entity as the game loads it: the entries of a Bedrock NBT compound (little-endian, no End), without

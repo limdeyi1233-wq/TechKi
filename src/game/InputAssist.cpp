@@ -360,12 +360,9 @@ struct Guard {
   /** Ground within a 0.6 step under the body moved by (dx, dz), kept `margin` inside its sides. */
   [[nodiscard]] bool supported(double dx, double dz, double m) const {
     const double x0 = x - kHalf + m + dx, x1 = x + kHalf - m + dx, z0 = z - kHalf + m + dz, z1 = z + kHalf - m + dz;
-    const bool lowStep = feet - grid.ly <= 0.6; // the block under the layer is within a step
     for (int cx = int(std::floor(x0)); cx <= int(std::floor(x1 - 1e-9)); cx++)
-      for (int cz = int(std::floor(z0)); cz <= int(std::floor(z1 - 1e-9)); cz++) {
-        const int c = grid.at(cx, cz);
-        if (c < 0 || (c & 1) || (lowStep && (c & 2))) return true; // outside the grid: not known, let it go
-      }
+      for (int cz = int(std::floor(z0)); cz <= int(std::floor(z1 - 1e-9)); cz++)
+        if (grid.holds(cx, cz, feet)) return true;
     return false;
   }
   [[nodiscard]] bool clear(double dx, double dz) const {

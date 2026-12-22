@@ -375,6 +375,7 @@ BlockExtra readShown(const Compound &c, bool java) {
 BlockExtra readBlockEntity(const Compound &c) {
   BlockExtra out = readShown(c, false);
   const auto id = stringAt(c, "id");
+  if (id == "Skull") out.head = int(intAt(c, "SkullType", -1));
   if (id != "PistonArm" && id != "MovingBlock") {
     nbt::Writer w;
     for (const auto &[k, t] : c.entries)
@@ -459,18 +460,22 @@ bool takesColor(std::string_view name) {
   return name == "minecraft:bed" || name == "minecraft:standing_banner" || name == "minecraft:wall_banner";
 }
 
-void applyBlockColors(McStructure &s) {
-  std::map<std::pair<std::int32_t, int>, std::int32_t> split; // (palette, colour) -> palette entry
+void splitByBlockEntity(McStructure &s) {
+  static constexpr std::array<const char *, 7> kHeads = {"skeleton_skull", "wither_skeleton_skull", "zombie_head", "player_head",
+                                                         "creeper_head",   "dragon_head",           "piglin_head"};
+  std::map<std::pair<std::int32_t, int>, std::int32_t> split; // (palette, colour or head) -> palette entry
   for (const auto &[cell, extra] : s.blockExtras) {
-    if (extra.color < 0 || cell >= s.blocks.size()) continue;
+    if (cell >= s.blocks.size()) continue;
     const auto i = s.blocks[cell];
     if (i < 0 || std::size_t(i) >= s.palette.size()) continue;
     const auto &spec = s.palette[std::size_t(i)];
-    if (!takesColor(spec.name) || spec.color == extra.color) continue;
-    auto [it, fresh] = split.try_emplace({i, extra.color}, 0);
+    const bool head = extra.head > 0 && extra.head < int(kHeads.size()) && spec.name == "minecraft:skeleton_skull";
+    if (!head && (extra.color < 0 || !takesColor(spec.name) || spec.color == extra.color)) continue;
+    auto [it, fresh] = split.try_emplace({i, head ? extra.head : extra.color}, 0);
     if (fresh) {
       BlockSpec copy = spec;
-      copy.color = std::int8_t(extra.color);
+      if (head) copy.name = std::string("minecraft:") + kHeads[std::size_t(extra.head)];
+      else copy.color = std::int8_t(extra.color);
       s.palette.push_back(std::move(copy));
       it->second = std::int32_t(s.palette.size() - 1);
     }

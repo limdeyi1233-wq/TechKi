@@ -46,6 +46,7 @@
 #include "render/Mips.h"
 #include "render/GhostMesh.h"
 #include "schematic/Materials.h"
+#include "schematic/BlockUpgrade.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/BlockEntities.h"
 #include "nbt/Nbt.h"
@@ -330,6 +331,27 @@ static void testPointTransform() {
           CHECK((point[0] == cell.x + 0.5 && point[1] == 1 && point[2] == cell.z + 0.5));
         }
     }
+}
+
+static void testKeepNearest() {
+  std::vector<schematic::Vec3i> cells;
+  for (int y = 0; y < 40; y++) // the bottom layers first, as the cells are gathered
+    for (int z = 0; z < 20; z++)
+      for (int x = 0; x < 20; x++) cells.push_back({x, y - 64, z});
+  auto near = cells;
+  schematic::keepNearest(near, 500, {10, -30, 10});
+  CHECK(near.size() == 500);
+  int far = 0, left = INT32_MAX;
+  const auto d2 = [](const schematic::Vec3i &c) { return (c.x - 10) * (c.x - 10) + (c.y + 30) * (c.y + 30) + (c.z - 10) * (c.z - 10); };
+  std::set<std::tuple<int, int, int>> kept;
+  for (const auto &c : near) kept.insert({c.x, c.y, c.z}), far = std::max(far, d2(c));
+  for (const auto &c : cells)
+    if (!kept.count({c.x, c.y, c.z})) left = std::min(left, d2(c));
+  CHECK(kept.size() == 500 && far <= left);
+  schematic::keepNearest(near, 500, {0, 0, 0});
+  CHECK(near.size() == 500);
+  schematic::keepNearest(near, 0, {0, 0, 0});
+  CHECK(near.empty());
 }
 
 static void testTransforms() {
@@ -1826,10 +1848,19 @@ void testShapes() {
   }
   CHECK(texToward(stone, 1, 0, 0)->tex == TexFace::Side && texToward(stone, 1, 0, 0)->texRot == 0);
 
-  // Plants cross, torches too.
+  // Plants cross; a torch is a post, leaning away from the wall it is on.
   CHECK(render::blockShape({"minecraft:poppy", {}}).quads.size() == 2);
   CHECK(render::blockShape({"minecraft:oak_sapling", {}}).quads.size() == 2);
-  CHECK(render::blockShape({"minecraft:torch", {}}).quads.size() == 2);
+  {
+    double lo2, hi2;
+    const auto torch = render::blockShape({"minecraft:torch", {}});
+    bounds(torch, lo2, hi2, 'x');
+    CHECK(std::abs(lo2 - 7 / 16.0) < 1e-9 && std::abs(hi2 - 9 / 16.0) < 1e-9);
+    bounds(render::blockShape({"minecraft:torch", {{"torch_facing_direction", std::string("west")}}}), lo2, hi2, 'x');
+    CHECK(lo2 < 0.05 && hi2 < 0.5);
+    bounds(render::blockShape({"minecraft:torch", {{"torch_facing_direction", std::string("south")}}}), lo2, hi2, 'z');
+    CHECK(lo2 > 0.5 && hi2 > 0.95);
+  }
   CHECK(render::blockShape({"minecraft:melon_stem", {}}).quads.size() == 2);
   CHECK(render::blockShape({"minecraft:crimson_stem", {}}).full);
 
@@ -3421,6 +3452,9 @@ int testVersions(); // tests/VersionsTest.cpp: failures
 int testTurning(int part, int parts); // tests/TurnTest.cpp: failures
 int testBlockStates(); // tests/StatesTest.cpp: failures
 int testShapesTurning(int part, int parts);
+int testGameObjects(); // tests/GameObjectsTest.cpp: failures
+int testDamagedFiles(const std::string &dir, int part, int runs); // tests/DamagedTest.cpp: failures, 6 parts
+int testBlockUpgrade(const std::string &dir); // tests/UpgradeTest.cpp: failures
 
 static void testLibFile() {
   using namespace lamium::game;
@@ -3479,6 +3513,8 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
     TEST(testSgpk(dir));
     TEST(testBlockEntities(dir));
     TEST(testBlockEntityData(dir));
+    for (int part = 0; part < 6; part++) TEST(gFailures += testDamagedFiles(dir, part, 400));
+    TEST(gFailures += testBlockUpgrade(dir));
   }
   TEST(testWriteStructure());
   TEST(testVillage());
@@ -3488,6 +3524,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testLibFile());
   TEST(gFailures += testVersions());
   TEST(gFailures += testBlockStates());
+  TEST(gFailures += testGameObjects());
   TEST(testWriteSgpk());
   TEST(testMips());
   TEST(testPanel());
@@ -3518,6 +3555,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testRay());
   TEST(testParse());
   TEST(testTransforms());
+  TEST(testKeepNearest());
   TEST(testStates());
   TEST(testProjection());
   TEST(testHelpers());

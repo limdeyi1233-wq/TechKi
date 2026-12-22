@@ -6,6 +6,7 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "schematic/McStructure.h"
 
@@ -15,6 +16,9 @@ struct Vec3i {
   int x = 0, y = 0, z = 0;
   bool operator==(const Vec3i &) const = default;
 };
+
+/** Of more than `limit` cells, keeps those nearest to `at`, in no particular order. */
+void keepNearest(std::vector<Vec3i> &cells, std::size_t limit, Vec3i at);
 
 enum class LayerMode { All = 0, Single = 1, Below = 2 };
 

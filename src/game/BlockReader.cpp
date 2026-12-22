@@ -10,8 +10,10 @@
 #include <mutex>
 
 #include "game/BlockTag.h"
+#include "game/GameNames.h"
 #include "game/Memory.h"
 #include "render/Projection.h"
+#include "render/Shapes.h"
 
 namespace lamium::game {
 
@@ -45,7 +47,7 @@ std::vector<SourcePath> gSourceCands; // all found, the one in use among them
 std::uint64_t gFramesSinceCheck = 0;
 std::uintptr_t gSourceVtable = 0;
 const void *gLastRenderer = nullptr;
-std::unordered_map<std::uintptr_t, std::unique_ptr<BlockInfo>> gInfos; // by Block address
+BlockCache gBlocks;
 std::vector<schematic::Vec3i> gWork, gExtraWork;
 std::uint64_t gWorkGen = ~0ull;
 std::size_t gCursor = 0; // over gWork, then gExtraWork
@@ -62,18 +64,12 @@ std::vector<std::pair<std::uint64_t, const BlockInfo *>> gNearRead;
 std::shared_ptr<const BlockSnapshot> gNearLast;     // render thread's copy of gNearSnapshot
 std::shared_ptr<const BlockSnapshot> gNearSnapshot; // under gMutex
 std::uint64_t gFramesSinceSearch = 0;
+std::uint64_t gFramesSinceMap = 0; // since a new map was asked for
 std::string gFeetName;
 
 bool inModule(std::uintptr_t p, std::uintptr_t lo, std::uintptr_t hi) { return p >= lo && p < hi; }
 
-BlockTagReader gTags;
-
-const BlockInfo *infoFor(const ReadableMap &map, std::uintptr_t block) {
-  if (auto it = gInfos.find(block); it != gInfos.end()) return it->second.get();
-  auto info = std::make_unique<BlockInfo>();
-  if (!gTags.read(map, block, *info)) return nullptr;
-  return gInfos.emplace(block, std::move(info)).first->second.get();
-}
+const BlockInfo *infoFor(const ReadableMap &map, std::uintptr_t block) { return gBlocks.get(map, block); }
 
 const void *getBlock(int x, int y, int z, bool extra = false) {
   const BlockPos pos{x, y, z};
@@ -121,7 +117,7 @@ int solidAround(const ReadableMap &map, std::uintptr_t p, const float *pos) {
   return solid;
 }
 
-/** Uses the candidate with the most blocks under the feet. */
+/** Uses the candidate with the most blocks under the feet; the one in use when none has more. */
 void pickSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, const float *pos) {
   int best = -1;
   SourcePath pick;
@@ -131,7 +127,7 @@ void pickSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap
     if (!c.p || map.read<std::uintptr_t>(c.p).value_or(0) != gSourceVtable) continue; // gone since
     const int n = solidAround(map, c.p, pos);
     counts += " " + std::to_string(n);
-    if (n > best) best = n, pick = c;
+    if (n > best || (n == best && c.p == gSource)) best = n, pick = c;
   }
   if (best < 0) return;
   gSource = pick.p;
@@ -202,7 +198,11 @@ std::atomic_int gPowerRadius{12}, gPowerHeight{6};
 std::shared_ptr<const PowerSnapshot> gPowerSnap; // under gMutex
 
 struct PowerState {
-  std::unordered_map<const BlockInfo *, std::uint8_t> kinds;
+  struct Kind {
+    std::uint8_t fill;   // render::Fill
+    std::uint8_t height; // render::standingHeight
+  };
+  std::unordered_map<const BlockInfo *, Kind> kinds;
   struct Power {
     int power = -1; // -1: nothing to show
     float top = 0;  // height of its top
@@ -255,36 +255,17 @@ RawBrightnessFn findRawBrightness(std::uintptr_t lo, std::uintptr_t hi, std::str
   return nullptr;
 }
 
-/** 0 empty, 1 a full opaque block (it hides what is behind it), 2 anything else. */
-std::uint8_t blockKind(const BlockInfo *b) {
-  if (!b) return 2;
-  auto &kinds = gPower.kinds;
-  if (auto it = kinds.find(b); it != kinds.end()) return it->second;
-  std::string_view n = b->name;
-  if (n.starts_with("minecraft:")) n.remove_prefix(10);
-  const auto has = [&](std::string_view part) { return n.find(part) != std::string_view::npos; };
-  std::uint8_t k = 1;
-  if (n == "air" || n == "short_grass" || n == "tall_grass" || n == "fern" || n == "large_fern" ||
-      n == "deadbush" || n == "dead_bush" || n == "snow_layer" || n == "vine" || has("flower") ||
-      n == "poppy" || n == "dandelion" || n == "red_flower" || n == "yellow_flower" || has("sapling") ||
-      has("light_block") || n == "structure_void" || n == "redstone_wire" || has("button") || has("rail") ||
-      has("pressure_plate") || n == "lever" || n == "tripwire" || n == "seagrass" || (has("mushroom") && !has("block")))
-    k = 0;
-  else if (has("glass") || has("leaves") || has("slab") || has("stairs") || has("fence") || has("_wall") ||
-           n.ends_with("wall") || has("pane") || has("carpet") || has("torch") || has("lantern") || has("sign") ||
-           has("door") || (has("bed") && n != "bedrock") || has("chest") || n == "water" || n == "flowing_water" || n == "lava" ||
-           n == "flowing_lava" || has("ice") || n == "farmland" || n == "grass_path" || n == "dirt_path" ||
-           n == "ladder" || n == "scaffolding" || has("cake") || has("pot") || has("campfire") || n == "hopper" ||
-           n == "barrier" || has("bars") || has("candle") || has("chain") || n == "cactus" || n == "bamboo" ||
-           has("head") || has("skull") || has("banner") || n == "slime" || n == "honey_block" ||
-           has("piston") || has("anvil") || has("table") || n == "lectern" || n == "beacon" || has("shulker") ||
-           n == "bell" || has("cauldron") || n == "composter" || n == "grindstone" || has("dripleaf") ||
-           has("amethyst_bud") || n == "amethyst_cluster" || has("coral") || has("kelp") || has("plate") ||
-           has("repeater") || has("comparator") || has("daylight_detector") || n == "lever" || has("trapdoor"))
-    k = 2;
-  kinds.emplace(b, k);
+PowerState::Kind kindOf(const BlockInfo *b) {
+  if (!b) return {std::uint8_t(render::Fill::Part), 16}; // could not be read
+  if (const auto it = gPower.kinds.find(b); it != gPower.kinds.end()) return it->second;
+  const schematic::BlockSpec spec{b->name, b->states};
+  const PowerState::Kind k{std::uint8_t(render::fillOf(spec)), std::uint8_t(render::standingHeight(spec))};
+  gPower.kinds.emplace(b, k);
   return k;
 }
+
+/** 0 empty, 1 a full opaque block (it hides what is behind it), 2 anything else. */
+std::uint8_t blockKind(const BlockInfo *b) { return kindOf(b).fill; }
 
 void ensureRawBrightness(std::uintptr_t lo, std::uintptr_t hi) {
   if (gRawSearched) return;
@@ -351,15 +332,22 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
   }
   const double x = pos[0], z = pos[2], feet = double(pos[1]) - 1.62;
   const int ly = int(std::floor(feet - 0.05)); // the layer the feet stand on
-  const auto solid = [&](double px, double pz) {
-    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(int(std::floor(px)), ly, int(std::floor(pz)))));
-    return info && blockKind(info) != 0;
-  };
+  SupportGrid g;
+  g.ox = int(std::floor(x)) - 3;
+  g.oz = int(std::floor(z)) - 3;
+  g.ly = ly;
+  for (int i = 0; i < 7; i++)
+    for (int k = 0; k < 7; k++)
+      for (const bool under : {false, true}) {
+        const auto *block = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(g.ox + i, ly - under, g.oz + k)));
+        (under ? g.under : g.here)[i * 7 + k] = kindOf(block).height;
+      }
+  const auto holds = [&](double px, double pz) { return g.holds(int(std::floor(px)), int(std::floor(pz)), feet); };
   // On the ground: something under the body, and the feet on its top (a slab's top is half a block lower).
   constexpr double kHalf = 0.3;
   bool ground = false;
   for (const double dx : {-kHalf, kHalf})
-    for (const double dz : {-kHalf, kHalf}) ground = ground || solid(x + dx, z + dz);
+    for (const double dz : {-kHalf, kHalf}) ground = ground || holds(x + dx, z + dz);
   if (!ground || feet - ly > 1.05) {
     gEdge = -1;
     std::lock_guard lock(gMutex);
@@ -370,20 +358,9 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
   int edge = 0;
   for (const double dx : {-r, 0.0, r})
     for (const double dz : {-r, 0.0, r})
-      if ((dx != 0 || dz != 0) && !solid(x + dx, z + dz)) edge = 1;
+      if ((dx != 0 || dz != 0) && !holds(x + dx, z + dz)) edge = 1;
   gEdge = edge;
-
-  SupportGrid g;
   g.valid = true;
-  g.ox = int(std::floor(x)) - 3;
-  g.oz = int(std::floor(z)) - 3;
-  g.ly = ly;
-  for (int i = 0; i < 7; i++)
-    for (int k = 0; k < 7; k++) {
-      const auto *at = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(g.ox + i, ly, g.oz + k)));
-      const auto *under = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(g.ox + i, ly - 1, g.oz + k)));
-      g.cells[i * 7 + k] = std::uint8_t((at && blockKind(at) != 0 ? 1 : 0) | (under && blockKind(under) == 1 ? 2 : 0));
-    }
   g.atMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
                .count();
   std::lock_guard lock(gMutex);
@@ -714,6 +691,24 @@ static void readNear(const ReadableMap &map, const float *cameraPos) {
   gNearSnapshot = std::move(snap);
 }
 
+/** Another world or dimension: what was read is of the last one. */
+static void forgetReads() {
+  gPending.reset();
+  gPendingExtra.reset();
+  gCursor = 0;
+  gPower = PowerState{};
+  gSurf = SurfaceState{};
+  gNearWorkGen = ~0ull;
+  gNearLast.reset();
+  gFramesSinceMap = 300;
+  std::lock_guard lock(gMutex);
+  gSnapshot.reset();
+  gExtraSnapshot.reset();
+  gNearSnapshot.reset();
+  gPowerSnap.reset();
+  gSurfSnap.reset();
+}
+
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
                       std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos,
                       const float *cameraForward) {
@@ -721,21 +716,9 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gLastRenderer = renderer;
     gSource = 0;
     gFramesSinceSearch = 1000;
-    gPending.reset();
-    gPendingExtra.reset();
-    gCursor = 0;
-    gPower = PowerState{};
-    gSurf = SurfaceState{};
     gRawSearched = false;
     gRawBrightness = nullptr;
-    gNearWorkGen = ~0ull;
-    gNearLast.reset();
-    std::lock_guard lock(gMutex);
-    gSnapshot.reset();
-    gExtraSnapshot.reset();
-    gNearSnapshot.reset();
-    gPowerSnap.reset();
-    gSurfSnap.reset();
+    forgetReads();
   }
   if (!gSource) {
     gEdge = -1;
@@ -751,8 +734,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   if (readPath(renderer, rendererLen, map, gSourcePath) != gSource) {
     gSource = 0;
     gEdge = -1;
-    gPower = PowerState{}; // another dimension
-    gSurf = SurfaceState{};
+    forgetReads();
     return;
   }
 
@@ -762,10 +744,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     if (solidAround(map, gSource, cameraPos) == 0) {
       const auto before = gSource;
       pickSource(renderer, rendererLen, map, cameraPos);
-      if (gSource != before) {
-        gPower = PowerState{};
-        gSurf = SurfaceState{};
-      }
+      if (gSource != before) forgetReads();
     }
   }
 
@@ -816,6 +795,10 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       gPassChanged = !before || it == before->end() || it->second != info;
     }
   }
+  if (++gFramesSinceMap >= 300 && failed) { // the block was made after this map was read
+    requestMap();
+    gFramesSinceMap = 0;
+  }
   readNear(map, cameraPos);
   std::lock_guard lock(gMutex);
   if (gCursor >= total) { // pass complete: publish (when something is new) and start over
@@ -833,7 +816,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   for (std::size_t i = 0; i < gSourceCands.size(); i++)
     if (gSourceCands[i].p == gSource) which = i + 1;
   std::snprintf(buf, sizeof(buf), "方块读取：脚下 %s  已知方块 %zu 种  检查 %zu 格%s  来源 %zu/%zu", gFeetName.c_str(),
-                gInfos.size(), gWork.size(), failed ? "（有读不出的）" : "", which, gSourceCands.size());
+                gBlocks.kinds(), gWork.size(), failed ? "（有读不出的）" : "", which, gSourceCands.size());
   if (gPowerSnap) {
     std::size_t zero = 0;
     for (const auto &c : gPowerSnap->cells) zero += c.power == 0;
@@ -842,8 +825,8 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     std::strncat(buf, more, sizeof(buf) - std::strlen(buf) - 1);
   }
   gStatus = buf;
-  if (gTags.tagOffset() != SIZE_MAX && gReport.find("tag_offset") == std::string::npos) {
-    std::snprintf(buf, sizeof(buf), "tag_offset=0x%zx\n", gTags.tagOffset());
+  if (gBlocks.tagOffset() != SIZE_MAX && gReport.find("tag_offset") == std::string::npos) {
+    std::snprintf(buf, sizeof(buf), "tag_offset=0x%zx\n", gBlocks.tagOffset());
     gReport += buf;
   }
 }

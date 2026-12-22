@@ -1,5 +1,6 @@
 #include "game/BlockTag.h"
 
+#include <cstring>
 #include <vector>
 
 namespace lamium::game {
@@ -71,6 +72,16 @@ bool BlockTagReader::read(const ReadableMap &map, std::uintptr_t block, BlockInf
   }
   out = {};
   return readCompound(map, block + mOffset, &out.name, &out.states, 0) && !out.name.empty();
+}
+
+BlockMark BlockTagReader::markOf(std::uintptr_t block) const {
+  if (mOffset == SIZE_MAX) return {};
+  // CompoundTag: vptr, map {begin node, root, size}; then Block's 64-bit hash of the tag as saved.
+  const auto *tag = reinterpret_cast<const std::uint8_t *>(block + mOffset);
+  BlockMark m;
+  std::memcpy(&m.entries, tag + 8, 8);
+  std::memcpy(&m.hash, tag + 32, 8);
+  return m;
 }
 
 } // namespace lamium::game

@@ -114,22 +114,22 @@ std::shared_ptr<const SurfaceMap> surfaceSnapshot();
 void setEdgeScan(bool on, float margin);
 int edgeState();
 
-/**
- * The ground around the feet for the edge guard, read each frame: for the 7 × 7 block columns around the feet,
- * bit 0 = the block in the layer the feet stand on (ly) is there, bit 1 = the block under it is a full block.
- */
+/** The ground around the feet for the edge guard, read each frame: the 7 × 7 block columns around them. */
 struct SupportGrid {
   bool valid = false;
-  int ox = 0, oz = 0, ly = 0; // the grid's first column, the layer
-  std::uint8_t cells[49]{};
+  int ox = 0, oz = 0, ly = 0; // the grid's first column, the layer the feet stand on
+  std::uint8_t here[49]{};    // how high one stands on the block in that layer, in sixteenths (0: not at all)
+  std::uint8_t under[49]{};   // the same for the block under it
   std::int64_t atMs = 0;      // steady clock, when read
-  [[nodiscard]] int at(int x, int z) const {
+  /** Whether the column holds someone with their feet at this height: a step down of 0.6 at most, as when sneaking. */
+  [[nodiscard]] bool holds(int x, int z, double feet) const {
     const int i = x - ox, k = z - oz;
-    return i < 0 || k < 0 || i >= 7 || k >= 7 ? -1 : cells[i * 7 + k];
+    if (i < 0 || k < 0 || i >= 7 || k >= 7) return true; // not known: nothing to stop for
+    const auto up = here[i * 7 + k], down = under[i * 7 + k];
+    return (up && feet - ly - up / 16.0 <= 0.61) || (down && feet - ly + 1 - down / 16.0 <= 0.61);
   }
 };
 SupportGrid supportGrid();
-
 
 /** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
 struct HudReads {

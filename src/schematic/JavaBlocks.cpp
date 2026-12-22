@@ -1,7 +1,6 @@
 #include "schematic/JavaBlocks.h"
 
 #include <climits>
-#include <array>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -29,7 +28,6 @@ struct Table {
   std::vector<BlockSpec> targets;
   std::unordered_map<std::string, std::uint32_t> exact;          // "oak_stairs[facing=north,half=top,...]"
   std::unordered_map<std::string, std::vector<Entry>> byName;    // "oak_stairs" -> its states
-  std::unordered_map<std::string, std::unordered_set<std::string>> bedrockKeys; // "chest" -> its state names
   bool ok = false;
 };
 
@@ -83,10 +81,6 @@ const Table &table() {
       e.target = target;
       t.byName[std::string(stripNs(java.name))].push_back(std::move(e));
     }
-    for (const auto &b : t.targets) {
-      auto &keys = t.bedrockKeys[std::string(stripNs(b.name))];
-      for (const auto &[k, v] : b.states) keys.insert(k);
-    }
     t.ok = !t.targets.empty();
   });
   return t;
@@ -124,208 +118,19 @@ bool alwaysWet(std::string_view n) {
   return n == "kelp" || n == "kelp_plant" || n == "seagrass" || n == "tall_seagrass";
 }
 
-/** Old Bedrock blocks that took their kind from a state, now one name each ("{}": the value). */
-struct Flatten {
-  std::string_view from, key, pattern;
-  std::vector<std::pair<std::string_view, std::string_view>> values; // value -> what goes in "{}"
-  std::string_view bit = {}, prefix = {}; // a bit state that puts prefix in front (stripped_, dead_)
-};
-
-const std::vector<Flatten> &flattenRules() {
-  using Values = std::vector<std::pair<std::string_view, std::string_view>>;
-  static const Values kColor = {{"silver", "light_gray"}};
-  static const Values kSlab = {{"wood", "petrified_oak"}, {"prismarine_rough", "prismarine"},
-                               {"prismarine_dark", "dark_prismarine"}, {"stone", "normal_stone"}};
-  static const Values kCoral = {{"blue", "tube"}, {"pink", "brain"}, {"purple", "bubble"}, {"red", "fire"},
-                                {"yellow", "horn"}};
-  static const std::vector<Flatten> kRules = {
-      {"wool", "color", "{}_wool", kColor},
-      {"carpet", "color", "{}_carpet", kColor},
-      {"concrete", "color", "{}_concrete", kColor},
-      {"concrete_powder", "color", "{}_concrete_powder", kColor},
-      {"stained_glass", "color", "{}_stained_glass", kColor},
-      {"stained_glass_pane", "color", "{}_stained_glass_pane", kColor},
-      {"shulker_box", "color", "{}_shulker_box", kColor},
-      {"stained_hardened_clay", "color", "{}_terracotta", kColor},
-      {"planks", "wood_type", "{}_planks", {}},
-      {"fence", "wood_type", "{}_fence", {}},
-      {"wooden_slab", "wood_type", "{}_slab", {}},
-      {"double_wooden_slab", "wood_type", "{}_double_slab", {}},
-      {"log", "old_log_type", "{}_log", {}},
-      {"log2", "new_log_type", "{}_log", {}},
-      {"leaves", "old_leaf_type", "{}_leaves", {}},
-      {"leaves2", "new_leaf_type", "{}_leaves", {}},
-      {"sapling", "sapling_type", "{}_sapling", {}},
-      {"wood", "wood_type", "{}_wood", {}, "stripped_bit", "stripped_"},
-      {"stone", "stone_type", "{}",
-       {{"granite_smooth", "polished_granite"}, {"diorite_smooth", "polished_diorite"},
-        {"andesite_smooth", "polished_andesite"}}},
-      {"dirt", "dirt_type", "{}", {{"normal", "dirt"}, {"coarse", "coarse_dirt"}}},
-      {"sand", "sand_type", "{}", {{"normal", "sand"}, {"red", "red_sand"}}},
-      {"sandstone", "sand_stone_type", "{}",
-       {{"default", "sandstone"}, {"heiroglyphs", "chiseled_sandstone"}, {"cut", "cut_sandstone"},
-        {"smooth", "smooth_sandstone"}}},
-      {"red_sandstone", "sand_stone_type", "{}",
-       {{"default", "red_sandstone"}, {"heiroglyphs", "chiseled_red_sandstone"}, {"cut", "cut_red_sandstone"},
-        {"smooth", "smooth_red_sandstone"}}},
-      {"stonebrick", "stone_brick_type", "{}",
-       {{"default", "stone_bricks"}, {"mossy", "mossy_stone_bricks"}, {"cracked", "cracked_stone_bricks"},
-        {"chiseled", "chiseled_stone_bricks"}}},
-      {"quartz_block", "chisel_type", "{}",
-       {{"default", "quartz_block"}, {"chiseled", "chiseled_quartz_block"}, {"lines", "quartz_pillar"},
-        {"smooth", "smooth_quartz"}}},
-      {"purpur_block", "chisel_type", "{}", {{"default", "purpur_block"}, {"lines", "purpur_pillar"}}},
-      {"prismarine", "prismarine_block_type", "{}",
-       {{"default", "prismarine"}, {"dark", "dark_prismarine"}, {"bricks", "prismarine_bricks"}}},
-      {"cobblestone_wall", "wall_block_type", "{}_wall", {{"end_brick", "end_stone_brick"}}},
-      {"stone_slab", "stone_slab_type", "{}_slab", kSlab},
-      {"stone_slab2", "stone_slab_type_2", "{}_slab", kSlab},
-      {"stone_slab3", "stone_slab_type_3", "{}_slab", kSlab},
-      {"stone_slab4", "stone_slab_type_4", "{}_slab", kSlab},
-      {"stone_block_slab", "stone_slab_type", "{}_slab", kSlab},
-      {"stone_block_slab2", "stone_slab_type_2", "{}_slab", kSlab},
-      {"stone_block_slab3", "stone_slab_type_3", "{}_slab", kSlab},
-      {"stone_block_slab4", "stone_slab_type_4", "{}_slab", kSlab},
-      {"anvil", "damage", "{}",
-       {{"undamaged", "anvil"}, {"slightly_damaged", "chipped_anvil"}, {"very_damaged", "damaged_anvil"}}},
-      {"red_flower", "flower_type", "{}",
-       {{"orchid", "blue_orchid"}, {"houstonia", "azure_bluet"}, {"tulip_red", "red_tulip"},
-        {"tulip_orange", "orange_tulip"}, {"tulip_white", "white_tulip"}, {"tulip_pink", "pink_tulip"},
-        {"oxeye", "oxeye_daisy"}}},
-      {"coral", "coral_color", "{}_coral", kCoral, "dead_bit", "dead_"},
-      {"coral_block", "coral_color", "{}_coral_block", kCoral, "dead_bit", "dead_"},
-      {"coral_fan", "coral_color", "{}_coral_fan", kCoral},
-      {"coral_fan_dead", "coral_color", "dead_{}_coral_fan", kCoral},
-      {"coral_fan_hang", "coral_hang_type_bit", "{}_coral_wall_fan", {{"0", "tube"}, {"1", "brain"}}, "dead_bit",
-       "dead_"},
-      {"coral_fan_hang2", "coral_hang_type_bit", "{}_coral_wall_fan", {{"0", "bubble"}, {"1", "fire"}}, "dead_bit",
-       "dead_"},
-      {"coral_fan_hang3", "coral_hang_type_bit", "{}_coral_wall_fan", {{"0", "horn"}, {"1", "horn"}}, "dead_bit",
-       "dead_"},
-      {"monster_egg", "monster_egg_stone_type", "infested_{}",
-       {{"stone_brick", "stone_bricks"}, {"mossy_stone_brick", "mossy_stone_bricks"},
-        {"cracked_stone_brick", "cracked_stone_bricks"}, {"chiseled_stone_brick", "chiseled_stone_bricks"}}},
-      {"sponge", "sponge_type", "{}", {{"dry", "sponge"}, {"wet", "wet_sponge"}}},
-      {"double_plant", "double_plant_type", "{}",
-       {{"syringa", "lilac"}, {"grass", "tall_grass"}, {"fern", "large_fern"}, {"rose", "rose_bush"},
-        {"paeonia", "peony"}}},
-      {"tallgrass", "tall_grass_type", "{}",
-       {{"default", "short_grass"}, {"tall", "short_grass"}, {"snow", "short_grass"}, {"fern", "fern"}}},
-  };
-  return kRules;
-}
-
-/** The double slabs of the old stone slabs: the same as the slabs, "double_" in front of their name. */
-std::string_view doubleSlabOf(std::string_view n) {
-  for (std::string_view base : {"stone_slab", "stone_block_slab"})
-    if (n.starts_with("double_") && n.substr(7).starts_with(base) &&
-        (n.size() == 7 + base.size() || (n.size() == 8 + base.size() && n.back() >= '2' && n.back() <= '4')))
-      return n.substr(7);
-  return {};
-}
-
-/** Old names of blocks that only changed name. */
-std::string_view plainRename(std::string_view n) {
-  if (n == "grass") return "grass_block";
-  if (n == "yellow_flower") return "dandelion";
-  if (n == "seaLantern") return "sea_lantern";
-  if (n == "invisibleBedrock") return "invisible_bedrock";
-  if (n == "tripWire") return "trip_wire";
-  if (n == "chain") return "iron_chain"; // copper chains came, the chain became the iron chain
-  return {};
-}
-
 } // namespace
 
 bool isBlockItem(std::string_view item) {
   static std::unordered_set<std::string> items;
   static std::once_flag once;
   std::call_once(once, [] {
-    const auto &t = table();
-    for (const auto &[name, keys] : t.bedrockKeys) {
+    for (const auto &block : table().targets) {
       BlockSpec b;
-      b.name = std::string(kNs) + name;
+      b.name = block.name;
       if (auto held = heldItemFor(b).first; !held.empty() && !keptItem(held)) items.insert(std::move(held));
     }
   });
   return items.count(std::string(item)) > 0;
-}
-
-bool upgradeBedrockBlock(BlockSpec &b) {
-  const auto &t = table();
-  if (!t.ok || !b.name.starts_with(kNs)) return false;
-  bool changed = false;
-  auto keysOf = [&](std::string_view name) -> const std::unordered_set<std::string> * {
-    const auto it = t.bedrockKeys.find(std::string(name));
-    return it == t.bedrockKeys.end() ? nullptr : &it->second;
-  };
-  // One name per kind: when the table does not know the name, or the name no longer has the kind's state.
-  std::string name(stripNs(b.name));
-  if (const auto other = plainRename(name); !other.empty() && !keysOf(name) && keysOf(other)) {
-    name = std::string(other);
-    b.name = std::string(kNs) + name;
-    changed = true;
-  }
-  const auto single = doubleSlabOf(name);
-  for (const auto &rule : flattenRules()) {
-    if (rule.from != (single.empty() ? std::string_view(name) : single)) continue;
-    const auto st = b.states.find(rule.key);
-    if (st == b.states.end()) break;
-    const auto *now = keysOf(name);
-    if (now && now->contains(std::string(rule.key))) break;
-    std::string part;
-    if (const auto *text = std::get_if<std::string>(&st->second)) part = *text;
-    else part = std::to_string(std::get<std::int32_t>(st->second));
-    for (const auto &[from, to] : rule.values)
-      if (part == from) {
-        part = std::string(to);
-        break;
-      }
-    std::string candidate(rule.pattern);
-    candidate.replace(candidate.find("{}"), 2, part);
-    if (!single.empty()) candidate.replace(candidate.size() - 5, 5, "_double_slab"); // "_slab"
-    if (!rule.bit.empty())
-      if (auto bit = b.states.find(rule.bit); bit != b.states.end()) {
-        const auto *on = std::get_if<std::int32_t>(&bit->second);
-        if (on && *on) candidate = std::string(rule.prefix) + candidate;
-      }
-    if (!keysOf(candidate)) break;
-    b.states.erase(st);
-    if (!rule.bit.empty()) b.states.erase(std::string(rule.bit));
-    name = candidate;
-    b.name = std::string(kNs) + candidate;
-    changed = true;
-    break;
-  }
-  // Renamed states.
-  const auto *keys = keysOf(name);
-  if (!keys) return changed;
-  static constexpr std::array<std::string_view, 4> kCardinal = {"south", "west", "north", "east"};
-  static constexpr std::array<std::string_view, 6> kFacing = {"down", "up", "north", "south", "west", "east"};
-  auto rename = [&](std::string_view from, std::string_view to, StateValue value) {
-    if (keys->contains(std::string(from)) || !keys->contains(std::string(to)) || b.states.contains(to)) return;
-    b.states.erase(b.states.find(from));
-    b.states.emplace(std::string(to), std::move(value));
-    changed = true;
-  };
-  auto intOf = [&](std::string_view key) -> std::optional<std::int32_t> {
-    const auto it = b.states.find(key);
-    if (it == b.states.end()) return std::nullopt;
-    if (const auto *v = std::get_if<std::int32_t>(&it->second)) return *v;
-    return std::nullopt;
-  };
-  if (const auto d = intOf("direction"))
-    rename("direction", "minecraft:cardinal_direction", std::string(kCardinal[std::size_t(*d & 3)]));
-  if (const auto f = intOf("facing_direction"); f && *f >= 0 && *f < 6) {
-    rename("facing_direction", "minecraft:facing_direction", std::string(kFacing[std::size_t(*f)]));
-    if (b.states.contains("facing_direction"))
-      rename("facing_direction", "minecraft:block_face", std::string(kFacing[std::size_t(*f)]));
-    if (b.states.contains("facing_direction"))
-      rename("facing_direction", "minecraft:cardinal_direction", std::string(kFacing[std::size_t(*f < 2 ? 2 : *f)]));
-  }
-  if (const auto top = intOf("top_slot_bit"))
-    rename("top_slot_bit", "minecraft:vertical_half", std::string(*top ? "top" : "bottom"));
-  return changed;
 }
 
 JavaBlock parseJavaState(std::string_view text) {

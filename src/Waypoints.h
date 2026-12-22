@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+#include "OpenWorld.h"
+
 namespace lamium {
 
 struct Waypoint {
@@ -30,10 +32,8 @@ struct WorldWaypoints {
   std::optional<std::array<int, 4>> lastDeath; // x, y, z, dimension of the death already recorded
 };
 
-/** The local world the game has open: its folder name under minecraftWorlds, or empty (a server, or none). */
-std::string currentWorldId();
-/** The world's name from its levelname.txt, or the id. */
-std::string worldName(const std::string &id);
+/** The world's name from its levelname.txt, or its folder's. */
+std::string worldName(const OpenWorld &world);
 
 WorldWaypoints loadWaypoints(const std::filesystem::path &file);
 bool saveWaypoints(const std::filesystem::path &file, const WorldWaypoints &w);

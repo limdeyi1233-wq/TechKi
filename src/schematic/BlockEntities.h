@@ -45,9 +45,10 @@ bool takesColor(std::string_view bedrockName);
 std::string plainText(std::string_view json);
 
 /**
- * Gives coloured beds and banners palette entries of their own (BlockSpec::color), from blockExtras. Called
- * by loadStructure for every format.
+ * What a block is that only its block entity tells (blockExtras): beds and banners get a palette entry for each colour
+ * (BlockSpec::color), the heads of files from before 1.21.40, all one block there, one for each kind. Called by
+ * loadStructure for every format.
  */
-void applyBlockColors(McStructure &s);
+void splitByBlockEntity(McStructure &s);
 
 } // namespace lamium::schematic

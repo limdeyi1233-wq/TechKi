@@ -5,6 +5,7 @@
 // 地址按 build-id 选（1.26.52 / 1.26.66 / 1.26.71），别的版本不装钩子。
 #pragma once
 
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -26,6 +27,8 @@ struct Plan {
   schematic::Placement placement;
   std::vector<schematic::BlockSpec> expected; // 调色板，带摆放的旋转
   std::vector<std::uintptr_t> handles;        // 单人：服务器那边对应的 Block（0 没有），用来改方向
+  std::uint64_t serial = ++sMade;             // 每份一个号：新的一份可能正好放在旧的那份的地址上
+  static inline std::atomic<std::uint64_t> sMade = 0;
 };
 
 /** worker 线程；装好或确定装不了返回 true。 */

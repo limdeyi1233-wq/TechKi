@@ -67,11 +67,12 @@ std::shared_ptr<const schematic::PaletteIndex> palette();
 void workerUpdate();
 
 /**
- * Worker thread, about once a second: the open world's id ("" when unknown), looked up from `read` on. After the player comes in, or the game was
- * paused for long, nothing is done until this says which world it is: a paste, its undo list and the hopper counters go
- * on only in the world they were started in.
+ * Worker thread, about once a second: which world is open, looked up from `read` on ("" when none or unknown). It must
+ * differ each time a world is opened, the same one too. After the player comes in, or the game was paused, nothing is
+ * done until this has been told anew: a paste, its undo list and the hopper counters go on only in the world they were
+ * started in, and the game makes its blocks anew whenever it opens one.
  */
-void setWorld(const std::string &id, std::chrono::steady_clock::time_point read);
+void setWorld(const std::string &world, std::chrono::steady_clock::time_point read);
 
 /**
  * A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet. An op with data gets

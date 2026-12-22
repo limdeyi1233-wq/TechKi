@@ -319,8 +319,14 @@ public:
    */
   void updateWaypoints() {
     const auto asked = std::chrono::steady_clock::now();
-    const auto worldId = currentWorldId();
-    game::server::setWorld(worldId, asked);
+    const auto open = openWorld();
+    if (open) {
+      mWorldMisses = 0;
+      game::server::setWorld(open->opening.empty() ? open->id : open->id + "/" + open->opening, asked);
+    } else if (++mWorldMisses >= 5) { // it never works here: each time may be another world, for all we know
+      game::server::setWorld("?" + std::to_string(mWorldMisses), asked);
+    }
+    const std::string worldId = open ? open->id : mWorldId; // could not look this time: as before
     const auto info = game::server::playerInfo();
     const auto cam = game::latestCamera();
     Settings s;
@@ -332,7 +338,7 @@ public:
       if (!mWorldKnown || worldId != mWorldId) {
         mWorldId = worldId;
         mWorldKnown = true;
-        mWorldName = worldName(worldId);
+        mWorldName = worldName(open.value_or(OpenWorld{}));
         mWp = loadWaypoints(waypointsFile());
         mWpSel = 0;
         mFigures = loadFigures(figuresFile());
@@ -673,7 +679,7 @@ private:
   std::atomic_int mErrorSel{0}; // the error list's marked entry, among the nearest
   std::shared_ptr<const game::server::ErrorScan> mErrorScan;
   std::string mErrorScanKey;
-  const game::server::ErrorReport *mErrorNearFrom = nullptr;
+  std::shared_ptr<const game::server::ErrorReport> mErrorNearFrom;
   int mErrorNearAt[3] = {0, 0, 0};
   std::vector<game::server::ErrorCell> mErrorNear; // the nearest few of the report
   // Cells the server found fixed since the report (pos -> server tick): off the list and the totals until a pass
@@ -681,7 +687,7 @@ private:
   std::unordered_map<std::uint64_t, std::uint64_t> mErrorFixed;
   std::unordered_map<std::uint64_t, game::server::ErrorCell> mErrorLiveCells;
   std::uint64_t mErrorFixedGen = 0, mErrorNearGen = ~0ull, mErrorLiveTick = ~0ull, mErrorAdjustGen = ~0ull;
-  const game::server::ErrorReport *mErrorFixedFor = nullptr, *mErrorAdjustFor = nullptr;
+  std::shared_ptr<const game::server::ErrorReport> mErrorFixedFor, mErrorAdjustFor;
   std::size_t mErrorAdjust[4] = {0, 0, 0, 0}; // fixed cells of the report: missing, wrong block, wrong state, extra
   std::vector<game::server::ErrorCell> mErrorWatch; // what the server reads every tick
   std::atomic_int mReplaceAsk{0}; // 1 replace the aimed block with the held one, 2 undo the last, 3 undo all
@@ -816,7 +822,7 @@ private:
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
   std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // chunk borders and redstone numbers, drawn by GL
   struct HelperKey {
-    const void *power = nullptr, *surface = nullptr, *signals = nullptr;
+    std::shared_ptr<const void> power, surface, signals; // kept: a new reading may not come to the address of these
     bool hideZero = false;
     bool operator==(const HelperKey &) const = default;
   } mHelperKey;
@@ -828,6 +834,7 @@ private:
   // Waypoints, under mMutex: the open world's list, the selected one, the player's dimension.
   std::string mWorldId;
   bool mWorldKnown = false;
+  int mWorldMisses = 0; // times in a row it could not be looked up
   std::string mWorldName;
   WorldWaypoints mWp;
   int mWpSel = 0;
@@ -4211,9 +4218,9 @@ private:
     const auto surface = s.chunkBorders ? game::surfaceSnapshot() : nullptr;
     const auto signals = s.redstonePower ? game::server::comparatorReadings() : nullptr;
     HelperKey key;
-    key.power = power.get();
-    key.surface = surface.get();
-    key.signals = signals.get();
+    key.power = power;
+    key.surface = surface;
+    key.signals = signals;
     key.hideZero = s.redstoneHideZero;
     if (key.power != mHelperKey.power) { // the comparators near the player, for the server to read their signal
       std::vector<game::server::ComparatorReading> cells;
@@ -5046,11 +5053,8 @@ private:
     if (allKey != mExtraQueryKey) {
       mExtraQueryKey = allKey;
       mExtraQueries.clear();
-      for (const auto &v : mExtraViews)
-        for (const auto &c : v.queries) {
-          if (mExtraQueries.size() >= 30000) break;
-          mExtraQueries.push_back(c);
-        }
+      for (const auto &v : mExtraViews) mExtraQueries.insert(mExtraQueries.end(), v.queries.begin(), v.queries.end());
+      schematic::keepNearest(mExtraQueries, 30000, {cx, cy, cz});
       pushQueries();
     }
 
@@ -5475,8 +5479,8 @@ private:
     if (mHandles.size() != mExpected.size()) return; // the game's block list is not read yet
     const auto &p = s.placement;
     char buf[160];
-    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d,%d|%d|%p", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode), p.layer,
-                  int(s.errorListExtra), static_cast<const void *>(mHandlesFrom.get()));
+    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d,%d|%d|%llu", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode),
+                  p.layer, int(s.errorListExtra), static_cast<unsigned long long>(mHandlesFrom ? mHandlesFrom->serial() : 0));
     int dim;
     {
       std::lock_guard lock(mMutex);
@@ -5502,8 +5506,7 @@ private:
     mErrorLiveCells.clear();
     mErrorFixedGen++;
     mErrorWatch.clear();
-    mErrorFixedFor = nullptr;
-    mErrorNearFrom = nullptr;
+    mErrorFixedFor = mErrorAdjustFor = mErrorNearFrom = nullptr;
     game::server::watchErrors(nullptr, {});
   }
 
@@ -5513,10 +5516,10 @@ private:
   }
 
   /** The latest readings of the listed cells, and a report's start: what is fixed, and since when. */
-  void takeErrorLive(const game::server::ErrorReport &r) {
-    if (mErrorFixedFor != &r) { // a pass that started after a fix has seen it
-      mErrorFixedFor = &r;
-      if (std::erase_if(mErrorFixed, [&](const auto &kv) { return kv.second <= r.startTick; })) mErrorFixedGen++;
+  void takeErrorLive(const std::shared_ptr<const game::server::ErrorReport> &r) {
+    if (mErrorFixedFor != r) { // a pass that started after a fix has seen it
+      mErrorFixedFor = r;
+      if (std::erase_if(mErrorFixed, [&](const auto &kv) { return kv.second <= r->startTick; })) mErrorFixedGen++;
     }
     const auto live = game::server::errorLive();
     if (!live || live->scan != mErrorScan.get() || live->tick == mErrorLiveTick) return;
@@ -5543,9 +5546,9 @@ private:
       lines.emplace_back("错误列表：正在检查…", kGrey);
     } else {
       const auto &r = *report;
-      takeErrorLive(r);
-      if (mErrorAdjustFor != &r || mErrorAdjustGen != mErrorFixedGen) { // the totals without the fixed cells
-        mErrorAdjustFor = &r;
+      takeErrorLive(report);
+      if (mErrorAdjustFor != report || mErrorAdjustGen != mErrorFixedGen) { // the totals without the fixed cells
+        mErrorAdjustFor = report;
         mErrorAdjustGen = mErrorFixedGen;
         std::fill(std::begin(mErrorAdjust), std::end(mErrorAdjust), 0);
         if (!mErrorFixed.empty())
@@ -5577,8 +5580,8 @@ private:
       const int at[3] = {int(std::floor(cam.position[0])), int(std::floor(cam.position[1])), int(std::floor(cam.position[2]))};
       // The nearest not fixed, again when the report, the fixed cells or the player's block change. The server reads
       // them (and a few more, the next in line) every tick.
-      if (mErrorNearFrom != report.get() || mErrorNearGen != mErrorFixedGen || !std::equal(at, at + 3, mErrorNearAt)) {
-        mErrorNearFrom = report.get();
+      if (mErrorNearFrom != report || mErrorNearGen != mErrorFixedGen || !std::equal(at, at + 3, mErrorNearAt)) {
+        mErrorNearFrom = report;
         mErrorNearGen = mErrorFixedGen;
         std::copy(at, at + 3, mErrorNearAt);
         auto d2 = [&](const game::server::ErrorCell &c) {
@@ -6381,7 +6384,7 @@ private:
       mCells.clear();
       mClassified = false;
       const int RQ = R + q; // read a margin so moving inside the step stays covered
-      std::vector<schematic::Vec3i> queries, waterQueries;
+      std::vector<schematic::Vec3i> queries, airQueries, waterQueries;
       for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++) {
         if (!schematic::layerShown(p, y - o.y)) continue;
         for (int z = std::max(o.z, cz - RQ); z <= std::min(o.z + fp.z - 1, cz + RQ); z++)
@@ -6394,7 +6397,7 @@ private:
             const bool inRange = dx * dx + dy * dy + dz * dz <= R * R;
             const auto water = schematic::waterIn(st, local->x, local->y, local->z);
             if (key != mQueryKey && dx * dx + dy * dy + dz * dz <= RQ * RQ) {
-              queries.push_back({x, y, z});
+              (st.palette[std::size_t(idx)].isAir() ? airQueries : queries).push_back({x, y, z});
               if (water >= 0) waterQueries.push_back({x, y, z});
             }
             if (!inRange) continue;
@@ -6404,8 +6407,13 @@ private:
       }
       if (key != mQueryKey) {
         mQueryKey = key;
-        if (queries.size() > 60000) queries.resize(60000);
-        if (waterQueries.size() > 20000) waterQueries.resize(20000);
+        // Past what a pass reads in about a second: the nearest, the blocks before the cells to be left empty.
+        constexpr std::size_t kMostCells = 60000, kMostWater = 20000;
+        static_assert(kMostCells >= kReadAllCells);
+        schematic::keepNearest(queries, kMostCells, {cx, cy, cz});
+        schematic::keepNearest(airQueries, kMostCells - queries.size(), {cx, cy, cz});
+        schematic::keepNearest(waterQueries, kMostWater, {cx, cy, cz});
+        queries.insert(queries.end(), airQueries.begin(), airQueries.end());
         mMainQueries = std::move(queries);
         mMainWater = std::move(waterQueries);
         pushQueries();
@@ -7099,8 +7107,8 @@ private:
     const auto &p = s.placement;
     const bool handles = (s.easyFix || hand) && mHandles.size() == mExpected.size();
     char buf[96];
-    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d:%d|%p|%d", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode),
-                  p.layer, handles ? static_cast<const void *>(mHandlesFrom.get()) : nullptr, int(handles));
+    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d:%d|%llu|%d", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode), p.layer,
+                  static_cast<unsigned long long>(handles && mHandlesFrom ? mHandlesFrom->serial() : 0), int(handles));
     const std::string key = mExpectedKey + buf;
     if (mEasyPlanned && key == mEasyKey) return;
     auto plan = std::make_shared<game::easy::Plan>();

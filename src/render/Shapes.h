@@ -53,6 +53,17 @@ Family connectFamily(std::string_view name);
 /** Whether a block is drawn as a whole cube (neighbouring fences join it, its neighbours hide faces). */
 bool isFullCube(const schematic::BlockSpec &b);
 
+/** What a block is to someone looking for the ground, or past it. */
+enum class Fill : std::uint8_t {
+  None = 0, // nothing to stand on, nothing to hide behind: air, plants, torches, buttons, rails, redstone dust…
+  Full = 1, // a cube one cannot see through
+  Part = 2, // the rest: slabs, fences, glass, leaves, water…
+};
+Fill fillOf(const schematic::BlockSpec &b);
+
+/** How high above its cell's floor one stands on it, in sixteenths; 0: one falls through it, or past it. */
+int standingHeight(const schematic::BlockSpec &b);
+
 /** Whether the arms of a block of family f reach this neighbour, (dx, dz) from it (in the frame of its states). */
 bool joins(Family f, const schematic::BlockSpec &neighbour, int dx, int dz);
 

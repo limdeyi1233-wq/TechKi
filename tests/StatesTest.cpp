@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "assets/Image.h"
+#include "game/BlockReader.h"
 #include "render/Shapes.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Neighbours.h"
@@ -246,14 +247,23 @@ void testPaletteOrder() {
   CHECK(index.handlesWithState(&schematic::isFittedState).size() == 12);
 }
 
-/** 形状的样子，不管贴图和一个面切成几块：每个面盖住的十六分之一格小方块（朝向、小方块的位置）。 */
+/** 贴哪张图；固定朝东南西北的（工作台）不跟着转，都算侧面；躺着的原木两头是同一张图。 */
+int picture(const render::Quad &q) {
+  if (q.tex == render::TexFace::Down && std::abs(q.n.y) < 0.5) return int(render::TexFace::Up);
+  const bool fixed = q.tex == render::TexFace::North || q.tex == render::TexFace::South || q.tex == render::TexFace::East ||
+                     q.tex == render::TexFace::West;
+  return int(fixed ? render::TexFace::Side : q.tex);
+}
+
+/** 形状的样子，不管一个面切成几块：每个面盖住的十六分之一格小方块（朝向和贴图、小方块的位置）。 */
 std::set<std::array<int, 4>> outline(const render::Shape &s) {
   std::set<std::array<int, 4>> out;
   for (const auto &q : s.quads) {
     auto length = [](const render::Vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); };
     // 两面都看得见的（藤蔓、花）不分正反
     const double sign = q.twoSided && (q.n.x + q.n.y * 1.1 + q.n.z * 1.3) < 0 ? -1 : 1;
-    const int way = int(std::lround(q.n.x * sign * 2)) * 25 + int(std::lround(q.n.y * sign * 2)) * 5 + int(std::lround(q.n.z * sign * 2));
+    const int way = (int(std::lround(q.n.x * sign * 2)) * 25 + int(std::lround(q.n.y * sign * 2)) * 5 + int(std::lround(q.n.z * sign * 2))) * 16 +
+                    picture(q);
     const int nu = std::max(1, int(std::lround(length(q.u) * 16))), nv = std::max(1, int(std::lround(length(q.v) * 16)));
     for (int i = 0; i < nu; i++)
       for (int j = 0; j < nv; j++) {
@@ -265,16 +275,29 @@ std::set<std::array<int, 4>> outline(const render::Shape &s) {
   return out;
 }
 
-/** 每个面一条：范围和朝向。一样就不用细比了。 */
-std::multiset<std::array<int, 9>> faces(const render::Shape &s) {
-  std::multiset<std::array<int, 9>> out;
+/** 每个面一条：范围、朝向和贴图。一样就不用细比了。 */
+std::multiset<std::array<int, 10>> faces(const render::Shape &s) {
+  std::multiset<std::array<int, 10>> out;
   auto r = [](double v) { return int(std::lround(v * 320)); };
   for (const auto &q : s.quads) {
     const render::Vec3 a = q.o, b{q.o.x + q.u.x + q.v.x, q.o.y + q.u.y + q.v.y, q.o.z + q.u.z + q.v.z};
     out.insert({r(std::min(a.x, b.x)), r(std::min(a.y, b.y)), r(std::min(a.z, b.z)), r(std::max(a.x, b.x)), r(std::max(a.y, b.y)),
-                r(std::max(a.z, b.z)), r(q.n.x), r(q.n.y), r(q.n.z)});
+                r(std::max(a.z, b.z)), r(q.n.x), r(q.n.y), r(q.n.z), picture(q)});
   }
   return out;
+}
+
+/** 游戏里就没有方向的方块：转了还是原来的样子。 */
+bool hasNoDirection(const BlockSpec &b) {
+  const std::string_view n = b.name;
+  for (const char *one : {"candle", ":sea_pickle", ":turtle_egg", ":sniffer_egg", ":brewing_stand", ":cake"})
+    if (n.ends_with(one)) return true;
+  if (!n.ends_with("_button") && !n.ends_with(":observer")) return false; // 朝上、朝下的只有一种摆法
+  for (const auto &[key, value] : b.states)
+    if (key.ends_with("facing_direction"))
+      return value == schematic::StateValue(0) || value == schematic::StateValue(1) || value == schematic::StateValue("down"s) ||
+             value == schematic::StateValue("up"s);
+  return false;
 }
 
 /** 状态转了再画，和画好再转，应当是同一个样子。分成 parts 份，这是第 part 份。 */
@@ -294,7 +317,7 @@ void testShapesTurn(int part, int parts) {
     const auto tab = line.find('\t');
     if (line.starts_with("B ") || tab == std::string_view::npos || nth++ % parts != part) continue;
     const auto c = schematic::javaToBedrock(schematic::parseJavaState(line.substr(0, tab)));
-    if (!c || !done.insert({c->block.name, c->block.states}).second) continue;
+    if (!c || !done.insert({c->block.name, c->block.states}).second || hasNoDirection(c->block)) continue;
     for (int k : {1, 4, 8, 13}) {
       const schematic::Transform t{k & 3, (k & 4) != 0, (k & 8) != 0};
       auto drawn = render::blockShape(c->block);
@@ -326,6 +349,45 @@ void testCornerShapes() {
   CHECK(top("none") == 10 && top("outer_left") == 2 && top("outer_right") == 8 && top("inner_left") == 11 && top("inner_right") == 14);
 }
 
+void testFill() {
+  using render::Fill;
+  const auto fill = [](const char *name, StateMap states = {}) { return render::fillOf(block(name, std::move(states))); };
+  // 花名里带着别的方块的字（allium、wheat、azalea_leaves_flowered…）也不会认错
+  for (const char *n : {"air", "allium", "wheat", "poppy", "torch", "redstone_torch", "wall_sign", "oak_standing_sign", "stone_button",
+                        "rail", "redstone_wire", "lever", "vine", "frame", "wall_banner", "wooden_pressure_plate", "nether_wart", "web"})
+    CHECK(fill(n) == Fill::None);
+  for (const char *n : {"azalea_leaves_flowered", "oak_leaves", "glass", "red_stained_glass", "ice", "water", "lava", "oak_stairs",
+                        "chest", "hopper", "fence_gate", "oak_fence", "iron_bars", "scaffolding", "oak_hanging_sign", "mob_spawner"})
+    CHECK(fill(n) == Fill::Part);
+  for (const char *n : {"stone", "grass_block", "oak_log", "beehive", "redstone_block", "packed_ice", "melon_block", "hay_block"})
+    CHECK(fill(n) == Fill::Full);
+  CHECK(fill("snow_layer", {{"height", 0}}) == Fill::None && fill("snow_layer", {{"height", 2}}) == Fill::Part);
+}
+
+/** 防掉边：一排两格，脚在左边一格上，右边一格还站不站得住。 */
+void testStanding() {
+  const auto height = [](const char *name, StateMap states = {}) { return render::standingHeight(block(name, std::move(states))); };
+  CHECK(height("stone") == 16 && height("glass") == 16 && height("oak_slab") == 8 && height("white_carpet") == 1 && height("bed") == 9);
+  CHECK(height("oak_slab", {{"minecraft:vertical_half", "top"s}}) == 16 && height("waterlily") == 1 && height("oak_fence") == 16);
+  for (const char *n : {"air", "water", "flowing_lava", "powder_snow", "torch", "poppy", "wall_sign", "ladder", "rail", "oak_door"})
+    CHECK(height(n) == 0);
+  CHECK(height("trapdoor") == 3 && height("trapdoor", {{"open_bit", 1}}) == 0 && height("fence_gate", {{"open_bit", 1}}) == 0);
+
+  game::SupportGrid g;
+  g.oz = 0, g.ox = 0, g.ly = 63;
+  const auto next = [&](double feet, const char *here, const char *under) {
+    g.here[0] = std::uint8_t(height(here)), g.under[0] = std::uint8_t(height(under));
+    return g.holds(0, 0, feet);
+  };
+  CHECK(next(64, "stone", "air") && !next(64, "air", "stone") && !next(64, "air", "air"));        // 平地；低一格；悬空
+  CHECK(!next(64, "lava", "stone") && !next(64, "water", "stone") && !next(64, "powder_snow", "stone")); // 同一层的岩浆、水、细雪
+  CHECK(!next(64, "torch", "stone") && !next(64, "wall_sign", "air") && next(64, "oak_slab", "air"));    // 火把；半格高的台阶能下去
+  CHECK(next(63.5, "air", "stone") && !next(63.5, "air", "oak_slab"));                             // 站在半砖上
+  g.ly = 64; // 站在地毯上：地毯在 64 层，玻璃在下面
+  CHECK(next(64.0625, "air", "glass") && next(64.0625, "white_carpet", "air") && !next(64.0625, "air", "torch"));
+  CHECK(g.holds(9, 0, 64)); // 没读到的地方不拦
+}
+
 void testJoins() {
   using render::Family;
   using render::joins;
@@ -350,6 +412,8 @@ int testBlockStates() {
   testStairCorners();
   testDoorHalves();
   testPaletteOrder();
+  testFill();
+  testStanding();
   testCornerShapes();
   testJoins();
   return gFailed;

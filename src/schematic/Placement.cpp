@@ -1,11 +1,25 @@
 #include "schematic/Placement.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace lamium::schematic {
+
+void keepNearest(std::vector<Vec3i> &cells, std::size_t limit, Vec3i at) {
+  if (cells.size() <= limit) return;
+  const auto d2 = [at](const Vec3i &c) {
+    const std::int64_t dx = std::int64_t(c.x) - at.x, dy = std::int64_t(c.y) - at.y, dz = std::int64_t(c.z) - at.z;
+    return dx * dx + dy * dy + dz * dz;
+  };
+  std::nth_element(cells.begin(), cells.begin() + std::ptrdiff_t(limit), cells.end(),
+                   [&](const Vec3i &a, const Vec3i &b) { return d2(a) < d2(b); });
+  cells.resize(limit);
+}
 
 Size footprint(const Size &size, int rot) {
   return (rot & 1) ? Size{size.z, size.y, size.x} : size;

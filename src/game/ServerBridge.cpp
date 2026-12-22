@@ -24,6 +24,7 @@
 #include "game/CameraProbe.h"
 #include "game/ComparatorCode.h"
 #include "game/GameData.h"
+#include "game/GameNames.h"
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
@@ -264,10 +265,11 @@ std::shared_ptr<const schematic::PaletteIndex> gPalette;
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gReplaceable;
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gRails; // every state of the rail blocks
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gFitted; // of those that fit themselves to their neighbours
-PaletteSource gBuiltFrom;
+std::shared_ptr<const std::vector<std::uintptr_t>> gBuiltFrom; // the gPaletteBlocks gPalette was made from
 // status
 Clock::time_point gLastTick{};
-std::string gWorldId;
+std::string gWorld;          // setWorld
+std::uint64_t gWorldGen = 1; // counts its changes
 Clock::time_point gWorldRead{};
 std::string gProblem;  // why something is unavailable in this world
 std::string gFoundReport, gInstallReport;
@@ -436,8 +438,9 @@ bool endsWith(const std::string &s, std::string_view suffix) {
 
 struct InvSlot {
   std::uintptr_t stack = 0;
-  std::string item; // "" = empty
+  std::string item;   // "": nothing in it, or a name that could not be read
   int count = 0;
+  bool taken = false; // something is in it
 };
 
 struct Server {
@@ -448,8 +451,8 @@ struct Server {
   std::unordered_map<std::size_t, int> entityTries;
   std::uint64_t entityNext = 0;
   Clock::time_point lastTick{};
-  std::string worldId;            // the world S's pastes, undo list, hoppers… belong to
-  Clock::time_point worldAsked{}; // perhaps another world since then: wait for gWorldId to be read again
+  std::uint64_t worldGen = 0;     // the opening of a world (gWorldGen) S's pastes, undo list, hoppers… belong to
+  Clock::time_point worldAsked{}; // perhaps another world since then: wait for gWorldGen to be read again
   std::uint64_t ticks = 0, nextDiscover = 0;
   ReadableMap map;
   std::uint64_t mapReload = 0; // tick from which the map is read again (shulker box contents)
@@ -460,7 +463,8 @@ struct Server {
   std::size_t gameModeOff = 0; // ServerPlayer -> GameMode*
   std::size_t invFieldOff = 0, vecOff = 0, stride = 0; // PlayerInventory -> Inventory -> std::vector<ItemStack>
   bool inventory = false;
-  std::unordered_map<std::uintptr_t, std::string> itemNames; // Item* -> "minecraft:stone"
+  ItemNames itemNames;
+  std::unordered_set<std::string> noSuchItem; // asked for in creative: this game has none
   // paste
   std::uint64_t pasteGen = 0;
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
@@ -470,6 +474,7 @@ struct Server {
   std::size_t pasteCursor = 0;
   std::uint64_t pasteNextRetry = 0;
   void *pasteSource = nullptr;       // the dimension's BlockSource it goes into
+  std::shared_ptr<const schematic::PaletteIndex> palette; // the blocks of this world, as this tick took them
   std::vector<PlaceOp> pasteRails; // set again at the end: rails placed later turn their neighbours
   int pasteFixPasses = 0;
   // Fences, panes, stairs, redstone dust: set anew at the end, when all their neighbours are in (refit).
@@ -512,7 +517,7 @@ struct Server {
   std::uint64_t nextGuard = 0;
   std::uint64_t mapFail = 0; // tick a user data read last failed (the map is read again)
   // container preview: the block actor last seen and its container subobject
-  std::uintptr_t viewActor = 0, viewContainer = 0;
+  std::uintptr_t viewActor = 0, viewType = 0, viewContainer = 0; // viewType: its vtable
   std::uint64_t viewMap = 0; // the map viewContainer was looked up with
   std::uintptr_t viewBlock = 0;
   std::string viewName;
@@ -830,6 +835,9 @@ void *currentSource() {
   return reinterpret_cast<void *>(b);
 }
 
+/** Whether an op of the worker's puts one of this world's blocks: worked out before a world change, its address is stale. */
+bool blockExists(const PlaceOp &op) { return S.palette && S.palette->contains(op.block); }
+
 const void *getBlock(void *src, const PlaceOp &op) {
   const BlockPos pos{op.x, op.y, op.z};
   return virtualFn<GetBlockFn>(src, op.extra ? kSlotGetExtraBlock : kSlotGetBlock)(src, &pos);
@@ -880,27 +888,21 @@ bool readStack(std::uintptr_t stack, InvSlot &slot) {
     if (!heapPtr(counter)) return false;
     const auto item = rd(counter);
     if (!heapPtr(item)) return false;
-    auto it = S.itemNames.find(item);
-    if (it == S.itemNames.end()) {
-      std::string name, other;
-      for (std::size_t o = 8; o < 0x400 && name.empty(); o += 8) {
-        auto s = readCxxString(S.map, item + o);
-        if (!s || s->size() < 3) continue;
-        const auto colon = s->find(':');
-        if (colon == std::string::npos || colon == 0 || colon + 1 == s->size()) continue;
-        bool ok = true;
-        for (char c : *s)
-          if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.')) ok = false;
-        if (!ok) continue;
-        if (s->rfind("minecraft:", 0) == 0) name = *s;
-        else if (other.empty()) other = *s;
-      }
-      it = S.itemNames.emplace(item, name.empty() ? other : name).first;
-    }
-    slot.item = it->second;
+    slot.taken = true;
+    slot.item = S.itemNames.get(S.map, item);
+    if (slot.item.empty()) requestMap(); // allocated after the map was read
     slot.count = bytes[gCode.stackValidOff - 1];
   }
   return !slot.item.empty();
+}
+
+void clearStack(InvSlot &slot) {
+  alignas(16) std::uint8_t noReason[64] = {}; // std::optional<std::string>, disengaged
+  auto *stack = reinterpret_cast<void *>(slot.stack);
+  virtualFn<SetNullFn>(stack, kSlotSetNull)(stack, noReason);
+  slot.item.clear();
+  slot.count = 0;
+  slot.taken = false;
 }
 
 void consume(InvSlot &slot, int n) {
@@ -910,11 +912,7 @@ void consume(InvSlot &slot, int n) {
     slot.count = *count;
     return;
   }
-  alignas(16) std::uint8_t noReason[64] = {}; // std::optional<std::string>, disengaged
-  virtualFn<SetNullFn>(reinterpret_cast<void *>(slot.stack), kSlotSetNull)(reinterpret_cast<void *>(slot.stack),
-                                                                          noReason);
-  slot.item.clear();
-  slot.count = 0;
+  clearStack(slot);
 }
 
 int selectedSlot() {
@@ -1098,6 +1096,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
   for (int n = 0; S.pasteCursor < list.size() && n < 4096; n++) {
     if ((n & 63) == 63 && Clock::now() > deadline) break;
     const auto &op = list[S.pasteCursor++];
+    if (!S.undoing && !blockExists(op)) continue;
     if (op.y < minY || op.y >= maxY) {
       S.paste.outside++;
       continue;
@@ -1176,6 +1175,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
   }
   for (const auto &op : *plan) {
     if (S.printBudget < 1) break;
+    if (!blockExists(op.place)) continue;
     if (op.fix) {
       auto &tries = S.railTries[packPos(op.place.x, op.place.y, op.place.z)];
       if (tries >= 3) continue;
@@ -1226,7 +1226,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     if (free && op.data && !op.place.extra) loadBlockData(src, op.place.x, op.place.y, op.place.z, op.data);
     if (op.hasCompanion) {
       const auto *there = getBlock(src, op.companion);
-      if (replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
+      if (blockExists(op.companion) && replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
     }
   }
   if (changed) virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, false);
@@ -1302,8 +1302,8 @@ void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityP
   }
 }
 
-/** Trades the bytes of two stacks: same type, no pointers into themselves. */
-bool swapStacks(const InvSlot &x, const InvSlot &y) {
+/** Trades what two slots hold, as bytes: same type, no pointers into themselves. */
+bool swapStacks(InvSlot &x, InvSlot &y) {
   std::array<std::uint8_t, 512> tmp{};
   if (S.stride > tmp.size()) return false;
   auto *a = reinterpret_cast<std::uint8_t *>(x.stack);
@@ -1311,6 +1311,35 @@ bool swapStacks(const InvSlot &x, const InvSlot &y) {
   std::memcpy(tmp.data(), a, S.stride);
   std::memcpy(a, b, S.stride);
   std::memcpy(b, tmp.data(), S.stride);
+  std::swap(x, y);
+  std::swap(x.stack, y.stack); // each slot keeps its place
+  return true;
+}
+
+/**
+ * Creative: one of the item in a slot, as when picking a block; what was there goes to an empty backpack slot when there
+ * is one. False when this game has no such item (one of a newer version, or of an add-on that is not on): everything
+ * stays as it was, and it is not tried again.
+ */
+bool makeStack(std::vector<InvSlot> &inv, int target, const std::string &item) {
+  if (S.noSuchItem.count(item)) return false;
+  auto &slot = inv[std::size_t(target)];
+  InvSlot *spare = nullptr;
+  for (int i = kHotbarSlots; i < kInventorySlots && !spare; i++)
+    if (!inv[std::size_t(i)].taken) spare = &inv[std::size_t(i)];
+  const bool moved = slot.taken && spare && swapStacks(slot, *spare);
+  auto *stack = reinterpret_cast<void *>(slot.stack);
+  virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, item.data(), item.size(), 1, 0);
+  InvSlot now;
+  readStack(slot.stack, now);
+  if (!now.taken) {
+    S.noSuchItem.insert(item);
+    clearStack(slot);
+    if (moved) swapStacks(slot, *spare);
+    return false;
+  }
+  slot = std::move(now);
+  slot.item = item;
   return true;
 }
 
@@ -1320,7 +1349,7 @@ bool swapStacks(const InvSlot &x, const InvSlot &y) {
  */
 int fetchSlot(const std::vector<InvSlot> &inv, int selected) {
   for (int i = 0; i < kHotbarSlots; i++)
-    if (inv[std::size_t(i)].item.empty()) return i;
+    if (!inv[std::size_t(i)].taken) return i;
   int best = -1;
   for (int i = 0; i < kHotbarSlots; i++)
     if (i != selected && (best < 0 || S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(best)])) best = i;
@@ -1357,33 +1386,21 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
     int from = -1; // in the backpack
     for (int i = kHotbarSlots; i < kInventorySlots && from < 0; i++)
       if (inv[std::size_t(i)].item == item) from = i;
-    if (from < 0 && !free) continue; // survival and not carried
+    if (from < 0 && (!free || S.noSuchItem.count(item))) continue; // survival and not carried
     int target = -1;
     for (int i = 0; i < kHotbarSlots; i++) {
       if (i == selected) continue;
-      const auto &have = inv[std::size_t(i)].item;
-      const bool empty = have.empty();
-      if (!empty && (wanted.count(have) || !building.count(have))) continue; // wanted too, or not a building item
-      if (target < 0 || (empty && !inv[std::size_t(target)].item.empty()) ||
-          (empty == inv[std::size_t(target)].item.empty() && S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(target)]))
+      const auto &have = inv[std::size_t(i)];
+      if (have.taken && (wanted.count(have.item) || !building.count(have.item))) continue; // wanted too, or no building item
+      if (target < 0 || (!have.taken && inv[std::size_t(target)].taken) ||
+          (have.taken == inv[std::size_t(target)].taken && S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(target)]))
         target = i;
     }
     if (target < 0) break; // no slot to spare
-    auto &slot = inv[std::size_t(target)];
     if (from >= 0) {
-      if (!swapStacks(inv[std::size_t(from)], slot)) return;
-      std::swap(inv[std::size_t(from)].item, slot.item);
-    } else {
-      if (!slot.item.empty()) // what was there goes to an empty backpack slot when there is one
-        for (int i = kHotbarSlots; i < kInventorySlots; i++)
-          if (inv[std::size_t(i)].item.empty()) {
-            swapStacks(inv[std::size_t(i)], slot);
-            std::swap(inv[std::size_t(i)].item, slot.item);
-            break;
-          }
-      auto *stack = reinterpret_cast<void *>(slot.stack);
-      virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, item.data(), item.size(), 1, 0);
-      slot.item = item;
+      if (!swapStacks(inv[std::size_t(from)], inv[std::size_t(target)])) return;
+    } else if (!makeStack(inv, target, item)) {
+      continue;
     }
     S.slotUsed[std::size_t(target)] = S.ticks; // not taken away again at once
     gStocked.fetch_add(1, std::memory_order_relaxed);
@@ -1424,21 +1441,13 @@ void runSelect(const std::string &wanted, std::string &note) {
       return;
     }
   if (creative() && gCode.reinit && gCode.sendInventory) {
-    // Like picking a block in creative, into the slot above; what was there goes to an empty backpack slot.
-    if (!inv[std::size_t(target)].item.empty())
-      for (int i = kHotbarSlots; i < kInventorySlots; i++)
-        if (inv[std::size_t(i)].item.empty()) {
-          swapStacks(inv[std::size_t(i)], inv[std::size_t(target)]);
-          break;
-        }
-    auto *stack = reinterpret_cast<void *>(inv[std::size_t(target)].stack);
-    virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, wanted.data(), wanted.size(), 1, 0);
+    if (!makeStack(inv, target, wanted)) {
+      note = "这个版本的游戏里没有这个物品";
+      return;
+    }
     slotChanged(target);
     selectSlot(target, selected);
-    const auto after = readInventory();
-    note = !after.empty() && after[std::size_t(target)].item == wanted
-               ? "创造模式：拿到第 " + std::to_string(target + 1) + " 格"
-               : "游戏里没有这个物品";
+    note = "创造模式：拿到第 " + std::to_string(target + 1) + " 格";
     return;
   }
   note = "背包里没有";
@@ -1453,24 +1462,17 @@ void runRestock(std::optional<Restocked> &note) {
     return;
   }
   const auto &hand = inv[std::size_t(sel)];
-  if (sel == S.handSlot && hand.item.empty() && !S.handItem.empty() && S.handCount <= 2) {
+  if (sel == S.handSlot && !hand.taken && !S.handItem.empty() && S.handCount <= 2) {
     int from = -1;
     for (int i = kHotbarSlots; i < kInventorySlots && from < 0; i++) // the backpack first
       if (inv[std::size_t(i)].item == S.handItem) from = i;
     for (int i = 0; i < kHotbarSlots && from < 0; i++)
       if (i != sel && inv[std::size_t(i)].item == S.handItem) from = i;
-    std::array<std::uint8_t, 512> tmp{};
-    if (from >= 0 && S.stride <= tmp.size()) {
-      // Same swap as auto select: the empty stack goes where the full one was.
-      auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(from)].stack);
-      auto *h = reinterpret_cast<std::uint8_t *>(inv[std::size_t(sel)].stack);
-      std::memcpy(tmp.data(), a, S.stride);
-      std::memcpy(a, h, S.stride);
-      std::memcpy(h, tmp.data(), S.stride);
+    if (from >= 0 && swapStacks(inv[std::size_t(from)], inv[std::size_t(sel)])) {
       virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
-      note = Restocked{S.handItem, inv[std::size_t(from)].count, from};
+      note = Restocked{S.handItem, hand.count, from};
       S.handSlot = sel;
-      S.handCount = inv[std::size_t(from)].count;
+      S.handCount = hand.count;
       return;
     }
   }
@@ -1736,7 +1738,7 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
   for (int i = 0; i < kHotbarSlots && to < 0; i++) // the same tool with durability left
     if (i != sel && inv[std::size_t(i)].item == h.item && durabilityLeft(inv[std::size_t(i)].stack) > guardLeft) to = i;
   for (int i = 0; i < kHotbarSlots && to < 0; i++) // an empty slot
-    if (inv[std::size_t(i)].item.empty()) to = i;
+    if (!inv[std::size_t(i)].taken) to = i;
   for (int i = 0; i < kHotbarSlots && to < 0; i++) // something that does not wear
     if (i != sel && durabilityLeft(inv[std::size_t(i)].stack) < 0) to = i;
   std::string note;
@@ -1744,14 +1746,9 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
     selectHotbar(to);
     note = "工具快坏了（剩 " + std::to_string(left) + "），换到第 " + std::to_string(to + 1) + " 格";
   } else if (gCode.sendInventory) {
-    std::array<std::uint8_t, 512> tmp{};
-    for (int i = kHotbarSlots; i < kInventorySlots && S.stride <= tmp.size(); i++)
-      if (inv[std::size_t(i)].item.empty()) { // into the backpack: the hand is left empty
-        auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(i)].stack);
-        auto *b = reinterpret_cast<std::uint8_t *>(h.stack);
-        std::memcpy(tmp.data(), a, S.stride);
-        std::memcpy(a, b, S.stride);
-        std::memcpy(b, tmp.data(), S.stride);
+    for (int i = kHotbarSlots; i < kInventorySlots; i++)
+      if (!inv[std::size_t(i)].taken) { // into the backpack: the hand is left empty
+        if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(sel)])) break;
         virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
         note = "工具快坏了（剩 " + std::to_string(left) + "），放回背包";
         break;
@@ -1921,9 +1918,10 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
   const auto [hit, hitBlock] = *looked;
   const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &hit));
   if (!actor) return;
-  const bool other = actor != S.viewActor;
+  const bool other = actor != S.viewActor || rd(actor) != S.viewType; // another one may come to the address of one gone
   if (other || (!S.viewContainer && S.viewMap != S.map.generation())) {
     S.viewActor = actor;
+    S.viewType = rd(actor);
     S.viewMap = S.map.generation();
     S.viewContainer = containerOf(actor);
     if (!S.viewContainer && other) requestMap(); // maybe in memory mapped since the map was read: again with a newer one
@@ -2487,7 +2485,7 @@ void runHoppers(void *src, const schematic::PaletteIndex *pal) {
   gHopperCounts = std::move(list);
 }
 
-/** Another world: what was kept for this one goes. */
+/** Another world, or the same one opened again: what was kept for the last one goes. */
 void forgetWorld() {
   S.undo.clear();
   S.paste = {}; // a paste going on ends with its world
@@ -2499,11 +2497,30 @@ void forgetWorld() {
   S.pasteFitted.clear();
   S.fixes.clear();
   S.hoppers.clear();
+  S.placedAt.clear();
+  S.railTries.clear();
+  S.comparators.clear();
+  S.comparatorsShown = false;
+  S.noSuchItem.clear(); // this world may have other add-ons
+  S.viewActor = S.viewContainer = S.viewBlock = 0;
+  S.errorScan = nullptr; // begun again
   if (S.save.active) endSave("换了世界，没保存");
   std::lock_guard lock(gMutex);
   S.pasteGen = gPasteGen; // nor does one asked for in the old world begin in this one
+  S.palette = nullptr;
   gHoppers.clear();
   gHopperCounts.clear();
+  gFixQueue.clear();
+  gPrintPlan = nullptr;
+  gErrorScan = nullptr;
+  gErrorReport.reset();
+  gErrorLive.reset();
+  gComparators.reset();
+  // The game freed its blocks and made them anew: nothing may be placed by the old ones' addresses.
+  gPaletteSource = {};
+  gPaletteBlocks = nullptr;
+  gPalette = nullptr;
+  gReplaceable = gRails = gFitted = nullptr;
 }
 
 /**
@@ -2611,8 +2628,10 @@ void serverTick(void *self) {
     S.lastWanted.clear();
   } else if (now - S.lastTick > std::chrono::seconds(20)) {
     S.worldAsked = now;
-    S.found = false; // perhaps another world: look again (a short pause keeps what was found)
+    S.found = false; // perhaps another world: look again
     S.nextDiscover = S.ticks;
+  } else if (now - S.lastTick > std::chrono::seconds(2)) {
+    S.worldAsked = now; // so may this be, with the player where the last one was; the same one keeps what was found
   }
   S.lastTick = now;
   S.ticks++;
@@ -2627,14 +2646,20 @@ void serverTick(void *self) {
     readVillages(self);
   }
   if (S.worldAsked != Clock::time_point{}) {
-    std::string world;
+    std::uint64_t world;
+    bool known;
     {
       std::lock_guard lock(gMutex);
       if (gWorldRead <= S.worldAsked) return;
-      world = gWorldId;
+      world = gWorldGen;
+      known = !gWorld.empty();
     }
-    if (world.empty() || world != S.worldId) forgetWorld();
-    S.worldId = std::move(world);
+    if (world != S.worldGen || (!known && !S.found)) {
+      forgetWorld();
+      S.worldGen = world;
+      S.found = false;
+      S.nextDiscover = S.ticks;
+    }
     S.worldAsked = {};
   }
   if (!S.found) {
@@ -2692,7 +2717,7 @@ void serverTick(void *self) {
     preview = gPreview;
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
-    pal = gPalette;
+    pal = S.palette = gPalette;
     for (const auto &[op, data, turn] : gFixQueue) {
       // the same cell again: watch it from now
       std::erase_if(S.fixes, [&](const Server::Fix &f) { return f.op.x == op.x && f.op.y == op.y && f.op.z == op.z; });
@@ -3143,11 +3168,9 @@ std::shared_ptr<const schematic::PaletteIndex> palette() {
 
 void workerUpdate() {
   std::shared_ptr<const std::vector<std::uintptr_t>> blocks;
-  PaletteSource src;
   {
     std::lock_guard lock(gMutex);
-    if (gPaletteSource == gBuiltFrom || !gPaletteBlocks) return;
-    src = gPaletteSource;
+    if (!gPaletteBlocks || gPaletteBlocks == gBuiltFrom) return;
     blocks = gPaletteBlocks;
   }
   ReadableMap map;
@@ -3165,7 +3188,8 @@ void workerUpdate() {
   const auto fitList = index->handlesWithState(&schematic::isFittedState);
   auto fitted = std::make_shared<std::unordered_set<std::uintptr_t>>(fitList.begin(), fitList.end());
   std::lock_guard lock(gMutex);
-  gBuiltFrom = src;
+  if (gPaletteBlocks != blocks) return; // that world was left meanwhile
+  gBuiltFrom = std::move(blocks);
   gPaletteFailed = !index->size();
   gPalette = index->size() ? std::move(index) : nullptr;
   gReplaceable = std::move(replaceable);
@@ -3173,9 +3197,12 @@ void workerUpdate() {
   gFitted = std::move(fitted);
 }
 
-void setWorld(const std::string &id, Clock::time_point read) {
+void setWorld(const std::string &world, Clock::time_point read) {
   std::lock_guard lock(gMutex);
-  gWorldId = id;
+  if (world != gWorld) {
+    gWorld = world;
+    gWorldGen++;
+  }
   gWorldRead = read;
 }
 

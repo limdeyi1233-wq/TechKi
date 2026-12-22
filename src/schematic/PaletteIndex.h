@@ -1,6 +1,8 @@
 // Every block state the game knows, by name, for finding the exact one a structure cell needs.
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -29,6 +31,8 @@ public:
    */
   [[nodiscard]] std::optional<Match> find(const BlockSpec &want) const;
 
+  /** Another for each index: the one of the next world may come to the address this one had. */
+  [[nodiscard]] std::uint64_t serial() const { return mSerial; }
   [[nodiscard]] std::size_t size() const { return mCount; }
   [[nodiscard]] std::size_t names() const { return mByName.size(); }
 
@@ -39,6 +43,7 @@ public:
   [[nodiscard]] std::vector<std::uintptr_t> handlesWhere(bool (*keep)(std::string_view name)) const;
   /** Handles of every state of the blocks that have a state whose name passes keep. */
   [[nodiscard]] std::vector<std::uintptr_t> handlesWithState(bool (*keep)(std::string_view key)) const;
+  [[nodiscard]] bool contains(std::uintptr_t handle) const { return mByHandle.contains(handle); }
   /** The name of the block with this handle ("" if not one of them). */
   [[nodiscard]] const std::string &nameOf(std::uintptr_t handle) const;
   /** The block with this handle, as a spec; nullopt if not one of them. */
@@ -54,6 +59,8 @@ private:
   std::unordered_map<std::uintptr_t, std::pair<const std::pair<const std::string, std::vector<Entry>> *, std::size_t>>
       mByHandle;
   std::size_t mCount = 0;
+  static inline std::atomic<std::uint64_t> sIndexes = 0;
+  std::uint64_t mSerial = ++sIndexes;
 };
 
 } // namespace lamium::schematic

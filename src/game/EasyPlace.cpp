@@ -19,6 +19,7 @@
 #include <pl/memory/Patch.hpp>
 
 #include "game/BlockTag.h"
+#include "game/GameNames.h"
 #include "game/CameraProbe.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
@@ -195,6 +196,7 @@ std::string gLast;
 // 放下了的实体（结构里的序号）：这个结构、这个摆放；换了就清掉。gMutex。
 std::set<std::size_t> gDone;
 std::string gDoneFor;
+std::weak_ptr<const schematic::McStructure> gDoneStructure;
 std::vector<std::size_t> gNewlyPlaced;
 
 thread_local bool tBusy = false;
@@ -204,9 +206,8 @@ std::recursive_mutex gReadMutex; // 钩子里套着钩子（改道放 → useIte
 ReadableMap gMap;
 Clock::time_point gMapAt{};         // worker 线程
 std::atomic_bool gWantMap{false};   // 有东西读不到：worker 线程重读一次内存表
-BlockTagReader gTags;
-std::unordered_map<std::uintptr_t, std::string> gBlockNames; // Block* -> 名字
-std::unordered_map<std::uintptr_t, std::string> gItemNames;  // Item* -> 名字
+BlockCache gBlocks;
+ItemNames gItems;
 
 std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
 
@@ -280,39 +281,17 @@ void ensureMap() {
 }
 
 const std::string *blockName(const void *block) {
-  const auto b = reinterpret_cast<std::uintptr_t>(block);
-  if (!b) return nullptr;
-  if (auto it = gBlockNames.find(b); it != gBlockNames.end()) return &it->second;
-  BlockInfo info;
-  if (!gTags.read(gMap, b, info)) {
-    gWantMap = true; // 不在这里重读（要几毫秒，会卡手）
-    return nullptr;
-  }
-  return &gBlockNames.emplace(b, std::move(info.name)).first->second;
+  if (!block) return nullptr;
+  const auto *info = gBlocks.get(gMap, reinterpret_cast<std::uintptr_t>(block));
+  if (!info) gWantMap = true; // 不在这里重读（要几毫秒，会卡手）
+  return info ? &info->name : nullptr;
 }
 
 std::string itemName(const void *stack) {
-  if (!stack) return {};
-  const auto item = stackItem(stack);
+  const auto item = stack ? stackItem(stack) : 0;
   if (!item) return {};
-  if (auto it = gItemNames.find(item); it != gItemNames.end()) return it->second;
-  // Item 里第一个 "minecraft:…" 字符串就是它的名字（同 ServerBridge）。
-  std::string name, other;
-  for (std::size_t o = 8; o < 0x400 && name.empty(); o += 8) {
-    auto s = readCxxString(gMap, item + o);
-    if (!s || s->size() < 3) continue;
-    const auto colon = s->find(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 == s->size()) continue;
-    bool ok = true;
-    for (char c : *s)
-      if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.')) ok = false;
-    if (!ok) continue;
-    if (s->rfind("minecraft:", 0) == 0) name = *s;
-    else if (other.empty()) other = *s;
-  }
-  if (name.empty()) name = other;
+  auto name = gItems.get(gMap, item);
   if (name.empty()) gWantMap = true;
-  else gItemNames.emplace(item, name);
   return name;
 }
 
@@ -730,7 +709,7 @@ bool gPendingSet = false;                 // 客户端线程
 std::string gPickAsked;                   // 客户端线程：上次叫服务器拿的
 std::int64_t gPickAskedAt = 0;
 std::unordered_set<std::string> gPlanItems; // 客户端线程：投影里用得到的物品（gPlanItemsFor 的）
-const Plan *gPlanItemsFor = nullptr;
+std::uint64_t gPlanItemsFor = 0; // Plan::serial
 std::atomic<std::uint64_t> gSwitches{0};    // 快捷栏直接切换的次数
 
 // 我们按的使用键（客户端线程）：按下时记下，游戏接着调的 buildBlock / useItem 按它来放
@@ -912,8 +891,8 @@ bool lacksItem(const Plan &plan, const schematic::Vec3i &c, std::int64_t now) {
 /** 手上的是不是投影里用得到的（空手也算）：是的话才替玩家换，剑、吃的、工具不动。 */
 bool buildingItem(const Plan &plan, const std::string &held) {
   if (held.empty()) return true;
-  if (gPlanItemsFor != &plan) {
-    gPlanItemsFor = &plan;
+  if (gPlanItemsFor != plan.serial) {
+    gPlanItemsFor = plan.serial;
     gPlanItems.clear();
     for (const auto &spec : plan.expected)
       if (auto item = schematic::heldItemFor(spec).first; !item.empty()) gPlanItems.insert(std::move(item));
@@ -2014,10 +1993,10 @@ void setPlan(std::shared_ptr<const Plan> plan) {
   if (plan && plan->structure) { // 换了结构或摆放：放下的实体重新算
     const auto &p = plan->placement;
     char key[128];
-    std::snprintf(key, sizeof(key), "%p|%d,%d,%d|%d%d%d", static_cast<const void *>(plan->structure.get()), p.origin.x,
-                  p.origin.y, p.origin.z, p.transform.rot, int(p.transform.mirrorX), int(p.transform.mirrorZ));
-    if (gDoneFor != key) {
-      gDone.clear(), gDoneFor = key;
+    std::snprintf(key, sizeof(key), "%d,%d,%d|%d%d%d", p.origin.x, p.origin.y, p.origin.z, p.transform.rot,
+                  int(p.transform.mirrorX), int(p.transform.mirrorZ));
+    if (gDoneFor != key || gDoneStructure.lock() != plan->structure) {
+      gDone.clear(), gDoneFor = key, gDoneStructure = plan->structure;
       gHandFails.clear(), gHandGaveUp.clear(), gHandGaveUpCells.clear(), gHandVanished.clear();
     }
   }

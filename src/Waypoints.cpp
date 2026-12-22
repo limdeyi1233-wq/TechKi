@@ -8,37 +8,12 @@
 
 namespace lamium {
 
-namespace {
-
-constexpr std::string_view kWorlds = "/minecraftWorlds/";
-
-std::filesystem::path gWorldsDir; // where the last world id was seen
-
-} // namespace
-
-std::string currentWorldId() {
-  // LevelDB keeps the world's files open: find one under minecraftWorlds among this process's descriptors.
-  std::error_code ec;
-  for (const auto &fd : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
-    std::error_code e2;
-    const auto target = std::filesystem::read_symlink(fd.path(), e2).string();
-    const auto at = target.find(kWorlds);
-    if (e2 || at == std::string::npos) continue;
-    const auto start = at + kWorlds.size();
-    const auto end = target.find('/', start);
-    if (end == std::string::npos || end == start) continue;
-    gWorldsDir = target.substr(0, start);
-    return target.substr(start, end - start);
-  }
-  return {};
-}
-
-std::string worldName(const std::string &id) {
-  if (id.empty()) return "服务器 / 其他";
-  std::ifstream in(gWorldsDir / id / "levelname.txt");
+std::string worldName(const OpenWorld &world) {
+  if (world.id.empty()) return "服务器 / 其他";
+  std::ifstream in(world.dir / "levelname.txt");
   std::string name;
   if (in && std::getline(in, name) && !name.empty()) return name;
-  return id;
+  return world.id;
 }
 
 WorldWaypoints loadWaypoints(const std::filesystem::path &file) {

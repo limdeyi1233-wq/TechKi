@@ -62,6 +62,16 @@ public:
     return n;
   }
 
+  template <typename T> std::vector<T> readArray(std::int32_t length) {
+    const auto n = static_cast<std::size_t>(length);
+    need(n * sizeof(T));
+    std::vector<T> v(n);
+    if (n) std::memcpy(v.data(), mData.data() + mPos, n * sizeof(T));
+    if (mBig) swap(v.data(), n);
+    mPos += n * sizeof(T);
+    return v;
+  }
+
   TagPtr readPayload(TagType type, int depth) {
     if (depth > kMaxDepth) throw ParseError("nesting too deep");
     auto tag = std::make_unique<Tag>();
@@ -85,15 +95,9 @@ public:
     case TagType::Double:
       tag->value = read<double>();
       break;
-    case TagType::ByteArray: {
-      auto n = readLength();
-      need(static_cast<std::size_t>(n));
-      std::vector<std::int8_t> v(static_cast<std::size_t>(n));
-      std::memcpy(v.data(), mData.data() + mPos, v.size());
-      mPos += v.size();
-      tag->value = std::move(v);
+    case TagType::ByteArray:
+      tag->value = readArray<std::int8_t>(readLength());
       break;
-    }
     case TagType::String:
       tag->value = readString();
       break;
@@ -105,11 +109,7 @@ public:
       // Each element takes at least one byte except empty compounds/lists; cap by remaining size.
       if (static_cast<std::size_t>(n) > remaining() + 1) throw ParseError("list too long");
       if (list.elementType == TagType::Int) {
-        need(static_cast<std::size_t>(n) * 4);
-        list.ints.resize(static_cast<std::size_t>(n));
-        std::memcpy(list.ints.data(), mData.data() + mPos, list.ints.size() * 4);
-        if (mBig) swap(list.ints.data(), list.ints.size());
-        mPos += list.ints.size() * 4;
+        list.ints = readArray<std::int32_t>(n);
       } else {
         list.items.reserve(static_cast<std::size_t>(n));
         for (std::int32_t i = 0; i < n; i++) list.items.push_back(readPayload(list.elementType, depth + 1));
@@ -128,26 +128,12 @@ public:
       tag->value = std::move(c);
       break;
     }
-    case TagType::IntArray: {
-      auto n = readLength();
-      need(static_cast<std::size_t>(n) * 4);
-      std::vector<std::int32_t> v(static_cast<std::size_t>(n));
-      std::memcpy(v.data(), mData.data() + mPos, v.size() * 4);
-      if (mBig) swap(v.data(), v.size());
-      mPos += v.size() * 4;
-      tag->value = std::move(v);
+    case TagType::IntArray:
+      tag->value = readArray<std::int32_t>(readLength());
       break;
-    }
-    case TagType::LongArray: {
-      auto n = readLength();
-      need(static_cast<std::size_t>(n) * 8);
-      std::vector<std::int64_t> v(static_cast<std::size_t>(n));
-      std::memcpy(v.data(), mData.data() + mPos, v.size() * 8);
-      if (mBig) swap(v.data(), v.size());
-      mPos += v.size() * 8;
-      tag->value = std::move(v);
+    case TagType::LongArray:
+      tag->value = readArray<std::int64_t>(readLength());
       break;
-    }
     default:
       throw ParseError("unknown tag type " + std::to_string(static_cast<int>(type)));
     }

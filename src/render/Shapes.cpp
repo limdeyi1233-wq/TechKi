@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <initializer_list>
 #include <string>
 
 #include "schematic/Neighbours.h"
@@ -229,7 +230,7 @@ Shape rail(const BlockSpec &b, std::string_view n) {
 }
 
 bool isCrossName(std::string_view n) {
-  static constexpr std::array<std::string_view, 64> kNames = {
+  static constexpr std::array<std::string_view, 68> kNames = {
       "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip", "orange_tulip", "white_tulip",
       "pink_tulip", "oxeye_daisy", "cornflower", "lily_of_the_valley", "wither_rose", "torchflower",
       "closed_eyeblossom", "open_eyeblossom", "red_flower", "yellow_flower", "short_grass", "tallgrass", "fern",
@@ -239,14 +240,15 @@ bool isCrossName(std::string_view n) {
       "seagrass", "kelp", "hanging_roots", "cave_vines", "cave_vines_body_with_berries",
       "cave_vines_head_with_berries", "weeping_vines", "twisting_vines", "torchflower_crop", "pitcher_crop",
       "double_plant", "tall_grass", "large_fern", "sunflower", "lilac", "rose_bush", "peony", "pitcher_plant",
-      "nether_wart", "pointed_dripstone", "mangrove_propagule"};
+      "nether_wart", "pointed_dripstone", "mangrove_propagule", "golden_dandelion", "cactus_flower",
+      "small_dripleaf_block", "pale_hanging_moss"};
   for (auto k : kNames)
     if (n == k) return true;
   if (n.ends_with("_stem")) // melon and pumpkin stems, not the nether logs or mushroom stems
     return !has(n, "mushroom") && !has(n, "crimson") && !has(n, "warped");
   if (n == "fire" || n == "soul_fire") return true;
-  return n.ends_with("sapling") || n.ends_with("_torch") || n == "torch" || n.ends_with("_coral") ||
-         n.ends_with("_coral_fan") || n.ends_with("amethyst_bud") || n == "amethyst_cluster";
+  return n.ends_with("sapling") || n.ends_with("_coral") || n.ends_with("_coral_fan") || n.ends_with("_coral_wall_fan") ||
+         n.starts_with("coral_fan") || n.ends_with("amethyst_bud") || n == "amethyst_cluster";
 }
 
 /** Facing (0 east, 1 south, 2 west, 3 north) from a door's direction state. */
@@ -530,6 +532,313 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
 
 Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connects);
 
+// ---- small things: levers, buttons, signs, torches, candles… ----
+
+/** A part of a texture, in sixteenths of it. */
+struct Patch {
+  int u0, v0, u1, v1;
+};
+
+/** A box that shows its own parts of a texture, not the ones at its place in the cell. */
+void addPatched(Shape &s, const Box &b, Patch sides, Patch ends) {
+  Shape one = boxes({b});
+  for (auto &q : one.quads) {
+    const auto &p = q.n.y == 0 ? sides : ends;
+    q.t0u = float(p.u0) / 16, q.t0v = float(p.v0) / 16, q.t1u = float(p.u1) / 16, q.t1v = float(p.v1) / 16;
+    s.quads.push_back(q);
+  }
+}
+
+void append(Shape &s, const Shape &more) { s.quads.insert(s.quads.end(), more.quads.begin(), more.quads.end()); }
+
+void move(Shape &s, double x, double y, double z) {
+  for (auto &q : s.quads) q.o = {q.o.x + x / 16, q.o.y + y / 16, q.o.z + z / 16}, q.onSide = false;
+}
+
+/** Turns the shape about the x (0), y (1) or z axis (2) through a point (in sixteenths), counter-clockwise seen from +. */
+void tilt(Shape &s, int axis, double x, double y, double z, double degrees) {
+  const double c = std::cos(degrees * 3.14159265358979 / 180), n = std::sin(degrees * 3.14159265358979 / 180);
+  const Vec3 at{x / 16, y / 16, z / 16};
+  const auto turn = [&](const Vec3 &v) -> Vec3 {
+    if (axis == 0) return {v.x, v.y * c - v.z * n, v.y * n + v.z * c};
+    if (axis == 1) return {v.x * c + v.z * n, v.y, v.z * c - v.x * n};
+    return {v.x * c - v.y * n, v.x * n + v.y * c, v.z};
+  };
+  for (auto &q : s.quads) {
+    const auto o = turn({q.o.x - at.x, q.o.y - at.y, q.o.z - at.z});
+    q.o = {o.x + at.x, o.y + at.y, o.z + at.z};
+    q.u = turn(q.u), q.v = turn(q.v), q.n = turn(q.n);
+    q.onSide = false;
+  }
+}
+
+/** Made for facing north: turned to the facing_direction (2 north … 5 east). */
+Shape facing(Shape s, int direction) {
+  transformShape(s, false, false, turnsFromNorth(direction));
+  return s;
+}
+
+/** Made for facing north: turned to an old direction (0 south, 1 west, 2 north, 3 east). */
+Shape directed(Shape s, int direction) {
+  transformShape(s, false, false, (direction + 2) & 3);
+  return s;
+}
+
+/** Made for facing south: turned by sixteenths of a circle, clockwise seen from above (signs and banners standing). */
+Shape turned(Shape s, int sixteenths) {
+  if (sixteenths & 3) tilt(s, 1, 8, 8, 8, -22.5 * sixteenths);
+  else transformShape(s, false, false, sixteenths / 4);
+  return s;
+}
+
+/** Pressed against the block it is on; facing_direction is where it sticks out to. */
+Shape button(const BlockSpec &b) {
+  const int deep = intState(b, "button_pressed_bit") ? 1 : 2, f = intState(b, "facing_direction", 1);
+  if (f == 0) return boxes({{5, 16 - deep, 6, 11, 16, 10}});
+  if (f == 1) return boxes({{5, 0, 6, 11, deep, 10}});
+  return facing(boxes({{5, 6, 16 - deep, 11, 10, 16}}), f);
+}
+
+/** The base and the stick, both in the wood of the texture's stick; on a wall it points up, switched on down. */
+Shape lever(const BlockSpec &b) {
+  const auto way = strState(b, "lever_direction");
+  const bool wall = way == "north" || way == "south" || way == "west" || way == "east";
+  Shape s, stick;
+  addPatched(s, {5, 0, 4, 11, 3, 12}, {7, 8, 9, 14}, {7, 8, 9, 14});
+  addPatched(stick, {7, 1, 7, 9, 11, 9}, {7, 6, 9, 16}, {7, 6, 9, 8});
+  if (wall) tilt(stick, 0, 8, 1, 8, intState(b, "open_bit") ? -45 : 45);
+  append(s, stick);
+  if (wall) { // from the floor onto the block in the south
+    tilt(s, 0, 8, 8, 8, -90);
+    return facing(s, way == "north" ? 2 : way == "south" ? 3 : way == "west" ? 4 : 5);
+  }
+  if (way.starts_with("down")) flipY(s);
+  if (way.ends_with("east_west")) transformShape(s, false, false, 1);
+  return s;
+}
+
+/** Standing, or leaning from the block torch_facing_direction names. */
+Shape torch(const BlockSpec &b) {
+  Shape s;
+  addPatched(s, {7, 0, 7, 9, 10, 9}, {7, 6, 9, 16}, {7, 6, 9, 8});
+  const auto on = strState(b, "torch_facing_direction");
+  const int turns = on == "west" ? 0 : on == "north" ? 1 : on == "east" ? 2 : on == "south" ? 3 : -1;
+  if (turns < 0) return s;
+  move(s, -8, 3.5, 0);
+  tilt(s, 2, 0, 3.5, 8, -22.5);
+  transformShape(s, false, false, turns);
+  return s;
+}
+
+Shape sign(const BlockSpec &b, std::string_view n) {
+  if (n.ends_with("hanging_sign")) {
+    const std::vector<Box> board{{1, 0, 7, 15, 10, 9}, {3, 10, 7, 4, 16, 9}, {12, 10, 7, 13, 16, 9}};
+    if (!intState(b, "hanging")) { // from a bar between two blocks
+      Shape s = boxes(board);
+      append(s, boxes({{0, 14, 6, 16, 16, 10}}));
+      return facing(s, intState(b, "facing_direction", 2));
+    }
+    if (intState(b, "attached_bit")) return turned(boxes(board), intState(b, "ground_sign_direction"));
+    return facing(boxes(board), intState(b, "facing_direction", 2));
+  }
+  if (n.ends_with("wall_sign")) return facing(boxes({{0, 4, 14, 16, 12, 16}}), intState(b, "facing_direction", 2));
+  return turned(boxes({{0, 8, 7, 16, 16, 9}, {7, 0, 7, 9, 8, 9}}), intState(b, "ground_sign_direction"));
+}
+
+/** What fits of it in the cell: the cloth in front of the pole, or against the wall. */
+Shape banner(const BlockSpec &b, std::string_view n) {
+  if (n == "wall_banner") return facing(boxes({{1, 0, 14, 15, 15, 16}}), intState(b, "facing_direction", 2));
+  return turned(boxes({{7, 0, 7, 9, 16, 9}, {1, 1, 9, 15, 16, 10}}), intState(b, "ground_sign_direction"));
+}
+
+Shape bell(const BlockSpec &b) {
+  std::vector<Box> list{{5, 6, 5, 11, 13, 11}, {4, 4, 4, 12, 6, 12}};
+  const auto on = strState(b, "attachment");
+  if (on == "hanging") list.push_back({7, 13, 7, 9, 16, 9});
+  else if (on == "side") list.push_back({7, 13, 0, 9, 15, 13}); // the block in the north
+  else if (on == "multiple") list.push_back({7, 13, 0, 9, 15, 16});
+  else list.insert(list.end(), {{0, 0, 6, 2, 16, 10}, {14, 0, 6, 16, 16, 10}, {2, 13, 7, 14, 15, 9}});
+  Shape s = boxes(list);
+  transformShape(s, false, false, intState(b, "direction"));
+  return s;
+}
+
+Shape grindstone(const BlockSpec &b) {
+  const auto on = strState(b, "attachment");
+  Shape s;
+  if (on == "side" || on == "multiple") {
+    s = boxes({{4, 2, 0, 12, 14, 12}, {2, 5, 3, 4, 11, 9}, {12, 5, 3, 14, 11, 9}, {2, 6, 9, 4, 10, 16}, {12, 6, 9, 14, 10, 16}});
+  } else {
+    s = boxes({{4, 4, 2, 12, 16, 14}, {2, 7, 5, 4, 13, 11}, {12, 7, 5, 14, 13, 11}, {2, 0, 6, 4, 7, 10}, {12, 0, 6, 14, 7, 10}});
+    if (on == "hanging") flipY(s);
+  }
+  return directed(s, intState(b, "direction"));
+}
+
+Shape lectern(const BlockSpec &b) {
+  Shape s = boxes({{0, 0, 0, 16, 2, 16}, {4, 2, 4, 12, 14, 12}}), top = boxes({{0, 12, 3, 16, 16, 16}});
+  tilt(top, 0, 8, 8, 8, -22.5); // down toward the reader
+  append(s, top);
+  const IVec front = facingOf(b);
+  return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+}
+
+/** A tub: walls 2 thick around a bottom, on the floor or on legs. */
+Shape tub(bool legs) {
+  const int y = legs ? 3 : 0, bottom = legs ? 4 : 2;
+  std::vector<Box> list{{0, y, 0, 2, 16, 16}, {14, y, 0, 16, 16, 16}, {2, y, 0, 14, 16, 2}, {2, y, 14, 14, 16, 16},
+                        {2, y, 2, 14, bottom, 14}};
+  if (legs)
+    for (const int x : {0, 12})
+      for (const int z : {0, 12}) {
+        list.push_back({x, 0, z ? 14 : 0, x + 4, 3, z ? 16 : 2});
+        list.push_back({x ? 14 : 0, 0, z ? 12 : 2, x ? 16 : 2, 3, z ? 14 : 4});
+      }
+  return boxes(list);
+}
+
+/** The pod on the log its direction names; the texture of the youngest for all three sizes. */
+Shape cocoa(const BlockSpec &b) {
+  const int age = std::clamp(intState(b, "age"), 0, 2);
+  Shape s;
+  addPatched(s, {6 - age, 7 - 2 * age, 1, 10 + age, 12, 5 + 2 * age}, {11, 4, 15, 9}, {0, 0, 4, 4});
+  return directed(s, intState(b, "direction"));
+}
+
+Shape candles(const BlockSpec &b) {
+  static const std::vector<Box> kSets[4] = {{{7, 0, 7, 9, 6, 9}},
+                                            {{9, 0, 6, 11, 6, 8}, {5, 0, 7, 7, 5, 9}},
+                                            {{8, 0, 6, 10, 6, 8}, {5, 0, 7, 7, 5, 9}, {7, 0, 9, 9, 3, 11}},
+                                            {{8, 0, 5, 10, 6, 7}, {5, 0, 5, 7, 5, 7}, {9, 0, 8, 11, 5, 10}, {6, 0, 8, 8, 3, 10}}};
+  Shape s;
+  for (const auto &box : kSets[std::clamp(intState(b, "candles"), 0, 3)]) addPatched(s, box, {0, 8, 2, 8 + box.y1}, {0, 6, 2, 8});
+  return s;
+}
+
+Shape seaPickles(const BlockSpec &b) {
+  static const std::vector<Box> kSets[4] = {{{6, 0, 6, 10, 6, 10}},
+                                            {{3, 0, 3, 7, 6, 7}, {8, 0, 8, 12, 4, 12}},
+                                            {{6, 0, 9, 10, 6, 13}, {2, 0, 2, 6, 4, 6}, {8, 0, 4, 12, 6, 8}},
+                                            {{2, 0, 2, 6, 6, 6}, {9, 0, 10, 13, 4, 14}, {9, 0, 2, 13, 6, 6}, {2, 0, 8, 6, 7, 12}}};
+  Shape s;
+  for (const auto &box : kSets[std::clamp(intState(b, "cluster_count"), 0, 3)]) addPatched(s, box, {4, 5, 8, 11}, {4, 1, 8, 5});
+  return s;
+}
+
+Shape turtleEggs(const BlockSpec &b) {
+  static constexpr Box kEggs[4] = {{5, 0, 4, 9, 7, 8}, {1, 0, 7, 4, 5, 10}, {11, 0, 7, 14, 5, 10}, {6, 0, 9, 10, 4, 12}};
+  const auto count = strState(b, "turtle_egg_count");
+  const int eggs = count == "four_egg" ? 4 : count == "three_egg" ? 3 : count == "two_egg" ? 2 : 1;
+  Shape s;
+  for (int i = 0; i < eggs; i++) addPatched(s, kEggs[i], {1, 4, 5, 11}, {0, 0, 4, 4});
+  return s;
+}
+
+Shape bamboo(const BlockSpec &b) {
+  const int w = strState(b, "bamboo_stalk_thickness") == "thick" ? 3 : 2;
+  Shape s;
+  addPatched(s, {7, 0, 7, 7 + w, 16, 7 + w}, {0, 0, w, 16}, {13, 0, 13 + w, w});
+  if (w == 3) move(s, -0.5, 0, -0.5);
+  return s;
+}
+
+/** The head of a piston that is out; facing_direction is reversed east-west and north-south, as the piston's. */
+Shape pistonHead(const BlockSpec &b) {
+  Shape s = boxes({{0, 12, 0, 16, 16, 16}, {6, 0, 6, 10, 12, 10}});
+  const int f = intState(b, "facing_direction", 1);
+  if (f == 0) flipY(s);
+  if (f < 2) return s;
+  tilt(s, 0, 8, 8, 8, -90); // up to the north
+  return facing(s, f ^ 1);
+}
+
+/** Glow lichen and the like: flat on each side multi_face_direction_bits names (1 down, 2 up, 4 south, 8 west, 16, 32). */
+Shape onSides(int bits) {
+  Shape s;
+  if (bits & 1) s.quads.push_back(flat(1.0 / 16, TexFace::Side));
+  if (bits & 2) s.quads.push_back(flat(15.0 / 16, TexFace::Side));
+  if (bits & 4) s.quads.push_back(wallQuad(1));
+  if (bits & 8) s.quads.push_back(wallQuad(2));
+  if (bits & 16) s.quads.push_back(wallQuad(0));
+  if (bits & 32) s.quads.push_back(wallQuad(3));
+  if (s.quads.empty()) s.quads.push_back(flat(1.0 / 16, TexFace::Side));
+  return s;
+}
+
+Shape flatAt(double y, TexFace tex) {
+  Shape s;
+  s.quads.push_back(flat(y, tex));
+  return s;
+}
+
+/** The shapes above and other small ones, by name; no quads when the block is none of them. */
+Shape smallShape(const BlockSpec &b, std::string_view n) {
+  const int face = intState(b, "facing_direction", 1);
+  if (n.ends_with("button")) return button(b);
+  if (n == "lever") return lever(b);
+  if (n == "torch" || n.ends_with("_torch")) return torch(b);
+  if (n.ends_with("_sign")) return sign(b, n);
+  if (n == "standing_banner" || n == "wall_banner") return banner(b, n);
+  if (n == "candle" || n.ends_with("_candle")) return candles(b);
+  if (n == "frame" || n == "glow_frame") {
+    if (face == 0) return boxes({{2, 15, 2, 14, 16, 14}});
+    return face == 1 ? boxes({{2, 0, 2, 14, 1, 14}}) : facing(boxes({{2, 2, 15, 14, 14, 16}}), face);
+  }
+  if (n == "tripwire_hook") {
+    Shape s;
+    s.quads.push_back(wallQuad(1));
+    return directed(s, intState(b, "direction"));
+  }
+  if (n == "bell") return bell(b);
+  if (n == "grindstone") return grindstone(b);
+  if (n == "lectern") return lectern(b);
+  if (n.ends_with("cauldron")) return tub(true);
+  if (n == "composter") return tub(false);
+  if (n == "anvil" || n.ends_with("_anvil")) { // north and south: along z
+    Shape s = boxes({{2, 0, 2, 14, 4, 14}, {4, 4, 3, 12, 5, 13}, {6, 5, 4, 10, 10, 12}, {3, 10, 0, 13, 16, 16}});
+    if (facingOf(b)[0] != 0) transformShape(s, false, false, 1);
+    return s;
+  }
+  if (n == "brewing_stand") return boxes({{7, 0, 7, 9, 14, 9}, {9, 0, 5, 15, 2, 11}, {1, 0, 1, 7, 2, 7}, {1, 0, 9, 7, 2, 15}});
+  if (n == "piston_arm_collision" || n == "sticky_piston_arm_collision" || n == "pistonArmCollision" ||
+      n == "stickyPistonArmCollision")
+    return pistonHead(b);
+  if (n.ends_with("_shelf")) {
+    const IVec front = facingOf(b);
+    return facing(boxes({{0, 0, 13, 16, 16, 16}, {0, 0, 11, 16, 4, 13}, {0, 12, 11, 16, 16, 13}}),
+                  front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+  }
+  if (n == "cocoa") return cocoa(b);
+  if (n == "sea_pickle") return seaPickles(b);
+  if (n == "turtle_egg") return turtleEggs(b);
+  if (n == "bamboo") return bamboo(b);
+  if (n == "scaffolding")
+    return boxes({{0, 14, 0, 16, 16, 16}, {0, 0, 0, 2, 14, 2}, {14, 0, 0, 16, 14, 2}, {0, 0, 14, 2, 14, 16}, {14, 0, 14, 16, 14, 16}});
+  if (n == "big_dripleaf") {
+    if (!intState(b, "big_dripleaf_head")) return post(1, 'y');
+    Shape s = boxes({{7, 0, 7, 9, 15, 9}});
+    append(s, flatAt(15.0 / 16, TexFace::Up));
+    return s;
+  }
+  if (n == "glow_lichen" || n == "sculk_vein" || n == "resin_clump") return onSides(intState(b, "multi_face_direction_bits"));
+  if (n == "portal") {
+    Shape s = boxes({{0, 0, 6, 16, 16, 10}});
+    if (strState(b, "portal_axis") == "z") transformShape(s, false, false, 1);
+    return s;
+  }
+  if (n == "end_portal") return flatAt(12.0 / 16, TexFace::Up);
+  if (n == "spore_blossom") return flatAt(15.0 / 16, TexFace::Up);
+  if (n == "dragon_egg") return boxes({{1, 0, 1, 15, 16, 15}});
+  if (n == "sniffer_egg") return boxes({{1, 0, 2, 15, 16, 14}});
+  if (n == "dried_ghast") return boxes({{3, 0, 3, 13, 10, 13}});
+  if (n.ends_with("copper_golem_statue")) return boxes({{3, 0, 3, 13, 14, 13}});
+  if (n == "conduit") return boxes({{5, 5, 5, 11, 11, 11}});
+  if (n == "heavy_core") return boxes({{4, 0, 4, 12, 8, 12}});
+  if (n == "azalea" || n == "flowering_azalea") return boxes({{0, 5, 0, 16, 16, 16}});
+  if (n == "chorus_plant") return boxes({{4, 0, 4, 12, 16, 12}});
+  return {};
+}
+
 /** Hopper: the bowl, the middle and the spout down or toward its facing_direction. */
 Shape hopper(const BlockSpec &b) {
   std::vector<Box> list{{0, 10, 0, 16, 16, 16}, {4, 4, 4, 12, 10, 12}};
@@ -570,6 +879,41 @@ bool joins(Family f, const BlockSpec &neighbour, int dx, int dz) {
   return isFullCube(neighbour);
 }
 
+Fill fillOf(const BlockSpec &b) {
+  const auto n = shortName(b.name);
+  const auto is = [n](std::initializer_list<std::string_view> names) {
+    return std::find(names.begin(), names.end(), n) != names.end();
+  };
+  // Whole cubes one sees through (before the plants: azalea leaves have flowers).
+  if (has(n, "leaves") || has(n, "glass") || has(n, "spawner") || has(n, "copper_grate") || n.ends_with("water") ||
+      n.ends_with("lava") || is({"ice", "frosted_ice", "slime", "honey_block", "barrier", "beacon", "vault", "bubble_column",
+                                 "chorus_flower", "chorus_plant", "pointed_dripstone", "amethyst_cluster",
+                                 "powder_snow", "mangrove_roots"}) ||
+      n.ends_with("amethyst_bud"))
+    return Fill::Part;
+  if (isCrossName(n) || isRailName(n) || n == "torch" || n.ends_with("_torch") || n.ends_with("button") ||
+      n.ends_with("pressure_plate") || (n.ends_with("_sign") && !n.ends_with("hanging_sign")) || n.starts_with("light_block") ||
+      n.ends_with("_banner") ||
+      is({"air", "structure_void", "redstone_wire", "lever", "trip_wire", "tripwire", "tripwire_hook", "vine", "glow_lichen",
+          "sculk_vein", "resin_clump", "pink_petals", "wildflowers", "leaf_litter", "spore_blossom", "portal", "end_portal",
+          "end_gateway", "frog_spawn", "frame", "glow_frame"}))
+    return Fill::None;
+  if (n == "snow_layer") return intState(b, "height") > 0 ? Fill::Part : Fill::None; // one layer has nothing to stand on
+  return isFullCube(b) ? Fill::Full : Fill::Part;
+}
+
+int standingHeight(const BlockSpec &b) {
+  const auto n = shortName(b.name);
+  const bool open = (n.ends_with("trapdoor") || n.ends_with("fence_gate")) && intState(b, "open_bit");
+  if (open || fillOf(b) == Fill::None || n.ends_with("water") || n.ends_with("lava") || n.ends_with("_door") ||
+      n.ends_with("hanging_sign") || n == "bubble_column" || n == "powder_snow" || n == "ladder")
+    return 0;
+  if (n == "waterlily" || n == "lily_pad") return 1;
+  double top = 0;
+  for (const auto &q : blockShape(b).quads) top = std::max(top, q.o.y + std::max(0.0, q.u.y) + std::max(0.0, q.v.y));
+  return std::clamp(int(std::lround(top * 16)), 0, 16);
+}
+
 bool isFullCube(const BlockSpec &b) {
   // Shapes without arms are cheap to build; fences and panes are never full.
   if (connectFamily(b.name) != Family::None) return false;
@@ -588,6 +932,7 @@ namespace {
 Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connects) {
   if (isRailName(n)) return rail(b, n);
   if (const auto f = connectFamily(b.name); f != Family::None) return fence(f, connects);
+  if (Shape s = smallShape(b, n); !s.quads.empty()) return s;
   if (n.ends_with("_stairs")) return stairs(b);
   if (has(n, "slab") && !has(n, "double")) {
     const bool top = strState(b, "minecraft:vertical_half") == "top" || intState(b, "top_slot_bit");
@@ -607,7 +952,11 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   if (n.ends_with("pressure_plate")) return boxes({{1, 0, 1, 15, 1, 15}});
   if (n == "bed") return boxes({{0, 0, 0, 16, 9, 16}});
   if (n.ends_with("chest")) return boxes({{1, 0, 1, 15, 14, 15}});
-  if (n == "cake" || n.ends_with("_cake")) return boxes({{1, 0, 1, 15, 8, 15}});
+  if (n == "cake" || n.ends_with("_cake")) { // eaten from the west
+    Shape s = boxes({{1 + 2 * std::clamp(intState(b, "bite_counter"), 0, 6), 0, 1, 15, 8, 15}});
+    if (n != "cake") addPatched(s, {7, 8, 7, 9, 14, 9}, {7, 8, 9, 14}, {7, 7, 9, 9});
+    return s;
+  }
   if (n == "enchanting_table") return boxes({{0, 0, 0, 16, 12, 16}});
   if (n.starts_with("daylight_detector")) return boxes({{0, 0, 0, 16, 6, 16}});
   if (n == "stonecutter_block") return boxes({{0, 0, 0, 16, 9, 16}});
@@ -623,7 +972,10 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   if (n == "end_portal_frame") return boxes({{0, 0, 0, 16, 13, 16}});
   if (has(n, "sculk_sensor") || n == "sculk_shrieker") return boxes({{0, 0, 0, 16, 8, 16}});
   if (n == "decorated_pot") return boxes({{1, 0, 1, 15, 16, 15}});
-  if (n.ends_with("skull") || n.ends_with("_head")) return boxes({{4, 0, 4, 12, 8, 12}});
+  if (n.ends_with("skull") || n.ends_with("_head")) {
+    const int f = intState(b, "facing_direction", 1);
+    return f < 2 ? boxes({{4, 0, 4, 12, 8, 12}}) : facing(boxes({{4, 4, 8, 12, 12, 16}}), f); // on a wall
+  }
   if (n == "chain" || n.ends_with("_chain")) {
     const auto axis = strState(b, "pillar_axis");
     return post(1, axis.empty() ? 'y' : axis[0]);
@@ -651,6 +1003,13 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     return s;
   }
   if (n == "hopper") return hopper(b);
+  if (n.ends_with("amethyst_bud") || n == "amethyst_cluster") {
+    const auto face = strState(b, "minecraft:block_face"); // where it points
+    Shape s = cross();
+    if (face == "down") tilt(s, 0, 8, 8, 8, 180);
+    else if (!face.empty() && face != "up") tilt(s, 0, 8, 8, 8, -90), s = facing(s, face == "north" ? 2 : face == "south" ? 3 : face == "west" ? 4 : 5);
+    return s;
+  }
   if (isCrossName(n)) return cross();
   return cube();
 }

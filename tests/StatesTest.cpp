@@ -256,14 +256,14 @@ int picture(const render::Quad &q) {
 }
 
 /** 形状的样子，不管一个面切成几块：每个面盖住的十六分之一格小方块（朝向和贴图、小方块的位置）。 */
-std::set<std::array<int, 4>> outline(const render::Shape &s) {
+std::set<std::array<int, 4>> outline(const render::Shape &s, bool pictures) {
   std::set<std::array<int, 4>> out;
   for (const auto &q : s.quads) {
     auto length = [](const render::Vec3 &v) { return std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z); };
     // 两面都看得见的（藤蔓、花）不分正反
     const double sign = q.twoSided && (q.n.x + q.n.y * 1.1 + q.n.z * 1.3) < 0 ? -1 : 1;
     const int way = (int(std::lround(q.n.x * sign * 2)) * 25 + int(std::lround(q.n.y * sign * 2)) * 5 + int(std::lround(q.n.z * sign * 2))) * 16 +
-                    picture(q);
+                    (pictures ? picture(q) : 0);
     const int nu = std::max(1, int(std::lround(length(q.u) * 16))), nv = std::max(1, int(std::lround(length(q.v) * 16)));
     for (int i = 0; i < nu; i++)
       for (int j = 0; j < nv; j++) {
@@ -290,7 +290,7 @@ std::multiset<std::array<int, 10>> faces(const render::Shape &s) {
 /** 游戏里就没有方向的方块：转了还是原来的样子。 */
 bool hasNoDirection(const BlockSpec &b) {
   const std::string_view n = b.name;
-  for (const char *one : {"candle", ":sea_pickle", ":turtle_egg", ":sniffer_egg", ":brewing_stand", ":cake"})
+  for (const char *one : {"candle", ":sea_pickle", ":turtle_egg", ":sniffer_egg", ":brewing_stand", ":cake", "lantern"})
     if (n.ends_with(one)) return true;
   if (!n.ends_with("_button") && !n.ends_with(":observer")) return false; // 朝上、朝下的只有一种摆法
   for (const auto &[key, value] : b.states)
@@ -325,7 +325,9 @@ void testShapesTurn(int part, int parts) {
       auto turned = c->block;
       turned.states = schematic::transformStates(turned.states, t);
       const auto redrawn = render::blockShape(turned);
-      if (faces(drawn) != faces(redrawn) && outline(drawn) != outline(redrawn))
+      // 锁链交叉的两片各有一张图，转了会换过来，看不出来；书架镜像时书还在原来的格子里
+      const bool pictures = !c->block.name.ends_with("chain") && !(c->block.name.ends_with("chiseled_bookshelf") && (k & 12));
+      if (faces(drawn) != faces(redrawn) && outline(drawn, pictures) != outline(redrawn, pictures))
         wrong.try_emplace(c->block.name, std::string(line.substr(0, tab)) + " 转 " + std::to_string(k));
     }
   }

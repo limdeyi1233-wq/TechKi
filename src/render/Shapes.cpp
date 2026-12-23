@@ -148,14 +148,6 @@ void flipY(Shape &s) {
   }
 }
 
-/** Box from x0..x1 along an axis: "x", "y" (default) or "z", as a post 2 wide through the middle. */
-Shape post(int half, char axis) {
-  const int a = 8 - half, b = 8 + half;
-  if (axis == 'x') return boxes({{0, a, a, 16, b, b}});
-  if (axis == 'z') return boxes({{a, a, 0, b, b, 16}});
-  return boxes({{a, 0, a, b, 16, b}});
-}
-
 // ---- flat and crossed quads ----
 
 Quad flat(double y, TexFace tex) {
@@ -267,6 +259,15 @@ Shape door(const BlockSpec &b) {
   if (open) side = right ? 3 : 1; // south side for a right hinge, north for a left one
   Shape s = boxes({{0, 0, 0, 3, 16, 16}});
   transformShape(s, false, false, (facing + side) & 3);
+  // blocks.json has the lower half's picture under down, the upper one's under side; both have the hinges on the left.
+  Vec3 hinge{0, 0, right ? 1.0 : 0.0};
+  for (int i = 0; i < facing; i++) hinge = {1 - hinge.z, 0, hinge.x};
+  const auto away = [&](const Vec3 &p) { return std::abs(p.x - hinge.x) + std::abs(p.z - hinge.z); };
+  for (auto &q : s.quads) {
+    q.tex = intState(b, "upper_block_bit") ? TexFace::Side : TexFace::Down;
+    const bool wide = q.n.y == 0 && std::abs(q.u.x) + std::abs(q.u.z) > 0.5;
+    if (wide && away(q.o) > away({q.o.x + q.u.x, 0, q.o.z + q.u.z})) std::swap(q.t0u, q.t1u);
+  }
   return s;
 }
 
@@ -344,15 +345,26 @@ Shape fence(Family f, const ConnectFn &connects) {
   return boxes(list);
 }
 
+/** Made for facing south, where its halves swing to when it opens. */
 Shape fenceGate(const BlockSpec &b) {
-  bool alongX; // the gate spans east-west (it faces north or south)
-  auto c = strState(b, "minecraft:cardinal_direction");
-  if (!c.empty()) alongX = c == "north" || c == "south";
-  else alongX = (intState(b, "direction") & 1) == 0; // 0 south, 1 west, 2 north, 3 east
-  const int lift = intState(b, "in_wall_bit") ? -3 : 0;
-  Shape s = intState(b, "open_bit") ? boxes({{0, 5 + lift, 7, 2, 16 + lift, 9}, {14, 5 + lift, 7, 16, 16 + lift, 9}})
-                                    : boxes({{0, 5 + lift, 7, 16, 16 + lift, 9}});
-  if (!alongX) transformShape(s, false, false, 1);
+  const auto c = strState(b, "minecraft:cardinal_direction");
+  // The old direction: 0 south, 1 west, 2 north, 3 east.
+  const int turns = c.empty() ? intState(b, "direction") & 3 : c == "west" ? 1 : c == "north" ? 2 : c == "east" ? 3 : 0;
+  std::vector<Box> list{{0, 5, 7, 2, 16, 9}, {14, 5, 7, 16, 16, 9}};
+  if (intState(b, "open_bit"))
+    for (const int x : {0, 14}) {
+      list.push_back({x, 6, 13, x + 2, 15, 15});
+      for (const int y : {6, 12}) list.push_back({x, y, 9, x + 2, y + 3, 13});
+    }
+  else {
+    list.push_back({6, 6, 7, 10, 15, 9});
+    for (const int x : {2, 10})
+      for (const int y : {6, 12}) list.push_back({x, y, 7, x + 4, y + 3, 9});
+  }
+  if (intState(b, "in_wall_bit"))
+    for (auto &box : list) box.y0 -= 3, box.y1 -= 3;
+  Shape s = boxes(list);
+  transformShape(s, false, false, turns);
   return s;
 }
 
@@ -432,6 +444,13 @@ Mat pointing(const IVec &from, const IVec &to) {
   return turnX(0);
 }
 
+/** The turn taking north to front and up to top (at right angles). */
+Mat standing(const IVec &front, const IVec &top) {
+  const IVec south = neg(front);
+  const IVec east{top[1] * south[2] - top[2] * south[1], top[2] * south[0] - top[0] * south[2], top[0] * south[1] - top[1] * south[0]};
+  return {{{east[0], top[0], south[0]}, {east[1], top[1], south[1]}, {east[2], top[2], south[2]}}};
+}
+
 /** Direction of "north", "up", …; {0, 0, 0} for anything else. */
 IVec namedDir(std::string_view n) {
   if (n == "down") return kFaceDir[1];
@@ -478,6 +497,12 @@ template <class F> void orient(Shape &s, const Mat &r, F faceTex) {
   }
 }
 
+/** The texture blocks.json names after a model face (faceQuad's order). */
+TexFace namedFace(int face) {
+  constexpr TexFace kNamed[6] = {TexFace::Up, TexFace::Down, TexFace::North, TexFace::South, TexFace::West, TexFace::East};
+  return kNamed[face];
+}
+
 bool isFrontBlock(std::string_view n) {
   static constexpr std::array<std::string_view, 19> kNames = {
       "furnace", "lit_furnace", "blast_furnace", "lit_blast_furnace", "smoker", "lit_smoker", "chest",
@@ -503,11 +528,27 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
            [](int m) { return m == 0 ? TexFace::North : m == 1 ? TexFace::South : TexFace::East; });
     return;
   }
-  if (n.ends_with("repeater") || n.ends_with("comparator")) {
-    // Facing the input; the top of the texture is the output.
-    const IVec in = namedDir(strState(b, "minecraft:cardinal_direction"));
-    if (in != IVec{0, 0, 0})
-      orient(s, pointing(kSouth, in), [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : TexFace::Side; });
+  if (n.ends_with("command_block")) { // the arrows on its sides point to the front; up has a conditional one's sides
+    const bool conditional = intState(b, "conditional_bit");
+    if (const IVec front = facingOf(b); front != IVec{0, 0, 0})
+      orient(s, pointing(kUp, front), [&](int m) {
+        return m == 0 ? TexFace::North : m == 1 ? TexFace::South : conditional ? TexFace::Up : TexFace::East;
+      });
+    return;
+  }
+  if (n == "crafter" || n == "jigsaw") {
+    const auto way = strState(b, "orientation"); // "up_east": the front up, its top to the east
+    const auto cut = way.find('_');
+    IVec front = namedDir(way.substr(0, cut)), top = cut == std::string::npos ? IVec{0, 0, 0} : namedDir(way.substr(cut + 1));
+    const bool lock = n == "crafter" || facingOf(b)[1] == 0; // which side of an upright jigsaw has it is not told here
+    if (n == "jigsaw") front = facingOf(b), top = lock ? kUp : IVec{0, 0, -1};
+    if (front != IVec{0, 0, 0} && top != IVec{0, 0, 0})
+      orient(s, standing(front, top), [&](int m) { return m < 2 && !lock ? TexFace::East : namedFace(m); });
+    return;
+  }
+  if (n == "crafting_table" || n == "cartography_table" || n == "fletching_table" || n == "smithing_table" ||
+      n.ends_with("mushroom_block") || n == "mushroom_stem") { // the sides differ, and never turn
+    orient(s, turnX(0), namedFace);
     return;
   }
   if (isFrontBlock(n)) {
@@ -547,6 +588,36 @@ void addPatched(Shape &s, const Box &b, Patch sides, Patch ends) {
     q.t0u = float(p.u0) / 16, q.t0v = float(p.v0) / 16, q.t1u = float(p.u1) / 16, q.t1v = float(p.v1) / 16;
     s.quads.push_back(q);
   }
+}
+
+/** Where a face of a box takes its picture from. */
+struct Skin {
+  TexFace tex;
+  Patch part;
+};
+
+void addSkinned(Shape &s, const Box &b, Skin sides, Skin top, Skin bottom) {
+  Shape one = boxes({b});
+  for (auto &q : one.quads) {
+    const auto &k = q.n.y == 0 ? sides : q.n.y > 0 ? top : bottom;
+    q.tex = k.tex;
+    q.t0u = float(k.part.u0) / 16, q.t0v = float(k.part.v0) / 16, q.t1u = float(k.part.u1) / 16, q.t1v = float(k.part.v1) / 16;
+    s.quads.push_back(q);
+  }
+}
+
+/** An upright strip through the middle of the cell, 3 wide and turned 45 degrees one way or the other: chain links. */
+void addLinks(Shape &s, double y0, double y1, bool other, TexFace tex, Patch part) {
+  const double c = 1.5 * std::sqrt(0.5) / 16, k = std::sqrt(0.5);
+  Quad q;
+  q.o = {0.5 - c, y1 / 16, other ? 0.5 + c : 0.5 - c};
+  q.u = {2 * c, 0, other ? -2 * c : 2 * c}, q.v = {0, (y0 - y1) / 16, 0};
+  q.n = {k, 0, other ? k : -k};
+  q.tex = tex;
+  q.twoSided = true;
+  q.shade = 0.9f;
+  q.t0u = float(part.u0) / 16, q.t0v = float(part.v0) / 16, q.t1u = float(part.u1) / 16, q.t1v = float(part.v1) / 16;
+  s.quads.push_back(q);
 }
 
 void append(Shape &s, const Shape &more) { s.quads.insert(s.quads.end(), more.quads.begin(), more.quads.end()); }
@@ -671,27 +742,44 @@ Shape banner(const BlockSpec &b, std::string_view n) {
   return turned(boxes({{7, 0, 7, 9, 16, 9}, {1, 1, 9, 15, 16, 10}}), intState(b, "ground_sign_direction"));
 }
 
+/** blocks.json has the bell's own faces under north, up and down, the bar's wood east and the posts' stone west. */
 Shape bell(const BlockSpec &b) {
-  std::vector<Box> list{{5, 6, 5, 11, 13, 11}, {4, 4, 4, 12, 6, 12}};
+  Shape s;
+  addSkinned(s, {5, 6, 5, 11, 13, 11}, {TexFace::North, {1, 0, 7, 7}}, {TexFace::Up, {1, 1, 7, 7}}, {TexFace::Down, {1, 1, 7, 7}});
+  addSkinned(s, {4, 4, 4, 12, 6, 12}, {TexFace::North, {0, 7, 8, 9}}, {TexFace::Up, {0, 0, 8, 8}}, {TexFace::Down, {0, 0, 8, 8}});
+  const auto bar = [&](const Box &box) {
+    addSkinned(s, box, {TexFace::East, {2, 2, 14, 4}}, {TexFace::East, {2, 2, 14, 4}}, {TexFace::East, {2, 3, 14, 5}});
+  };
   const auto on = strState(b, "attachment");
-  if (on == "hanging") list.push_back({7, 13, 7, 9, 16, 9});
-  else if (on == "side") list.push_back({7, 13, 0, 9, 15, 13}); // the block in the north
-  else if (on == "multiple") list.push_back({7, 13, 0, 9, 15, 16});
-  else list.insert(list.end(), {{0, 0, 6, 2, 16, 10}, {14, 0, 6, 16, 16, 10}, {2, 13, 7, 14, 15, 9}});
-  Shape s = boxes(list);
+  if (on == "hanging") bar({7, 13, 7, 9, 16, 9});
+  else if (on == "side") bar({7, 13, 0, 9, 15, 13}); // the block in the north
+  else if (on == "multiple") bar({7, 13, 0, 9, 15, 16});
+  else {
+    bar({2, 13, 7, 14, 15, 9});
+    for (const int x : {0, 14})
+      addSkinned(s, {x, 0, 6, x + 2, 16, 10}, {TexFace::West, {0, 0, 4, 16}}, {TexFace::West, {0, 0, 2, 4}}, {TexFace::West, {0, 0, 2, 4}});
+  }
   transformShape(s, false, false, intState(b, "direction"));
   return s;
 }
 
+/** The wheel's rim is blocks.json's up, its flat sides east; north has the pivots, down the legs. */
 Shape grindstone(const BlockSpec &b) {
   const auto on = strState(b, "attachment");
   Shape s;
-  if (on == "side" || on == "multiple") {
-    s = boxes({{4, 2, 0, 12, 14, 12}, {2, 5, 3, 4, 11, 9}, {12, 5, 3, 14, 11, 9}, {2, 6, 9, 4, 10, 16}, {12, 6, 9, 14, 10, 16}});
-  } else {
-    s = boxes({{4, 4, 2, 12, 16, 14}, {2, 7, 5, 4, 13, 11}, {12, 7, 5, 14, 13, 11}, {2, 0, 6, 4, 7, 10}, {12, 0, 6, 14, 7, 10}});
-    if (on == "hanging") flipY(s);
+  const Skin rim{TexFace::Up, {0, 0, 8, 12}}, pivot{TexFace::North, {0, 0, 6, 6}}, pivotEdge{TexFace::North, {8, 0, 10, 6}};
+  const bool wall = on == "side" || on == "multiple";
+  addSkinned(s, wall ? Box{4, 2, 0, 12, 14, 12} : Box{4, 4, 2, 12, 16, 14}, rim, rim, rim);
+  for (auto &q : s.quads)
+    if (q.n.x != 0) q.tex = TexFace::East, q.t1u = 12.0f / 16;
+  for (const int x : {2, 12}) {
+    addSkinned(s, wall ? Box{x, 5, 3, x + 2, 11, 9} : Box{x, 7, 5, x + 2, 13, 11}, pivot, pivotEdge, pivotEdge);
+    const Skin leg{TexFace::Down, {6, 9, 10, 16}}, end{TexFace::Down, {6, 9, 8, 13}};
+    addSkinned(s, wall ? Box{x, 6, 9, x + 2, 10, 16} : Box{x, 0, 6, x + 2, 7, 10}, leg, end, end);
   }
+  if (on == "hanging")
+    for (auto &q : s.quads) // over like flipY, which would take other textures for top and bottom
+      q.o.y = 1 - q.o.y, q.u.y = -q.u.y, q.v.y = -q.v.y, q.n.y = -q.n.y;
   return directed(s, intState(b, "direction"));
 }
 
@@ -701,6 +789,93 @@ Shape lectern(const BlockSpec &b) {
   append(s, top);
   const IVec front = facingOf(b);
   return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+}
+
+/**
+ * The plate with its torches, whose places tell a repeater's delay and a comparator's way of working; Front has the
+ * torch that is off, Back the one that is on. Made for the input in the south: the top of the plate's picture is the output.
+ */
+Shape repeater(const BlockSpec &b, std::string_view n) {
+  Shape s = boxes({{0, 0, 0, 16, 2, 16}});
+  const auto torch = [&](int x, int z, int height, bool on) {
+    const TexFace tex = on ? TexFace::Back : TexFace::Front;
+    addSkinned(s, {x, 2, z, x + 2, 2 + height, z + 2}, {tex, {7, 6, 9, 6 + height}}, {tex, {7, 6, 9, 8}}, {tex, {7, 6, 9, 8}});
+  };
+  const bool on = n.starts_with("powered");
+  if (n.ends_with("repeater")) {
+    torch(7, 2, 5, on);
+    torch(7, 6 + 2 * std::clamp(intState(b, "repeater_delay"), 0, 3), 5, on);
+  } else {
+    const bool subtracts = intState(b, "output_subtract_bit"), lit = on || intState(b, "output_lit_bit");
+    torch(7, 2, subtracts ? 5 : 2, subtracts); // down while it compares
+    torch(4, 11, 5, lit), torch(10, 11, 5, lit);
+  }
+  const IVec in = facingOf(b);
+  transformShape(s, false, false, in[0] < 0 ? 1 : in[2] < 0 ? 2 : in[0] > 0 ? 3 : 0);
+  return s;
+}
+
+/** The same picture on every side, turned another way on each; made for facing south. */
+Shape glazedTerracotta(const BlockSpec &b) {
+  Shape s = cube();
+  for (auto &q : s.quads) q.texRot = q.n.z < 0 ? 1 : q.n.z > 0 ? 3 : q.n.x > 0 ? 2 : 0;
+  const IVec front = facingOf(b);
+  transformShape(s, false, false, front[0] < 0 ? 1 : front[2] < 0 ? 2 : front[0] > 0 ? 3 : 0);
+  return s;
+}
+
+/** The six places in its front one by one: with a book (Front) or without (North). */
+Shape chiseledBookshelf(const BlockSpec &b) {
+  Shape s = cube();
+  const int front = faceOf(facingOf(b)), books = intState(b, "books_stored");
+  if (front < 2) return s;
+  std::erase_if(s.quads, [&](const Quad &q) {
+    return faceOf({int(std::lround(q.n.x)), int(std::lround(q.n.y)), int(std::lround(q.n.z))}) == front;
+  });
+  for (auto &q : s.quads)
+    if (q.n.y == 0) q.tex = TexFace::East;
+  constexpr int kColumns[4] = {0, 6, 11, 16};
+  const bool fromHigh = front == 2 || front == 5; // where the left of the picture is
+  for (int i = 0; i < 6; i++) {
+    const int left = kColumns[i % 3], right = kColumns[i % 3 + 1], y = i < 3 ? 8 : 0;
+    Quad q = faceQuad(front, kPositive[front] ? 16 : 0, {fromHigh ? 16 - right : left, fromHigh ? 16 - left : right, y, y + 8});
+    q.tex = books >> i & 1 ? TexFace::Front : TexFace::North;
+    s.quads.push_back(q);
+  }
+  return s;
+}
+
+/** Its picture fills ten sixteenths of the texture; blocks.json has the face under south. */
+Shape driedGhast(const BlockSpec &b) {
+  Shape s = boxes({{3, 0, 3, 13, 10, 13}});
+  for (auto &q : s.quads) {
+    q.tex = namedFace(faceOf({int(std::lround(q.n.x)), int(std::lround(q.n.y)), int(std::lround(q.n.z))}));
+    q.t0u = q.t0v = 0, q.t1u = q.t1v = 10.0f / 16;
+  }
+  const IVec front = facingOf(b);
+  transformShape(s, false, false, front[0] < 0 ? 1 : front[2] < 0 ? 2 : front[0] > 0 ? 3 : 0);
+  return s;
+}
+
+/** The pod in the ground (its sides are blocks.json's north), out of it the plant: south its lower half, east the upper. */
+Shape pitcherCrop(const BlockSpec &b) {
+  const bool upper = intState(b, "upper_block_bit"), young = intState(b, "growth") < 1;
+  Shape plant = cross();
+  for (auto &q : plant.quads) q.tex = upper ? TexFace::East : TexFace::South;
+  if (upper) return plant;
+  Shape s = young ? boxes({{5, 0, 5, 11, 3, 11}}) : boxes({{3, 0, 3, 13, 5, 13}});
+  for (auto &q : s.quads)
+    if (q.n.y == 0) q.tex = TexFace::North;
+  if (!young) append(s, plant);
+  return s;
+}
+
+/** One half of it with the two legs at its end; made with the pillow to the north. */
+Shape bed(const BlockSpec &b) {
+  const int z = intState(b, "head_piece_bit") ? 0 : 13;
+  Shape s = boxes({{0, 3, 0, 16, 9, 16}, {0, 0, z, 3, 3, z + 3}, {13, 0, z, 16, 3, z + 3}});
+  for (auto &q : s.quads) q.tex = namedFace(faceOf({int(std::lround(q.n.x)), int(std::lround(q.n.y)), int(std::lround(q.n.z))}));
+  return directed(s, intState(b, "direction"));
 }
 
 /** A tub: walls 2 thick around a bottom, on the floor or on legs. */
@@ -785,6 +960,39 @@ Shape onSides(int bits) {
   return s;
 }
 
+/** Two logs on two logs, and the fire while it burns. */
+Shape campfire(const BlockSpec &b) {
+  Shape s;
+  const Skin bark{TexFace::Down, {0, 0, 16, 4}};
+  const auto log = [&](const Box &box, bool alongX) {
+    Shape one;
+    addSkinned(one, box, bark, bark, bark);
+    for (auto &q : one.quads) {
+      if (alongX ? q.n.x != 0 : q.n.z != 0) q.t1u = 4.0f / 16, q.t0v = 4.0f / 16, q.t1v = 8.0f / 16; // the cut ends
+      else if (!alongX && q.n.y != 0) std::swap(q.u, q.v);                                          // the bark runs along it
+    }
+    append(s, one);
+  };
+  for (const int at : {1, 11}) log({at, 0, 0, at + 4, 4, 16}, false), log({0, 3, at, 16, 7, at + 4}, true);
+  if (!intState(b, "extinguished")) {
+    Shape fire = cross(0.1);
+    for (auto &q : fire.quads) q.tex = TexFace::Up, q.shade = 1;
+    append(s, fire);
+  }
+  const IVec front = facingOf(b);
+  return front[0] != 0 ? facing(s, 5) : s;
+}
+
+/** The part its thickness names, as blocks.json has them; each has a picture hanging and one standing (textureVariant). */
+Shape dripstone(const BlockSpec &b) {
+  const auto part = strState(b, "dripstone_thickness");
+  const TexFace tex = part == "frustum" ? TexFace::Down : part == "middle" ? TexFace::South : part == "base" ? TexFace::East
+                      : part == "merge" ? TexFace::West : TexFace::North;
+  Shape s = cross();
+  for (auto &q : s.quads) q.tex = tex;
+  return s;
+}
+
 Shape flatAt(double y, TexFace tex) {
   Shape s;
   s.quads.push_back(flat(y, tex));
@@ -819,7 +1027,24 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
     if (facingOf(b)[0] != 0) transformShape(s, false, false, 1);
     return s;
   }
-  if (n == "brewing_stand") return boxes({{7, 0, 7, 9, 14, 9}, {9, 0, 5, 15, 2, 11}, {1, 0, 1, 7, 2, 7}, {1, 0, 9, 7, 2, 15}});
+  if (n == "brewing_stand") {
+    Shape s = boxes({{7, 0, 7, 9, 14, 9}}), feet = boxes({{9, 0, 5, 15, 2, 11}, {1, 0, 1, 7, 2, 7}, {1, 0, 9, 7, 2, 15}});
+    for (auto &q : feet.quads) q.tex = TexFace::Down;
+    append(s, feet);
+    return s;
+  }
+  if (n.ends_with("campfire")) return campfire(b);
+  if (n == "stonecutter_block") { // the blade across it, blocks.json's east and west
+    Shape s = boxes({{0, 0, 0, 16, 9, 16}});
+    Quad blade;
+    blade.o = {1.0 / 16, 1, 0.5}, blade.u = {14.0 / 16, 0, 0}, blade.v = {0, -7.0 / 16, 0}, blade.n = {0, 0, -1};
+    blade.t0u = 1.0f / 16, blade.t1u = 15.0f / 16, blade.t0v = 9.0f / 16, blade.t1v = 1;
+    blade.tex = TexFace::East;
+    blade.twoSided = true;
+    s.quads.push_back(blade);
+    const IVec front = facingOf(b);
+    return facing(s, front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+  }
   if (n == "piston_arm_collision" || n == "sticky_piston_arm_collision" || n == "pistonArmCollision" ||
       n == "stickyPistonArmCollision")
     return pistonHead(b);
@@ -834,12 +1059,14 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   if (n == "bamboo") return bamboo(b);
   if (n == "scaffolding")
     return boxes({{0, 14, 0, 16, 16, 16}, {0, 0, 0, 2, 14, 2}, {14, 0, 0, 16, 14, 2}, {0, 0, 14, 2, 14, 16}, {14, 0, 14, 16, 14, 16}});
-  if (n == "big_dripleaf") {
-    if (!intState(b, "big_dripleaf_head")) return post(1, 'y');
-    Shape s = boxes({{7, 0, 7, 9, 15, 9}});
-    append(s, flatAt(15.0 / 16, TexFace::Up));
-    return s;
+  if (n == "big_dripleaf") { // blocks.json: the stem north, the leaf from above south
+    Shape s = cross();
+    for (auto &q : s.quads) q.tex = TexFace::North;
+    if (intState(b, "big_dripleaf_head")) append(s, flatAt(15.0 / 16, TexFace::South));
+    const IVec front = facingOf(b);
+    return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
   }
+  if (n == "pointed_dripstone" || n == "sulfur_spike" || n == "icicle") return dripstone(b);
   if (n == "glow_lichen" || n == "sculk_vein" || n == "resin_clump") return onSides(intState(b, "multi_face_direction_bits"));
   if (n == "portal") {
     Shape s = boxes({{0, 0, 6, 16, 16, 10}});
@@ -850,13 +1077,74 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   if (n == "spore_blossom") return flatAt(15.0 / 16, TexFace::Up);
   if (n == "dragon_egg") return boxes({{1, 0, 1, 15, 16, 15}});
   if (n == "sniffer_egg") return boxes({{1, 0, 2, 15, 16, 14}});
-  if (n == "dried_ghast") return boxes({{3, 0, 3, 13, 10, 13}});
+  if (n == "dried_ghast") return driedGhast(b);
+  if (n == "bed") return bed(b);
+  if (n == "chiseled_bookshelf") return chiseledBookshelf(b);
+  if (n.ends_with("glazed_terracotta")) return glazedTerracotta(b);
+  if (n.ends_with("repeater") || n.ends_with("comparator")) return repeater(b, n);
+  if (n == "pitcher_crop") return pitcherCrop(b);
   if (n.ends_with("copper_golem_statue")) return boxes({{3, 0, 3, 13, 14, 13}});
   if (n == "conduit") return boxes({{5, 5, 5, 11, 11, 11}});
-  if (n == "heavy_core") return boxes({{4, 0, 4, 12, 8, 12}});
+  if (n == "heavy_core") {
+    Shape s;
+    addSkinned(s, {4, 0, 4, 12, 8, 12}, {TexFace::Side, {0, 8, 8, 16}}, {TexFace::Side, {0, 0, 8, 8}}, {TexFace::Side, {8, 0, 16, 8}});
+    return s;
+  }
   if (n == "azalea" || n == "flowering_azalea") return boxes({{0, 5, 0, 16, 16, 16}});
   if (n == "chorus_plant") return boxes({{4, 0, 4, 12, 16, 12}});
   return {};
+}
+
+/** On the floor, or hanging from a piece of chain. */
+Shape lantern(const BlockSpec &b) {
+  const bool hanging = intState(b, "hanging");
+  const int y = hanging ? 1 : 0;
+  Shape s;
+  addPatched(s, {5, y, 5, 11, y + 7, 11}, {0, 2, 6, 9}, {0, 9, 6, 15});
+  addPatched(s, {6, y + 7, 6, 10, y + 9, 10}, {1, 0, 5, 2}, {1, 10, 5, 14});
+  if (hanging) {
+    addLinks(s, 11, 15, false, TexFace::Side, {11, 1, 14, 5});
+    addLinks(s, 10, 16, true, TexFace::Side, {11, 6, 14, 12});
+  } else {
+    addLinks(s, 9, 11, false, TexFace::Side, {11, 1, 14, 3});
+    addLinks(s, 9, 11, true, TexFace::Side, {11, 10, 14, 12});
+  }
+  return s;
+}
+
+/** Made to point up: turned to a facing direction (0 down, 1 up, 2 north … 5 east). */
+Shape pointingTo(Shape s, int direction) {
+  if (direction == 0) tilt(s, 0, 8, 8, 8, 180);
+  if (direction < 2 || direction > 5) return s;
+  tilt(s, 0, 8, 8, 8, -90); // up to the north
+  return facing(s, direction);
+}
+
+/** The foot and the rod; facing_direction is reversed east-west and north-south, as the pistons'. */
+Shape endRod(const BlockSpec &b) {
+  Shape s;
+  addPatched(s, {6, 0, 6, 10, 1, 10}, {2, 6, 6, 7}, {2, 2, 6, 6});
+  addPatched(s, {7, 1, 7, 9, 16, 9}, {0, 0, 2, 15}, {2, 0, 4, 2});
+  const int f = intState(b, "facing_direction", 1);
+  return pointingTo(s, f >= 2 ? f ^ 1 : f);
+}
+
+/** The knob at the end it points with. */
+Shape lightningRod(const BlockSpec &b) {
+  Shape s;
+  addPatched(s, {6, 12, 6, 10, 16, 10}, {0, 0, 4, 4}, {0, 0, 4, 4});
+  addPatched(s, {7, 0, 7, 9, 12, 9}, {0, 4, 2, 16}, {0, 4, 2, 6});
+  return pointingTo(s, intState(b, "facing_direction", 1));
+}
+
+/** Links through the middle, two strips crossing; blocks.json has one under up, the other under side. */
+Shape chain(const BlockSpec &b) {
+  Shape s;
+  addLinks(s, 0, 16, false, TexFace::Up, {0, 0, 3, 16});
+  addLinks(s, 0, 16, true, TexFace::Side, {0, 0, 3, 16});
+  const auto axis = strState(b, "pillar_axis");
+  if (axis == "x" || axis == "z") tilt(s, axis == "x" ? 2 : 0, 8, 8, 8, 90);
+  return s;
 }
 
 /** Hopper: the bowl, the middle and the spout down or toward its facing_direction. */
@@ -935,8 +1223,13 @@ int standingHeight(const BlockSpec &b) {
       n.ends_with("hanging_sign") || n == "bubble_column" || n == "powder_snow" || n == "ladder")
     return 0;
   if (n == "waterlily" || n == "lily_pad") return 1;
+  if (n.ends_with("repeater") || n.ends_with("comparator")) return 2; // not on the torches
+  const auto quads = blockShape(b).quads;
+  // What is flat stands on something, or grows out of it: fire on logs, a saw in its table.
+  const bool boxes = std::any_of(quads.begin(), quads.end(), [](const Quad &q) { return !q.twoSided; });
   double top = 0;
-  for (const auto &q : blockShape(b).quads) top = std::max(top, q.o.y + std::max(0.0, q.u.y) + std::max(0.0, q.v.y));
+  for (const auto &q : quads)
+    if (!boxes || !q.twoSided) top = std::max(top, q.o.y + std::max(0.0, q.u.y) + std::max(0.0, q.v.y));
   return std::clamp(int(std::lround(top * 16)), 0, 16);
 }
 
@@ -977,7 +1270,6 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     return h == 16 ? cube() : boxes({{0, 0, 0, 16, h, 16}});
   }
   if (n.ends_with("pressure_plate")) return boxes({{1, 0, 1, 15, 1, 15}});
-  if (n == "bed") return boxes({{0, 0, 0, 16, 9, 16}});
   if (n.ends_with("chest")) return boxes({{1, 0, 1, 15, 14, 15}});
   if (n == "cake" || n.ends_with("_cake")) { // eaten from the west
     Shape s = boxes({{1 + 2 * std::clamp(intState(b, "bite_counter"), 0, 6), 0, 1, 15, 8, 15}});
@@ -986,16 +1278,10 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   }
   if (n == "enchanting_table") return boxes({{0, 0, 0, 16, 12, 16}});
   if (n.starts_with("daylight_detector")) return boxes({{0, 0, 0, 16, 6, 16}});
-  if (n == "stonecutter_block") return boxes({{0, 0, 0, 16, 9, 16}});
   if (n == "farmland" || n == "grass_path" || n == "dirt_path") return boxes({{0, 0, 0, 16, 15, 16}});
   if (n == "cactus") return boxes({{1, 0, 1, 15, 16, 15}});
-  if (n.ends_with("lantern") && n != "sea_lantern" && n != "jack_o_lantern" && !has(n, "pumpkin")) {
-    const int y = intState(b, "hanging") ? 1 : 0;
-    return boxes({{5, y, 5, 11, y + 7, 11}, {6, y + 7, 6, 10, y + 9, 10}});
-  }
-  if (n.ends_with("repeater") || n.ends_with("comparator")) return boxes({{0, 0, 0, 16, 2, 16}});
+  if (n.ends_with("lantern") && n != "sea_lantern" && n != "jack_o_lantern" && !has(n, "pumpkin")) return lantern(b);
   if (n == "flower_pot") return boxes({{5, 0, 5, 11, 6, 11}});
-  if (n.ends_with("campfire")) return boxes({{0, 0, 0, 16, 7, 16}});
   if (n == "end_portal_frame") return boxes({{0, 0, 0, 16, 13, 16}});
   if (has(n, "sculk_sensor") || n == "sculk_shrieker") return boxes({{0, 0, 0, 16, 8, 16}});
   if (n == "decorated_pot") return boxes({{1, 0, 1, 15, 16, 15}});
@@ -1006,14 +1292,9 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     return turned(twoParts({4, 0, 4, 12, 8, 12}, {7, 2, 12, 9, 4, 13}), (b.turn + 8) & 15); // with a nose, to the south
   }
   if (n.ends_with("shulker_box")) return shulkerBox(b.turn);
-  if (n == "chain" || n.ends_with("_chain")) {
-    const auto axis = strState(b, "pillar_axis");
-    return post(1, axis.empty() ? 'y' : axis[0]);
-  }
-  if (n == "end_rod" || n.ends_with("lightning_rod")) {
-    const int f = intState(b, "facing_direction", 1);
-    return post(1, f <= 1 ? 'y' : f <= 3 ? 'z' : 'x');
-  }
+  if (n == "chain" || n.ends_with("_chain")) return chain(b);
+  if (n == "end_rod") return endRod(b);
+  if (n.ends_with("lightning_rod")) return lightningRod(b);
   if (n == "ladder") {
     Shape s;
     s.quads.push_back(wallQuad(1)); // facing north: on the south side
@@ -1040,7 +1321,25 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     else if (!face.empty() && face != "up") tilt(s, 0, 8, 8, 8, -90), s = facing(s, face == "north" ? 2 : face == "south" ? 3 : face == "west" ? 4 : 5);
     return s;
   }
-  if (isCrossName(n)) return cross();
+  if (isCrossName(n)) {
+    Shape s = cross();
+    if (n == "double_plant" || n == "tall_grass" || n == "large_fern" || n == "sunflower" || n == "lilac" || n == "rose_bush" ||
+        n == "peony" || n == "pitcher_plant") // two high: blocks.json has the lower half under down, the upper under up
+      for (auto &q : s.quads) q.tex = intState(b, "upper_block_bit") ? TexFace::Up : TexFace::Down;
+    if (n == "sweet_berry_bush") { // as it grows: down, up, north, south
+      static constexpr TexFace kGrowth[4] = {TexFace::Down, TexFace::Up, TexFace::North, TexFace::South};
+      for (auto &q : s.quads) q.tex = kGrowth[std::clamp(intState(b, "growth", 3), 0, 3)];
+    }
+    if (n == "melon_stem" || n == "pumpkin_stem") { // as high as it has grown: the top of the picture first
+      const int grown = intState(b, "facing_direction") >= 2 ? 16 : (std::clamp(intState(b, "growth", 7), 0, 7) + 1) * 2;
+      for (auto &q : s.quads) q.o.y = grown / 16.0, q.v.y = -grown / 16.0, q.t1v = float(grown) / 16;
+    }
+    if (n == "small_dripleaf_block") { // the stem's lower half south; above its upper half the leaves
+      for (auto &q : s.quads) q.tex = intState(b, "upper_block_bit") ? TexFace::North : TexFace::South;
+      if (intState(b, "upper_block_bit")) s.quads.push_back(flat(10.0 / 16, TexFace::Up));
+    }
+    return s;
+  }
   return cube();
 }
 

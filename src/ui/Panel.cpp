@@ -302,27 +302,26 @@ std::vector<Change> Panel::takeChanges() { return std::exchange(mChanges, {}); }
 
 bool Panel::takeLauncherMenu() { return std::exchange(mLauncherMenu, false); }
 
-bool Panel::touch(int action, int pointerId, float x, float y) {
-  const int a = action & 0xff;
+bool Fingers::take(int action, int pointerId, bool on) {
   const std::uint32_t finger = pointerId >= 0 && pointerId < 32 ? 1u << pointerId : 0;
-  if (a == kDown) mFingers = 0; // a new gesture: nothing is still held
-  const bool mine = handleTouch(a, pointerId, x, y);
-  // A finger is the panel's or the game's from when it goes down until it is lifted: the game must hear of every one
-  // it knows being lifted, wherever that is, or it goes on walking or digging.
-  switch (a) {
-  case kDown:
-  case kPointerDown:
-    if (mine) mFingers |= finger;
-    return mine;
-  case kUp:
-  case kPointerUp: {
-    const bool held = (mFingers & finger) != 0;
-    mFingers &= ~finger;
+  switch (action & 0xff) {
+  case Panel::kDown: mOurs = 0; [[fallthrough]]; // a new gesture: nothing is still held
+  case Panel::kPointerDown:
+    if (on) mOurs |= finger;
+    return on;
+  case Panel::kUp:
+  case Panel::kPointerUp: {
+    const bool held = (mOurs & finger) != 0;
+    mOurs &= ~finger;
     return held;
   }
-  case kCancel: mFingers = 0; return false; // the whole gesture, the game's fingers too
-  default: return (mFingers & finger) != 0;
+  case Panel::kCancel: mOurs = 0; return false; // the whole gesture, the game's fingers too
+  default: return (mOurs & finger) != 0;
   }
+}
+
+bool Panel::touch(int action, int pointerId, float x, float y) {
+  return mFingers.take(action, pointerId, handleTouch(action & 0xff, pointerId, x, y));
 }
 
 /** True: the touch is on the panel. */

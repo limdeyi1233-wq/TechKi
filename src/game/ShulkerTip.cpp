@@ -2,10 +2,10 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <dlfcn.h>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -29,6 +29,8 @@ constexpr std::uint32_t kStpZeroX0 = 0xA9007C1F;  // stp xzr, xzr, [x0]: the out
 constexpr std::uint32_t kMovW2_5 = 0x528000A2;    // mov w2, #5: strlen("Items")
 constexpr std::uint32_t kMovW8_5 = 0x528000A8;    // mov w8, #5 (1.21.130: a string_view on the stack)
 constexpr std::uint32_t kLdrX1Off10 = 0xF9400801; // ldr x1, [xN, #0x10] (masked): the user data, read inline
+constexpr int kCallers = 10;                      // how far up the calls the screen is: 4 in every version looked at
+constexpr int kPopupAhead = 112;                  // instructions from its question for the text to the popup's name
 
 using ListFn = void (*)(void *out, const void *tag);
 using NewFn = void *(*)(std::size_t);
@@ -40,8 +42,12 @@ std::string gStatus = "潜影盒内容：等待游戏加载";
 void *gOriginal = nullptr;
 NewFn gNew = nullptr;
 DeleteFn gDelete = nullptr;
-std::atomic_bool gOn{true}, gChinese{true};
-std::atomic_int gWritten{0};
+std::atomic_bool gOn{true}, gChinese{true}, gGrid{false};
+std::atomic_int gWritten{0}, gGrids{0};
+std::optional<GameModule> gModule; // set before the hook, never after
+
+std::mutex gTappedMutex;
+std::optional<Tapped> gTapped;
 
 std::uint32_t word(std::uintptr_t a) { return *reinterpret_cast<const std::uint32_t *>(a); }
 
@@ -77,12 +83,59 @@ void assign(void *str, const std::string &s) {
   std::memcpy(b + 16, &p, 8);
 }
 
+} // namespace
+
+bool putsUpTip(const ReadableMap &map, std::uintptr_t after) {
+  if (!gModule || !gModule->isCode(after) || !gModule->isCode(after + kPopupAhead * 4)) return false;
+  for (int i = 0; i < kPopupAhead; i++) {
+    const auto pc = after + std::uintptr_t(i) * 4;
+    const auto w = word(pc);
+    if ((w & 0xFF407FFFu) == 0xA9007BFDu) return false; // stp x29, x30, [sp, …]: the next function
+    if ((w & 0x9F000000u) != 0x90000000u) continue;     // adrp
+    const auto pages = std::int64_t(std::int32_t(((w >> 5 & 0x7FFFFu) << 2 | (w >> 29 & 3u)) << 11) >> 11);
+    const auto page = (pc & ~std::uintptr_t(0xFFF)) + std::uintptr_t(pages * 4096);
+    for (int j = 1; j <= 5; j++) {
+      const auto add = word(pc + std::uintptr_t(j) * 4);
+      if ((add & 0xFFC00000u) != 0x91000000u || (add >> 5 & 31) != (w & 31)) continue;
+      const auto name = map.text(page + (add >> 10 & 0xFFF), 32);
+      if (name.starts_with("selected_item_details_factory") || name.starts_with("trade_details_")) return true;
+      break;
+    }
+  }
+  return false;
+}
+
+namespace {
+
+/**
+ * Whether the text is for the tip of the item the player tapped: the screen that shows it is among the callers. The
+ * game keeps the chain of its calls in x29 (each frame: the caller's frame, the address to return to).
+ */
+bool forTappedItem(const ReadableMap &map, std::uintptr_t frame) {
+  static std::unordered_map<std::uintptr_t, bool> known; // the caller holds the lock for the map
+  for (int i = 0; i < kCallers; i++) {
+    std::uintptr_t link[2]; // the next frame, the return address
+    if ((frame & 7) || !map.copy(link, frame, sizeof(link))) return false;
+    auto it = known.find(link[1]);
+    if (it == known.end()) it = known.emplace(link[1], putsUpTip(map, link[1])).first;
+    if (it->second) return true;
+    if (link[0] <= frame || link[0] - frame > 0x100000) return false;
+    frame = link[0];
+  }
+  return false;
+}
+
+/** The line above the list; all there is in the tip when TechKi draws the grid. */
+std::string numbersText(std::size_t kinds, int total) {
+  return "\xC2\xA7" "8共 " + std::to_string(kinds) + " 种 " + std::to_string(total) + " 个";
+}
+
 std::string listText(const std::unordered_map<std::string, int> &items) {
   std::vector<std::pair<std::string, int>> v(items.begin(), items.end());
   std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second != b.second ? a.second > b.second : a.first < b.first; });
   int total = 0;
   for (const auto &[id, n] : v) total += n;
-  std::string out = "\xC2\xA7" "8共 " + std::to_string(v.size()) + " 种 " + std::to_string(total) + " 个";
+  std::string out = numbersText(v.size(), total);
   const bool zh = gChinese.load();
   for (const auto &[id, n] : v) {
     out += "\n\xC2\xA7" "7" + schematic::displayName(id, zh) + " x" + std::to_string(n);
@@ -98,7 +151,9 @@ void listDetour(void *out, const void *tag) {
   static std::mutex mapMutex;
   static ReadableMap map;
   static std::chrono::steady_clock::time_point loaded{};
-  std::unordered_map<std::string, int> items;
+  std::vector<ContainedItem> items;
+  std::string title;
+  bool tapped = false;
   {
     std::lock_guard lock(mapMutex);
     const auto now = std::chrono::steady_clock::now();
@@ -106,11 +161,22 @@ void listDetour(void *out, const void *tag) {
       map.load();
       loaded = now;
     }
-    addContainedItems(map, reinterpret_cast<std::uintptr_t>(tag), items);
+    const auto data = reinterpret_cast<std::uintptr_t>(tag);
+    tapped = gGrid.load(std::memory_order_relaxed) &&
+             forTappedItem(map, reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)));
+    items = containedItems(map, data, tapped);
+    if (tapped) title = customName(map, data);
   }
   if (items.empty()) return; // empty, or not readable: the game's own text stays
-  assign(out, listText(items));
+  std::unordered_map<std::string, int> merged;
+  int total = 0;
+  for (const auto &item : items) merged[item.name] += item.count, total += item.count;
+  assign(out, tapped ? numbersText(merged.size(), total) : listText(merged));
   gWritten.fetch_add(1, std::memory_order_relaxed);
+  if (!tapped) return;
+  gGrids.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard lock(gTappedMutex);
+  gTapped = Tapped{std::move(title), std::move(items), std::chrono::steady_clock::now()};
 }
 
 } // namespace
@@ -156,17 +222,26 @@ bool install(std::string &status) {
     if (userData) list = t;
   }
   if (!list) return fail("提示函数和预期不一致");
+  gModule = mod;
   if (pl::memory::hook(reinterpret_cast<void *>(list), reinterpret_cast<void *>(&listDetour), &gOriginal) != 0)
     return fail("挂钩失败");
   status = gStatus = "潜影盒内容：已挂钩";
   return true;
 }
 
-void set(bool on, bool chineseNames) {
+void set(bool on, bool chineseNames, bool grid) {
   gOn = on;
   gChinese = chineseNames;
+  gGrid = grid;
+}
+
+std::optional<Tapped> takeTapped() {
+  std::lock_guard lock(gTappedMutex);
+  return std::exchange(gTapped, std::nullopt);
 }
 
 int written() { return gWritten.load(); }
+
+int grids() { return gGrids.load(); }
 
 } // namespace lamium::game::shulkertip

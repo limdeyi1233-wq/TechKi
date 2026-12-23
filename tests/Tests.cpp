@@ -1938,11 +1938,11 @@ void testShapes() {
     const auto rep = render::blockShape({"minecraft:unpowered_repeater", {{"minecraft:cardinal_direction", std::string("north")}}});
     const Quad *top = nullptr;
     for (const auto &q : rep.quads)
-      if (q.n.y > 0.9) top = &q;
-    CHECK(top && top->tex == TexFace::Up && top->texRot == 2);
+      if (q.n.y > 0.9 && q.t1u - q.t0u > 0.9f) top = &q; // not the torches
+    CHECK(top && top->tex == TexFace::Up && top->texRot == 0 && top->o.z == 1 && top->v.z == -1);
     const auto repSouth = render::blockShape({"minecraft:unpowered_repeater", {{"minecraft:cardinal_direction", std::string("south")}}});
     for (const auto &q : repSouth.quads)
-      if (q.n.y > 0.9) CHECK(q.texRot == 0);
+      if (q.n.y > 0.9) CHECK(q.texRot == 0 && q.v.z > 0);
   }
   // Hopper: spout toward its facing.
   {
@@ -2671,6 +2671,9 @@ static void testEasyPlace() {
   CHECK((ruleFor(spec("minecraft:ladder", {{"facing_direction", 5}})).faces == 1 << 5));
   CHECK((ruleFor(spec("minecraft:stone_button", {{"facing_direction", 0}})).faces == 1 << 0));
   CHECK((ruleFor(spec("minecraft:end_rod", {{"facing_direction", 4}})).faces == 1 << 5));
+  CHECK((ruleFor(spec("minecraft:end_rod", {{"facing_direction", 1}})).faces == 1 << 1)); // only sideways the other way round
+  CHECK((ruleFor(spec("minecraft:end_rod", {{"facing_direction", 0}})).faces == 1 << 0));
+  CHECK((ruleFor(spec("minecraft:waxed_exposed_lightning_rod", {{"facing_direction", 4}})).faces == 1 << 4));
   CHECK((ruleFor(spec("minecraft:hopper", {{"facing_direction", 0}})).faces == 1 << 1));
   CHECK((ruleFor(spec("minecraft:furnace", {{"facing_direction", 3}})).faces == 0x3f));
   CHECK((ruleFor(spec("minecraft:lever", {{"lever_direction", std::string("up_east_west")}})).faces == 1 << 1));
@@ -3679,6 +3682,7 @@ int testPieces(); // tests/PiecesTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testShapesTurning(int part, int parts);
 int testGameObjects(); // tests/GameObjectsTest.cpp: failures
+int testItems(); // tests/ItemsTest.cpp: failures
 int testDamagedFiles(const std::string &dir, int part, int runs); // tests/DamagedTest.cpp: failures, 6 parts
 int testBlockUpgrade(const std::string &dir); // tests/UpgradeTest.cpp: failures
 
@@ -3754,6 +3758,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testPieces());
   TEST(gFailures += testBlockData());
   TEST(gFailures += testGameObjects());
+  TEST(gFailures += testItems());
   TEST(testWriteSgpk());
   TEST(testMips());
   TEST(testPanel());

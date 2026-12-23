@@ -258,6 +258,17 @@ int main(int argc, char **argv) {
   }
   install("camera", "世界相机", 1, [](std::string &s) { return installCameraProbe(s); });
   install("shulker", "潜影盒内容", 1, [](std::string &s) { return shulkertip::install(s); });
+  {
+    // 点开的潜影盒画成格子：靠“问完说明就去弹提示”的那几处代码认出来
+    ReadableMap map;
+    map.load();
+    int places = 0;
+    for (const auto &s : mod->segments())
+      for (std::uintptr_t a = s.start; s.exec && a + 4 <= s.start + s.size; a += 4)
+        if (const auto w = *reinterpret_cast<const std::uint32_t *>(a); (w >> 26) == 0x25 || (w & 0xFFFFFC1Fu) == 0xD63F0000u) // bl, blr
+          places += shulkertip::putsUpTip(map, a + 4);
+    check(places > 0, "潜影盒格子：点开物品的提示，" + std::to_string(places) + " 个调用处认得出");
+  }
   install("night", "夜视", 2, [](std::string &s) { return nightvision::install(s); });
   install("soul", "灵魂出窍", 16, [](std::string &s) { return soulcam::install(s); });
   install("easy", "轻松放置", data.easy.noHand ? 4 : 5, [](std::string &s) { return easy::install(s); });

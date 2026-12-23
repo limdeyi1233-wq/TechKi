@@ -125,6 +125,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.soulHideHud = get(j, "soulHideHud", s.soulHideHud);
   s.soulLeaveOnHit = get(j, "soulLeaveOnHit", s.soulLeaveOnHit);
   s.shulkerTip = get(j, "shulkerTip", s.shulkerTip);
+  s.shulkerGrid = get(j, "shulkerGrid", s.shulkerGrid);
   s.infoHud = get(j, "infoHud", s.infoHud);
   s.hudCorner = std::clamp(get(j, "hudCorner", s.hudCorner), 0, 2);
   s.hudSize = std::clamp(get(j, "hudSize", s.hudSize), 12, 36);
@@ -286,6 +287,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"soulHideHud", s.soulHideHud},
       {"soulLeaveOnHit", s.soulLeaveOnHit},
       {"shulkerTip", s.shulkerTip},
+      {"shulkerGrid", s.shulkerGrid},
       {"infoHud", s.infoHud},
       {"hudCorner", s.hudCorner},
       {"hudSize", s.hudSize},

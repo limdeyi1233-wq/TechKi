@@ -75,11 +75,11 @@ Rule ruleFor(const BlockSpec &want) {
     else if (const int f = faceByName(*t); f >= 0) r.faces = bit(oppositeFace(f));
   }
   if (const auto fd = numState(want, "facing_direction"); fd && *fd >= 0 && *fd <= 5) {
-    // 朝外的方向就是点的面：梯子、按钮、墙上的告示牌和旗帜、避雷针、头颅。
+    // 朝外的方向就是点的面：梯子、按钮、墙上的告示牌和旗帜、避雷针、头颅，立着和倒挂的末地烛。
     const bool attached = n == "ladder" || n.ends_with("_button") || n.ends_with("wall_sign") ||
-                          n == "wall_banner" || n == "lightning_rod" || n.find("skull") != std::string_view::npos ||
-                          n.ends_with("_head");
-    // 指向点的方块：末地烛（基岩版存的是反的）、漏斗（朝点的方块出货）。
+                          n == "wall_banner" || n.ends_with("lightning_rod") || n.find("skull") != std::string_view::npos ||
+                          n.ends_with("_head") || (n == "end_rod" && *fd < 2);
+    // 指向点的方块：横着的末地烛（基岩版存的是反的）、漏斗（朝点的方块出货）。
     const bool into = n == "end_rod" || n == "hopper";
     if (attached) r.faces = bit(*fd);
     else if (into) r.faces = bit(oppositeFace(*fd));
@@ -167,7 +167,7 @@ bool attaches(const BlockSpec &want) {
   return n.find("torch") != std::string_view::npos || n.ends_with("button") || n == "lever" || n == "ladder" ||
          n == "tripwire_hook" || n.ends_with("wall_sign") || n == "wall_banner" || n.ends_with("amethyst_bud") ||
          n == "amethyst_cluster" || n == "cocoa" || n.ends_with("wall_hanging_sign") || n == "end_rod" ||
-         n == "lightning_rod" || sidesKey(n);
+         n.ends_with("lightning_rod") || sidesKey(n);
 }
 
 bool canSupport(std::string_view name) {
@@ -668,7 +668,7 @@ bool rewireOnTurn(std::string_view name) {
   for (std::string_view p : {"unpowered_", "powered_", "unlit_"})
     if (n.starts_with(p)) n.remove_prefix(p.size());
   return n == "repeater" || n == "comparator" || n == "redstone_torch" || n == "piston" || n == "sticky_piston" ||
-         n == "observer" || n == "lever" || n.ends_with("_button") || n == "tripwire_hook" || n == "lightning_rod" ||
+         n == "observer" || n == "lever" || n.ends_with("_button") || n == "tripwire_hook" || n.ends_with("lightning_rod") ||
          n == "calibrated_sculk_sensor" || n == "chest" || n == "trapped_chest";
 }
 

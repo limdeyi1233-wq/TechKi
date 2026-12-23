@@ -6,6 +6,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -26,6 +27,10 @@
 #include "assets/BrArchive.h"
 #include "assets/Image.h"
 #include "assets/Zip.h"
+#include "render/BlockIcon.h"
+#include "render/TextureVariant.h"
+#include "schematic/BlockEntities.h"
+#include "schematic/ItemPictures.h"
 
 namespace lamium::game {
 
@@ -55,14 +60,16 @@ struct Library {
   std::vector<std::pair<std::size_t, std::string>> packs; // (zip index, "assets/resource_packs/vanilla/"), search order
   json blocks = json::object();   // merged blocks.json
   json terrain = json::object();  // merged texture_data of terrain_texture.json
+  json items = json::object();    // merged texture_data of item_texture.json
   // Image files by name without folder and extension ("glass_white"): imported ones, then any in the APKs.
   std::unordered_map<std::string, FileRef> imported, inApk;
   std::unordered_map<std::string, std::string> icons; // block name -> image id ("" = none)
+  std::unordered_map<std::string, std::string> itemIcons; // item name + "#" + damage -> the same
   std::unordered_map<std::string, std::vector<std::uint32_t>> faces; // "name|face|d" -> colours (empty = none)
   std::string status = "材质：未加载";
   std::string apkImages;  // what image files the APK has under textures/blocks, for the debug text
   std::string report; // one line per APK looked at, for the debug file
-  int iconsOk = 0, iconsFailed = 0;
+  int iconsOk = 0, iconsFailed = 0, itemsFailed = 0;
   std::string lastFail;
   // .brarchive entries by their place in a pack: images, and the JSON of entities and models.
   struct PackEntry {
@@ -329,6 +336,10 @@ void load(Library &lib) {
       auto j = json::parse(data->begin(), data->end(), nullptr, false, true);
       if (j.is_object() && j.contains("texture_data")) mergeInto(lib.terrain, j["texture_data"]);
     }
+    if (auto data = lib.zips[z].read(prefix + "textures/item_texture.json")) {
+      auto j = json::parse(data->begin(), data->end(), nullptr, false, true);
+      if (j.is_object() && j.contains("texture_data")) mergeInto(lib.items, j["texture_data"]);
+    }
   }
   lib.packs.assign(packs.rbegin(), packs.rend());
   loadImported(lib);
@@ -365,24 +376,50 @@ std::string camelName(const std::string &snake) {
 
 const json *blockEntry(const Library &lib, const std::string &shortName) {
   const json *entry = nullptr;
-  for (const auto &k : {shortName, "minecraft:" + shortName})
-    if (auto it = lib.blocks.find(k); it != lib.blocks.end() && it->is_object()) entry = &*it;
+  // Blocks that got another name since: blocks.json goes on with the old one, or an old file has it.
+  static constexpr std::pair<std::string_view, std::string_view> kRenamed[] = {
+      {"grass_block", "grass"}, {"iron_chain", "chain"}, {"lily_pad", "waterlily"}, {"chain", "iron_chain"}, {"grass", "grass_block"}};
+  std::string other;
+  for (const auto &[now, was] : kRenamed)
+    if (shortName == now) other = was;
+  for (const auto &k : {other, shortName, "minecraft:" + shortName})
+    if (auto it = lib.blocks.find(k); !k.empty() && it != lib.blocks.end() && it->is_object()) entry = &*it;
   if (!entry && shortName.find('_') != std::string::npos) // seaLantern, tripWire, pistonArmCollision, movingBlock…
     if (auto it = lib.blocks.find(camelName(shortName)); it != lib.blocks.end() && it->is_object()) entry = &*it;
   return entry;
 }
 
+/**
+ * Whether a block is drawn with its inventory textures ("carried_textures") in the world too: they have the colour of
+ * grass and leaves in them, which the world's grey ones get from the biome, and a piston's face, where the world's
+ * piston shows its inside. Most others are pictures of the item (lanterns, chains, candles, bells…), not for a shape.
+ */
+bool wearsCarried(std::string_view n) {
+  return n.ends_with("leaves") || n == "leaves2" || n == "grass" || n == "grass_block" || n == "short_grass" || n == "tallgrass" ||
+         n == "fern" || n == "vine" || n == "waterlily" || n == "lily_pad" || n == "seagrass" || n == "piston" || n == "sticky_piston";
+}
+
+/** The colour of blocks whose only world textures are grey: what grows, and dry leaves, in the plains. */
+std::optional<std::uint32_t> biomeColor(std::string_view n) {
+  if (n == "tall_grass" || n == "large_fern" || n == "bush") return 0x79C05A;
+  if (n == "leaf_litter") return 0xA37546;
+  return std::nullopt;
+}
+
+enum class Look { World, Inventory };
+
 /** Texture key of a block's face: the first of `faces` it names, else any. */
 std::optional<std::string> textureKey(const Library &lib, const std::string &shortName,
-                                      Faces faces = kSideFaces) {
+                                      Faces faces = kSideFaces, Look look = Look::World) {
   // Piston heads: blocks.json gives them the piston's inside; the face that pushes looks like this
   if (shortName == "piston_arm_collision") return std::string("piston_top_normal");
   if (shortName == "sticky_piston_arm_collision") return std::string("piston_top_sticky");
   const json *entry = blockEntry(lib, shortName);
   if (!entry) return std::nullopt;
   const json *tex = nullptr;
-  if (auto it = entry->find("carried_textures"); it != entry->end()) tex = &*it;
-  else if (auto it2 = entry->find("textures"); it2 != entry->end()) tex = &*it2;
+  const bool carried = look == Look::Inventory || wearsCarried(shortName);
+  for (const char *set : {carried ? "carried_textures" : "textures", carried ? "textures" : "carried_textures"})
+    if (auto it = entry->find(set); it != entry->end() && !tex) tex = &*it;
   if (!tex) return std::nullopt;
   if (tex->is_string()) return tex->get<std::string>();
   if (tex->is_object()) {
@@ -394,21 +431,46 @@ std::optional<std::string> textureKey(const Library &lib, const std::string &sho
   return std::nullopt;
 }
 
-/** File path (without extension) of a terrain texture key: first variant. */
-std::optional<std::string> texturePath(const Library &lib, const std::string &key) {
-  auto it = lib.terrain.find(key);
-  if (it == lib.terrain.end() || !it->is_object()) return std::nullopt;
+/** What terrain_texture.json or item_texture.json have under a key: the file, and the colours it is given. */
+struct Listed {
+  std::string path; // without extension
+  // The colour of what is opaque in it, the rest showing as it is (the grass on a grass block's side); of all of it.
+  std::optional<std::uint32_t> overlay, tint;
+};
+
+/** "#79c05a" or "#ff79c05a" -> 0x79c05a. */
+std::optional<std::uint32_t> colorOf(const json &entry, const char *key) {
+  const auto it = entry.find(key);
+  if (it == entry.end() || !it->is_string()) return std::nullopt;
+  const auto s = it->get<std::string>();
+  if ((s.size() != 7 && s.size() != 9) || s[0] != '#') return std::nullopt;
+  char *end = nullptr;
+  const auto v = std::strtoul(s.c_str() + 1, &end, 16);
+  if (*end) return std::nullopt;
+  return std::uint32_t(v & 0xFFFFFF);
+}
+
+/** The variant asked for, else the first. */
+std::optional<Listed> listed(const json &list, const std::string &key, std::size_t variant = 0) {
+  auto it = list.find(key);
+  if (it == list.end() || !it->is_object()) return std::nullopt;
   auto t = it->find("textures");
   if (t == it->end()) return std::nullopt;
   const json *v = &*t;
   if (v->is_array()) {
     if (v->empty()) return std::nullopt;
-    v = &(*v)[0];
+    v = &(*v)[variant < v->size() ? variant : 0];
   }
-  if (v->is_string()) return v->get<std::string>();
-  if (v->is_object()) {
-    if (auto p = v->find("path"); p != v->end() && p->is_string()) return p->get<std::string>();
-  }
+  if (v->is_string()) return Listed{v->get<std::string>(), {}, {}};
+  if (v->is_object())
+    if (auto p = v->find("path"); p != v->end() && p->is_string())
+      return Listed{p->get<std::string>(), colorOf(*v, "overlay_color"), colorOf(*v, "tint_color")};
+  return std::nullopt;
+}
+
+/** File path (without extension) of a terrain texture key: first variant. */
+std::optional<std::string> texturePath(const Library &lib, const std::string &key) {
+  if (auto l = listed(lib.terrain, key)) return std::move(l->path);
   return std::nullopt;
 }
 
@@ -453,6 +515,23 @@ std::optional<assets::Image> loadTexture(const Library &lib, const std::string &
   return std::nullopt;
 }
 
+/** The picture of a listed texture in its colours. */
+std::optional<assets::Image> loadListed(const Library &lib, const Listed &l, Miss &miss) {
+  auto img = loadTexture(lib, l.path, miss);
+  if (!img || (!l.overlay && !l.tint)) return img;
+  const auto times = [](std::uint8_t *p, std::uint32_t rgb) {
+    for (int c = 0; c < 3; c++) p[c] = std::uint8_t(p[c] * ((rgb >> (16 - 8 * c)) & 255) / 255);
+  };
+  for (std::size_t i = 0; i + 3 < img->rgba.size(); i += 4) {
+    auto *p = &img->rgba[i];
+    if (l.tint) times(p, *l.tint);
+    if (!l.overlay) continue;
+    if (p[3]) times(p, *l.overlay);
+    p[3] = 255;
+  }
+  return img;
+}
+
 /** Up to three zip entries whose name contains the file name of path, to see where textures really are. */
 std::string whereIs(const Library &lib, const std::string &path) {
   const auto stem = "/" + stemOf(path) + ".";
@@ -472,6 +551,11 @@ std::string whereIs(const Library &lib, const std::string &path) {
 std::optional<std::string> namedFaceKey(const Library &lib, const std::string &shortName, BlockFace face) {
   const json *entry = blockEntry(lib, shortName);
   if (!entry) return std::nullopt;
+  // The torches on repeaters and comparators, off and on: blocks.json has only the plate under them.
+  if (shortName.ends_with("repeater") || shortName.ends_with("comparator")) {
+    if (face == BlockFace::Front) return std::string("redstone_torch_off");
+    if (face == BlockFace::Back) return std::string("redstone_torch_on");
+  }
   constexpr const char *kSides[4] = {"north", "south", "west", "east"}; // opposites: 0-1, 2-3
   auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
   for (const char *set : {"textures", "carried_textures"}) {
@@ -530,31 +614,45 @@ std::optional<assets::Image> guessedImage(const Library &lib, const std::string 
   for (const char *end : ends) {
     const std::string key = shortName + end;
     Miss miss = Miss::None;
-    if (auto path = texturePath(lib, key))
-      if (auto img = loadTexture(lib, *path, miss)) return img;
+    if (const auto l = listed(lib.terrain, key))
+      if (auto img = loadListed(lib, *l, miss)) return img;
     if (auto img = loadTexture(lib, "textures/blocks/" + key, miss)) return img;
   }
   return std::nullopt;
 }
 
-/** The texture of a block face, looked up like the icons are. */
-std::optional<assets::Image> faceImage(const Library &lib, const std::string &shortName, BlockFace face) {
+/** The texture of a block face, looked up like the icons are; variant: which of them, where its key has several. */
+std::optional<assets::Image> faceImage(const Library &lib, const std::string &shortName, BlockFace face, int variant = 0) {
   Miss miss = Miss::None;
   const Faces order = face == BlockFace::Up ? Faces(kUpFaces) : face == BlockFace::Down ? Faces(kDownFaces) : Faces(kSideFaces);
   std::optional<std::string> named;
   if (face != BlockFace::Up && face != BlockFace::Down && face != BlockFace::Side)
     named = namedFaceKey(lib, shortName, face);
   if (auto key = named ? named : textureKey(lib, shortName, order))
-    if (auto path = texturePath(lib, *key))
-      if (auto img = loadTexture(lib, *path, miss)) return img;
+    if (auto l = listed(lib.terrain, *key, std::size_t(std::max(variant, 0)))) {
+      if (!l->tint) l->tint = biomeColor(shortName);
+      if (auto img = loadListed(lib, *l, miss)) return img;
+    }
   return guessedImage(lib, shortName, face);
 }
 
 std::set<std::string> gRegistered; // image ids given to the overlay (it refuses an id twice)
 
+std::string withoutNamespace(const std::string &name) {
+  const auto c = name.find(':');
+  return c == std::string::npos ? name : name.substr(c + 1);
+}
+
+/** Overlay images take premultiplied alpha. */
+void premultiply(assets::Image &img) {
+  for (std::size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+    const unsigned a = img.rgba[i + 3];
+    for (int c = 0; c < 3; c++) img.rgba[i + std::size_t(c)] = std::uint8_t(img.rgba[i + std::size_t(c)] * a / 255);
+  }
+}
+
 std::string makeIcon(Library &lib, const std::string &blockName) {
-  std::string shortName = blockName;
-  if (auto c = shortName.find(':'); c != std::string::npos) shortName.erase(0, c + 1);
+  const std::string shortName = withoutNamespace(blockName);
   const std::string id = "lamium.tex." + shortName;
   auto fail = [&](const std::string &why) {
     lib.iconsFailed++;
@@ -569,10 +667,10 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
   std::optional<assets::Image> img;
   Miss miss = Miss::None;
   std::string tried;
-  if (auto key = textureKey(lib, shortName)) {
-    if (auto path = texturePath(lib, *key)) {
-      tried = *path;
-      img = loadTexture(lib, *path, miss);
+  if (auto key = textureKey(lib, shortName, kSideFaces, Look::Inventory)) {
+    if (const auto l = listed(lib.terrain, *key)) {
+      tried = l->path;
+      img = loadListed(lib, *l, miss);
     } else {
       tried = "贴图名 " + *key + " 不在 terrain_texture.json";
     }
@@ -589,11 +687,7 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
     return fail("找不到文件 " + tried + (lib.iconsFailed < 5 ? whereIs(lib, tried) : ""));
   }
   auto icon = assets::iconFrom(*img, kIconSize);
-  // Android bitmaps take premultiplied alpha.
-  for (std::size_t i = 0; i + 3 < icon.rgba.size(); i += 4) {
-    const unsigned a = icon.rgba[i + 3];
-    for (int c = 0; c < 3; c++) icon.rgba[i + std::size_t(c)] = std::uint8_t(icon.rgba[i + std::size_t(c)] * a / 255);
-  }
+  premultiply(icon);
   // TechKi's own drawing gets it too; the launcher's overlay only matters when TechKi draws through it.
   game::overlay::registerImage(id, icon.rgba.data(), icon.width, icon.height);
   if (!pl::modmenu::registerImage(id, icon.rgba, icon.width, icon.height) && !game::overlay::frames())
@@ -601,6 +695,183 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
   gRegistered.insert(id);
   lib.iconsOk++;
   return id;
+}
+
+/** A piece of a picture, in the middle of a square of its own. */
+assets::Image cutOut(const assets::Image &img, int x, int y, int w, int h) {
+  assets::Image out;
+  if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > img.width || y + h > img.height) return out;
+  const int side = std::max(w, h), ox = (side - w) / 2, oy = (side - h) / 2;
+  out.width = out.height = side;
+  out.rgba.assign(std::size_t(side) * std::size_t(side) * 4, 0);
+  for (int row = 0; row < h; row++)
+    std::memcpy(&out.rgba[(std::size_t(oy + row) * std::size_t(side) + std::size_t(ox)) * 4],
+                &img.rgba[(std::size_t(y + row) * std::size_t(img.width) + std::size_t(x)) * 4], std::size_t(w) * 4);
+  return out;
+}
+
+/** A mob's head as a block: the box of its model, w x h x d, whose texture starts at (u, v) of a picture of that width. */
+struct Head {
+  std::string_view item;
+  const char *path;
+  int u, v, w, h, d, width;
+};
+constexpr Head kHeads[] = {
+    {"skeleton_skull", "textures/entity/skeleton/skeleton", 0, 0, 8, 8, 8, 64},
+    {"wither_skeleton_skull", "textures/entity/skeleton/wither_skeleton", 0, 0, 8, 8, 8, 64},
+    {"zombie_head", "textures/entity/zombie/zombie", 0, 0, 8, 8, 8, 64},
+    {"player_head", "textures/entity/steve", 0, 0, 8, 8, 8, 64},
+    {"creeper_head", "textures/entity/creeper/creeper", 0, 0, 8, 8, 8, 64},
+    {"piglin_head", "textures/entity/piglin/piglin", 0, 0, 10, 8, 8, 64},
+    {"dragon_head", "textures/entity/dragon/dragon", 112, 30, 16, 16, 16, 256},
+};
+
+assets::Image headPicture(const Head &head, const assets::Image &skin) {
+  // Texture places as every mob's box has them: top and bottom above the band of right, front, left and back.
+  const float k = 1.0f / float(head.width), sizes = 10.0f / float(std::max({head.w, head.h, head.d})) / 16.0f;
+  const float w = float(head.w) * sizes, h = float(head.h) * sizes, d = float(head.d) * sizes;
+  const float x0 = 0.5f - w / 2, y0 = 0.5f - h / 2, z0 = 0.5f - d / 2, x1 = x0 + w, y1 = y0 + h, z1 = z0 + d;
+  const float across = float(skin.width) * k, down = across / float(skin.height); // texels -> 0..1 of the picture's height
+  const auto quad = [&](render::Vec3 o, render::Vec3 u, render::Vec3 v, render::Vec3 n, int tu, int tv, int tw, int th) {
+    render::Quad q;
+    q.o = o, q.u = u, q.v = v, q.n = n;
+    q.t0u = float(tu) * k, q.t1u = float(tu + tw) * k;
+    q.t0v = float(tv) * down, q.t1v = float(tv + th) * down;
+    return q;
+  };
+  render::Shape s; // the face to the north, the head's right side to the east
+  s.quads.push_back(quad({x1, y1, z1}, {-w, 0, 0}, {0, 0, -d}, {0, 1, 0}, head.u + head.d, head.v, head.w, head.d));
+  s.quads.push_back(quad({x1, y1, z0}, {-w, 0, 0}, {0, -h, 0}, {0, 0, -1}, head.u + head.d, head.v + head.d, head.w, head.h));
+  s.quads.push_back(quad({x1, y1, z1}, {0, 0, -d}, {0, -h, 0}, {1, 0, 0}, head.u, head.v + head.d, head.d, head.h));
+  return render::blockPicture(s, [&](render::TexFace) { return &skin; }, kIconSize);
+}
+
+/** Colours a part of a picture, unevenly: a little like cloth, a little like wood. */
+void paint(assets::Image &img, int x0, int y0, int x1, int y1, std::uint32_t rgb, int shade) {
+  for (int y = y0; y < y1; y++)
+    for (int x = x0; x < x1; x++) {
+      auto *p = &img.rgba[(std::size_t(y) * std::size_t(img.width) + std::size_t(x)) * 4];
+      const int light = shade - ((x * 7 + y * 13) % 5) * 2;
+      for (int c = 0; c < 3; c++) p[c] = std::uint8_t(int((rgb >> (16 - 8 * c)) & 255) * light / 100);
+      p[3] = 255;
+    }
+}
+
+assets::Image emptyPicture(int side) {
+  return {side, side, std::vector<std::uint8_t>(std::size_t(side) * std::size_t(side) * 4, 0)};
+}
+
+constexpr std::uint32_t kWood = 0x8A6A3F;
+
+/** A banner in its colour: the pole behind the cloth. */
+assets::Image bannerPicture(int dye) {
+  auto out = emptyPicture(32);
+  const auto cloth = schematic::dyeRgb(dye);
+  paint(out, 15, 1, 17, 31, kWood, 90);
+  paint(out, 7, 1, 25, 3, kWood, 100);
+  paint(out, 8, 3, 24, 27, cloth, 96);
+  paint(out, 8, 25, 24, 27, cloth, 80);
+  return out;
+}
+
+/** Half a bed with the pillow to the north, for the shape of render::blockShape: blocks.json has only its boards. */
+assets::Image bedPicture(const schematic::BlockSpec &bed, BlockFace face) {
+  const auto it = bed.states.find("head_piece_bit");
+  const auto *bit = it == bed.states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+  const bool head = bit && *bit;
+  const auto cloth = schematic::dyeRgb(bed.color >= 0 ? bed.color : 14); // red when it is not known
+  constexpr std::uint32_t kPillow = 0xF0F0EC;
+  auto out = emptyPicture(16);
+  paint(out, 0, 0, 16, 16, kWood, 100);
+  if (face == BlockFace::Up) {
+    paint(out, 0, 0, 16, 16, cloth, 100);
+    if (head) paint(out, 0, 0, 16, 8, cloth, 80), paint(out, 1, 1, 15, 7, kPillow, 100);
+  } else if (face != BlockFace::Down) { // the upper half of what one sees of its side
+    paint(out, 0, 7, 16, 10, cloth, 90);
+    const int from = face == BlockFace::East ? 9 : 1, to = face == BlockFace::West ? 7 : 15;
+    if (head) paint(out, from, 7, to, 9, kPillow, 90);
+  }
+  return out;
+}
+
+/** Leather pieces are grey with an alpha that tells what a dye colours: opaque, and in the colour leather has undyed. */
+void asLeather(assets::Image &img) {
+  for (std::size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+    auto *p = &img.rgba[i];
+    if (!p[3]) continue;
+    p[3] = 255;
+    const auto [low, high] = std::minmax({p[0], p[1], p[2]});
+    if (high - low > 24) continue; // the straps have their colour already
+    constexpr int kBrown[3] = {0xA0, 0x65, 0x40};
+    for (int c = 0; c < 3; c++) p[c] = std::uint8_t(p[c] * kBrown[c] / 255);
+  }
+}
+
+/** What an item looks like in the inventory, kIconSize square; nullopt: not found. */
+std::optional<assets::Image> itemImage(const Library &lib, const std::string &shortName, int damage) {
+  Miss miss = Miss::None;
+  for (const auto &head : kHeads)
+    if (shortName == head.item) {
+      if (const auto skin = loadTexture(lib, head.path, miss); skin && skin->width > 0 && skin->height > 0)
+        if (auto img = headPicture(head, *skin); img.width > 0) return img;
+      return std::nullopt; // blocks.json has soul sand for them
+    }
+  if (shortName == "banner") return assets::iconFrom(bannerPicture(15 - (damage & 15)), kIconSize);
+  if (shortName == "shield") // the model's front
+    if (const auto skin = loadTexture(lib, "textures/entity/shield", miss); skin && skin->width >= 64 && skin->height >= 32) {
+      const int k = skin->width / 64;
+      return assets::iconFrom(cutOut(*skin, k, k, 12 * k, 22 * k), kIconSize);
+    }
+  for (const auto &p : schematic::itemPictures(shortName, damage))
+    if (const auto l = listed(lib.items, p.key, std::size_t(std::max(p.index, 0))))
+      if (auto img = loadListed(lib, *l, miss); img && img->width > 0 && img->height > 0) {
+        if (shortName.starts_with("leather_")) asLeather(*img);
+        return assets::iconFrom(*img, kIconSize);
+      }
+  // An item the list does not have, but there is a picture named after it (a block's picture is for its sides).
+  const bool block = blockEntry(lib, shortName) != nullptr;
+  if (!block)
+    for (const auto *files : {&lib.imported, &lib.inApk})
+      if (const auto it = files->find(shortName); it != files->end() && !it->second.blocks)
+        if (const auto img = decodeRef(lib, it->second, miss); img && img->width > 0 && img->height > 0)
+          return assets::iconFrom(*img, kIconSize);
+  // A block: with a picture of its own (lanterns, chains…), else its shape, or flat what is flat in the inventory too.
+  if (block)
+    if (const auto key = textureKey(lib, shortName, kSideFaces, Look::Inventory))
+      if (const auto l = listed(lib.terrain, *key); l && l->path.rfind("textures/items/", 0) == 0)
+        if (const auto img = loadListed(lib, *l, miss); img && img->width > 0 && img->height > 0)
+          return assets::iconFrom(*img, kIconSize);
+  if (block || guessedImage(lib, shortName, BlockFace::Side)) {
+    const auto shown = render::iconBlock(shortName);
+    const auto shape = render::iconShape(shown);
+    if (!render::flatIcon(shortName, shape)) {
+      std::map<render::TexFace, std::optional<assets::Image>> faces;
+      auto img = render::blockPicture(
+          shape,
+          [&](render::TexFace f) -> const assets::Image * {
+            auto it = faces.find(f);
+            if (it == faces.end()) {
+              it = faces.emplace(f, faceImage(lib, shortName, BlockFace(f), render::textureVariant(shown, f))).first;
+              if (auto &face = it->second; face && face->height > face->width && face->width > 0) { // the first frame
+                face->height = face->width;
+                face->rgba.resize(std::size_t(face->width) * std::size_t(face->width) * 4);
+              }
+            }
+            return it->second ? &*it->second : nullptr;
+          },
+          kIconSize);
+      if (img.width > 0) return img;
+    }
+    if (const auto key = textureKey(lib, shortName, kSideFaces, Look::Inventory))
+      if (auto l = listed(lib.terrain, *key)) {
+        if (const auto *entry = blockEntry(lib, shortName); !l->tint && entry && !entry->contains("carried_textures"))
+          l->tint = biomeColor(shortName);
+        if (const auto img = loadListed(lib, *l, miss); img && img->width > 0 && img->height > 0)
+          return assets::iconFrom(*img, kIconSize);
+      }
+    if (auto img = faceImage(lib, shortName, BlockFace::Side)) return assets::iconFrom(*img, kIconSize);
+  }
+  return std::nullopt;
 }
 
 } // namespace
@@ -629,12 +900,33 @@ std::string blockIcon(const std::string &blockName) {
   return id;
 }
 
-std::optional<assets::Image> blockFaceImage(const std::string &blockName, BlockFace face) {
+std::string itemIcon(const std::string &itemName, int damage) {
   std::lock_guard lock(gMutex);
   if (!gLib.loaded) load(gLib);
-  std::string shortName = blockName;
-  if (auto c = shortName.find(':'); c != std::string::npos) shortName.erase(0, c + 1);
-  auto img = faceImage(gLib, shortName, face);
+  const std::string shortName = withoutNamespace(itemName);
+  // Only these look different by their damage value; for tools it is wear.
+  if (shortName != "banner" && shortName != "bed" && shortName != "arrow" && !shortName.ends_with("potion")) damage = 0;
+  const std::string key = shortName + "#" + std::to_string(damage);
+  if (auto it = gLib.itemIcons.find(key); it != gLib.itemIcons.end()) return it->second;
+  std::string id = "lamium.item." + key;
+  auto img = itemImage(gLib, shortName, damage);
+  if (!img || img->width <= 0 || img->height <= 0) {
+    if (++gLib.itemsFailed <= 40) gLib.report += "item icon " + key + ": 没找到图\n";
+    id.clear();
+  } else {
+    premultiply(*img);
+    game::overlay::registerImage(id, img->rgba.data(), img->width, img->height);
+  }
+  gLib.itemIcons.emplace(key, id);
+  return id;
+}
+
+std::optional<assets::Image> blockFaceImage(const schematic::BlockSpec &block, BlockFace face) {
+  std::lock_guard lock(gMutex);
+  const std::string shortName = withoutNamespace(block.name);
+  if (shortName == "bed") return bedPicture(block, face);
+  if (!gLib.loaded) load(gLib);
+  auto img = faceImage(gLib, shortName, face, render::textureVariant(block, render::TexFace(face)));
   if (!img || img->width <= 0 || img->height <= 0) return std::nullopt;
   const int side = std::min(img->width, img->height);
   if (img->height > side) img->rgba.resize(std::size_t(side) * std::size_t(img->width) * 4); // first frame
@@ -642,15 +934,17 @@ std::optional<assets::Image> blockFaceImage(const std::string &blockName, BlockF
   return img;
 }
 
-std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFace face, int detail) {
+std::vector<std::uint32_t> blockFaceColors(const schematic::BlockSpec &block, BlockFace face, int detail) {
   std::lock_guard lock(gMutex);
+  const std::string shortName = withoutNamespace(block.name);
+  if (shortName == "bed") return assets::texelGrid(bedPicture(block, face), detail);
   if (!gLib.loaded) load(gLib);
-  std::string shortName = blockName;
-  if (auto c = shortName.find(':'); c != std::string::npos) shortName.erase(0, c + 1);
-  const std::string key = shortName + "|" + std::to_string(int(face)) + "|" + std::to_string(detail);
+  const int variant = render::textureVariant(block, render::TexFace(face));
+  std::string key = shortName;
+  for (const int part : {variant, int(face), detail}) key += "|" + std::to_string(part);
   if (auto it = gLib.faces.find(key); it != gLib.faces.end()) return it->second;
   std::vector<std::uint32_t> colors;
-  if (auto img = faceImage(gLib, shortName, face)) colors = assets::texelGrid(*img, detail);
+  if (auto img = faceImage(gLib, shortName, face, variant)) colors = assets::texelGrid(*img, detail);
   gLib.faces.emplace(key, colors);
   return colors;
 }

@@ -1,5 +1,6 @@
 #include "game/ItemNbt.h"
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -54,21 +55,54 @@ std::vector<std::uintptr_t> compounds(const ReadableMap &map, std::uintptr_t lis
 
 } // namespace
 
-int addContainedItems(const ReadableMap &map, std::uintptr_t compoundTag, std::unordered_map<std::string, int> &out) {
-  if (!compoundTag || typeNameOf(map, compoundTag) != "11CompoundTag") return 0;
+std::vector<ContainedItem> containedItems(const ReadableMap &map, std::uintptr_t compoundTag, bool everything) {
+  std::vector<ContainedItem> out;
+  if (!compoundTag || typeNameOf(map, compoundTag) != "11CompoundTag") return out;
   const auto items = find(map, compoundTag, "Items");
-  if (!items) return 0;
-  int read = 0;
+  if (!items) return out;
+  int place = 0; // for one without a slot
   for (const auto entry : compounds(map, items)) {
-    const auto name = find(map, entry, "Name"), count = find(map, entry, "Count");
-    if (!name || !count || typeNameOf(map, name) != "9StringTag" || typeNameOf(map, count) != "7ByteTag") continue;
-    const auto id = readCxxString(map, name + 8);
-    const auto n = map.read<std::uint8_t>(count + 8);
+    const auto typed = [&](std::string_view key, std::string_view type) -> std::uintptr_t {
+      const auto tag = find(map, entry, key);
+      return tag && typeNameOf(map, tag) == type ? tag + 8 : 0;
+    };
+    const auto name = typed("Name", "9StringTag"), count = typed("Count", "7ByteTag");
+    if (!name || !count) continue;
+    const auto id = readCxxString(map, name);
+    const auto n = map.read<std::uint8_t>(count);
     if (!id || id->empty() || !n || !*n) continue;
-    out[id->find(':') == std::string::npos ? "minecraft:" + *id : *id] += *n;
-    read++;
+    ContainedItem item;
+    item.name = id->find(':') == std::string::npos ? "minecraft:" + *id : *id;
+    item.count = *n;
+    item.slot = place;
+    if (everything) {
+      if (const auto slot = typed("Slot", "7ByteTag")) item.slot = map.read<std::uint8_t>(slot).value_or(std::uint8_t(place));
+      if (const auto damage = typed("Damage", "8ShortTag")) item.damage = map.read<std::int16_t>(damage).value_or(0);
+      if (const auto data = find(map, entry, "tag"); data && typeNameOf(map, data) == "11CompoundTag") {
+        if (const auto ench = find(map, data, "ench")) item.enchanted = !compounds(map, ench).empty();
+        item.wear = intTag(map, data, "Damage").value_or(0);
+      }
+    }
+    place = item.slot + 1;
+    out.push_back(std::move(item));
   }
-  return read;
+  std::stable_sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a.slot < b.slot; });
+  return out;
+}
+
+int addContainedItems(const ReadableMap &map, std::uintptr_t compoundTag, std::unordered_map<std::string, int> &out) {
+  const auto items = containedItems(map, compoundTag, false);
+  for (const auto &item : items) out[item.name] += item.count;
+  return int(items.size());
+}
+
+std::string customName(const ReadableMap &map, std::uintptr_t compoundTag) {
+  if (!compoundTag || typeNameOf(map, compoundTag) != "11CompoundTag") return {};
+  const auto display = find(map, compoundTag, "display");
+  if (!display || typeNameOf(map, display) != "11CompoundTag") return {};
+  const auto name = find(map, display, "Name");
+  if (!name || typeNameOf(map, name) != "9StringTag") return {};
+  return readCxxString(map, name + 8, true).value_or("");
 }
 
 std::optional<int> intTag(const ReadableMap &map, std::uintptr_t compoundTag, std::string_view key) {

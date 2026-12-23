@@ -15,8 +15,8 @@
 
 namespace lamium::game::overlay {
 
-/** Layers, drawn in this order: the HUD, then the floating buttons and the menu. */
-constexpr int kLayerHud = 0, kLayerUi = 1, kLayers = 2;
+/** Layers, drawn in this order: the HUD, what belongs to a screen of the game, the floating buttons and the menu. */
+constexpr int kLayerHud = 0, kLayerTip = 1, kLayerUi = 2, kLayers = 3;
 
 /** Worker: finds the phone's fonts (a Latin one, one with Chinese). False when none with Chinese was found. */
 bool loadFonts(std::string &status);

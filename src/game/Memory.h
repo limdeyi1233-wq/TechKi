@@ -76,7 +76,10 @@ bool copyMemory(void *to, std::uintptr_t from, std::size_t n);
 /** Mangled RTTI name of a polymorphic object ("5Block"), or empty if it does not look like one. */
 std::string typeNameOf(const ReadableMap &map, std::uintptr_t object);
 
-/** Contents of a libc++ std::string at addr; nullopt if it does not look like one (max 256 chars). */
-std::optional<std::string> readCxxString(const ReadableMap &map, std::uintptr_t addr);
+/**
+ * Contents of a libc++ std::string at addr; nullopt if it does not look like one (max 256 chars; ASCII only, unless
+ * what a player typed in any language is wanted).
+ */
+std::optional<std::string> readCxxString(const ReadableMap &map, std::uintptr_t addr, bool anyLanguage = false);
 
 } // namespace lamium::game

@@ -181,13 +181,13 @@ std::string typeNameOf(const ReadableMap &map, std::uintptr_t object) {
   return map.text(*name & ~(std::uintptr_t(1) << 63), 128); // the bit: non-unique RTTI flag on some ABIs
 }
 
-std::optional<std::string> readCxxString(const ReadableMap &map, std::uintptr_t addr) {
+std::optional<std::string> readCxxString(const ReadableMap &map, std::uintptr_t addr, bool anyLanguage) {
   std::array<std::uint8_t, 24> b;
   if (!map.copy(b.data(), addr, b.size())) return std::nullopt;
-  const auto text = [](const char *s, std::size_t n) -> std::optional<std::string> {
+  const auto text = [&](const char *s, std::size_t n) -> std::optional<std::string> {
     if (s[n] != 0) return std::nullopt;
     for (std::size_t i = 0; i < n; i++)
-      if (s[i] < 0x20 || s[i] > 0x7e) return std::nullopt;
+      if (const auto c = static_cast<unsigned char>(s[i]); c < 0x20 || c == 0x7f || (c > 0x7f && !anyLanguage)) return std::nullopt;
     return std::string(s, n);
   };
   if ((b[0] & 1) == 0) { // short: size << 1 in the first byte, characters follow

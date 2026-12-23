@@ -52,6 +52,7 @@
 #include "render/Projection.h"
 #include "schematic/Entities.h"
 #include "render/Shapes.h"
+#include "render/TextureVariant.h"
 #include "render/Figures.h"
 #include "render/GhostMesh.h"
 #include "render/Mips.h"
@@ -71,11 +72,13 @@
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/SgpkWriter.h"
+#include "schematic/ItemPictures.h"
 #include "schematic/Materials.h"
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
 #include "schematic/Verify.h"
+#include "ui/ItemGrid.h"
 #include "ui/Panel.h"
 
 namespace {
@@ -86,7 +89,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.87.2";
+constexpr const char *kVersion = "0.88.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -627,6 +630,7 @@ public:
       std::lock_guard lock(mPanelMutex);
       mPanel.setOpen(false);
       mPanelOpen = false;
+      closeBoxTip();
     }
     mPanelShown = false;
     pl::modmenu::unregisterButton(kBallId);
@@ -666,6 +670,17 @@ private:
   std::mutex mPanelMutex;                    // guards mPanel: touches and the ball come on the launcher's threads
   ui::Panel mPanel;                          // TechKi's own menu, opened by the floating ball
   std::atomic_bool mPanelOpen{false};        // mirrors mPanel.isOpen(): touches pass by without the lock while shut
+  struct TouchDown {
+    float x = 0, y = 0; // frame pixels
+    std::chrono::steady_clock::time_point at{};
+  } mLastDown; // under mPanelMutex: the last finger down, wherever it was
+  struct BoxTip {
+    bool shown = false;
+    bool inScreen = false;              // the game was seen with a screen open since
+    float x = 0, y = 0, w = 0, h = 0;   // on the screen, frame pixels
+    std::chrono::steady_clock::time_point until{}; // while it was not
+    ui::Fingers fingers;
+  } mBoxTip; // under mPanelMutex: what the shulker box just tapped holds
   bool mPanelShown = false;                              // worker only
   std::atomic_bool mMenuAllNow{false}, mMenuHintsNow{false}; // what panelContent last read: the menu's view
   bool mKeyboardOn = false, mKeyboardOwn = false;        // worker only: the keyboard shown, by the hidden text box
@@ -1527,7 +1542,10 @@ private:
         {"assist", "查看容器", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
          "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
         {"assist", "查看容器", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
-         "在背包里看潜影盒的说明时，列出里面所有东西（同种合并、按数量排）和总数，不再只显示前 5 种。联机也能用"},
+         "在背包、箱子等界面里点潜影盒时，显示里面所有东西和总数，不再只有前 5 种。联机也能用"},
+        {"assist", "查看容器", "shulkerGrid", "潜影盒内容显示成", ConfigType::Radio, s.shulkerGrid ? "0" : "1", "图标格子,文字列表", "",
+         "图标格子：像收纳袋那样，按盒子里的位置画出每一格的图标和数量，再点一下就收起（用鼠标、手柄时还是文字）；"
+         "文字列表：在物品说明里按种类列出来，同种合并、多的在前"},
         {"soul", "灵魂出窍", "soul", "灵魂出窍（/fc）", ConfigType::Toggle, b(s.soul), "", "",
          "在聊天里输 /fc：视角离开身体自由飞，身体留在原地；再输 /fc 飞回身体。摇杆移动、跳上升、潜行下降、滑屏转视角，往前推时按疾跑 ×2。/fc speed 数字 改速度。出窍时身体不会挖、放、打。版本不对时不启用。关掉时 /fc 照常发给服务器"},
         {"soul", "灵魂出窍", "soulSpeed", "飞行速度（格/秒）", ConfigType::SliderFloat, std::to_string(s.soulSpeed), "1",
@@ -1695,6 +1713,7 @@ private:
         {"nightStrength", "nightVision", Op::Truthy, ""}, {"redstoneHideZero", "redstonePower", Op::Truthy, ""},
         {"redstoneRadius", "redstonePower", Op::Truthy, ""}, {"edgeMargin", "edgeGuard", Op::Truthy, ""},
         {"attackTicks", "autoAttack", Op::Truthy, ""},    {"useTicks", "autoUse", Op::Truthy, ""},
+        {"shulkerGrid", "shulkerTip", Op::Truthy, ""},
         {"toolGuardLeft", "toolGuard", Op::Truthy, ""},   {"autoElytraDurability", "autoElytra", Op::Truthy, ""},
         {"soulSpeed", "soul", Op::Truthy, ""},            {"soulMaxDistance", "soul", Op::Truthy, ""},
         {"soulFlyBack", "soul", Op::Truthy, ""},          {"soulRestoreLook", "soul", Op::Truthy, ""},
@@ -2154,6 +2173,8 @@ private:
       mSettings.containerPreview = parseBool(value);
     } else if (key == "shulkerTip") {
       mSettings.shulkerTip = parseBool(value);
+    } else if (key == "shulkerGrid") {
+      if (auto v = parseInt(value)) mSettings.shulkerGrid = *v == 0;
     } else if (key == "attackTicks") {
       if (auto v = parseInt(value)) mSettings.attackTicks = std::clamp(*v, 1, 40);
     } else if (key == "redstoneRadius") {
@@ -2638,10 +2659,70 @@ private:
     // Own drawing: the ball and the switches are on top, then the open menu; the game gets the rest.
     const float k = mTouchScale.load(std::memory_order_relaxed), x = e.x * k, y = e.y * k;
     std::lock_guard lock(mPanelMutex);
+    const bool onTip = touchBoxTip(e.action & 0xff, e.pointerId, x, y);
     if (mFloaters.touch(e.action, e.pointerId, x, y)) return true;
     const bool taken = mPanel.touch(e.action, e.pointerId, x, y);
     mPanelOpen = mPanel.isOpen();
-    return taken;
+    return taken || onTip;
+  }
+
+  /** mPanelMutex held. The next finger down puts the grid away; one on the grid is not the game's. */
+  bool touchBoxTip(int action, int pointerId, float x, float y) {
+    bool on = false;
+    if (action == ui::Panel::kDown || action == ui::Panel::kPointerDown) {
+      mLastDown = {x, y, std::chrono::steady_clock::now()};
+      const auto &b = mBoxTip;
+      on = b.shown && x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h;
+      closeBoxTip();
+    }
+    return mBoxTip.fingers.take(action, pointerId, on);
+  }
+
+  /** mPanelMutex held. */
+  void closeBoxTip() {
+    if (!mBoxTip.shown) return;
+    mBoxTip.shown = false;
+    game::overlay::submit(game::overlay::kLayerTip, {});
+  }
+
+  /** Worker: what the shulker box just tapped holds, beside the finger, until the next touch or the screen is closed. */
+  void updateBoxTip(const Settings &s) {
+    using namespace std::chrono;
+    const float W = float(game::overlay::width()), H = float(game::overlay::height());
+    const bool grid = s.shulkerGrid && mUi == Ui::Own && W > 0 && H > 0;
+    game::shulkertip::set(s.shulkerTip, s.chineseNames, grid);
+    const auto tapped = game::shulkertip::takeTapped();
+    std::vector<ui::GridItem> items;
+    std::string title = "潜影盒", numbers;
+    if (tapped && grid) {
+      std::set<std::string_view> kinds;
+      int total = 0;
+      for (const auto &i : tapped->items) {
+        ui::GridItem item{i.slot, game::itemIcon(i.name, i.damage), {}, i.count, -1, i.enchanted};
+        if (item.icon.empty()) item.name = schematic::displayName(i.name, s.chineseNames);
+        if (const int full = schematic::itemDurability(i.name); full > 0 && i.wear > 0)
+          item.left = 1 - float(i.wear) / float(full);
+        items.push_back(std::move(item));
+        kinds.insert(i.name);
+        total += i.count;
+      }
+      if (auto own = withoutFormatting(tapped->title); !own.empty()) title = std::move(own);
+      numbers = std::to_string(kinds.size()) + " 种 " + std::to_string(total) + " 个";
+    }
+    const auto now = steady_clock::now();
+    const bool inScreen = game::screen::menuInWorld();
+    std::lock_guard lock(mPanelMutex);
+    if (!items.empty() && tapped->at >= mLastDown.at) { // else the player has touched something else since
+      const bool here = tapped->at - mLastDown.at < seconds(3);
+      auto g = ui::itemGrid(items, title, numbers, W, H, here ? mLastDown.x : W / 2, here ? mLastDown.y : H / 2);
+      mBoxTip.shown = true;
+      mBoxTip.inScreen = false;
+      mBoxTip.x = g.x, mBoxTip.y = g.y, mBoxTip.w = g.w, mBoxTip.h = g.h;
+      mBoxTip.until = now + seconds(8);
+      game::overlay::submit(game::overlay::kLayerTip, std::move(g.cmds));
+    }
+    if (inScreen) mBoxTip.inScreen = true;
+    if (!grid || !s.shulkerTip || (!inScreen && (mBoxTip.inScreen || now > mBoxTip.until))) closeBoxTip();
   }
 
   /** The panel's and the ball's draw commands. */
@@ -2838,6 +2919,7 @@ private:
       std::lock_guard lock(mPanelMutex);
       mPanel.setOpen(false);
       mPanelOpen = false;
+      closeBoxTip();
     }
     // The launcher's modules say what is on from here on.
     mModuleOn = mSwitchModuleOn = mSweepModuleOn = mMatModuleOn = true;
@@ -3563,7 +3645,7 @@ private:
         }
         game::soulcam::set({s.soul, s.soulSpeed, float(s.soulMaxDistance), s.soulRestoreLook, s.soulFlyBack,
                             s.soulSeeBody, s.soulHideHand, s.soulHideHud, s.soulLeaveOnHit});
-        game::shulkertip::set(s.shulkerTip, s.chineseNames);
+        updateBoxTip(s);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
@@ -3678,7 +3760,9 @@ private:
     game::input::setHoldAttack(false);
     game::input::setUse(false, 4);
     game::soulcam::set({.enabled = false});
-    game::shulkertip::set(false, true);
+    game::shulkertip::set(false, true, false);
+    std::lock_guard lock(mPanelMutex);
+    closeBoxTip();
   }
 
   static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
@@ -3878,7 +3962,10 @@ private:
       }
       if (s.shulkerTip) {
         y += 22;
-        text(out, x, y, "潜影盒内容：已改写 " + std::to_string(game::shulkertip::written()) + " 次", kGreen, 18);
+        text(out, x, y,
+             "潜影盒内容：已改写 " + std::to_string(game::shulkertip::written()) + " 次，图标格子 " +
+                 std::to_string(game::shulkertip::grids()) + " 次",
+             kGreen, 18);
       }
       if (s.autoSprint || s.edgeGuard || mAutoAttack || mHoldAttack || mAutoUse) {
         y += 22;
@@ -5070,10 +5157,10 @@ private:
     for (std::size_t p = 0; p < palette.size(); p++) {
       bool used[render::kTexFaces] = {true, true, true}; // up, down, side: fences, panes and the 2D fallback
       for (const auto &q : shapeOf(int(p)).quads) used[int(q.tex)] = true;
-      const auto tint = textureTint(palette[p].name);
+      const auto tint = render::textureTint(palette[p]);
       for (int f = 0; f < render::kTexFaces; f++) {
         if (!used[f]) continue;
-        const auto img = game::blockFaceImage(palette[p].name, game::BlockFace(f));
+        const auto img = game::blockFaceImage(palette[p], game::BlockFace(f));
         std::string tile(kBytes, '\0');
         for (int y = 0; y < kTile; y++)
           for (int x = 0; x < kTile; x++) {
@@ -5088,7 +5175,7 @@ private:
             } else { // no texture: the ghost colour
               d[0] = (kGhost >> 16) & 255, d[1] = (kGhost >> 8) & 255, d[2] = kGhost & 255, d[3] = 255;
             }
-            if (const int dye = palette[p].color; dye >= 0) {
+            if (const int dye = render::textureDye(palette[p]); dye >= 0) {
               const auto c = dyeShade(dye, img ? d[0] : -1, d[1], d[2]);
               d[0] = (c >> 16) & 255, d[1] = (c >> 8) & 255, d[2] = c & 255;
               if (!img) d[3] = 255;
@@ -5546,15 +5633,15 @@ private:
       auto it = colorCache.find(key);
       if (it == colorCache.end()) {
         auto colors = palette >= 0 && std::size_t(palette) < mExpected.size()
-                          ? game::blockFaceColors(mExpected[std::size_t(palette)].name, kind, d)
+                          ? game::blockFaceColors(mExpected[std::size_t(palette)], kind, d)
                           : std::vector<std::uint32_t>{};
-        const int dye = palette >= 0 && std::size_t(palette) < mExpected.size() ? mExpected[std::size_t(palette)].color : -1;
+        const int dye = palette >= 0 && std::size_t(palette) < mExpected.size() ? render::textureDye(mExpected[std::size_t(palette)]) : -1;
         if (colors.size() != std::size_t(d * d)) { // no texture: the ghost colour, or the bed's / banner's
           colors.assign(std::size_t(d * d), dye >= 0 ? 0xE0000000u | dyeShade(dye, -1, 0, 0) : kGhost);
         } else if (dye >= 0) {
           for (auto &c : colors) c = (c & 0xFF000000u) | dyeShade(dye, int(c >> 16) & 255, int(c >> 8) & 255, int(c & 255));
         } else if (palette >= 0 && std::size_t(palette) < mExpected.size()) {
-          if (const auto tint = textureTint(mExpected[std::size_t(palette)].name))
+          if (const auto tint = render::textureTint(mExpected[std::size_t(palette)]))
             for (auto &c : colors) {
               std::uint32_t out = c & 0xFF000000u;
               for (int shift = 0; shift <= 16; shift += 8)
@@ -6787,15 +6874,6 @@ private:
       return std::uint32_t(std::clamp(int((v + (blue * k - v) * t) * 255 + 0.5), 0, 255)) << shift;
     };
     return ch(r, 0.55, 16) | ch(g, 0.85, 8) | ch(b, 1.0, 0);
-  }
-
-  /**
-   * 0xRRGGBB the game multiplies a block's grey texture by (redstone dust: red), or none. Grass and leaves need
-   * none: their "carried" textures are coloured already.
-   */
-  static std::optional<std::uint32_t> textureTint(std::string_view name) {
-    if (name == "minecraft:redstone_wire") return 0xFF2A18u;
-    return std::nullopt;
   }
 
   /** Text without the game's formatting codes (§ and the letter after it: colours, bold…). */

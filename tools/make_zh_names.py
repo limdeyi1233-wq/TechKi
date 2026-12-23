@@ -44,14 +44,16 @@ keys = {
 }
 
 # Where the key found names something else: any colour of banner, the light block (not "light" as in light blue).
-fixed = {'banner': '旗帜', 'lava_cauldron': '炼药锅', 'light_block': '光源方块'}
+fixed = {'banner': '旗帜', 'lava_cauldron': '炼药锅', 'light_block': '光源方块',
+         # The game names these by what is in them.
+         'potion': '药水', 'splash_potion': '喷溅型药水', 'lingering_potion': '滞留型药水'}
 fixed.update({'light_block_%d' % i: '光源方块（亮度 %d）' % i for i in range(16)})
 
 def keyFor(name, display):
     if name in keys and keys[name] in zh:
         return keys[name]
     for k in ('tile.%s.name' % name, 'item.%s.name' % name, 'tile.minecraft:%s.name' % name,
-              'item.minecraft:%s.name' % name):
+              'item.minecraft:%s.name' % name, 'item.%s' % name):
         if k in zh:
             return k
     cands = byEnglish.get(english.get(name, display).lower(), [])

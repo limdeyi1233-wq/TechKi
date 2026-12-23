@@ -75,6 +75,19 @@ double niceStep(double range, double parts);
 /** A slider value as the menu takes it: an integer, or a decimal with no trailing zeros. */
 std::string formatNumber(double v, double step, bool integer);
 
+/**
+ * Whose each finger is, TechKi's or the game's, from when it goes down until it is lifted: the game must hear of every
+ * one it knows being lifted, wherever that is, or it goes on walking or digging.
+ */
+class Fingers {
+public:
+  /** One touch event; on: for a finger going down, whether it is on something of TechKi's. False: it is the game's. */
+  bool take(int action, int pointerId, bool on);
+
+private:
+  std::uint32_t mOurs = 0; // a bit each
+};
+
 class Panel {
 public:
   // Android's MotionEvent actions and key codes, as the launcher passes them on.
@@ -184,7 +197,7 @@ private:
 
   // The finger being followed.
   bool handleTouch(int a, int pointerId, float x, float y);
-  std::uint32_t mFingers = 0; // the fingers (a bit each) that went down on the panel
+  Fingers mFingers;
   int mPointer = -1;
   float mDownX = 0, mDownY = 0, mLastY = 0;
   double mDownTime = 0, mNextRepeat = 0;

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "assets/Image.h"
+#include "schematic/McStructure.h"
 
 namespace lamium::game {
 
@@ -17,6 +18,12 @@ namespace lamium::game {
  * it cannot be found. The first call reads the game's resource lists (a few hundred ms): worker thread.
  */
 std::string blockIcon(const std::string &blockName);
+
+/**
+ * Image id of an item as the inventory shows it ("minecraft:diamond_sword"; blocks as small 3D pictures), for TechKi's
+ * own drawing only; empty if no picture was found. The damage value tells potions, arrows, beds and banners apart.
+ */
+std::string itemIcon(const std::string &itemName, int damage = 0);
 
 /**
  * Folder where the user can put textures: .zip/.mcpack resource packs or loose .png/.tga files, in any
@@ -32,12 +39,12 @@ enum class BlockFace { Up, Down, Side, North, South, East, West, Front, Back, Be
 
 /**
  * A block face's texture averaged to detail x detail colours (0xAARRGGBB, rows from the top-left); empty if
- * the block has no texture. Cached per block, face and detail.
+ * the block has no texture. Cached per block, picture, face and detail.
  */
-std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFace face, int detail);
+std::vector<std::uint32_t> blockFaceColors(const schematic::BlockSpec &block, BlockFace face, int detail);
 
-/** A block face's texture (the top square of animated strips); nullopt if the block has none. */
-std::optional<assets::Image> blockFaceImage(const std::string &blockName, BlockFace face);
+/** A block face's texture in the block's state (the top square of animated strips); nullopt if the block has none. */
+std::optional<assets::Image> blockFaceImage(const schematic::BlockSpec &block, BlockFace face);
 
 /** A file of the game's own packs: which pack ("vanilla", "vanilla_1.21.0") and where in it. */
 struct PackFile {

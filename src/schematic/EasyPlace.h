@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -124,6 +125,27 @@ bool joins(const WorldBlock &there, std::string_view held, int face);
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace = -1,
                                  bool allowAir = false, const std::function<bool(int, int, int)> &hasBlock = {});
+
+/** 放下去要靠着旁边哪几格才不掉。按点的面记：bit f 是第 f 面后面的那格（bit 1 下面，bit 0 上面……）。 */
+struct Leans {
+  std::uint8_t any = 0; // 这几格里有一格放了东西就行；0：不用
+  std::uint8_t all = 0; // 这几格都要放了东西
+  explicit operator bool() const { return any || all; }
+};
+/** 投影在那一格要的方块；没有（空气、投影外面、不会放的）是 null。 */
+using Asked = std::function<const BlockSpec *(const Vec3i &)>;
+/**
+ * want 放在 at 要靠着哪几格，按一碰就会掉的算。floats（创造）：只算投影自己放了东西的那几格，本来就悬空的照样放；生存里掉下来就少一个，
+ * 不管投影里有没有都要靠。沙子这类下面空着马上就掉，两种都要。
+ */
+Leans leansOn(const BlockSpec &want, const Vec3i &at, const Asked &asked, bool floats);
+/** 靠着的那几格现在够不够。there：那一格放了东西没有。 */
+bool isHeld(const Leans &l, const Vec3i &at, const std::function<bool(const Vec3i &)> &there);
+/**
+ * 没有水就掉下来、死掉的方块，水要在哪几格（相对它自己），有一格是水就行：自己这格（海带、海草），自己这格和挨着的六格（活的珊瑚），
+ * 下面（睡莲、青蛙卵），下面那格的旁边（甘蔗）。别的方块空。
+ */
+std::span<const Vec3i> waterCells(std::string_view name);
 
 enum class Action : std::uint8_t {
   Vanilla,  // 照原样放

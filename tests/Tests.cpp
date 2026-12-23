@@ -2724,6 +2724,66 @@ static void testBot() {
   CHECK(validName("listener") && parse("/bot listener attack").target == "listener");
 }
 
+/** 打印机：放下去靠着哪几格才不掉，要不要先有水。 */
+static void testLeans() {
+  using namespace schematic;
+  using namespace schematic::easy;
+  std::map<std::array<int, 3>, BlockSpec> plan;
+  const Asked asked = [&](const Vec3i &p) -> const BlockSpec * {
+    const auto it = plan.find({p.x, p.y, p.z});
+    return it == plan.end() ? nullptr : &it->second;
+  };
+  const Vec3i at{0, 0, 0};
+  const auto b = [](std::string name, StateMap states = {}) { return BlockSpec{std::move(name), std::move(states), {}}; };
+  const auto is = [&](const BlockSpec &w, bool floats, int any, int all) {
+    const auto l = leansOn(w, at, asked, floats);
+    return l.any == any && l.all == all;
+  };
+  constexpr int kUnder = 2, kOver = 1, kNorth = 1 << 3, kSouth = 1 << 2, kWest = 1 << 5, kEast = 1 << 4; // 靠着哪边的方块
+  const auto torch = b("minecraft:redstone_torch", {{"torch_facing_direction", std::string("west")}});
+  const auto button = b("minecraft:stone_button", {{"facing_direction", 3}, {"button_pressed_bit", 0}});
+  // 生存：不管投影里那边有没有方块，都要靠
+  CHECK(is(torch, false, kWest, 0) && is(button, false, kNorth, 0));
+  CHECK(is(b("minecraft:lantern", {{"hanging", 1}}), false, kOver, 0) && is(b("minecraft:lantern", {{"hanging", 0}}), false, kUnder, 0));
+  CHECK(is(b("minecraft:redstone_wire", {{"redstone_signal", 0}}), false, kUnder, 0) && is(b("minecraft:stone"), false, 0, 0));
+  CHECK(is(b("minecraft:wooden_door", {{"upper_block_bit", 0}}), false, kUnder, 0) && is(b("minecraft:wooden_door", {{"upper_block_bit", 1}}), false, 0, 0));
+  CHECK(is(b("minecraft:rail", {{"rail_direction", 0}}), false, kUnder, 0));
+  CHECK(is(b("minecraft:rail", {{"rail_direction", 2}}), false, 0, kUnder | kEast) && is(b("minecraft:rail", {{"rail_direction", 3}}), false, 0, kUnder | kWest));
+  CHECK(is(b("minecraft:rail", {{"rail_direction", 4}}), false, 0, kUnder | kNorth) && is(b("minecraft:rail", {{"rail_direction", 5}}), false, 0, kUnder | kSouth));
+  CHECK(is(b("minecraft:glow_lichen", {{"multi_face_direction_bits", 1 | 8}}), false, kUnder | kWest, 0));
+  // 放好了悬空也不掉的
+  CHECK(is(b("minecraft:conduit"), false, 0, 0) && is(b("minecraft:bed", {{"head_piece_bit", 0}}), false, 0, 0) && is(b("minecraft:end_rod", {{"facing_direction", 1}}), false, 0, 0));
+  CHECK(is(b("minecraft:skeleton_skull", {{"facing_direction", 2}}), false, 0, 0));
+  // 创造：投影里本来就悬空的照样放，沙子除外（马上就掉）
+  CHECK(is(torch, true, 0, 0) && is(button, true, 0, 0) && is(b("minecraft:sand"), true, 0, kUnder) && is(b("minecraft:white_concrete_powder"), true, 0, kUnder));
+  plan[{-1, 0, 0}] = b("minecraft:stone");
+  plan[{0, 0, -1}] = b("minecraft:short_grass"); // 会被换掉的东西靠不住
+  CHECK(is(torch, true, kWest, 0) && is(button, true, 0, 0));
+  plan[{0, 0, -1}] = b("minecraft:glass");
+  CHECK(is(button, true, kNorth, 0));
+  // 一格连一格的：旁边要是同一种
+  CHECK(is(b("minecraft:scaffolding"), false, kUnder, 0) && is(b("minecraft:scaffolding"), true, 0, 0));
+  plan[{1, 0, 0}] = b("minecraft:scaffolding");
+  plan[{0, -1, 0}] = b("minecraft:dirt");
+  CHECK(is(b("minecraft:scaffolding"), true, kUnder | kEast, 0));
+  CHECK(is(b("minecraft:kelp"), true, kUnder, 0));
+  plan[{0, 1, 0}] = b("minecraft:weeping_vines");
+  CHECK(is(b("minecraft:weeping_vines"), true, kOver, 0));
+
+  std::set<std::array<int, 3>> world;
+  const auto there = [&](const Vec3i &p) { return world.count({p.x, p.y, p.z}) > 0; };
+  const Leans both{0, std::uint8_t(kUnder | kEast)}, either{std::uint8_t(kUnder | kEast), 0};
+  CHECK(isHeld({}, at, there) && !isHeld(both, at, there) && !isHeld(either, at, there));
+  world.insert({1, 0, 0});
+  CHECK(!isHeld(both, at, there) && isHeld(either, at, there));
+  world.insert({0, -1, 0});
+  CHECK(isHeld(both, at, there));
+
+  CHECK((waterCells("minecraft:kelp").size() == 1 && waterCells("minecraft:kelp")[0] == Vec3i{0, 0, 0}));
+  CHECK((waterCells("minecraft:waterlily").size() == 1 && waterCells("minecraft:waterlily")[0] == Vec3i{0, -1, 0}));
+  CHECK(waterCells("minecraft:reeds").size() == 4 && waterCells("minecraft:tube_coral_block").size() == 7 && waterCells("minecraft:tube_coral_wall_fan").size() == 7);
+  CHECK(waterCells("minecraft:dead_tube_coral").empty() && waterCells("minecraft:stone").empty() && waterCells("minecraft:sea_pickle").empty());
+}
 
 static void testEasyPlace() {
   using namespace schematic;
@@ -3906,6 +3966,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testSoul());
   TEST(testBot());
   TEST(testEasyPlace());
+  TEST(testLeans());
 #undef TEST
   return out;
 }

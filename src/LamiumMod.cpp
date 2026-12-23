@@ -7078,7 +7078,9 @@ private:
       }
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
         if (auto it = waterSnap->find(pos); it != waterSnap->end()) {
-          if (compare(c.water, *it->second).status != schematic::CellStatus::Correct) {
+          // Seagrass is not asked for: without it the water stands in the cell itself.
+          if (compare(c.water, *it->second).status != schematic::CellStatus::Correct &&
+              !(have && compare(c.water, *have).status == schematic::CellStatus::Correct)) {
             c.needWater = true;
             mNeedWater.insert(pos);
             mCounts[std::size_t(schematic::CellStatus::Missing)]++;
@@ -7284,6 +7286,16 @@ private:
     return idx >= 0 && std::size_t(idx) < st.palette.size() ? int(idx) : -1;
   }
 
+  /** Whether the shown part of the projection has water at p, also in a block. */
+  static bool waterAskedAt(const Settings &s, const schematic::McStructure &st, const schematic::Vec3i &p) {
+    const auto &o = s.placement.origin;
+    const int i = expectedAt(s, st, p.x, p.y, p.z);
+    if (i < 0) return false;
+    if (schematic::liquidFamily(st.palette[std::size_t(i)].name) == "water") return true;
+    const auto local = schematic::toLocal(p.x - o.x, p.y - o.y, p.z - o.z, st.size, s.placement.transform);
+    return local && schematic::waterIn(st, local->x, local->y, local->z) >= 0;
+  }
+
   static bool isBubbleColumn(const schematic::BlockSpec &b) { return b.name == "minecraft:bubble_column"; }
 
   static bool stateIs(const schematic::BlockSpec &b, const char *key, std::int32_t v) {
@@ -7454,7 +7466,7 @@ private:
         bool liquid; // poured last, once the blocks that hold it are in
         int palette = -1;
         bool hand = false; // tapped in by the hand printer (not set directly)
-        int later = 0;     // not now: 1 the player has to turn for it, 2 its item is not carried
+        int later = 0;     // not now: 1 the player has to turn for it, 2 its item is not carried, 3 nothing holds it yet
       };
       std::vector<Cand> cands;
       const double r2 = double(s.reach) * s.reach;
@@ -7468,6 +7480,19 @@ private:
         stance.yaw = std::atan2(-fx, fz) * 57.29578f + (s.flipForward ? 180.0f : 0.0f);
         stance.known = true;
       }
+      const bool floats = game::server::creativeMode(); // what drops off again costs nothing
+      // What the projection has beside a block for it to stand on or hang from, as far as it can be put there.
+      const auto askedAt = [&](const schematic::Vec3i &p) -> const schematic::BlockSpec * {
+        const int i = expectedAt(s, st, p.x, p.y, p.z);
+        return i < 0 || !handleOf(i) || mExpected[std::size_t(i)].isAir() ? nullptr : &mExpected[std::size_t(i)];
+      };
+      const auto thereAt = [&](const game::BlockSnapshot *in, const schematic::Vec3i &p) -> const game::BlockInfo * {
+        if (!in) return nullptr;
+        const auto it = in->find(game::packPos(p.x, p.y, p.z));
+        return it == in->end() ? nullptr : it->second;
+      };
+      const auto isWater = [](const game::BlockInfo *b) { return b && schematic::liquidFamily(b->name) == "water"; };
+      const auto waterSnap = game::extraSnapshot();
       std::unordered_map<int, schematic::easy::Look> looks; // by palette index
       std::unordered_map<std::string, bool> carried;
       const auto isCarried = [&](const std::string &item) {
@@ -7490,7 +7515,8 @@ private:
           const double d2 = dx * dx + dy * dy + dz * dz;
           if (d2 > r2) continue;
           game::server::PrintOp op;
-          op.place = {c.x, c.y, c.z, handleOf(c.water), true};
+          const auto *now = thereAt(snap.get(), {c.x, c.y, c.z}); // nothing there, as where seagrass was left out: a cell of water
+          op.place = {c.x, c.y, c.z, handleOf(c.water), !now || !schematic::isReplaceable(now->name, &now->states)};
           op.item = schematic::heldItemFor(mExpected[std::size_t(c.water)]).first;
           cands.push_back({std::move(op), c.y, d2, true});
           continue;
@@ -7537,8 +7563,37 @@ private:
           pair(c.x + 1, c.y, c.z, "head_piece_bit") || pair(c.x - 1, c.y, c.z, "head_piece_bit") ||
               pair(c.x, c.y, c.z + 1, "head_piece_bit") || pair(c.x, c.y, c.z - 1, "head_piece_bit");
         if (!handles && !cand.hand) continue; // 联机：直接放的（水、床……）做不了
+        // Kelp, corals, lily pads, sugar cane drop or die without the water the projection has for them: that goes first.
+        if (const auto wet = schematic::easy::waterCells(want.name); !wet.empty() && !fix) {
+          bool asked = false, there = false, unread = false;
+          for (const auto &d : wet) {
+            const schematic::Vec3i p{c.x + d.x, c.y + d.y, c.z + d.z};
+            const auto *now = thereAt(snap.get(), p);
+            asked = asked || waterAskedAt(s, st, p);
+            there = there || isWater(now) || isWater(thereAt(waterSnap.get(), p));
+            unread = unread || !now;
+          }
+          if (wet[0].y < 0) // more sugar cane under it: that has the water
+            if (const auto *under = askedAt({c.x, c.y - 1, c.z}); under && under->name == want.name) there = true;
+          if (!there && (asked || (!floats && !unread))) {
+            if (c.water >= 0 && handleOf(c.water)) { // its own cell: poured there, it stays in the block put into it
+              game::server::PrintOp op;
+              op.place = {c.x, c.y, c.z, handleOf(c.water)};
+              op.item = schematic::heldItemFor(mExpected[std::size_t(c.water)]).first;
+              cands.push_back({std::move(op), c.y, d2, true});
+            }
+            continue;
+          }
+        }
+        if (!cand.hand && !fix) cand.op.leans = schematic::easy::leansOn(want, {c.x, c.y, c.z}, askedAt, floats);
         if (!isCarried(cand.op.item)) {
           cand.later = 2;
+        } else if (cand.op.leans && !schematic::easy::isHeld(cand.op.leans, {c.x, c.y, c.z}, [&](const schematic::Vec3i &p) {
+                     const auto *b = thereAt(snap.get(), p);
+                     return !b || !schematic::isReplaceable(b->name, &b->states);
+                   })) {
+          cand.later = 3; // it goes in as soon as the server finds what holds it there
+          cand.op.waits = true;
         } else if (stance.known && cand.hand) {
           const auto [it, fresh] = looks.try_emplace(c.palette);
           if (fresh) it->second = schematic::easy::lookFor(want);

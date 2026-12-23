@@ -508,6 +508,73 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   return std::nullopt;
 }
 
+namespace {
+
+/** 下面空了会掉下去的：沙子、沙砾、混凝土粉末、铁砧、龙蛋。 */
+bool falls(std::string_view n) {
+  return n == "sand" || n == "red_sand" || n == "gravel" || n == "suspicious_sand" || n == "suspicious_gravel" ||
+         n.ends_with("concrete_powder") || n.ends_with("anvil") || n == "dragon_egg";
+}
+
+/** 一格连一格搭出去的：下面有东西，或者旁边有同一种（紫颂花靠紫颂植株）。别的方块空。 */
+std::string_view spreadsFrom(std::string_view n) {
+  return n == "scaffolding" ? n : n.starts_with("chorus_") ? std::string_view("chorus_plant") : std::string_view();
+}
+
+} // namespace
+
+Leans leansOn(const BlockSpec &want, const Vec3i &at, const Asked &asked, bool floats) {
+  const auto n = shortOf(want.name);
+  if (falls(n)) return {0, bit(1)};
+  if (n == "end_rod" || n.ends_with("lightning_rod")) return {}; // 方向跟着点的面，不过悬空也站得住
+  const auto beside = spreadsFrom(n);
+  Leans l;
+  if (attaches(want)) l.any = ruleFor(want).faces;
+  else if (hangsOnly(n) || (n == "mangrove_propagule" && numState(want, "hanging").value_or(0))) l.any = bit(0);
+  else if (!beside.empty()) l.any = bit(1) | kSides;
+  else if (needsFloor(want) || n == "bell" || n == "fire" || n == "soul_fire") l.any = bit(1);
+  // 斜着的铁轨还要靠着高的那一边：2 东、3 西、4 北、5 南
+  if (const auto way = isRail(n) ? numState(want, "rail_direction") : std::nullopt; way && *way >= 2 && *way <= 5) {
+    constexpr int kUphill[4] = {4, 5, 3, 2};
+    l = {0, std::uint8_t(bit(1) | bit(kUphill[*way - 2]))};
+  }
+  // 手放的时候才要靠着，放好了悬空也不掉的；藤蔓可以挂在上面的藤蔓下，火可以烧在旁边的木头上：都只等投影里有的
+  if (n == "conduit" || n == "bed" || n == "straw_bed" || n.ends_with("_coral_block") || n == "turtle_egg" || n == "flower_pot" ||
+      n == "vine" || n == "fire" || (n.ends_with("hanging_sign") && !numState(want, "hanging").value_or(0)))
+    floats = true;
+  for (int f = 0; f < 6; f++) {
+    if (!((l.any | l.all) >> f & 1)) continue;
+    const auto *b = asked({at.x - kFaceDir[f][0], at.y - kFaceDir[f][1], at.z - kFaceDir[f][2]});
+    const bool holds = b && !isReplaceable(b->name, &b->states);
+    if (f == 1 || beside.empty() ? holds || !floats : holds && shortOf(b->name) == beside) continue;
+    l.any &= std::uint8_t(~bit(f));
+    l.all &= std::uint8_t(~bit(f));
+  }
+  return l;
+}
+
+bool isHeld(const Leans &l, const Vec3i &at, const std::function<bool(const Vec3i &)> &there) {
+  bool any = !l.any;
+  for (int f = 0; f < 6; f++) {
+    if (!((l.any | l.all) >> f & 1)) continue;
+    if (there({at.x - kFaceDir[f][0], at.y - kFaceDir[f][1], at.z - kFaceDir[f][2]})) any = true;
+    else if (l.all >> f & 1) return false;
+  }
+  return any;
+}
+
+std::span<const Vec3i> waterCells(std::string_view name) {
+  static constexpr Vec3i kOwn[] = {{0, 0, 0}}, kUnder[] = {{0, -1, 0}},
+                         kBeside[] = {{1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1}},
+                         kTouching[] = {{0, 0, 0}, {0, 1, 0}, {0, -1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+  const auto n = shortOf(name);
+  if (n == "kelp" || n == "seagrass") return kOwn;
+  if (n == "waterlily" || n == "frog_spawn") return kUnder;
+  if (n == "reeds") return kBeside;
+  if (n.find("_coral") != std::string_view::npos && !n.starts_with("dead_")) return kTouching; // 块、珊瑚、珊瑚扇一样
+  return {};
+}
+
 float sightHeight(std::string_view name, const StateMap *states) {
   const auto n = shortOf(name);
   if (openFace(n, states) == 1) return 0.5f; // 下半砖

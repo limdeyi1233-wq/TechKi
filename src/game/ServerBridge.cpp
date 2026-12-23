@@ -531,7 +531,17 @@ struct Server {
   std::unordered_map<std::uint64_t, int> railTries;
   // Cell (and layer) -> tick it was last set: a block the game takes away again waits before the next try,
   // so it does not use up every tick's budget and starve the ops after it (the water, poured last).
-  std::unordered_map<std::uint64_t, std::uint64_t> placedAt;
+  // Each time longer: in survival every try is another item lying about.
+  struct Tried {
+    std::uint64_t next = 0; // the tick it may be set again: 2 s later, then 4 s … about a minute
+    int times = 0;
+    void again(std::uint64_t now) {
+      if (now > next + 1200) times = 0; // it stayed for a minute: whatever was wrong is over
+      next = now + (std::uint64_t(40) << std::min(times++, 5));
+    }
+    [[nodiscard]] bool over(std::uint64_t now) const { return now >= next + (times > 1 ? 1200 : 0); }
+  };
+  std::unordered_map<std::uint64_t, Tried> placedAt;
   std::uint64_t railTriesReset = 0;
   PasteStatus paste;
   // printer
@@ -1325,7 +1335,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     const auto *now = getBlock(src, op.place);
     if (now == reinterpret_cast<const void *>(op.place.block)) continue;
     const auto cell = packPos(op.place.x, op.place.y, op.place.z) * 2 + (op.place.extra ? 1 : 0);
-    if (auto it = S.placedAt.find(cell); it != S.placedAt.end() && S.ticks - it->second < 40) continue;
+    if (auto it = S.placedAt.find(cell); it != S.placedAt.end() && S.ticks < it->second.next) continue;
     if (op.place.extra) { // water into a block: the block must be there
       PlaceOp main = op.place;
       main.extra = false;
@@ -1340,9 +1350,15 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
         missing = op.item + (findItem(inv, op.item, op.count, selected) >= 0 ? "（装着东西的、改过名的不用）" : "");
       continue;
     }
-    if (S.placedAt.size() > 4096) std::erase_if(S.placedAt, [](const auto &kv) { return S.ticks - kv.second >= 40; });
+    if (op.leans && !schematic::easy::isHeld(op.leans, {op.place.x, op.place.y, op.place.z}, [&](const schematic::Vec3i &p) {
+          PlaceOp at = op.place;
+          at.x = p.x, at.y = p.y, at.z = p.z;
+          return !replaceable->count(reinterpret_cast<std::uintptr_t>(getBlock(src, at)));
+        }))
+      continue;
+    if (S.placedAt.size() > 4096) std::erase_if(S.placedAt, [](const auto &kv) { return kv.second.over(S.ticks); });
     const bool placed = setBlock(src, op.place, kFlagsPrint);
-    if (placed || op.place.extra) S.placedAt[cell] = S.ticks; // water the game refuses: try again later
+    if (placed || op.place.extra) S.placedAt[cell].again(S.ticks); // water the game refuses: try again later
     if (op.place.extra) // water into a block: read back whether the game kept it
       (placed && getBlock(src, op.place) == reinterpret_cast<const void *>(op.place.block) ? gWaterSet : gWaterRefused)++;
     if (!placed) continue;
@@ -3782,9 +3798,11 @@ std::vector<std::string> statusLines() {
   if (gPrinterOn) {
     std::string line = "打印机：已放 " + std::to_string(gPrinted) + (gCreative ? "（创造模式，不消耗材料）" : "");
     if (gPrintPlan) {
-      std::size_t liquids = 0;
-      for (const auto &op : *gPrintPlan) liquids += op.place.extra || endsWith(op.item, "_bucket");
-      line += "  手边要放 " + std::to_string(gPrintPlan->size()) + (liquids ? "（水 " + std::to_string(liquids) + "）" : "");
+      std::size_t liquids = 0, waits = 0;
+      for (const auto &op : *gPrintPlan) liquids += op.place.extra || endsWith(op.item, "_bucket"), waits += op.waits;
+      line += "  手边要放 " + std::to_string(gPrintPlan->size());
+      if (liquids) line += "（水 " + std::to_string(liquids) + "）";
+      if (waits) line += "，" + std::to_string(waits) + " 个还没有东西可靠";
     }
     if (!gPrintMissing.empty()) line += "  缺材料：" + gPrintMissing;
     out.push_back(line);

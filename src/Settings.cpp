@@ -7,6 +7,7 @@
 
 namespace lamium {
 
+using jsonfile::coordinate;
 using jsonfile::get;
 using nlohmann::json;
 
@@ -20,9 +21,9 @@ schematic::Placement readPlacement(const json &q) {
   p.file = get(q, "file", std::string());
   p.world = get(q, "world", std::string());
   p.dimension = std::clamp(get(q, "dimension", -1), -1, 2); // before 0.91 always the same word: not known
-  p.origin.x = get(q, "x", 0);
-  p.origin.y = get(q, "y", 64);
-  p.origin.z = get(q, "z", 0);
+  p.origin.x = coordinate(q, "x", 0);
+  p.origin.y = coordinate(q, "y", 64);
+  p.origin.z = coordinate(q, "z", 0);
   p.transform.rot = get(q, "rot", 0) & 3;
   p.transform.mirrorX = get(q, "mirrorX", false);
   p.transform.mirrorZ = get(q, "mirrorZ", false);
@@ -259,12 +260,12 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.easyAuto = get(j, "easyAuto", s.easyAuto);
   s.easyAttachLast = get(j, "easyAttachLast", s.easyAttachLast);
   s.placeRestrict = std::clamp(get(j, "placeRestrict", s.placeRestrict), 0, 4);
-  s.selX1 = get(j, "selX1", s.selX1);
-  s.selY1 = get(j, "selY1", s.selY1);
-  s.selZ1 = get(j, "selZ1", s.selZ1);
-  s.selX2 = get(j, "selX2", s.selX2);
-  s.selY2 = get(j, "selY2", s.selY2);
-  s.selZ2 = get(j, "selZ2", s.selZ2);
+  s.selX1 = coordinate(j, "selX1", s.selX1);
+  s.selY1 = coordinate(j, "selY1", s.selY1);
+  s.selZ1 = coordinate(j, "selZ1", s.selZ1);
+  s.selX2 = coordinate(j, "selX2", s.selX2);
+  s.selY2 = coordinate(j, "selY2", s.selY2);
+  s.selZ2 = coordinate(j, "selZ2", s.selZ2);
   s.selShow = get(j, "selShow", s.selShow);
   s.saveName = get(j, "saveName", s.saveName);
   s.saveFormat = std::clamp(get(j, "saveFormat", s.saveFormat), 0, 1);

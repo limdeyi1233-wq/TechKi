@@ -7531,6 +7531,7 @@ private:
           cand.op.companion = {x, y, z, handleOf(j)};
           return true;
         };
+        if (stateIs(want, "upper_block_bit", 0) && c.y + 1 >= s.placement.top) continue; // no room for its upper half
         if (stateIs(want, "upper_block_bit", 0)) pair(c.x, c.y + 1, c.z, "upper_block_bit");
         if (stateIs(want, "head_piece_bit", 0))
           pair(c.x + 1, c.y, c.z, "head_piece_bit") || pair(c.x - 1, c.y, c.z, "head_piece_bit") ||

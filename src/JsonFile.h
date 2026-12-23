@@ -1,6 +1,7 @@
 // Reading and writing TechKi's own .json files (settings, waypoints, shapes).
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -54,6 +55,11 @@ template <class T> T get(const nlohmann::json &o, const char *key, const T &fall
   } catch (const nlohmann::json::exception &) {
     return fallback;
   }
+}
+
+/** A block coordinate: within the world, whatever the file says (edited by hand, say), so sums of them stay numbers. */
+inline int coordinate(const nlohmann::json &o, const char *key, int fallback) {
+  return std::clamp(get(o, key, fallback), -30'000'000, 30'000'000);
 }
 
 } // namespace lamium::jsonfile

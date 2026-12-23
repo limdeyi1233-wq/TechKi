@@ -8,6 +8,7 @@
 
 namespace lamium {
 
+using jsonfile::coordinate;
 using jsonfile::get;
 
 std::string worldName(const OpenWorld &world) {
@@ -26,9 +27,9 @@ WorldWaypoints loadWaypoints(const std::filesystem::path &file) {
     if (!e.is_object()) continue;
     Waypoint p;
     p.name = get(e, "name", std::string("路标"));
-    p.x = get(e, "x", 0);
-    p.y = get(e, "y", 0);
-    p.z = get(e, "z", 0);
+    p.x = coordinate(e, "x", 0);
+    p.y = coordinate(e, "y", 0);
+    p.z = coordinate(e, "z", 0);
     p.dimension = get(e, "dimension", -1);
     p.color = std::clamp(get(e, "color", 0), 0, kWaypointColorCount - 1);
     p.death = get(e, "death", false);

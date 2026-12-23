@@ -6,6 +6,7 @@
 
 namespace lamium {
 
+using jsonfile::coordinate;
 using jsonfile::get;
 
 std::vector<render::Figure> loadFigures(const std::filesystem::path &file) {
@@ -17,9 +18,9 @@ std::vector<render::Figure> loadFigures(const std::filesystem::path &file) {
     render::Figure f;
     f.name = get(e, "name", std::string("形状"));
     f.kind = render::FigureKind(std::clamp(get(e, "kind", 2), 0, render::kFigureKindCount - 1));
-    f.x = get(e, "x", 0);
-    f.y = get(e, "y", 0);
-    f.z = get(e, "z", 0);
+    f.x = coordinate(e, "x", 0);
+    f.y = coordinate(e, "y", 0);
+    f.z = coordinate(e, "z", 0);
     f.radius = get(e, "radius", 4);
     f.height = get(e, "height", 1);
     f.topRadius = get(e, "topRadius", 0);

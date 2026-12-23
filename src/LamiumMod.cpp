@@ -80,6 +80,7 @@
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
+#include "schematic/StateWords.h"
 #include "schematic/Verify.h"
 #include "ui/ItemGrid.h"
 #include "ui/Panel.h"
@@ -7791,6 +7792,26 @@ private:
     return std::get<std::string>(v);
   }
 
+  /** 「应该朝北、3 档，现在朝南、1 档」: what of the block's direction and states is not as the projection has it. */
+  std::string stateDifference(const schematic::BlockSpec &want, const game::BlockInfo &have) const {
+    schematic::BlockSpec now;
+    now.name = have.name, now.states = have.states;
+    std::string should, is;
+    const auto add = [](std::string &to, const std::string &words) {
+      to += !to.empty() ? "、" : static_cast<unsigned char>(words.front()) < 0x80 ? " " : "";
+      to += words;
+    };
+    for (const auto &k : schematic::wrongStates(want, have.states)) {
+      const auto a = schematic::stateWords(want, k), b = schematic::stateWords(now, k);
+      const bool worded = a && b && !a->empty() && !b->empty() && *a != *b;
+      add(should, worded ? *a : k + "=" + stateText(want.states.at(k)));
+      add(is, worded ? *b : k + "=" + stateText(have.states.at(k)));
+    }
+    if (should.empty()) // the two daylight detectors
+      return "模式不对：应该是" + shortName(want.name) + "，现在是" + shortName(have.name) + "，点一下就换";
+    return "方向/状态不对：应该" + should + "，现在" + is;
+  }
+
   /** At most maxBytes, cut on a UTF-8 character boundary. */
   static std::string clip(std::string s, std::size_t maxBytes) {
     if (s.size() <= maxBytes) return s;
@@ -7934,7 +7955,11 @@ private:
     if (wantBlock) {
       if (const auto more = onlyInData(*want, cell ? &st : nullptr, cell.value_or(0), s.chineseNames); !more.empty()) add(more);
       for (const auto &[k, v] : want->states)
-        if (schematic::isPlacedState(*want, k)) add(k + "=" + stateText(v));
+        if (schematic::isPlacedState(*want, k)) {
+          const auto words = schematic::stateWords(*want, k);
+          if (!words) add(k + "=" + stateText(v));
+          else if (!words->empty()) add(*words);
+        }
     }
     if (states.empty()) states.emplace_back("（没有方向/状态）");
     y += 22;
@@ -7964,9 +7989,7 @@ private:
       case CellStatus::WrongBlock: line = "✗ 放错了：现在是 " + shortName(have->name), color = kWrong; break;
       case CellStatus::Extra: line = "多余：现在是 " + shortName(have->name) + "，应是空的", color = kExtra; break;
       case CellStatus::WrongState: {
-        line = "方向/状态不对：";
-        for (const auto &k : schematic::wrongStates(*want, have->states))
-          line += k + " 应为 " + stateText(want->states.at(k)) + "，现在 " + stateText(have->states.at(k)) + "  ";
+        line = stateDifference(*want, *have);
         color = kState;
         break;
       }

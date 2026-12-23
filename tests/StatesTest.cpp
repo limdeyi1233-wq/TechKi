@@ -18,6 +18,7 @@
 #include "schematic/Neighbours.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
+#include "schematic/StateWords.h"
 #include "schematic/Verify.h"
 
 namespace {
@@ -549,6 +550,96 @@ void testAtRest() {
   CHECK(std::get<std::string>(atRest(block("observer", {{"powered_bit", "1"s}})).states.at("powered_bit")) == "1");
 }
 
+/** 准星面板写的方向：和画出来的形状一致（形状另外核对过），其余的逐个核对。 */
+void testStateWords() {
+  const auto is = [](const BlockSpec &b, const char *key, const std::string &words) {
+    const auto got = schematic::stateWords(b, key);
+    if (!got || *got != words) std::printf("  %s %s: %s\n", b.name.c_str(), key, got ? got->c_str() : "(none)");
+    CHECK(got && *got == words);
+  };
+  // 方块的中间偏向哪边（楼梯：满高的那几面）
+  const auto lean = [](const BlockSpec &b) -> std::string {
+    double x0 = 9, x1 = -9, z0 = 9, z1 = -9;
+    for (const auto &q : render::blockShape(b).quads) {
+      if (b.name.ends_with("stairs") && !(q.n.y > 0.5 && q.o.y > 0.9)) continue;
+      for (int c = 0; c < 4; c++) {
+        const double x = q.o.x + (c & 1 ? q.u.x : 0) + (c & 2 ? q.v.x : 0), z = q.o.z + (c & 1 ? q.u.z : 0) + (c & 2 ? q.v.z : 0);
+        x0 = std::min(x0, x), x1 = std::max(x1, x), z0 = std::min(z0, z), z1 = std::max(z1, z);
+      }
+    }
+    const double x = x0 + x1 - 1, z = z0 + z1 - 1;
+    return std::max(std::abs(x), std::abs(z)) < 0.05 ? "" : std::abs(x) > std::abs(z) ? (x < 0 ? "西" : "东") : z < 0 ? "北" : "南";
+  };
+  const std::map<std::string, std::string> kOther{{"北", "南"}, {"南", "北"}, {"西", "东"}, {"东", "西"}};
+  const auto at = [&](const char *name, const char *key, schematic::StateValue v, const char *before, const char *after, bool away = false, StateMap more = {}) {
+    more[key] = std::move(v);
+    const auto b = block(name, more);
+    const auto side = lean(b);
+    CHECK(!side.empty());
+    if (!side.empty()) is(b, key, before + (away ? kOther.at(side) : side) + after);
+  };
+  for (const char *d : {"north", "south", "west", "east"}) {
+    const std::string dir = d;
+    at("oak_door", "minecraft:cardinal_direction", dir, "门板在", "边", false, {{"open_bit", 0}, {"door_hinge_bit", 0}, {"upper_block_bit", 0}});
+    at("lever", "lever_direction", dir, "贴在", "边", false, {{"open_bit", 0}});
+    is(block("furnace", {{"minecraft:cardinal_direction", dir}}), "minecraft:cardinal_direction",
+       dir == "north" ? "朝北" : dir == "south" ? "朝南" : dir == "west" ? "朝西" : "朝东");
+  }
+  for (int d = 0; d < 4; d++) {
+    at("oak_door", "direction", d, "门板在", "边", false, {{"open_bit", 0}, {"door_hinge_bit", 0}, {"upper_block_bit", 0}});
+    at("trapdoor", "direction", d, "挂在", "边", false, {{"open_bit", 1}, {"upside_down_bit", 0}});
+    at("oak_stairs", "weirdo_direction", d, "高的一边朝", "", false, {{"upside_down_bit", 0}, {"minecraft:corner", "none"s}});
+    at("cocoa", "direction", d, "贴在", "边", false, {{"age", 0}});
+    at("tripwire_hook", "direction", d, "贴在", "边");
+    at("vine", "vine_direction_bits", 1 << d, "贴在", "边");
+    at("glow_lichen", "multi_face_direction_bits", 4 << d, "贴在", "面");
+  }
+  for (int d = 2; d < 6; d++) {
+    at("stone_button", "facing_direction", d, "贴在", "边", false, {{"button_pressed_bit", 0}});
+    at("ladder", "facing_direction", d, "贴在", "边");
+    at("oak_wall_sign", "facing_direction", d, "朝", "", true);
+    at("wall_banner", "facing_direction", d, "朝", "", true);
+    at("frame", "facing_direction", d, "朝", "", true);
+  }
+  is(block("hopper", {{"facing_direction", 0}}), "facing_direction", "口朝下");
+  is(block("hopper", {{"facing_direction", 2}}), "facing_direction", "口朝北");
+  is(block("piston", {{"facing_direction", 2}}), "facing_direction", "朝南"); // 存的是反的
+  is(block("sticky_piston", {{"facing_direction", 1}}), "facing_direction", "朝上");
+  is(block("observer", {{"minecraft:facing_direction", "up"s}}), "minecraft:facing_direction", "脸朝上");
+  is(block("unpowered_repeater", {{"minecraft:cardinal_direction", "south"s}, {"repeater_delay", 2}}), "minecraft:cardinal_direction", "输出朝北");
+  is(block("unpowered_repeater", {{"repeater_delay", 2}}), "repeater_delay", "3 档");
+  is(block("oak_door", {{"minecraft:cardinal_direction", "south"s}, {"open_bit", 1}, {"door_hinge_bit", 1}}), "minecraft:cardinal_direction", "关上时门板在西边");
+  is(block("fence_gate", {{"minecraft:cardinal_direction", "south"s}, {"open_bit", 0}}), "minecraft:cardinal_direction", "朝南北");
+  is(block("fence_gate", {{"minecraft:cardinal_direction", "west"s}, {"open_bit", 1}}), "minecraft:cardinal_direction", "往西开");
+  is(block("anvil", {{"minecraft:cardinal_direction", "west"s}}), "minecraft:cardinal_direction", "东西向");
+  is(block("bell", {{"attachment", "side"s}, {"direction", 0}}), "direction", "贴在北边");
+  is(block("bell", {{"attachment", "hanging"s}, {"direction", 0}}), "direction", "");
+  is(block("bed", {{"direction", 1}, {"head_piece_bit", 1}}), "direction", "床头朝西");
+  is(block("oak_log", {{"pillar_axis", "y"s}}), "pillar_axis", "竖着");
+  is(block("oak_log", {{"pillar_axis", "x"s}}), "pillar_axis", "东西向");
+  is(block("rail", {{"rail_direction", 8}}), "rail_direction", "弯：北和西");
+  is(block("golden_rail", {{"rail_direction", 2}}), "rail_direction", "往东上坡");
+  is(block("torch", {{"torch_facing_direction", "west"s}}), "torch_facing_direction", "插在西边的方块上");
+  is(block("torch", {{"torch_facing_direction", "top"s}}), "torch_facing_direction", "插在地上");
+  is(block("lever", {{"lever_direction", "down_east_west"s}}), "lever_direction", "贴在顶上、东西向");
+  is(block("standing_sign", {{"ground_sign_direction", 6}}), "ground_sign_direction", "朝西北");
+  is(block("crafter", {{"orientation", "up_east"s}}), "orientation", "朝上、上边朝东");
+  is(block("oak_slab", {{"minecraft:vertical_half", "top"s}}), "minecraft:vertical_half", "在上半");
+  is(block("oak_stairs", {{"upside_down_bit", 1}}), "upside_down_bit", "倒着放");
+  is(block("trapdoor", {{"upside_down_bit", 1}}), "upside_down_bit", "在上半");
+  is(block("candle", {{"candles", 3}, {"lit", 1}}), "candles", "4 根");
+  is(block("candle", {{"candles", 3}, {"lit", 1}}), "lit", "点着");
+  is(block("chiseled_bookshelf", {{"books_stored", 5}}), "books_stored", "第 1、3 格有书");
+  is(block("cauldron", {{"fill_level", 6}, {"cauldron_liquid", "lava"s}}), "cauldron_liquid", "装岩浆");
+  is(block("cauldron", {{"fill_level", 6}, {"cauldron_liquid", "lava"s}}), "fill_level", "满的");
+  // 不认得的、没有的状态、写坏了的：没有说法，照原来的名字和数字写
+  CHECK(!schematic::stateWords(block("stone", {}), "direction") && !schematic::stateWords(block("stone", {{"some_state", 3}}), "some_state"));
+  for (const char *key : {"facing_direction", "direction", "minecraft:cardinal_direction", "weirdo_direction", "rail_direction", "ground_sign_direction",
+                          "coral_direction", "minecraft:block_face", "orientation", "lever_direction", "pillar_axis"})
+    for (const auto &v : {schematic::StateValue(99), schematic::StateValue(-7), schematic::StateValue("nonsense"s), schematic::StateValue(""s)})
+      CHECK(!schematic::stateWords(block("furnace", {{key, v}}), key));
+}
+
 } // namespace
 
 int testBlockStates() {
@@ -556,6 +647,7 @@ int testBlockStates() {
   std::printf("  block states\n");
   testCompared();
   testAtRest();
+  testStateWords();
   testJavaStates();
   testStairCorners();
   testDoorHalves();

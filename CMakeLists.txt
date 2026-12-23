@@ -59,6 +59,7 @@ add_library(lamium_core STATIC
     src/schematic/ItemPictures.cpp
     src/schematic/Neighbours.cpp
     src/schematic/PaletteIndex.cpp
+    src/schematic/StateWords.cpp
     src/schematic/Verify.cpp
     src/schematic/EasyPlace.cpp
     src/render/Projection.cpp

@@ -158,6 +158,10 @@ void faces() {
       {block("purpur_pillar", {{"pillar_axis", "x"s}}), kN | kU | kW, 4},
       {block("hopper", {{"facing_direction", 0}}), kD | kN, 0},
       {block("hopper", {{"facing_direction", 4}}), kU | kE, 5},
+      // 活板门朝哪边看人面朝哪边，点的面只管上下
+      {block("trapdoor", {{"direction", 2}, {"upside_down_bit", 1}}), kU | kE, 5},
+      {block("trapdoor", {{"direction", 2}, {"upside_down_bit", 0}}), kU | kE, 1},
+      {block("iron_trapdoor", {{"direction", 1}, {"upside_down_bit", 0}}), kN, 2},
       // 旁边什么都没有：能单独放在空中的才对着空气点
       {block("stone"), 0, kAir},
       {block("oak_log", {{"pillar_axis", "y"s}}), 0, kAir},

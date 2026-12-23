@@ -2828,12 +2828,12 @@ static void testEasyPlace() {
     tq.ray = {{3, 0, 0}, {4, 0, 0}, {5, 0, 0}, {6, 0, 0}};
     tq.held = "minecraft:oak_trapdoor";
     auto td = decide(tq, palT, expT, world5);
-    CHECK((td.action == Action::Redirect && !td.click.exact)); // 朝东要点西边方块的东面，西边还没有
+    // The way it faces is the way the player looks, whatever is clicked: any side will do, in its upper half.
+    CHECK((td.action == Action::Redirect && td.click.exact && !td.click.air && td.click.hit[1] > (td.click.face == 0 ? -0.1f : 0.5f)));
     w5[{4, 0, 0}] = "minecraft:stone";
     tq.ray = {{5, 2, 0}, {5, 1, 0}, {5, 0, 0}};
     td = decide(tq, palT, expT, world5);
-    CHECK((td.action == Action::Redirect && td.click.exact && td.click.face == 5 && td.click.support == Vec3i{4, 0, 0} &&
-           td.click.hit[1] > 0.5f));
+    CHECK((td.action == Action::Redirect && td.click.exact && td.click.face != 1 && (td.click.face == 0 || td.click.hit[1] > 0.5f)));
 
     std::vector<BlockSpec> palB = {spec("minecraft:air"), spec("minecraft:bed", {{"direction", 3}, {"head_piece_bit", 0}}),
                                    spec("minecraft:bed", {{"direction", 3}, {"head_piece_bit", 1}})};

@@ -159,7 +159,8 @@ void status() {
   CHECK(is(block("vine", {{"vine_direction_bits", 3}}), block("air")) == Missing);
   CHECK(is(block("candle_cake"), block("cake", {{"bite_counter", 0}})) == Missing);
   CHECK(is(block("stone"), block("snow_layer", {{"height", 0}})) == Missing);    // one places right into it
-  CHECK(is(block("stone"), block("snow_layer", {{"height", 4}})) == WrongBlock); // not into a deep one
+  CHECK(is(block("stone"), block("snow_layer", {{"height", 6}})) == Missing);
+  CHECK(is(block("stone"), block("snow_layer", {{"height", 7}})) == WrongBlock); // not into a full one
   for (const char *wild : {"short_grass", "fern", "snow_layer", "tall_dry_grass", "crimson_roots", "water"}) {
     CHECK(is(block(wild), block("air")) == (wild == "water"s ? Missing : Correct)); // water comes with a bucket
     CHECK(is(block("air"), block(wild)) == Correct);

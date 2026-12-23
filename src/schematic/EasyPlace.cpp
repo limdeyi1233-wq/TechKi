@@ -144,8 +144,6 @@ Rule ruleFor(const BlockSpec &want) {
   auto turned = [&](std::string_view key, std::array<int, 4> face) {
     if (const auto dir = numState(want, key); dir && *dir >= 0 && *dir <= 3) r.faces = bit(face[std::size_t(*dir)]);
   };
-  // 活板门：点侧面时挂在点的那个方块上，朝向就是点的那一面（direction 0 东、1 西、2 南、3 北）
-  if (n.ends_with("trapdoor")) turned("direction", {5, 4, 3, 2});
   if (n == "tripwire_hook") turned("direction", {3, 4, 2, 5});
   if (n == "cocoa") turned("direction", {2, 5, 3, 4});
   if (n.ends_with("_coral_wall_fan")) turned("coral_direction", {4, 5, 2, 3});

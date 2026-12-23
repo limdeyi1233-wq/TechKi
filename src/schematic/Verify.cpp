@@ -14,6 +14,12 @@ std::string_view shortName(std::string_view n) {
   return n.substr(0, kNs.size()) == kNs ? n.substr(kNs.size()) : n;
 }
 
+int intState(const StateMap &states, std::string_view key) {
+  const auto it = states.find(key);
+  const auto *v = it == states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+  return v ? *v : 0;
+}
+
 } // namespace
 
 bool isWild(std::string_view name) {
@@ -30,11 +36,8 @@ bool isWild(std::string_view name) {
 
 bool isReplaceable(std::string_view name, const StateMap *states) {
   const auto n = shortName(name);
-  if (n == "snow_layer" && states) { // only the first layer
-    const auto it = states->find("height");
-    const auto *height = it == states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
-    return !height || *height == 0;
-  }
+  if (n == "snow_layer" && states) // all but the full block of eight layers
+    return intState(*states, "height") < 7;
   if (isWild(name)) return true;
   // The rest of the blocks the game's own list (1.26.66) marks so.
   static constexpr std::array<std::string_view, 7> kNames = {"vine", "glow_lichen", "sculk_vein", "resin_clump",
@@ -115,12 +118,6 @@ bool comesByItselfState(std::string_view key) {
   for (auto k : kSides)
     if (key.starts_with(k)) return true;
   return false;
-}
-
-int intState(const StateMap &states, std::string_view key) {
-  const auto it = states.find(key);
-  const auto *v = it == states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
-  return v ? *v : 0;
 }
 
 } // namespace

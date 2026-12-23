@@ -7,6 +7,7 @@ from pathlib import Path
 OUT = Path(__file__).resolve().parent.parent / "tests" / "data"
 
 
+class Double(float): pass
 class Long(int): pass
 class Short(int): pass
 class Byte(int): pass
@@ -16,6 +17,7 @@ class ByteArray(bytes): pass
 
 
 def payload(v):
+    if isinstance(v, Double): return 6, struct.pack(">d", v)
     if isinstance(v, Byte): return 1, struct.pack(">b", v)
     if isinstance(v, Short): return 2, struct.pack(">h", v)
     if isinstance(v, Long): return 4, struct.pack(">q", v)
@@ -43,7 +45,7 @@ def payload(v):
 def write(name, root_name, root):
     t, p = payload(root)
     data = bytes([t]) + struct.pack(">H", len(root_name)) + root_name.encode() + p
-    (OUT / name).write_bytes(gzip.compress(data))
+    (OUT / name).write_bytes(gzip.compress(data, mtime=0))
 
 
 def signed(v):
@@ -134,7 +136,55 @@ def structure_nbt():
                                 "blocks": blocks, "entities": []})
 
 
+def old_schematic():
+    """1.12 and before: 5 x 3 x 3, a number and a data value a cell, what is in chests by number or by name."""
+    sx, sy, sz = 5, 3, 3
+    cells = {(x, 0, z): (1, x) for x in range(sx) for z in range(sz)}  # stone, granite, ...
+    cells |= {(0, 1, 0): (54, 2), (1, 1, 0): (54, 2),  # two chests that are one
+              (3, 1, 0): (64, 1), (3, 2, 0): (64, 9),  # a door
+              (0, 1, 2): (139, 0), (1, 1, 2): (139, 1), (1, 2, 2): (50, 5), (2, 1, 2): (85, 0),  # walls, a torch, a fence
+              (4, 1, 0): (140, 0), (4, 1, 1): (144, 1), (4, 1, 2): (176, 6), (3, 1, 2): (26, 8), (3, 1, 1): (26, 0)}
+    blocks, data = bytearray(sx * sy * sz), bytearray(sx * sy * sz)
+    for (x, y, z), (block, value) in cells.items():
+        blocks[(y * sz + z) * sx + x], data[(y * sz + z) * sx + x] = block, value
+    tile = lambda x, y, z, name, more: {"id": name, "x": x, "y": y, "z": z} | more
+    box = {"id": "minecraft:lime_shulker_box", "Slot": Byte(2), "Count": Byte(1), "Damage": Short(0), "tag": {"BlockEntityTag": {
+        "Items": [{"id": "minecraft:stone", "Slot": Byte(0), "Count": Byte(64), "Damage": Short(5)}]}}}
+    write("java_old.schematic", "Schematic", {
+        "Width": Short(sx), "Height": Short(sy), "Length": Short(sz), "Materials": "Alpha",
+        "Blocks": ByteArray(blocks), "Data": ByteArray(data),
+        "TileEntities": [
+            tile(0, 1, 0, "Chest", {"Items": [
+                {"id": Short(276), "Slot": Byte(1), "Count": Byte(1), "Damage": Short(9),
+                 "tag": {"ench": [{"id": Short(16), "lvl": Short(3)}]}},
+                box]}),
+            tile(4, 1, 0, "FlowerPot", {"Item": "minecraft:sapling", "Data": 2}),
+            tile(4, 1, 1, "Skull", {"SkullType": Byte(3), "Rot": Byte(6)}),
+            tile(4, 1, 2, "Banner", {"Base": 4, "Patterns": [{"Pattern": "mr", "Color": 1}]}),
+            tile(3, 1, 2, "minecraft:bed", {"color": 13}), tile(3, 1, 1, "minecraft:bed", {"color": 13})],
+        "Entities": [
+            {"id": "ItemFrame", "Pos": [Double(2.5), Double(1.5), Double(1.03)], "Facing": Byte(0),
+             "Item": {"id": Short(35), "Count": Byte(1), "Damage": Short(4)}},
+            {"id": "MinecartRideable", "Pos": [Double(2.5), Double(2.1), Double(1.5)]}]})
+
+
+def old_structure_nbt():
+    """A structure block's file of 1.12.2: that version's names."""
+    pal = [("chest", {"facing": "north"}), ("planks", {"variant": "birch"}), ("log", {"axis": "x", "variant": "jungle"}),
+           ("lever", {"facing": "up_z", "powered": "true"}), ("stained_glass_pane", {"color": "silver", "north": "true"}),
+           ("double_plant", {"facing": "north", "half": "lower", "variant": "syringa"}),
+           ("double_plant", {"facing": "north", "half": "upper", "variant": "sunflower"})]
+    at = {(0, 0, 0): 0, (1, 0, 0): 0, (2, 0, 0): 1, (3, 0, 0): 2, (3, 1, 0): 3, (0, 0, 1): 4, (1, 0, 1): 5, (1, 1, 1): 6}
+    blocks = [{"pos": IntList(p), "state": i} for p, i in at.items()]
+    blocks[0]["nbt"] = {"id": "minecraft:chest", "Items": [
+        {"id": "minecraft:dye", "Slot": Byte(0), "Count": Byte(5), "Damage": Short(4)}]}
+    write("java_old.nbt", "", {"DataVersion": 1343, "size": IntList([4, 2, 2]), "blocks": blocks, "entities": [],
+                               "palette": [{"Name": "minecraft:" + n, "Properties": p} for n, p in pal]})
+
+
 if __name__ == "__main__":
     litematic()
     schem()
     structure_nbt()
+    old_schematic()
+    old_structure_nbt()

@@ -3780,6 +3780,7 @@ int testBlockStates(); // tests/StatesTest.cpp: failures
 int testPieces(); // tests/PiecesTest.cpp: failures
 int testPlaceRules(); // tests/PlaceRulesTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
+int testOldJava();   // tests/OldJavaTest.cpp: failures
 int testShapesTurning(int part, int parts);
 int testGameObjects(); // tests/GameObjectsTest.cpp: failures
 int testItems(); // tests/ItemsTest.cpp: failures
@@ -3858,6 +3859,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testPieces());
   TEST(gFailures += testPlaceRules());
   TEST(gFailures += testBlockData());
+  TEST(gFailures += testOldJava());
   TEST(gFailures += testGameObjects());
   TEST(gFailures += testItems());
   TEST(testWriteSgpk());

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <climits>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <unordered_map>
 
@@ -17,6 +18,7 @@
 #include "schematic/Entities.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Neighbours.h"
+#include "schematic/OldJava.h"
 
 namespace lamium::schematic {
 
@@ -69,6 +71,8 @@ void upgradeJava(JavaBlock &b, std::int64_t version) {
       if (level->second == "0") b.props.erase(level);
       else b.name = "minecraft:water_cauldron";
     }
+  } else if ((name.ends_with("_skull") || name.ends_with("_head")) && name != "piston_head") {
+    b.props.emplace("powered", "false"); // since 1.20.2
   } else if (name.ends_with("_wall")) {
     for (const char *side : {"north", "east", "south", "west"})
       if (const auto it = b.props.find(side); it != b.props.end()) {
@@ -82,27 +86,39 @@ bool inside(const McStructure &s, int x, int y, int z) {
   return x >= 0 && y >= 0 && z >= 0 && x < s.size.x && y < s.size.y && z < s.size.z;
 }
 
+/** The first version that has today's names of blocks and items (17w47a, on the way to 1.13). */
+constexpr std::int64_t kNamed = 1451;
+
 /** Turns Java palette entries into Bedrock ones, and tracks the water layer and what did not convert. */
 class Builder {
 public:
-  /** version: the Java data version the file was saved with, 0 when it does not say. */
-  explicit Builder(McStructure &s, std::int64_t version = 0) : mS(s), mVersion(version) {
-    s.javaOld = version > 0 && version < 1451;
+  /**
+   * version: the Java data version the file was saved with, 0 when it does not say. old: saved with 1.12 or before. The
+   * cells then hold old numbers (add gives them) until finish(), when all blocks and their block entities are there.
+   */
+  explicit Builder(McStructure &s, std::int64_t version = 0, bool old = false)
+      : mS(s), mVersion(old && version <= 0 ? 1343 : version), mOld(old || (version > 0 && version < kNamed)) {}
+
+  /** A block with no Bedrock form: named on the screen, left out. */
+  std::int32_t unknown(const std::string &name) {
+    if (std::find(mS.javaUnknown.begin(), mS.javaUnknown.end(), name) == mS.javaUnknown.end()) mS.javaUnknown.push_back(name);
+    return McStructure::kVoid;
   }
 
-  /** The Bedrock palette index for a Java state; kVoid for blocks with no Bedrock form. */
+  /** What set() takes for a Java state; kVoid for blocks with no Bedrock form. */
   std::int32_t add(JavaBlock java, bool *wet) {
+    *wet = false;
+    if (mOld) {
+      const auto old = oldJavaBlock(java);
+      return old ? *old : unknown(java.name);
+    }
     upgradeJava(java, mVersion);
     const auto c = javaToBedrock(java);
-    if (!c) {
-      if (std::find(mS.javaUnknown.begin(), mS.javaUnknown.end(), java.name) == mS.javaUnknown.end())
-        mS.javaUnknown.push_back(java.name);
-      *wet = false;
-      return McStructure::kVoid;
-    }
+    if (!c) return unknown(java.name);
     if (!c->exact) mS.javaInexact++;
     *wet = c->waterlogged;
     mS.palette.push_back(c->block);
+    if (mFit) std::erase_if(mS.palette.back().states, [](const auto &state) { return isFittedState(state.first); });
     if (takesColor(c->block.name)) mS.palette.back().color = std::int8_t(dyeFromName(java.name)); // red_bed
     const auto index = std::int32_t(mS.palette.size() - 1);
     // A double chest's half: the other one is clockwise of its facing for the left half, else counter-clockwise.
@@ -144,6 +160,10 @@ public:
   /** Keeps what a block entity at a cell has to show. */
   void blockEntity(std::size_t cell, const Compound &c) {
     if (cell >= mS.blocks.size()) return;
+    if (mOld) {
+      mOldData[cell] = &const_cast<Compound &>(c); // of the tree the caller parsed, which is its own
+      return;
+    }
     auto extra = mS.javaFormat.empty() ? readBlockEntity(c) : readJava(mS.blocks[cell], c); // empty: a Bedrock .sgpk
     if (extra.empty()) return;
     mS.blockExtras[cell] = std::move(extra);
@@ -154,6 +174,7 @@ public:
    * or was saved without them) whose Bedrock form keeps part of its state there.
    */
   void finish() {
+    if (mOld) fitOld();
     if (mJava.empty()) return;
     static constexpr std::size_t kMost = 200'000; // about 40 MB
     const Compound none;
@@ -176,6 +197,7 @@ public:
    * becomes a block.
    */
   void entity(const Compound &c, const std::array<double, 3> &origin, const List *pos = nullptr) {
+    if (mFit) upgradeOldEntity(const_cast<Compound &>(c)); // as in blockEntity
     const auto before = mS.entities.size();
     addEntity(mS, c, origin, pos);
     if (mS.entities.size() == before) return;
@@ -185,7 +207,8 @@ public:
     const Compound *inner = compoundAt(c, "Data"); // WorldEdit 3
     const Compound &data = inner ? *inner : c;
     auto facing = intAt(data, "Facing", -1);
-    if (mVersion > 0 && mVersion < 1519) // before 1.13: south, west, north, east
+    if (facing < 0) facing = intAt(data, "Direction", -1); // before 1.8
+    if (mFit || (mVersion > 0 && mVersion < 1519)) // before 1.13: south, west, north, east
       facing = facing >= 0 && facing < 4 ? std::array{3, 4, 2, 5}[std::size_t(facing)] : -1;
     const int x = int(std::floor(e.x)), y = int(std::floor(e.y)), z = int(std::floor(e.z));
     if (facing < 0 || facing > 5 || !inside(mS, x, y, z)) return;
@@ -210,6 +233,7 @@ public:
   void set(std::size_t cell, std::int32_t block, bool wet) {
     mS.blocks[cell] = block;
     if (!mS.blockExtras.empty()) mS.blockExtras.erase(cell); // of a region under this one
+    if (!mOldData.empty()) mOldData.erase(cell);
     if (!wet) {
       if (!mS.waterLayer.empty()) mS.waterLayer[cell] = McStructure::kVoid;
       return;
@@ -225,10 +249,69 @@ private:
   };
   McStructure &mS;
   std::int64_t mVersion;
+  bool mOld;         // the cells hold old numbers
+  bool mFit = false; // they did: what the blocks around decide is worked out from the structure
+  std::unordered_map<std::size_t, Compound *> mOldData; // by cell
   std::int32_t mWater = -1;
   std::array<std::int32_t, 12> mFrames = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}; // facing; + 6 for glow ones
   std::unordered_map<std::int32_t, Pair> mChestPair; // palette index -> where the other half of the chest is
   std::unordered_map<std::int32_t, JavaBlock> mJava; // palette index -> a state that goes into the block entity
+
+  /** Turns the old numbers in the cells into blocks of today, once all of them are there. */
+  void fitOld() {
+    mOld = false, mFit = true;
+    // A cell done already holds its new index above the old number, which its neighbours still ask for.
+    constexpr std::int32_t kDone = kOldBlocks + 1;
+    const auto oldIn = [](std::int32_t v) { return v < kDone ? v : v % kDone - 1; };
+    int x = 0, y = 0, z = 0;
+    const OldAround around = [&](int dx, int dy, int dz) {
+      return inside(mS, x + dx, y + dy, z + dz) ? oldIn(mS.blocks[mS.index(x + dx, y + dy, z + dz)]) : -1;
+    };
+    std::unordered_map<int, std::int32_t> plain; // old number and variant -> index
+    std::map<std::pair<std::string, JavaProps>, std::int32_t> byState; // those their block entity decides
+    std::array<std::int32_t, kOldBlocks> usual;
+    usual.fill(INT_MIN);
+    const auto make = [&](int old, int variant, const Compound *data) {
+      bool wet = false;
+      if (const auto today = todaysJavaBlock(old, variant, data)) return add(*today, &wet);
+      return unknown("编号 " + std::to_string(old >> 4) + " 的方块");
+    };
+    for (x = 0; x < mS.size.x; x++)
+      for (y = 0; y < mS.size.y; y++)
+        for (z = 0; z < mS.size.z; z++) {
+          const auto cell = mS.index(x, y, z);
+          const auto old = mS.blocks[cell];
+          std::int32_t index = McStructure::kVoid;
+          if (old >= 0) {
+            const auto found = mOldData.empty() ? mOldData.end() : mOldData.find(cell);
+            const Compound *data = found == mOldData.end() ? nullptr : found->second;
+            if (data && isKeptInData(old)) {
+              auto today = todaysJavaBlock(old, 0, data);
+              if (today) {
+                const auto [it, fresh] = byState.try_emplace({today->name, today->props}, 0);
+                bool wet = false;
+                if (fresh) it->second = add(std::move(*today), &wet);
+                index = it->second;
+              }
+            } else if (const int variant = oldVariant(old, around)) {
+              const auto [it, fresh] = plain.try_emplace(old * kOldVariants + variant, 0);
+              if (fresh) it->second = make(old, variant, nullptr);
+              index = it->second;
+            } else {
+              auto &known = usual[std::size_t(old)];
+              if (known == INT_MIN) known = make(old, 0, nullptr);
+              index = known;
+            }
+          }
+          mS.blocks[cell] = (index + 2) * kDone + old + 1;
+        }
+    for (auto &v : mS.blocks) v = v / kDone - 2;
+    for (const auto &[cell, data] : mOldData) {
+      upgradeOldData(*data);
+      blockEntity(cell, *data);
+    }
+    mOldData.clear();
+  }
 
   BlockExtra readJava(std::int32_t index, const Compound &c) const {
     static const BlockSpec kNone;
@@ -407,12 +490,83 @@ McStructure parseLitematic(std::span<const std::uint8_t> data) {
   return s;
 }
 
+namespace {
+
+/**
+ * The entities of a WorldEdit file: Pos from the lowest corner, or the place in the world with where that corner was
+ * (corner) written next to it. The reading that puts more of them inside is the right one.
+ */
+void worldEditEntities(Builder &b, const Size &size, const List &ents, const std::array<double, 3> &corner) {
+  const auto inside = [&](const std::array<double, 3> &origin) {
+    McStructure other;
+    other.size = size;
+    for (const auto &t : ents.items)
+      if (const Compound *c = t->asCompound()) addEntity(other, *c, origin);
+    return other.entities.size();
+  };
+  const std::array<double, 3> here{};
+  const auto origin = inside(corner) > inside(here) ? corner : here;
+  for (const auto &t : ents.items)
+    if (const Compound *c = t->asCompound()) b.entity(*c, origin);
+}
+
+/** The .schematic of 1.12 and before (MCEdit, WorldEdit 6, Schematica): a number and a data value for every cell. */
+McStructure parseOldSchematic(const Compound &top) {
+  const auto bytesAt = [&](std::string_view name) {
+    const Tag *t = top.find(name);
+    return t ? std::get_if<std::vector<std::int8_t>>(&t->value) : nullptr;
+  };
+  if (const Tag *m = top.find("Materials"); m && m->asString() && *m->asString() == "Pocket")
+    throw LoadError("这是旧版手机版（Pocket）的 .schematic，不支持");
+  McStructure s;
+  s.javaFormat = "旧版 .schematic";
+  s.size = {int(std::uint16_t(intAt(top, "Width"))), int(std::uint16_t(intAt(top, "Height"))),
+            int(std::uint16_t(intAt(top, "Length")))};
+  checkSize(s.size);
+  const auto volume = std::size_t(s.size.volume());
+  const auto *blocks = bytesAt("Blocks"), *data = bytesAt("Data"), *more = bytesAt("AddBlocks");
+  if (!blocks || blocks->size() < volume || (data && data->size() < volume)) throw LoadError("方块数据不完整");
+  // Schematica says which block each number was: those of mods are named by it.
+  std::map<int, std::string> names;
+  if (const Compound *mapping = compoundAt(top, "SchematicaMapping"))
+    for (const auto &[name, number] : mapping->entries) names.emplace(int(number->asInt(-1)), name);
+  s.blocks.assign(volume, McStructure::kVoid);
+  Builder b(s, 0, true);
+  std::vector<std::int8_t> known(std::size_t(4096) * 16, -1); // by number and data value; -1: not asked yet
+  for (std::size_t i = 0; i < volume; i++) {
+    int number = std::uint8_t((*blocks)[i]);
+    if (more && i / 2 < more->size()) number |= (std::uint8_t((*more)[i / 2]) >> (i % 2 * 4) & 15) << 8;
+    const int x = int(i % std::size_t(s.size.x)), z = int(i / std::size_t(s.size.x) % std::size_t(s.size.z)),
+              y = int(i / (std::size_t(s.size.x) * std::size_t(s.size.z)));
+    const int old = number * 16 + (data ? (*data)[i] & 15 : 0);
+    auto &is = known[std::size_t(old)];
+    if (is < 0) {
+      is = old < kOldBlocks && todaysJavaBlock(old);
+      const auto name = names.find(number);
+      if (!is) b.unknown(name != names.end() ? name->second : "编号 " + std::to_string(number) + " 的方块");
+    }
+    if (is) b.set(s.index(x, y, z), old, false);
+  }
+  if (const List *tiles = listAt(top, "TileEntities"))
+    for (const auto &t : tiles->items)
+      if (const Compound *c = t->asCompound()) {
+        const int x = int(intAt(*c, "x", -1)), y = int(intAt(*c, "y", -1)), z = int(intAt(*c, "z", -1));
+        if (inside(s, x, y, z)) b.blockEntity(s.index(x, y, z), *c);
+      }
+  b.finish();
+  if (const List *ents = listAt(top, "Entities"))
+    worldEditEntities(b, s.size, *ents,
+                      {double(intAt(top, "WEOriginX")), double(intAt(top, "WEOriginY")), double(intAt(top, "WEOriginZ"))});
+  return s;
+}
+
+} // namespace
+
 McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
   const auto root = parseBig(data, ".schem");
   const Compound *top = root.tag->asCompound();
   if (const Compound *inner = compoundAt(*top, "Schematic")) top = inner; // version 3
-  if (top->find("Blocks") && top->find("Materials"))
-    throw LoadError("这是旧版数字 ID 的 .schematic（1.12 及以前），暂不支持：请用新版 WorldEdit 或 Litematica 另存为 .schem / .litematic");
+  if (const Tag *numbers = top->find("Blocks"); numbers && numbers->type == TagType::ByteArray) return parseOldSchematic(*top);
   const Compound *blocks = compoundAt(*top, "Blocks"); // version 3 keeps the palette and data here
   const Compound &holder = blocks ? *blocks : *top;
   const Compound *palette = compoundAt(holder, "Palette");
@@ -426,12 +580,16 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
             int(std::uint16_t(intAt(*top, "Length")))};
   checkSize(s.size);
   s.blocks.assign(std::size_t(s.size.volume()), McStructure::kVoid);
-  Builder b(s, intAt(*top, "DataVersion"));
+  const auto version = intAt(*top, "DataVersion");
+  std::vector<JavaBlock> states;
+  for (const auto &[state, id] : palette->entries) states.push_back(parseJavaState(state));
+  Builder b(s, version, version <= 0 && haveOldNames(states)); // version 1 of the format does not say
 
   std::unordered_map<std::int64_t, std::pair<std::int32_t, bool>> map;
-  for (const auto &[state, idTag] : palette->entries) {
+  auto state = states.begin();
+  for (const auto &[text, idTag] : palette->entries) {
     bool w = false;
-    const auto idx = b.add(parseJavaState(state), &w);
+    const auto idx = b.add(std::move(*state++), &w);
     map[idTag->asInt(-1)] = {idx, w};
   }
   std::size_t pos = 0;
@@ -460,23 +618,9 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
           b.blockEntity(s.index((*pos)[0], (*pos)[1], (*pos)[2]), d ? *d : *c);
         }
   b.finish();
-  // Entities: Pos from the lowest corner. WorldEdit writes the place in the world into version 2 files instead, and
-  // where the corner was as the Offset: the reading that puts more of them inside is the right one.
   if (const List *ents = listAt(*top, "Entities")) {
-    const auto inside = [&](const std::array<double, 3> &origin) {
-      McStructure other;
-      other.size = s.size;
-      for (const auto &t : ents->items)
-        if (const Compound *c = t->asCompound()) addEntity(other, *c, origin);
-      return other.entities.size();
-    };
-    std::array<double, 3> origin{};
-    if (const auto corner = int3(top->find("Offset"))) {
-      const std::array<double, 3> world{double((*corner)[0]), double((*corner)[1]), double((*corner)[2])};
-      if (inside(world) > inside(origin)) origin = world;
-    }
-    for (const auto &t : ents->items)
-      if (const Compound *c = t->asCompound()) b.entity(*c, origin);
+    const auto corner = int3(top->find("Offset")).value_or(std::array<int, 3>{});
+    worldEditEntities(b, s.size, *ents, {double(corner[0]), double(corner[1]), double(corner[2])});
   }
   return s;
 }

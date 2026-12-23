@@ -4066,8 +4066,6 @@ private:
           if (st.javaUnknown.size() > 3) line += " 等";
         }
         if (st.javaInexact > 0) line += "；" + std::to_string(st.javaInexact) + " 种方向/状态没完全对上，取了最接近的";
-        if (st.javaOld)
-          line += "。它是 Java 版 1.12 或更早存的，方块用的是旧名字，很多认不出、认不准：在 1.13 以上的 Litematica 里打开，另存一份再用";
         y += 24;
         text(out, x, y, line, st.javaUnknown.empty() && st.javaInexact == 0 ? kGrey : kYellow, 18);
       }

@@ -2,8 +2,10 @@
 
 `src/schematic/JavaBlocksData.cpp` is generated (by `tools/gen_java_blocks.py`) from the files
 `data/bedrock/1.26.30/blocksJ2B.json` and `blockStates.json` of
-[minecraft-data](https://github.com/PrismarineJS/minecraft-data) 3.119.0 (npm package `minecraft-data`),
-by the PrismarineJS contributors, which the package declares under the MIT License:
+[minecraft-data](https://github.com/PrismarineJS/minecraft-data) 3.119.0 (npm package `minecraft-data`), and
+`src/schematic/OldJavaData.cpp` (by `tools/gen_old_java.py`) from `data/pc/common/legacy.json` and the files
+`blocks.json`, `items.json`, `blockCollisionShapes.json` of `data/pc/1.12`, by the PrismarineJS contributors, which the
+package declares under the MIT License:
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 > documentation files (the "Software"), to deal in the Software without restriction, including without limitation

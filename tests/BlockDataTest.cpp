@@ -414,7 +414,7 @@ void worldEdit() {
     nbt::NamedRoot keep;
     const auto &c = loaded(s, 1, keep);
     const auto *items = c.find("Items");
-    CHECK(blockAt(s, 1).name == "minecraft:chest" && s.blockExtras.size() == 1 && !s.javaOld);
+    CHECK(blockAt(s, 1).name == "minecraft:chest" && s.blockExtras.size() == 1);
     CHECK(items && items->asList() && items->asList()->items.size() == 1 && num(*items->asList()->items[0]->asCompound(), "Slot") == 5);
   }
   const auto corner = [](nbt::Writer &w, int x, int y, int z) {
@@ -500,7 +500,7 @@ void oldNames() {
                               {"minecraft:cobblestone_wall[east=true,north=false,south=false,up=true,waterlogged=false,west=false]"},
                               {"minecraft:grass_path"},
                               {"minecraft:grass"}}, 1631);
-  CHECK(s.javaUnknown.empty() && !s.javaOld);
+  CHECK(s.javaUnknown.empty());
   CHECK(blockAt(s, 0).name == "minecraft:standing_sign" && blockAt(s, 1).name == "minecraft:wall_sign");
   CHECK(blockAt(s, 2).name == "minecraft:smooth_stone_slab");
   const auto level = [&](int x) { return std::get<std::int32_t>(blockAt(s, x).states.at("fill_level")); };
@@ -511,7 +511,6 @@ void oldNames() {
   CHECK(blockAt(s, 6).name == "minecraft:grass_path" && blockAt(s, 7).name == "minecraft:short_grass");
   const auto now = schemRow(2, {{"minecraft:stone_slab[type=bottom,waterlogged=false]"}}, 3465);
   CHECK(blockAt(now, 0).name == "minecraft:normal_stone_slab" || blockAt(now, 0).name == "minecraft:stone_block_slab4");
-  CHECK(schemRow(2, {{"minecraft:stone"}}, 1343).javaOld);
 }
 
 /** Items as they were kept before 1.20.5 (tag) and since (components). */

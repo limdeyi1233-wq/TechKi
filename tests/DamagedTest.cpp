@@ -162,8 +162,8 @@ int testDamagedFiles(const std::string &dir, int part, int runs) {
   static const Format kFormats[] = {
       {"mcstructure", {"test_house.mcstructure"}, parseMcStructure},
       {"litematic", {"java_test.litematic"}, parseLitematic},
-      {"schem", {"java_test.schem"}, parseSpongeSchematic},
-      {"nbt", {"java_test.nbt"}, parseJavaNbtStructure},
+      {"schem", {"java_test.schem", "java_old.schematic"}, parseSpongeSchematic},
+      {"nbt", {"java_test.nbt", "java_old.nbt"}, parseJavaNbtStructure},
       {"sgpk", {"sgpk_bedrock_be.sgpk", "sgpk_java.sgpk", "sgpk_java_be.sgpk", "sgpk_sample.sgpk"}, parseSgpk},
       {"gzip", {"java_test.litematic", "java_test.schem", "java_test.nbt"}, nullptr},
   };

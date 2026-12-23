@@ -223,6 +223,15 @@ bool gInstallDone = false;
 int gInstallTries = 0;
 std::string gInstallStatus = "自动放置：等待游戏加载";
 Code gCode;
+std::atomic<std::uintptr_t> gHeightVt{0};    // BlockSource's vtable, once where its height is kept is known
+std::atomic<std::uint32_t> gHeightOffs{0};   // its lowest y, and the one above the highest << 16
+
+/** Where a BlockSource keeps the world's height, for heightOf() on any thread. */
+void tellHeightOffs(const Code &c) {
+  if (!c.minHeightOff || !c.maxHeightOff || c.minHeightOff > 0xFFFF || c.maxHeightOff > 0xFFFF) return;
+  gHeightOffs = std::uint32_t(c.minHeightOff) | std::uint32_t(c.maxHeightOff) << 16;
+  gHeightVt.store(c.sourceVt, std::memory_order_release);
+}
 void *gOriginal = nullptr; // written by the hook library
 // worker -> server
 std::shared_ptr<const std::vector<PlaceOp>> gPasteOps;
@@ -3395,6 +3404,7 @@ bool install(std::string &status) {
     c.moduleHi = std::max(c.moduleHi, s.start + s.size);
   }
   gCode = c;
+  tellHeightOffs(c);
   if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
   if (c.startDestroy &&
@@ -3420,6 +3430,17 @@ bool install(std::string &status) {
   gInstallStatus = "自动放置：已挂钩";
   status = gInstallStatus + (c.place ? "" : "（放方块的函数不一致，粘贴/打印不可用）");
   return true;
+}
+
+std::optional<std::pair<int, int>> heightOf(std::uintptr_t source) {
+  const auto vt = gHeightVt.load(std::memory_order_acquire);
+  if (!source || !vt || rd(source) != vt) return std::nullopt;
+  const auto offs = gHeightOffs.load(std::memory_order_relaxed);
+  std::int16_t lo = 0, hi = 0;
+  std::memcpy(&lo, reinterpret_cast<const void *>(source + (offs & 0xFFFF)), sizeof(lo));
+  std::memcpy(&hi, reinterpret_cast<const void *>(source + (offs >> 16)), sizeof(hi));
+  if (lo > 0 || lo < -2048 || hi < 64 || hi > 2048 || (lo & 15) || (hi & 15)) return std::nullopt; // worlds are whole subchunks high
+  return std::pair<int, int>{lo, hi};
 }
 
 Blocks palette() {

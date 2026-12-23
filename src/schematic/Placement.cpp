@@ -94,6 +94,7 @@ std::array<double, 3> toPlacedPoint(double x, double y, double z, const Size &si
 }
 
 bool layerShown(const Placement &p, int y) {
+  if (const auto at = std::int64_t(p.origin.y) + y; at < p.bottom || at >= p.top) return false;
   switch (p.layerMode) {
   case LayerMode::Single:
     return y == p.layer;
@@ -102,6 +103,14 @@ bool layerShown(const Placement &p, int y) {
   default:
     return true;
   }
+}
+
+std::pair<int, int> shownLayers(const Placement &p, int height) {
+  std::int64_t first = p.layerMode == LayerMode::Single ? p.layer : 0, last = p.layerMode == LayerMode::All ? height - 1 : p.layer;
+  first = std::max(first, std::int64_t(p.bottom) - p.origin.y);
+  last = std::min(last, std::int64_t(p.top) - 1 - p.origin.y);
+  if (first > last) return {0, -1};
+  return {int(first), int(last)};
 }
 
 namespace {

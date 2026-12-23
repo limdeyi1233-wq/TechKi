@@ -3,6 +3,7 @@
 // 每一项打印「好」或「不对」，返回不对的个数。查得到的是函数找没找到、地址对不对，进游戏好不好用还是要在手机上试。
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #include <pl/memory/Hook.hpp>
@@ -280,6 +282,24 @@ int main(int argc, char **argv) {
       i = report[j] == '\n' ? std::string::npos : j;
     }
     check(report.starts_with("server: ") && missing.empty(), "服务器那边每一项" + (missing.empty() ? std::string() : "，没对上的：" + missing));
+  }
+  {
+    // 世界高度：照游戏的虚表做一个假的 BlockSource，两个数写在找到的位置上，看读出来对不对
+    const std::string report = server::report();
+    unsigned lo = 0, hi = 0;
+    if (const auto i = report.find("height="); i != std::string::npos) std::sscanf(report.c_str() + i, "height=0x%x/0x%x", &lo, &hi);
+    alignas(8) std::array<std::uint8_t, 0x400> source{};
+    const auto vt = mod->findVtable("BlockSource");
+    const std::int16_t bottom = -64, top = 320;
+    const bool fits = lo && hi && hi + 2 <= source.size() && lo + 2 <= source.size();
+    if (fits) {
+      std::memcpy(source.data(), &vt, sizeof(vt));
+      std::memcpy(source.data() + lo, &bottom, sizeof(bottom)), std::memcpy(source.data() + hi, &top, sizeof(top));
+    }
+    const auto height = server::heightOf(reinterpret_cast<std::uintptr_t>(source.data()));
+    char at[80];
+    std::snprintf(at, sizeof(at), "世界高度：最低在 +0x%x，最高在 +0x%x", lo, hi);
+    check(fits && height == std::pair<int, int>{-64, 320}, at);
   }
   {
     // 假人每刻也走玩家的那个函数：靠虚表认出来，不然会把它当成玩家

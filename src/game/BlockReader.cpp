@@ -16,6 +16,7 @@
 #include "game/BlockTag.h"
 #include "game/GameNames.h"
 #include "game/Memory.h"
+#include "game/ServerBridge.h"
 #include "game/SoulFreecam.h"
 #include "render/Projection.h"
 #include "render/Shapes.h"
@@ -38,6 +39,7 @@ std::vector<schematic::Vec3i> gQueries, gExtraQueries;
 std::uint64_t gQueryGen = 0;
 std::shared_ptr<const BlockSnapshot> gSnapshot, gExtraSnapshot;
 std::string gStatus = "方块读取：等待进入世界";
+std::atomic<std::uint32_t> gHeight{0}; // the world's lowest y | the one above its highest << 16; 0 not known
 std::string gReport;
 
 // Render thread only.
@@ -672,6 +674,12 @@ std::shared_ptr<const BlockSnapshot> nearSnapshot() {
   return gNearSnapshot;
 }
 
+std::optional<std::pair<int, int>> worldHeight() {
+  const auto h = gHeight.load(std::memory_order_relaxed);
+  if (!h) return std::nullopt;
+  return std::pair<int, int>{std::int16_t(h & 0xFFFF), std::int16_t(h >> 16)};
+}
+
 std::string blockReaderStatus() {
   std::lock_guard lock(gMutex);
   return gStatus;
@@ -760,6 +768,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   }
   if (!gSource) {
     gEdge = -1;
+    gHeight = 0;
     if (++gFramesSinceSearch < (gSearches < 10 ? 60u : 600u)) return;
     gFramesSinceSearch = 0;
     gSearches++;
@@ -774,6 +783,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   if (readPath(renderer, rendererLen, gSourcePath) != gSource) {
     gSource = 0;
     gEdge = -1;
+    gHeight = 0;
     gSearches = 0;
     requestMap();
     forgetReads();
@@ -789,6 +799,9 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       if (gSource != before) forgetReads();
     }
   }
+
+  const auto height = server::heightOf(gSource);
+  gHeight = height ? std::uint32_t(std::uint16_t(height->first)) | std::uint32_t(std::uint16_t(height->second)) << 16 : 0;
 
   // Block under the feet, as a visible check that reading works.
   {
@@ -867,6 +880,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     std::strncat(buf, more, sizeof(buf) - std::strlen(buf) - 1);
   }
   gStatus = buf;
+  if (height) gStatus += "  高度 " + std::to_string(height->first) + "～" + std::to_string(height->second - 1);
   if (gBlocks.tagOffset() != SIZE_MAX && gReport.find("tag_offset") == std::string::npos) {
     std::snprintf(buf, sizeof(buf), "tag_offset=0x%zx\n", gBlocks.tagOffset());
     gReport += buf;

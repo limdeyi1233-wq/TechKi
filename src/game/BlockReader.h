@@ -4,8 +4,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "game/BlockTag.h"
@@ -43,6 +45,9 @@ std::shared_ptr<const BlockSnapshot> extraSnapshot();
  * second): newer than blockSnapshot there. A new snapshot only when something in it changed.
  */
 std::shared_ptr<const BlockSnapshot> nearSnapshot();
+
+/** The lowest y of the world the player is in, and the one above its highest; null while not known. */
+std::optional<std::pair<int, int>> worldHeight();
 
 /** One-line status for the overlay. */
 std::string blockReaderStatus();

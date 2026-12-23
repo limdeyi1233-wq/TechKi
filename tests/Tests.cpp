@@ -398,6 +398,39 @@ static void testFarProjection() {
   CHECK(render::detailLevel(HUGE_VAL) + 1 == std::size(render::kDetailLevels));
 }
 
+/** What sticks out of the world is not shown, whatever the layer settings. */
+static void testWorldHeight() {
+  using schematic::LayerMode;
+  schematic::Placement p;
+  p.origin = {0, 316, 0};
+  CHECK(schematic::layerShown(p, 0) && schematic::layerShown(p, 9) && schematic::layerShown(p, 100000)); // height not known: all
+  CHECK((schematic::shownLayers(p, 10) == std::pair{0, 9}));
+  p.bottom = -64, p.top = 320;
+  CHECK(schematic::layerShown(p, 3) && !schematic::layerShown(p, 4) && !schematic::layerShown(p, 9));
+  CHECK((schematic::shownLayers(p, 10) == std::pair{0, 3}));
+  p.origin.y = -70;
+  CHECK(!schematic::layerShown(p, 0) && !schematic::layerShown(p, 5) && schematic::layerShown(p, 6));
+  CHECK((schematic::shownLayers(p, 10) == std::pair{6, 9}));
+  p.layerMode = LayerMode::Single, p.layer = 5;
+  CHECK(!schematic::layerShown(p, 5) && !schematic::layerShown(p, 6));
+  CHECK(schematic::shownLayers(p, 10).first > schematic::shownLayers(p, 10).second);
+  p.layer = 6;
+  CHECK(schematic::layerShown(p, 6) && !schematic::layerShown(p, 7) && (schematic::shownLayers(p, 10) == std::pair{6, 6}));
+  p.layerMode = LayerMode::Below, p.layer = 7;
+  CHECK(!schematic::layerShown(p, 5) && schematic::layerShown(p, 6) && schematic::layerShown(p, 7) && !schematic::layerShown(p, 8));
+  CHECK((schematic::shownLayers(p, 10) == std::pair{6, 7}));
+  p.origin.y = 2000; // far above: nothing
+  CHECK(!schematic::layerShown(p, 0) && schematic::shownLayers(p, 10).first > schematic::shownLayers(p, 10).second);
+  // Every layer is either in shownLayers or not shown.
+  for (const int y : {-100, -68, -64, 0, 311, 316, 319, 320, 400})
+    for (const auto mode : {LayerMode::All, LayerMode::Single, LayerMode::Below})
+      for (int layer = 0; layer < 10; layer++) {
+        p.origin.y = y, p.layerMode = mode, p.layer = layer;
+        const auto [first, last] = schematic::shownLayers(p, 10);
+        for (int l = 0; l < 10; l++) CHECK(schematic::layerShown(p, l) == (l >= first && l <= last));
+      }
+}
+
 static void testTransforms() {
   const schematic::Size size{3, 2, 5};
   for (int rot = 0; rot < 4; rot++)
@@ -3863,6 +3896,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testTransforms());
   TEST(testKeepNearest());
   TEST(testFarProjection());
+  TEST(testWorldHeight());
   TEST(testStates());
   TEST(testProjection());
   TEST(testHelpers());

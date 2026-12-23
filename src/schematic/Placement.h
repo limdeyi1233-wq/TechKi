@@ -4,8 +4,10 @@
 #pragma once
 
 #include <array>
+#include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "schematic/McStructure.h"
@@ -42,6 +44,9 @@ struct Placement {
   bool visible = true;
   LayerMode layerMode = LayerMode::All;
   int layer = 0;
+  // The height of the world it is in, while known (not saved): its lowest y and the one above its highest. Layers outside
+  // it are not shown, the game takes no block there.
+  int bottom = std::numeric_limits<int>::min(), top = std::numeric_limits<int>::max();
 };
 
 /** Footprint size after turning. */
@@ -61,6 +66,9 @@ std::array<double, 3> toPlacedPoint(double x, double y, double z, const Size &si
 
 /** Whether a structure layer (0 = bottom) is shown under the placement's layer mode. */
 bool layerShown(const Placement &p, int y);
+
+/** The first and the last layer shown of a structure that high, as structure-local y; the last one is lower when none is. */
+std::pair<int, int> shownLayers(const Placement &p, int height);
 
 /** Block states as they must look in the world after the transform. */
 StateMap transformStates(const StateMap &states, const Transform &t);

@@ -156,6 +156,7 @@ struct LoadedFile {
   std::vector<std::array<int, 3>> spread; // for the preview when shell does not hold them all: some of them, from everywhere
   // Same, as one bit per structure cell (McStructure::index); empty = treat every block as exposed.
   std::vector<bool> exposed;
+  std::vector<bool> layers; // by y: whether it holds a block
 };
 
 std::string joinOptions(const std::vector<std::string> &names) {
@@ -2468,9 +2469,11 @@ private:
     auto &out = lf.shell;
     const bool mask = s.size.volume() <= 32'000'000;
     if (mask) lf.exposed.assign(std::size_t(s.size.volume()), false);
+    lf.layers.assign(std::size_t(std::max(s.size.y, 0)), false);
     std::size_t n = 0, every = 1;
     render::eachExposed(s, [&](int x, int y, int z) {
       if (mask) lf.exposed[s.index(x, y, z)] = true;
+      lf.layers[std::size_t(y)] = true;
       if (out.size() < kMaxPreviewCells) out.push_back({x, y, z});
       if (n++ % every) return;
       lf.spread.push_back({x, y, z});
@@ -3721,6 +3724,7 @@ private:
         bool inWorld = false;
         {
           std::lock_guard lock(mMutex);
+          takeWorldHeight();
           s = mSettings;
           here = worldHere();
           inWorld = !here.empty() || mDimension >= 0;
@@ -4232,8 +4236,20 @@ private:
       using schematic::CellStatus;
       auto n = [&](CellStatus st) { return std::to_string(mCounts[std::size_t(st)]); };
       const int checked = mCounts[1] + mCounts[2] + mCounts[3] + mCounts[4] + mCounts[5];
+      const auto outside = outsideWorld(s.placement, lf);
+      for (const auto &line : outside) {
+        text(out, x, y, line, kWrong, 18);
+        y += 26;
+      }
       if (checked == 0) {
-        text(out, x, y, game::blockReaderStatus(), kYellow, 18);
+        const bool far = mCells.empty() && game::blockSnapshot(); // it reads, there is only nothing of it near
+        if (far && outside.empty() && away <= kSeenWithin) // farther away it says so above
+          text(out, x, y, "附近 " + std::to_string(s.radius) + " 格内没有要核对的方块，走近投影才核对", kYellow, 18);
+        else if (far) y -= 26;
+        if (!far || s.debugText) {
+          if (far) y += 22;
+          text(out, x, y, game::blockReaderStatus(), far ? kGrey : kYellow, far ? 16 : 18);
+        }
       } else {
         const auto total = mCounts[0] + mCounts[1] + mCounts[2] + mCounts[3] + mCounts[4]; // blocks, read or not
         const auto range = "附近 " + std::to_string(s.radius) + " 格";
@@ -5256,11 +5272,11 @@ private:
           color = kExtra, priority = 0;
           break;
         case CellStatus::Missing:
-          if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
+          if (!c.exposed && pending(c.x, c.y - 1, c.z)) continue;
           break;
         case CellStatus::Unknown:
           if (want.isAir()) continue;
-          if (!c.exposed && p.layerMode != schematic::LayerMode::Single) continue;
+          if (!c.exposed) continue;
           break;
         }
         const std::int64_t dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
@@ -5496,7 +5512,7 @@ private:
       for (const auto *shownOne : shown) {
         const auto &e = *shownOne;
         const auto &list = s.replacedIn(e.file);
-        const auto key = extraKey(e) + replaceKey(list, pal.get());
+        const auto key = extraKey(e) + layerKey(e) + replaceKey(list, pal.get());
         auto it = std::find_if(mExtraViews.begin(), mExtraViews.end(), [&](const ExtraView &v) { return v.key == key; });
         ExtraView v;
         if (it != mExtraViews.end()) v = std::move(*it);
@@ -5542,8 +5558,10 @@ private:
       const auto fp = schematic::footprint(st.size, p.transform.rot);
       const auto &o = p.origin;
       const bool requery = v.queryKey != qkey;
+      const auto [firstShown, lastShown] = schematic::shownLayers(p, fp.y);
       std::vector<schematic::Vec3i> queries;
-      for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++)
+      for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++) {
+        if (!schematic::layerShown(p, y - o.y)) continue;
         for (int z = std::max(o.z, cz - RQ); z <= std::min(o.z + fp.z - 1, cz + RQ); z++)
           for (int x = std::max(o.x, cx - RQ); x <= std::min(o.x + fp.x - 1, cx + RQ); x++) {
             const auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
@@ -5555,9 +5573,11 @@ private:
             const int dx = x - cx, dy = y - cy, dz = z - cz, d2 = dx * dx + dy * dy + dz * dz;
             if (requery && d2 <= RQ * RQ) queries.push_back({x, y, z});
             if (d2 > R * R) continue;
-            const bool exposed = v.lf->exposed.empty() || v.lf->exposed[st.index(local->x, local->y, local->z)];
+            const bool exposed = local->y == firstShown || local->y == lastShown || v.lf->exposed.empty() ||
+                                 v.lf->exposed[st.index(local->x, local->y, local->z)];
             v.cells.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, -1, false});
           }
+      }
       if (requery) {
         v.queryKey = qkey;
         v.queries = std::move(queries);
@@ -5749,6 +5769,7 @@ private:
     auto mix = [&key](std::uint64_t v) { key = (key ^ v) * 0x100000001B3ull; };
     mix(std::uint64_t(std::uint32_t(p.origin.x)) << 32 | std::uint32_t(p.origin.z));
     mix(std::uint64_t(std::uint32_t(p.origin.y)) | std::uint64_t(p.layer) << 32 | std::uint64_t(p.layerMode) << 48);
+    mix(std::uint64_t(std::uint32_t(p.bottom)) << 32 | std::uint32_t(p.top));
     // Whole cubes one cannot see through: shadows in the corners next to them, and the built ones hide the ghosts.
     std::vector<signed char> solidPalette(st.palette.size(), -1);
     auto solid = [&](int i) {
@@ -5770,9 +5791,9 @@ private:
         continue;
       }
       if (c.status == CellStatus::Missing) {
-        if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
+        if (!c.exposed && pending(c.x, c.y - 1, c.z)) continue;
       } else if (c.status == CellStatus::Unknown) {
-        if (!c.exposed && p.layerMode != schematic::LayerMode::Single) continue;
+        if (!c.exposed) continue;
       } else {
         continue;
       }
@@ -5784,20 +5805,30 @@ private:
     std::vector<MeshCell> far;
     if (s.showAll && !mReadAll && mInSight) {
       const std::string farKey = mExpectedKey + "|" + std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) +
-                                 "," + std::to_string(p.origin.z) + "|" + std::to_string(int(p.layerMode)) + ":" +
-                                 std::to_string(p.layer);
+                                 "," + std::to_string(p.origin.z) + "|" + layerKey(p);
       if (farKey != mFarKey) {
         mFarKey = farKey;
         mFarCells.clear();
+        const auto add = [&](int x, int y, int z) {
+          const auto idx = st.at(x, y, z);
+          if (idx < 0 || std::size_t(idx) >= mExpected.size()) return;
+          const auto &b = mExpected[std::size_t(idx)];
+          if (b.isAir() || b.isVoid() || schematic::comesByItself(b.name)) return;
+          const auto pc = schematic::toPlaced(x, y, z, st.size, p.transform);
+          mFarCells.push_back({p.origin.x + pc.x, p.origin.y + pc.y, p.origin.z + pc.z, int(idx)});
+        };
+        // Where the shown layers end inside the structure one looks onto the whole layer, not only its outer blocks.
+        std::set<int> whole;
+        if (const auto [first, last] = schematic::shownLayers(p, st.size.y); first <= last) {
+          if (last < st.size.y - 1) whole.insert(last);
+          if (first > 0) whole.insert(first);
+        }
+        for (const int y : whole)
+          for (int x = 0; x < st.size.x && mFarCells.size() < kMaxFarCells * 3 / 4; x++)
+            for (int z = 0; z < st.size.z; z++) add(x, y, z);
         for (const auto &c : lf.shell) {
           if (mFarCells.size() >= kMaxFarCells) break;
-          if (!schematic::layerShown(p, c[1])) continue;
-          const auto idx = st.at(c[0], c[1], c[2]);
-          if (idx < 0 || std::size_t(idx) >= mExpected.size()) continue;
-          const auto &b = mExpected[std::size_t(idx)];
-          if (b.isAir() || b.isVoid() || schematic::comesByItself(b.name)) continue;
-          const auto pc = schematic::toPlaced(c[0], c[1], c[2], st.size, p.transform);
-          mFarCells.push_back({p.origin.x + pc.x, p.origin.y + pc.y, p.origin.z + pc.z, int(idx)});
+          if (schematic::layerShown(p, c[1]) && !whole.count(c[1])) add(c[0], c[1], c[2]);
         }
       }
       for (const auto &c : mFarCells)
@@ -5996,9 +6027,9 @@ private:
     ensureHandles();
     if (mHandles.size() != mExpected.size()) return; // the game's block list is not read yet
     const auto &p = s.placement;
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d,%d|%d|%llu", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode),
-                  p.layer, int(s.errorListExtra), static_cast<unsigned long long>(mHandlesFrom ? mHandlesFrom->serial() : 0));
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%s|%d|%llu", p.origin.x, p.origin.y, p.origin.z, layerKey(p).c_str(),
+                  int(s.errorListExtra), static_cast<unsigned long long>(mHandlesFrom ? mHandlesFrom->serial() : 0));
     int dim;
     {
       std::lock_guard lock(mMutex);
@@ -6090,8 +6121,13 @@ private:
       if (!r.done)
         std::snprintf(buf, sizeof(buf), "错误列表（检查中 %zu%%）", r.total ? r.scanned * 100 / r.total : 0);
       else
-        std::snprintf(buf, sizeof(buf), "错误列表：%s", bad || extra ? "" : "全部正确 ✓");
-      lines.emplace_back(buf, bad ? kYellow : kGreen);
+        std::snprintf(buf, sizeof(buf), "错误列表：%s",
+                      bad || extra              ? ""
+                      : !r.checked && r.unloaded ? "还没有查到"
+                      : !r.checked               ? "没有要核对的方块"
+                      : r.unloaded               ? "查过的都正确 ✓"
+                                                 : "全部正确 ✓");
+      lines.emplace_back(buf, bad || (r.done && !r.checked) ? kYellow : kGreen);
       if (bad || extra) {
         std::snprintf(buf, sizeof(buf), "缺 %zu   放错 %zu   方向不对 %zu   多余 %zu", missing, wrongBlock, wrongState,
                       extra);
@@ -6906,8 +6942,7 @@ private:
     const int q = std::max(2, R / 4);
     auto div = [q](int v) { return v >= 0 ? v / q : (v - q + 1) / q; };
     const std::string key = lf.id() + "|" + mExpectedKey + "|" + std::to_string(o.x) + "," + std::to_string(o.y) +
-                            "," + std::to_string(o.z) + "|" + std::to_string(R) + "|" +
-                            std::to_string(int(p.layerMode)) + ":" + std::to_string(p.layer) + "|" +
+                            "," + std::to_string(o.z) + "|" + std::to_string(R) + "|" + layerKey(p) + "|" +
                             std::to_string(div(cx)) + "," + std::to_string(div(cy)) + "," + std::to_string(div(cz));
     const std::string cellsKey =
         key + "|" + std::to_string(cx) + "," + std::to_string(cy) + "," + std::to_string(cz);
@@ -6916,6 +6951,7 @@ private:
       mCells.clear();
       mClassified = false;
       const int RQ = R + q; // read a margin so moving inside the step stays covered
+      const auto [firstShown, lastShown] = schematic::shownLayers(p, fp.y);
       std::vector<schematic::Vec3i> queries, airQueries, waterQueries;
       for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++) {
         if (!schematic::layerShown(p, y - o.y)) continue;
@@ -6933,7 +6969,8 @@ private:
               if (water >= 0) waterQueries.push_back({x, y, z});
             }
             if (!inRange) continue;
-            const bool exposed = lf.exposed.empty() || lf.exposed[st.index(local->x, local->y, local->z)];
+            const bool exposed = local->y == firstShown || local->y == lastShown || // nothing of the structure is shown past them
+                                 lf.exposed.empty() || lf.exposed[st.index(local->x, local->y, local->z)];
             mCells.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, water, false});
           }
       }
@@ -7198,6 +7235,38 @@ private:
     mUnknown = unknown.size();
   }
 
+  /** What of the layers is shown, for the keys of what was made from them. */
+  static std::string layerKey(const schematic::Placement &p) {
+    return std::to_string(int(p.layerMode)) + ":" + std::to_string(p.layer) + ":" + std::to_string(p.bottom) + ":" + std::to_string(p.top);
+  }
+
+  /** The world's height, for all placements: what sticks out of it is not shown. Under the lock. */
+  void takeWorldHeight() {
+    const auto height = game::worldHeight();
+    const auto set = [&](schematic::Placement &p) {
+      p.bottom = height ? height->first : std::numeric_limits<int>::min();
+      p.top = height ? height->second : std::numeric_limits<int>::max();
+    };
+    set(mSettings.placement);
+    for (auto &e : mSettings.extras) set(e);
+  }
+
+  /** Says how many layers with blocks lie above or below the world, where nothing can be placed. */
+  static std::vector<std::string> outsideWorld(const schematic::Placement &p, const LoadedFile &lf) {
+    int above = 0, below = 0;
+    for (std::size_t y = 0; y < lf.layers.size(); y++) {
+      if (!lf.layers[y]) continue;
+      const auto at = std::int64_t(p.origin.y) + std::int64_t(y);
+      above += at >= p.top, below += at < p.bottom;
+    }
+    std::vector<std::string> out;
+    if (above)
+      out.push_back("上面 " + std::to_string(above) + " 层超出世界高度（最高 " + std::to_string(p.top - 1) + "），放不了：把投影往下移");
+    if (below)
+      out.push_back("下面 " + std::to_string(below) + " 层超出世界高度（最低 " + std::to_string(p.bottom) + "），放不了：把投影往上移");
+    return out;
+  }
+
   /** Structure palette index expected at a world position, or -1 (outside, empty cell, a hidden layer unless anyLayer). */
   static int expectedAt(const Settings &s, const schematic::McStructure &st, int x, int y, int z) {
     return expectedAtP(s.placement, st, x, y, z);
@@ -7293,9 +7362,11 @@ private:
           }
         }
     }
+    const auto outside = outsideWorld(p, lf);
     if (ops.empty() && waterOps.empty()) { // not started: the last paste can still be undone
-      notice(unknown ? "没有能粘贴的：投影里的方块这个游戏里都没有（" + std::to_string(unknown) + " 个，附加包的方块？）"
-                     : std::string("没有能粘贴的：显示的这几层是空的"));
+      notice(unknown            ? "没有能粘贴的：投影里的方块这个游戏里都没有（" + std::to_string(unknown) + " 个，附加包的方块？）"
+             : outside.empty() ? std::string("没有能粘贴的：显示的这几层是空的")
+                               : "没有能粘贴的：" + outside.front());
       return;
     }
     const auto n = ops.size();
@@ -7310,7 +7381,7 @@ private:
            (unknown ? "（" + std::to_string(unknown) + " 个游戏里没有对应方块，跳过）" : std::string()) +
            (p.layerMode != schematic::LayerMode::All ? "，只粘贴分层显示的部分" : "") +
            (filled ? "，连同 " + std::to_string(filled) + " 个方块实体（箱子里的东西、告示牌的字等）" : std::string()) +
-           (cut ? "。一次最多 800 万个：上面剩下的没有粘贴" : ""));
+           (cut ? "。一次最多 800 万个：上面剩下的没有粘贴" : "") + (outside.empty() ? "" : "。" + outside.front()));
   }
 
   /**
@@ -7731,8 +7802,8 @@ private:
     if (s.easyFix || hand) ensureHandles();
     const auto &p = s.placement;
     const bool handles = (s.easyFix || hand) && mHandles.size() == mExpected.size();
-    char buf[96];
-    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%d:%d|%llu|%d", p.origin.x, p.origin.y, p.origin.z, int(p.layerMode), p.layer,
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%s|%llu|%d", p.origin.x, p.origin.y, p.origin.z, layerKey(p).c_str(),
                   static_cast<unsigned long long>(handles && mHandlesFrom ? mHandlesFrom->serial() : 0), int(handles));
     const std::string key = mExpectedKey + buf;
     if (mEasyPlanned && key == mEasyKey) return;
@@ -8051,21 +8122,11 @@ private:
     drawLinesBox(out, lines, x, y, 17, false, W);
   }
 
-  /** Layers the layer settings show, as structure-local y. */
-  static std::pair<int, int> shownLayers(const Settings &s, const schematic::McStructure &st) {
-    const auto &p = s.placement;
-    switch (p.layerMode) {
-    case schematic::LayerMode::Single: return {p.layer, p.layer};
-    case schematic::LayerMode::Below: return {0, p.layer};
-    default: return {0, st.size.y - 1};
-    }
-  }
-
   /** Returns where it ends. */
   float drawMaterials(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, float edge, float top,
                       float right, float H) {
     const auto &st = *lf.structure;
-    const auto [y0, y1] = shownLayers(s, st);
+    const auto [y0, y1] = schematic::shownLayers(s.placement, st.size.y);
     ensureExpected(s, lf);
     const bool creative = game::server::creativeMode();
     const std::string key = lf.id() + "|" + std::to_string(y0) + "|" + std::to_string(y1) + (creative ? "|c|" : "|") + mExpectedKey;
@@ -8079,7 +8140,7 @@ private:
     const int rows = std::clamp(int((H * 0.62f - top) / lineH), 3, 14);
     std::string title = "材料清单";
     if (y0 == y1) title += "（第 " + std::to_string(y0) + " 层）";
-    else if (y0 != 0 || y1 != st.size.y - 1) title += "（第 0–" + std::to_string(y1) + " 层）";
+    else if (y0 <= y1 && (y0 != 0 || y1 != st.size.y - 1)) title += "（第 " + std::to_string(y0) + "–" + std::to_string(y1) + " 层）";
     title += "  共 " + std::to_string(mMatTotal) + " 个，" + std::to_string(mMaterials.size()) + " 种";
     // What the player carries (survival): enough of an item turns its line green.
     const auto carried = creative ? nullptr : game::server::inventoryCounts();
@@ -8199,7 +8260,8 @@ private:
     if (fits == kMost.end()) return;
     const std::size_t most = *fits;
     auto &[madeFor, model] = mPreviewModels[std::size_t(fits - kMost.begin())];
-    const auto &p = s.placement;
+    auto p = s.placement;
+    p.bottom = std::numeric_limits<int>::min(), p.top = std::numeric_limits<int>::max(); // what is in the file, wherever it is put
     const std::string key = lf.id() + "|" + std::to_string(p.transform.rot) + (p.transform.mirrorX ? "x" : "") +
                             (p.transform.mirrorZ ? "z" : "") + "|" + std::to_string(int(p.layerMode)) + ":" +
                             std::to_string(p.layer);

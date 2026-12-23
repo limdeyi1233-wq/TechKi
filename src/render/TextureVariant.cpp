@@ -111,7 +111,16 @@ int textureVariant(const BlockSpec &b, TexFace face) {
   return 0;
 }
 
+std::optional<std::pair<BlockSpec, TexFace>> pictureInside(const BlockSpec &b, TexFace face) {
+  if (b.inside.empty() || face == TexFace::Up || face == TexFace::Down || face == TexFace::Side) return std::nullopt;
+  if (face == TexFace::Beside) face = TexFace::Side;
+  else if (face == TexFace::Front) face = TexFace::Down;
+  else if (face == TexFace::Back) face = TexFace::Up;
+  return std::pair{BlockSpec{b.inside, {}}, face};
+}
+
 std::optional<std::uint32_t> textureTint(const BlockSpec &b, TexFace face) {
+  if (const auto other = pictureInside(b, face)) return textureTint(other->first, other->second);
   const auto n = shortName(b.name);
   if (n == "redstone_wire") return 0xFF2A18;
   if (n == "water" || n == "flowing_water" || (n == "cauldron" && face == TexFace::Front)) return 0x44AFF5;

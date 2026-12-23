@@ -964,6 +964,41 @@ Shape bamboo(const BlockSpec &b) {
   return s;
 }
 
+/** What stands in a pot (b.inside), out of the pot's earth. Which picture is whose: pictureInside. */
+Shape potted(const BlockSpec &b) {
+  constexpr TexFace kSide = TexFace::Beside, kDown = TexFace::Front, kUp = TexFace::Back;
+  const auto n = shortName(b.inside);
+  Shape s;
+  if (n == "cactus") {
+    s = boxes({{6, 4, 6, 10, 16, 10}});
+    for (auto &q : s.quads) q.tex = q.tex == TexFace::Up ? kUp : q.tex == TexFace::Down ? kDown : kSide;
+  } else if (n == "bamboo") { // a stem and one leaf
+    addPatched(s, {7, 4, 7, 9, 16, 9}, {0, 4, 2, 16}, {13, 0, 15, 2});
+    for (auto &q : s.quads) q.tex = TexFace::North;
+    Quad leaf;
+    leaf.o = {0, 1, 0.5}, leaf.u = {1, 0, 0}, leaf.v = {0, -14.0 / 16, 0}, leaf.n = {0, 0, 1};
+    leaf.t0v = 2.0f / 16, leaf.tex = TexFace::East, leaf.twoSided = true;
+    s.quads.push_back(leaf);
+  } else {
+    s = cross();
+    // The roots' and azaleas' pictures for pots are under their south and west sides.
+    const TexFace tex = n.ends_with("_roots") ? TexFace::South : n.ends_with("azalea") ? TexFace::West : kSide;
+    if (n.ends_with("azalea")) {
+      Shape leaves = boxes({{4, 6, 4, 12, 16, 12}});
+      std::erase_if(leaves.quads, [](const Quad &q) { return q.tex == TexFace::Down; });
+      for (auto &q : leaves.quads) q.tex = q.tex == TexFace::Up ? kDown : TexFace::South;
+      append(s, leaves);
+    }
+    for (std::size_t i = 0; i < 2; i++) { // the cross at three quarters of its size
+      auto &q = s.quads[i];
+      q.o = {0.5 + (q.o.x - 0.5) * 0.75, 0.25 + q.o.y * 0.75, 0.5 + (q.o.z - 0.5) * 0.75};
+      q.u = {q.u.x * 0.75, q.u.y * 0.75, q.u.z * 0.75}, q.v = {q.v.x * 0.75, q.v.y * 0.75, q.v.z * 0.75};
+      q.tex = tex;
+    }
+  }
+  return s;
+}
+
 /** The head of a piston that is out; facing_direction is reversed east-west and north-south, as the piston's. */
 Shape pistonHead(const BlockSpec &b) {
   Shape s = boxes({{0, 12, 0, 16, 16, 16}, {6, 0, 6, 10, 12, 10}});
@@ -1503,7 +1538,11 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   if (n == "farmland" || n == "grass_path" || n == "dirt_path") return boxes({{0, 0, 0, 16, 15, 16}});
   if (n == "cactus") return boxes({{1, 0, 1, 15, 16, 15}});
   if (n.ends_with("lantern") && n != "sea_lantern" && n != "jack_o_lantern" && !has(n, "pumpkin")) return lantern(b);
-  if (n == "flower_pot") return boxes({{5, 0, 5, 11, 6, 11}});
+  if (n == "flower_pot") {
+    Shape s = boxes({{5, 0, 5, 11, 6, 11}});
+    if (!b.inside.empty()) append(s, potted(b));
+    return s;
+  }
   if (has(n, "sculk_sensor") || n == "sculk_shrieker") return boxes({{0, 0, 0, 16, 8, 16}});
   if (n == "decorated_pot") return boxes({{1, 0, 1, 15, 16, 15}});
   if (n.ends_with("skull") || n.ends_with("_head")) {

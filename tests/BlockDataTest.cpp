@@ -8,6 +8,7 @@
 
 #include "nbt/Nbt.h"
 #include "render/Shapes.h"
+#include "render/TextureVariant.h"
 #include "schematic/BlockEntities.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/Entities.h"
@@ -764,6 +765,35 @@ void shapes() {
   }
 }
 
+/** Flower pots: what stands in them is drawn in its own pictures, and tells their palette entries apart. */
+void pots() {
+  const auto s = javaRow({{"minecraft:potted_poppy"}, {"minecraft:flower_pot"}, {"minecraft:potted_cactus"},
+                          {"minecraft:potted_poppy"}, {"minecraft:potted_azalea_bush"}, {"minecraft:potted_bamboo"},
+                          {"minecraft:potted_crimson_roots"}});
+  const std::array<const char *, 7> kInside = {"minecraft:poppy", "", "minecraft:cactus", "minecraft:poppy", "minecraft:azalea",
+                                               "minecraft:bamboo", "minecraft:crimson_roots"};
+  const auto empty = render::blockShape(blockAt(s, 1)).quads.size();
+  for (int x = 0; x < 7; x++) {
+    const auto &pot = blockAt(s, x);
+    CHECK(pot.name == "minecraft:flower_pot" && pot.inside == kInside[std::size_t(x)]);
+    const auto shape = render::blockShape(pot);
+    CHECK((shape.quads.size() > empty) == !pot.inside.empty() && !shape.full);
+    double top = 0;
+    int plants = 0;
+    for (const auto &q : shape.quads) {
+      const auto other = render::pictureInside(pot, q.tex);
+      CHECK(!other || other->first.name == pot.inside);
+      plants += other.has_value();
+      for (const double y : {q.o.y, q.o.y + q.v.y, q.o.y + q.u.y}) {
+        CHECK(y >= -1e-9 && y <= 1 + 1e-9);
+        if (other) top = std::max(top, y);
+      }
+    }
+    CHECK(pot.inside.empty() ? !plants : plants >= 2 && top == 1);
+  }
+  CHECK(render::pictureInside({"minecraft:stone", {}}, render::TexFace::Beside) == std::nullopt);
+}
+
 /** Shulker boxes: the side they open to is the one clicked; in survival it cannot be put right afterwards. */
 void placing() {
   using namespace easy;
@@ -817,6 +847,7 @@ int testBlockData() {
   text();
   turning();
   shapes();
+  pots();
   placing();
   return failures;
 }

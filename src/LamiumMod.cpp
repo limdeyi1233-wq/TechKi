@@ -476,10 +476,11 @@ public:
                           std::to_string(fz));
           menu = true;
         }
-      } else if (mAddWaypoint.exchange(false) || mWpMoveHere.exchange(false)) {
-        notes.push_back("还没拿到相机位置，没法加路标");
-      } else if (mAddFigure.exchange(false) || mFigMoveHere.exchange(false)) {
-        notes.push_back("还没拿到相机位置，没法放形状");
+      } else {
+        const bool add = mAddWaypoint.exchange(false), move = mWpMoveHere.exchange(false);
+        const bool addFigure = mAddFigure.exchange(false), moveFigure = mFigMoveHere.exchange(false);
+        if (add || move) notes.push_back("还没拿到相机位置，没法加路标");
+        if (addFigure || moveFigure) notes.push_back("还没拿到相机位置，没法放形状");
       }
     }
     if (menu) mMenuDirty = true;
@@ -6864,6 +6865,7 @@ private:
       schematic::BlockSpec next = b;
       next.name = it->second;
       next.color = -1;
+      next.inside.clear();
       const auto turn = next.name.ends_with("shulker_box") == b.name.ends_with("shulker_box") ? b.turn : std::int8_t(-1);
       if (pal)
         if (const auto m = pal->find(next))

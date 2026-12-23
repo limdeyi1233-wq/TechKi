@@ -549,6 +549,7 @@ BlockExtra readShown(const Compound &c, bool java) {
 void addPlant(BlockExtra &out, BlockSpec plant) {
   upgradeBedrockBlock(plant);
   if (const auto item = heldItemFor(plant).first; !item.empty()) addItem(out, item, 0, 1, false);
+  out.plant = std::move(plant.name);
 }
 
 /** Where a head on the floor looks: "Rotation" in degrees, or "Rot" in sixteenths (old files). */
@@ -871,7 +872,8 @@ bool takesColor(std::string_view name) {
 void splitByBlockEntity(McStructure &s) {
   static constexpr std::array<const char *, 7> kHeads = {"skeleton_skull", "wither_skeleton_skull", "zombie_head", "player_head",
                                                          "creeper_head",   "dragon_head",           "piglin_head"};
-  std::map<std::tuple<std::int32_t, int, int, int>, std::int32_t> split; // (palette, colour, head, turn) -> palette entry
+  // (palette, colour, head, turn, plant) -> palette entry
+  std::map<std::tuple<std::int32_t, int, int, int, std::string>, std::int32_t> split;
   for (const auto &[cell, extra] : s.blockExtras) {
     if (cell >= s.blocks.size()) continue;
     const auto i = s.blocks[cell];
@@ -885,13 +887,15 @@ void splitByBlockEntity(McStructure &s) {
       if (const auto it = spec.states.find("facing_direction"); it != spec.states.end())
         if (const auto *up = std::get_if<std::int32_t>(&it->second); up && *up == 1) // on the floor
           turn = int(std::lround(std::remainder(*extra.yaw, 360.0f) / 22.5f)) & 15;
-    if (head < 0 && color < 0 && turn < 0) continue;
-    auto [it, fresh] = split.try_emplace({i, color, head, turn}, 0);
+    const std::string plant = spec.name == "minecraft:flower_pot" ? extra.plant : std::string();
+    if (head < 0 && color < 0 && turn < 0 && plant.empty()) continue;
+    auto [it, fresh] = split.try_emplace({i, color, head, turn, plant}, 0);
     if (fresh) {
       BlockSpec copy = spec;
       if (head >= 0) copy.name = std::string("minecraft:") + kHeads[std::size_t(head)];
       if (color >= 0) copy.color = std::int8_t(color);
       copy.turn = std::int8_t(turn);
+      copy.inside = plant;
       s.palette.push_back(std::move(copy));
       it->second = std::int32_t(s.palette.size() - 1);
     }

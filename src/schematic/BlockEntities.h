@@ -59,8 +59,9 @@ std::string textOf(const nbt::Tag *t);
 
 /**
  * What a block is that only its block entity tells (blockExtras): beds and banners get a palette entry for each colour
- * (BlockSpec::color), shulker boxes and heads on the floor one for each way they face (BlockSpec::turn), the heads of
- * files from before 1.21.40, all one block there, one for each kind. Called by loadStructure for every format.
+ * (BlockSpec::color), shulker boxes and heads on the floor one for each way they face (BlockSpec::turn), flower pots one
+ * for each plant in them (BlockSpec::inside), the heads of files from before 1.21.40, all one block there, one for each
+ * kind. Called by loadStructure for every format.
  */
 void splitByBlockEntity(McStructure &s);
 

@@ -953,6 +953,8 @@ std::string itemIcon(const std::string &itemName, int damage) {
 }
 
 std::optional<assets::Image> blockFaceImage(const schematic::BlockSpec &block, BlockFace face) {
+  if (const auto other = render::pictureInside(block, render::TexFace(face)))
+    return blockFaceImage(other->first, BlockFace(other->second));
   std::lock_guard lock(gMutex);
   const std::string shortName = withoutNamespace(block.name);
   if (shortName == "bed") return bedPicture(block, face);
@@ -966,6 +968,8 @@ std::optional<assets::Image> blockFaceImage(const schematic::BlockSpec &block, B
 }
 
 std::vector<std::uint32_t> blockFaceColors(const schematic::BlockSpec &block, BlockFace face, int detail) {
+  if (const auto other = render::pictureInside(block, render::TexFace(face)))
+    return blockFaceColors(other->first, BlockFace(other->second), detail);
   std::lock_guard lock(gMutex);
   const std::string shortName = withoutNamespace(block.name);
   if (shortName == "bed") return assets::texelGrid(bedPicture(block, face), detail);

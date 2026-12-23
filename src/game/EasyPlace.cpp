@@ -359,13 +359,13 @@ std::string itemName(const void *stack) {
   return name;
 }
 
-int expectedAt(const Plan &p, int x, int y, int z) {
+int expectedAt(const Plan &p, int x, int y, int z, bool anyLayer = false) {
   const auto &st = *p.structure;
   const auto &pl = p.placement;
   const auto fp = schematic::footprint(st.size, pl.transform.rot);
   const auto &o = pl.origin;
   if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;
-  if (!schematic::layerShown(pl, y - o.y)) return -1;
+  if (!anyLayer && !schematic::layerShown(pl, y - o.y)) return -1;
   auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, pl.transform);
   if (!local) return -1;
   const auto idx = st.at(local->x, local->y, local->z);
@@ -578,7 +578,7 @@ bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette, bool 
     // 门：两半都存着朝向和合页，一起改；高的植物没有方向，不用管
     const auto *upper = std::get_if<std::int32_t>(&half->second);
     if (!upper || *upper != 0 || !want.states.count("door_hinge_bit")) return false;
-    const int above = expectedAt(plan, cell.x, cell.y + 1, cell.z);
+    const int above = expectedAt(plan, cell.x, cell.y + 1, cell.z, true); // 上半在没显示的那一层也一样
     if (above < 0 || std::size_t(above) >= plan.handles.size() || !plan.handles[std::size_t(above)] ||
         plan.expected[std::size_t(above)].name != want.name)
       return false;
@@ -592,7 +592,7 @@ bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette, bool 
     for (int dy = -1; dy <= 1; dy++)
       for (const auto &d : {std::array{1, 0}, std::array{-1, 0}, std::array{0, 1}, std::array{0, -1}}) {
         const int x = cell.x + d[0], y = cell.y + dy, z = cell.z + d[1];
-        const int i = expectedAt(plan, x, y, z);
+        const int i = expectedAt(plan, x, y, z, true);
         if (i < 0 || std::size_t(i) >= plan.handles.size() || !plan.handles[std::size_t(i)] ||
             !schematic::isRail(plan.expected[std::size_t(i)].name))
           continue;
@@ -1585,9 +1585,21 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
     return false;
   default: break;
   }
-  if (hold && gPressPlanned) { // 按着往投影里放，扫过箱子、活板门、拉杆：不去点开
-    std::lock_guard lock(gReadMutex);
-    if (se::opens(q, blockAt(c, pos->x, pos->y, pos->z))) return false;
+  // 按着往投影里放，扫过箱子、活板门、拉杆：不去点开。看着就放的刚把门、箱子放好，手指这一下才点到（来不及不点）：也不点开
+  if (!hold || gPressPlanned) {
+    bool opens, upper = false; // 点着门的上半：记下的是下半那格
+    {
+      std::lock_guard lock(gReadMutex);
+      const auto b = blockAt(c, pos->x, pos->y, pos->z);
+      opens = se::opens(q, b);
+      if (opens && b.states && b.states->count("door_hinge_bit"))
+        if (const auto it = b.states->find("upper_block_bit"); it != b.states->end())
+          upper = it->second == schematic::StateValue(std::int32_t(1));
+    }
+    if (opens && (hold || justPlaced({}, {pos->x, pos->y - upper, pos->z}))) {
+      if (!hold) gExtraTaps++, gPressPlanned = true;
+      return false;
+    }
   }
   // 照原样放的（准星正对着要放的格子、点着箱子漏斗这类方块放的……）：放进投影里的格子和改道放的同一个节奏，
   // 也改方向

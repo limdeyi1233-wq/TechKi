@@ -3127,7 +3127,7 @@ static void testEasyPlace() {
                               spec("minecraft:golden_rail", {{"rail_direction", 0}, {"rail_data_bit", 0}}));
     CHECK((r && std::get<std::int32_t>(r->states.at("rail_direction")) == 0 &&
            std::get<std::int32_t>(r->states.at("rail_data_bit")) == 1));
-    // 门：朝向和合页改，开着关着不动
+    // 门：朝向和合页改；红石打开的不关上
     const auto door = turnedLike(
         spec("minecraft:wooden_door", {{"minecraft:cardinal_direction", std::string("north")}, {"door_hinge_bit", 0},
                                        {"open_bit", 1}, {"upper_block_bit", 1}}),
@@ -3136,6 +3136,14 @@ static void testEasyPlace() {
     CHECK((door && std::get<std::string>(door->states.at("minecraft:cardinal_direction")) == "east" &&
            std::get<std::int32_t>(door->states.at("door_hinge_bit")) == 1 &&
            std::get<std::int32_t>(door->states.at("open_bit")) == 1));
+    // 投影里开着的：放下后也打开，铁的不动（要红石）
+    const auto opened = [&](const char *name, int have, int want) {
+      const auto t = turnedLike(spec(name, {{"direction", 2}, {"open_bit", have}}), spec(name, {{"direction", 2}, {"open_bit", want}}));
+      return t && std::get<std::int32_t>(t->states.at("open_bit")) == 1;
+    };
+    CHECK(opened("minecraft:spruce_trapdoor", 0, 1) && opened("minecraft:fence_gate", 0, 1) && opened("minecraft:copper_door", 0, 1));
+    CHECK(!opened("minecraft:spruce_trapdoor", 1, 0) && !opened("minecraft:spruce_trapdoor", 1, 1) && !opened("minecraft:iron_trapdoor", 0, 1));
+    CHECK(!turnedLike(spec("minecraft:lever", {{"open_bit", 0}}), spec("minecraft:lever", {{"open_bit", 1}})));
   }
   {
     const auto h = javaToBedrock(parseJavaState("minecraft:hopper[enabled=true,facing=down]"));

@@ -1449,7 +1449,7 @@ private:
         {"easy", "换物品和速度", "easyRate", "按住连放速度（每秒）", ConfigType::SliderInt, std::to_string(s.easyRate),
          "5", "40", "按住放置键时，准星扫过的投影格子每秒最多放几个（最多到帧率）；别的地方还是游戏自己的速度（每秒约 5 个）；拉到 5 就是原样"},
         {"easy", "放对", "easyFix", "单人时改对方向", ConfigType::Toggle, b(s.easyFix), "", "",
-         "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向（只在单人或本机开的世界）"},
+         "楼梯、熔炉这类按人的朝向放的方块，放下后改成投影的方向；投影里开着的门、活板门、栅栏门放下后也打开（只在单人或本机开的世界）"},
         {"easy", "放对", "noInteractEasy", "站立时不和熔炉等方块互动", ConfigType::Toggle, b(s.noInteract), "", "",
          "和「玩家」页「放置」里的是同一个开关。开着时（单人）：拿着方块点熔炉、箱子、漏斗这类方块不打开界面，"
          "直接放在点的那一面外面，轻松放置也会点着它们放（漏斗口朝着漏斗一次放对）；关掉就照常打开"},
@@ -7197,16 +7197,17 @@ private:
     mUnknown = unknown.size();
   }
 
-  /** Structure palette index expected at a world position, or -1 (outside, hidden layer, empty cell). */
+  /** Structure palette index expected at a world position, or -1 (outside, empty cell, a hidden layer unless anyLayer). */
   static int expectedAt(const Settings &s, const schematic::McStructure &st, int x, int y, int z) {
     return expectedAtP(s.placement, st, x, y, z);
   }
 
-  static int expectedAtP(const schematic::Placement &p, const schematic::McStructure &st, int x, int y, int z) {
+  static int expectedAtP(const schematic::Placement &p, const schematic::McStructure &st, int x, int y, int z,
+                         bool anyLayer = false) {
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
     if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;
-    if (!schematic::layerShown(p, y - o.y)) return -1;
+    if (!anyLayer && !schematic::layerShown(p, y - o.y)) return -1;
     auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
     if (!local) return -1;
     const auto idx = st.at(local->x, local->y, local->z);
@@ -7251,7 +7252,8 @@ private:
     static constexpr std::size_t kMost = 8'000'000; // 256 MB of them
     bool cut = false;
     for (int y = 0; y < fp.y && !cut; y++) {
-      if (!schematic::layerShown(p, y)) continue;
+      const bool shown = schematic::layerShown(p, y);
+      if (!shown && !(y && schematic::layerShown(p, y - 1))) continue;
       for (int z = 0; z < fp.z && !cut; z++)
         for (int x = 0; x < fp.x; x++) {
           auto local = schematic::toLocal(x, y, z, st.size, p.transform);
@@ -7260,6 +7262,10 @@ private:
           if (idx < 0 || std::size_t(idx) >= mExpected.size()) continue;
           if (cut = ops.size() >= kMost; cut) break;
           const auto &want = mExpected[std::size_t(idx)];
+          if (!shown) { // above the last layer shown: only the upper halves of the doors and tall plants in that one
+            const auto below = stateIs(want, "upper_block_bit", 1) ? st.at(local->x, local->y - 1, local->z) : -1;
+            if (below < 0 || std::size_t(below) >= mExpected.size() || mExpected[std::size_t(below)].name != want.name) continue;
+          }
           if (want.isVoid() || (want.isAir() && !s.pasteAir)) continue;
           const auto h = mHandles[std::size_t(idx)];
           if (!h) {
@@ -7443,9 +7449,9 @@ private:
         cand.palette = c.palette;
         cand.hand = hand && !handGaveUp.count({c.x, c.y, c.z}) && !fix && !cand.liquid && !isBubbleColumn(want) &&
                     !want.states.count("head_piece_bit") && item.find("bucket") == std::string::npos;
-        // The other half of doors, tall plants and beds goes in with it.
+        // The other half of doors, tall plants and beds goes in with it, also into a layer that is not shown.
         auto pair = [&](int x, int y, int z, const char *bit) {
-          const int j = expectedAt(s, st, x, y, z);
+          const int j = expectedAtP(s.placement, st, x, y, z, true);
           if (j < 0 || !handleOf(j)) return false;
           const auto &other = mExpected[std::size_t(j)];
           if (other.name != want.name || !stateIs(other, bit, 1)) return false;

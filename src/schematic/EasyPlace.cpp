@@ -987,6 +987,16 @@ std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want
     it->second = value;
     changed = true;
   }
+  // 手能打开的门、活板门、栅栏门：投影里开着就打开。铁的要红石；世界里开着而投影里关着的是红石开的，不动
+  if (const auto n = shortOf(want.name); (n.ends_with("door") || n.ends_with("fence_gate")) && !n.starts_with("iron_")) {
+    const StateValue kOpen = std::int32_t(1);
+    const auto w = want.states.find("open_bit");
+    const auto h = out.states.find("open_bit");
+    if (w != want.states.end() && h != out.states.end() && w->second == kOpen && h->second != kOpen) {
+      h->second = kOpen;
+      changed = true;
+    }
+  }
   if (!changed) return std::nullopt;
   return out;
 }

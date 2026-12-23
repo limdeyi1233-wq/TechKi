@@ -266,7 +266,7 @@ bool sameKind(std::string_view a, std::string_view b);
 bool isTurnState(std::string_view key);
 /**
  * 单人改方向：世界里放下的 have 和投影要的 want 是同一种方块时，把 want 里管朝向的状态换到 have 上
- * （名字和充能、开关这类状态留世界里的）；不用改或不是同一种时 nullopt。
+ * （名字和充能、开关这类状态留世界里的；手能打开的门、活板门、栅栏门，投影里开着的也打开）；不用改或不是同一种时 nullopt。
  */
 std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want);
 

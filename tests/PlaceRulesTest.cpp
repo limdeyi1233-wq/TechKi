@@ -282,15 +282,16 @@ void stances() {
   const auto card = [](const char *side) { return St{{"minecraft:cardinal_direction", std::string(side)}}; };
   CHECK(sides(block("stone")) == "SWNE" && sides(block("oak_log", {{"pillar_axis", "x"s}})) == "SWNE");
   CHECK(sides(block("chest", card("north"))) == "S" && sides(block("furnace", card("east"))) == "W");
-  CHECK(sides(block("campfire", card("north"))) == "N" && sides(block("calibrated_sculk_sensor", card("east"))) == "E");
-  CHECK(sides(block("anvil", card("east"))) == "S" && sides(block("damaged_anvil", card("north"))) == "E");
+  CHECK(sides(block("campfire", card("north"))) == "SN" && sides(block("calibrated_sculk_sensor", card("east"))) == "E");
+  CHECK(sides(block("anvil", card("east"))) == "SN" && sides(block("damaged_anvil", card("north"))) == "WE"); // 转半圈还是一样
   CHECK(sides(block("oak_door", card("west"))) == "S" && sides(block("wooden_door", card("south"))) == "E");
-  CHECK(sides(block("oak_fence_gate", card("west"))) == "E" && sides(block("unpowered_repeater", card("south"))) == "N");
+  CHECK(sides(block("oak_fence_gate", card("west"))) == "WE" && sides(block("unpowered_repeater", card("south"))) == "N");
   CHECK(sides(block("oak_stairs", {{"weirdo_direction", 2}, {"upside_down_bit", 0}})) == "S");
   CHECK(sides(block("oak_stairs", {{"weirdo_direction", 0}, {"upside_down_bit", 1}})) == "E");
   CHECK(sides(block("oak_trapdoor", {{"direction", 3}, {"upside_down_bit", 0}})) == "S");
   CHECK(sides(block("beehive", {{"direction", 2}})) == "S" && sides(block("lab_table", {{"direction", 1}})) == "W");
-  CHECK(sides(block("grindstone", {{"attachment", "standing"s}, {"direction", 2}})) == "S");
+  CHECK(sides(block("grindstone", {{"attachment", "standing"s}, {"direction", 2}})) == "SN");
+  CHECK(sides(block("bell", {{"attachment", "hanging"s}, {"direction", 2}})) == "SWNE");
   CHECK(sides(block("grindstone", {{"attachment", "side"s}, {"direction", 2}})) == "SWNE"); // 看点的是哪面墙
   CHECK(sides(block("cocoa", {{"direction", 2}})) == "SWNE" && sides(block("tripwire_hook", {{"direction", 2}})) == "SWNE");
   CHECK(sides(block("barrel", {{"facing_direction", 2}})) == "S" && sides(block("piston", {{"facing_direction", 2}})) == "N");

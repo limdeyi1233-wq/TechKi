@@ -556,6 +556,23 @@ std::optional<std::string> namedFaceKey(const Library &lib, const std::string &s
     if (face == BlockFace::Front) return std::string("redstone_torch_off");
     if (face == BlockFace::Back) return std::string("redstone_torch_on");
   }
+  // Pictures that belong to a block without being one of its sides.
+  struct Extra {
+    std::string_view block;
+    BlockFace face;
+    const char *key;
+  };
+  static constexpr Extra kExtras[] = {{"cauldron", BlockFace::Front, "cauldron_water"},
+                                      {"cauldron", BlockFace::Back, "still_lava"},
+                                      {"cauldron", BlockFace::Beside, "powder_snow"},
+                                      {"lava_cauldron", BlockFace::Back, "still_lava"},
+                                      {"composter", BlockFace::Front, "composter_top"},
+                                      {"end_portal_frame", BlockFace::Front, "endframe_eye"},
+                                      {"calibrated_sculk_sensor", BlockFace::Front, "calibrated_sculk_sensor_amethyst"},
+                                      {"pale_moss_carpet", BlockFace::Front, "pale_moss_carpet_side"},
+                                      {"pale_moss_carpet", BlockFace::Back, "pale_moss_carpet_side"}};
+  for (const auto &x : kExtras)
+    if (shortName == x.block && face == x.face) return std::string(x.key);
   constexpr const char *kSides[4] = {"north", "south", "west", "east"}; // opposites: 0-1, 2-3
   auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
   for (const char *set : {"textures", "carried_textures"}) {

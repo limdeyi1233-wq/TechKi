@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <tuple>
 #include <unordered_set>
 #include <vector>
 
@@ -204,10 +206,12 @@ std::shared_ptr<const PowerSnapshot> gPowerSnap; // under gMutex
 
 struct PowerState {
   struct Kind {
-    std::uint8_t fill;   // render::Fill
-    std::uint8_t height; // render::standingHeight
+    std::uint8_t fill;         // render::Fill
+    render::Standing standing; // for the edge guard
+    bool arms = false;         // a fence or pane whose arms only the blocks around tell
   };
   std::unordered_map<const BlockInfo *, Kind> kinds;
+  std::map<std::tuple<const BlockInfo *, const BlockInfo *, int>, bool> joined; // fence, neighbour, side
   struct Power {
     int power = -1; // -1: nothing to show
     float top = 0;  // height of its top
@@ -261,10 +265,14 @@ RawBrightnessFn findRawBrightness(std::uintptr_t lo, std::uintptr_t hi, std::str
 }
 
 PowerState::Kind kindOf(const BlockInfo *b) {
-  if (!b) return {std::uint8_t(render::Fill::Part), 16}; // could not be read
+  if (!b) { // could not be read
+    PowerState::Kind k{std::uint8_t(render::Fill::Part), {}};
+    k.standing.height = 16;
+    return k;
+  }
   if (const auto it = gPower.kinds.find(b); it != gPower.kinds.end()) return it->second;
   const schematic::BlockSpec spec{b->name, b->states};
-  const PowerState::Kind k{std::uint8_t(render::fillOf(spec)), std::uint8_t(render::standingHeight(spec))};
+  const PowerState::Kind k{std::uint8_t(render::fillOf(spec)), render::standingOn(spec), render::armsFromNeighbours(spec)};
   gPower.kinds.emplace(b, k);
   return k;
 }
@@ -331,6 +339,20 @@ std::atomic_bool gEdgeOn{false};
 std::atomic<float> gEdgeMargin{0.2f};
 std::atomic_int gEdge{-1};
 
+/** The sides (render::Standing's arms) a fence or pane at a place reaches out to, asked of the blocks around it. */
+unsigned armsAt(const ReadableMap &map, const BlockInfo &fence, int x, int y, int z) {
+  constexpr int kDx[4] = {0, 1, 0, -1}, kDz[4] = {-1, 0, 1, 0}; // north, east, south, west
+  unsigned arms = 0;
+  for (int i = 0; i < 4; i++) {
+    const auto *next = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x + kDx[i], y, z + kDz[i])));
+    if (!next) continue;
+    const auto [it, fresh] = gPower.joined.try_emplace({&fence, next, i}, false);
+    if (fresh) it->second = render::joins(render::connectFamily(fence.name), {next->name, next->states}, kDx[i], kDz[i]);
+    if (it->second) arms |= 1u << i;
+  }
+  return arms;
+}
+
 void edgeFrame(const ReadableMap &map, const float *camera) {
   if (!gEdgeOn.load(std::memory_order_relaxed)) {
     gEdge = -1;
@@ -347,22 +369,22 @@ void edgeFrame(const ReadableMap &map, const float *camera) {
   for (int i = 0; i < 7; i++)
     for (int k = 0; k < 7; k++)
       for (const bool under : {false, true}) {
-        const auto *block = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(g.ox + i, ly - under, g.oz + k)));
-        (under ? g.under : g.here)[i * 7 + k] = kindOf(block).height;
+        const int bx = g.ox + i, by = ly - under, bz = g.oz + k;
+        const auto *block = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(bx, by, bz)));
+        const auto kind = kindOf(block);
+        (under ? g.under : g.here)[i * 7 + k] = kind.arms ? render::standingOn({block->name, block->states}, armsAt(map, *block, bx, by, bz))
+                                                          : kind.standing;
       }
-  const auto holds = [&](double px, double pz) { return g.holds(int(std::floor(px)), int(std::floor(pz)), feet); };
   // On the ground: something under the body, and the feet on its top (a slab's top is half a block lower).
-  constexpr double kHalf = 0.3;
-  bool ground = false;
-  for (const double dx : {-kHalf, kHalf})
-    for (const double dz : {-kHalf, kHalf}) ground = ground || holds(x + dx, z + dz);
-  if (!ground || feet - ly > 1.05) {
+  const double half = kBodyHalf;
+  if (!g.holds(x - half, z - half, x + half, z + half, feet) || feet - ly > 1.05) {
     gEdge = -1;
     std::lock_guard lock(gMutex);
     gGrid.valid = false;
     return;
   }
-  const double r = kHalf + std::clamp(double(gEdgeMargin.load()), 0.0, 1.0);
+  const auto holds = [&](double px, double pz) { return g.holds(px - 0.01, pz - 0.01, px + 0.01, pz + 0.01, feet); };
+  const double r = half + std::clamp(double(gEdgeMargin.load()), 0.0, 1.0);
   int edge = 0;
   for (const double dx : {-r, 0.0, r})
     for (const double dz : {-r, 0.0, r})

@@ -13,6 +13,7 @@
 #include "schematic/Entities.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/JavaStructure.h"
+#include "schematic/Verify.h"
 #include "schematic/Materials.h"
 #include "schematic/Placement.h"
 
@@ -131,7 +132,9 @@ void javaStates() {
                           {"minecraft:piston[extended=false,facing=up]"},
                           {"minecraft:chest[facing=north,type=left,waterlogged=false]"},
                           {"minecraft:chest[facing=north,type=right,waterlogged=false]"},
-                          {"minecraft:red_bed[facing=north,occupied=false,part=foot]"}});
+                          {"minecraft:red_bed[facing=north,occupied=false,part=foot]"},
+                          {"minecraft:waxed_copper_chest[facing=south,type=right,waterlogged=false]"},
+                          {"minecraft:waxed_copper_chest[facing=south,type=left,waterlogged=false]"}});
   nbt::NamedRoot k;
   const auto extra = [&](int x) -> const BlockExtra & {
     static const BlockExtra kNone;
@@ -161,11 +164,58 @@ void javaStates() {
   // A double chest saved without its block entities still joins.
   CHECK(extra(11).pairDx == 1 && extra(12).pairDx == -1 && num(loaded(s, 11, k), "pairlead") == 1 &&
         num(loaded(s, 12, k), "pairlead") == 0);
+  CHECK(blockAt(s, 14).name == "minecraft:waxed_copper_chest" && extra(14).pairDx == 1 && extra(15).pairDx == -1);
   CHECK(blockAt(s, 13).color == 14 && num(loaded(s, 13, k), "color") == 14);
   // The sapling and the azalea are needed too.
   int saplings = 0;
   for (const auto &line : countMaterials(s, 0, 0)) saplings += line.name == "minecraft:oak_sapling" ? int(line.count) : 0;
   CHECK(saplings == 1);
+}
+
+/** Two regions of a Litematica file over the same cells: nothing of the lower one is left, its chest's things included. */
+void regionsOverlap() {
+  nbt::Writer w(nbt::Endian::Big);
+  w.beginCompound("Regions");
+  for (const char *region : {"a", "b"}) { // read in the order of their names
+    const bool upper = *region == 'b';
+    w.beginCompound(region);
+    for (const char *where : {"Position", "Size"}) {
+      w.beginCompound(where);
+      for (const char *axis : {"x", "y", "z"}) w.intTag(axis, *where == 'P' ? 0 : *axis == 'x' && !upper ? 2 : 1);
+      w.endCompound();
+    }
+    w.beginList("BlockStatePalette", TagType::Compound);
+    w.beginCompound({});
+    w.stringTag("Name", upper ? "minecraft:stone" : "minecraft:chest");
+    if (!upper) {
+      w.beginCompound("Properties");
+      for (const auto &[k, v] : {std::pair("facing", "north"), std::pair("type", "single"), std::pair("waterlogged", "true")}) w.stringTag(k, v);
+      w.endCompound();
+    }
+    w.endCompound();
+    w.endList();
+    nbt::Tag states;
+    states.type = TagType::LongArray;
+    states.value = std::vector<std::int64_t>{0};
+    w.tag("BlockStates", states);
+    if (!upper) {
+      w.beginList("TileEntities", TagType::Compound);
+      for (const int x : {0, 1}) {
+        w.beginCompound({});
+        w.intTag("x", x), w.intTag("y", 0), w.intTag("z", 0);
+        w.stringTag("CustomName", "宝箱");
+        w.endCompound();
+      }
+      w.endList();
+    }
+    w.endCompound();
+  }
+  w.endCompound();
+  const std::string bytes = std::string("\x0a\0\0", 3) + w.finish();
+  const auto s = parseLitematic({reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()});
+  CHECK(blockAt(s, 0).name == "minecraft:stone" && blockAt(s, 1).name == "minecraft:chest");
+  CHECK(s.blockExtras.size() == 1 && s.blockExtras.count(s.index(1, 0, 0)));
+  CHECK(waterIn(s, 0, 0, 0) < 0 && waterIn(s, 1, 0, 0) >= 0);
 }
 
 /** Java block entities whose contents have another form. */
@@ -478,6 +528,7 @@ void placing() {
 int testBlockData() {
   javaStates();
   javaContents();
+  regionsOverlap();
   bedrock();
   text();
   turning();

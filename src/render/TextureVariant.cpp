@@ -79,12 +79,14 @@ int textureVariant(const BlockSpec &b, TexFace face) {
   }
   if (n == "chorus_flower") return intState(b, "age") >= 5;
   if (n == "beehive" || n == "bee_nest") return intState(b, "honey_level") >= 5;
-  if (n == "candle" || n.ends_with("_candle") || n.ends_with("_candle_cake")) return intState(b, "lit") != 0;
+  if (n == "candle" || n.ends_with("_candle") || n.ends_with("candle_cake")) return intState(b, "lit") != 0;
   if (n.ends_with("copper_bulb")) return (intState(b, "lit") ? 1 : 0) + (intState(b, "powered_bit") ? 2 : 0);
   if (n.ends_with("lightning_rod")) return intState(b, "powered_bit") != 0;
   if (n == "crafter") return intState(b, "crafting") ? 2 : intState(b, "triggered_bit") != 0;
   if (n.ends_with("repeater") || n.ends_with("comparator"))
     return n.starts_with("powered") || (n.ends_with("comparator") && intState(b, "output_lit_bit"));
+  if (n == "composter") return face != TexFace::Front ? 0 : intState(b, "composter_fill_level") >= 8 ? 2 : 1; // what is in it
+  if (n == "pale_moss_carpet") return face == TexFace::Back; // the tips
   if (n == "daylight_detector_inverted" || n.ends_with("_with_berries") || n == "lit_pumpkin") return 1;
   if (n == "pumpkin") return 2; // no face
   if (n == "chiseled_bookshelf") return face == TexFace::Front; // a place with a book in it
@@ -109,10 +111,10 @@ int textureVariant(const BlockSpec &b, TexFace face) {
   return 0;
 }
 
-std::optional<std::uint32_t> textureTint(const BlockSpec &b) {
+std::optional<std::uint32_t> textureTint(const BlockSpec &b, TexFace face) {
   const auto n = shortName(b.name);
   if (n == "redstone_wire") return 0xFF2A18;
-  if (n == "water" || n == "flowing_water") return 0x44AFF5;
+  if (n == "water" || n == "flowing_water" || (n == "cauldron" && face == TexFace::Front)) return 0x44AFF5;
   if (n == "melon_stem" || n == "pumpkin_stem") { // green, and yellow when grown
     const int growth = std::clamp(intState(b, "growth", 7), 0, 7);
     return std::uint32_t(growth * 32 << 16 | (255 - growth * 8) << 8 | growth * 4);

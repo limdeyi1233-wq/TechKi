@@ -240,8 +240,10 @@ bool isCrossName(std::string_view n) {
     return !has(n, "mushroom") && !has(n, "crimson") && !has(n, "warped");
   if (n == "fire" || n == "soul_fire") return true;
   return n.ends_with("sapling") || n.ends_with("_coral") || n.ends_with("_coral_fan") || n.ends_with("_coral_wall_fan") ||
-         n.starts_with("coral_fan") || n.ends_with("amethyst_bud") || n == "amethyst_cluster";
+         n.starts_with("coral_fan") || n.ends_with("amethyst_bud") || n == "amethyst_cluster" || n == "ice_crystal";
 }
+
+bool isTorchName(std::string_view n) { return n == "torch" || n.ends_with("_torch") || n.starts_with("colored_torch"); }
 
 /** Facing (0 east, 1 south, 2 west, 3 north) from a door's direction state. */
 int doorFacing(const BlockSpec &b) {
@@ -316,11 +318,13 @@ Shape wall(const BlockSpec &b) {
   auto type = [&](const char *side) { return strState(b, std::string("wall_connection_type_") + side); };
   const auto n = type("north"), s = type("south"), w = type("west"), e = type("east");
   auto height = [](const std::string &t) { return t == "tall" ? 16 : 14; };
-  if (postBit || (n.empty() && s.empty() && w.empty() && e.empty())) list.push_back({4, 0, 4, 12, 16, 12});
-  if (!n.empty() && n != "none") list.push_back({5, 0, 0, 11, height(n), 4});
-  if (!s.empty() && s != "none") list.push_back({5, 0, 12, 11, height(s), 16});
-  if (!w.empty() && w != "none") list.push_back({0, 0, 5, 4, height(w), 11});
-  if (!e.empty() && e != "none") list.push_back({12, 0, 5, 16, height(e), 11});
+  const bool post = postBit || (n.empty() && s.empty() && w.empty() && e.empty());
+  if (post) list.push_back({4, 0, 4, 12, 16, 12});
+  const int near = post ? 4 : 8, far = 16 - near; // a straight piece has no post: its sides meet in the middle
+  if (!n.empty() && n != "none") list.push_back({5, 0, 0, 11, height(n), near});
+  if (!s.empty() && s != "none") list.push_back({5, 0, far, 11, height(s), 16});
+  if (!w.empty() && w != "none") list.push_back({0, 0, 5, near, height(w), 11});
+  if (!e.empty() && e != "none") list.push_back({far, 0, 5, 16, height(e), 11});
   if (!postBit && list.empty()) list.push_back({4, 0, 4, 12, 16, 12});
   return boxes(list);
 }
@@ -510,7 +514,7 @@ bool isFrontBlock(std::string_view n) {
       "loom", "observer", "dispenser", "dropper"};
   for (auto k : kNames)
     if (n == k) return true;
-  return false;
+  return n.ends_with("copper_chest");
 }
 
 /** Textures by where the block faces, for blocks with a front, pistons, barrels, logs, repeaters. */
@@ -521,6 +525,18 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
     constexpr int kHead[6] = {0, 1, 3, 2, 5, 4};
     const IVec head = facingDir(f >= 0 && f < 6 ? kHead[f] : 1);
     orient(s, pointing(kUp, head), [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : TexFace::Side; });
+    return;
+  }
+  if (n == "calibrated_sculk_sensor") { // the side it is given a signal on, at its back, is blocks.json's south
+    IVec back = facingOf(b);
+    for (int &v : back) v = -v;
+    if (back == IVec{0, 0, 0}) back = kSouth;
+    Shape box = std::move(s);
+    const Quad crystal = box.quads.back();
+    box.quads.pop_back();
+    orient(box, pointing(kSouth, back), [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == 3 ? TexFace::South : TexFace::East; });
+    box.quads.push_back(crystal);
+    s = std::move(box);
     return;
   }
   if (n == "barrel") { // the lid: blocks.json has it on the north, the bottom south
@@ -690,21 +706,24 @@ Shape button(const BlockSpec &b) {
   return facing(boxes({{5, 6, 16 - deep, 11, 10, 16}}), f);
 }
 
-/** The base and the stick, both in the wood of the texture's stick; on a wall it points up, switched on down. */
+/**
+ * The base and the stick, both in the wood of the texture's stick. On a wall it points up, switched on down; on the floor
+ * and the ceiling south or east, switched on north or west.
+ */
 Shape lever(const BlockSpec &b) {
   const auto way = strState(b, "lever_direction");
   const bool wall = way == "north" || way == "south" || way == "west" || way == "east";
   Shape s, stick;
   addPatched(s, {5, 0, 4, 11, 3, 12}, {7, 8, 9, 14}, {7, 8, 9, 14});
   addPatched(stick, {7, 1, 7, 9, 11, 9}, {7, 6, 9, 16}, {7, 6, 9, 8});
-  if (wall) tilt(stick, 0, 8, 1, 8, intState(b, "open_bit") ? -45 : 45);
+  tilt(stick, 0, 8, 1, 8, intState(b, "open_bit") ? -45 : 45);
   append(s, stick);
   if (wall) { // from the floor onto the block in the south
     tilt(s, 0, 8, 8, 8, -90);
     return facing(s, way == "north" ? 2 : way == "south" ? 3 : way == "west" ? 4 : 5);
   }
   if (way.starts_with("down")) flipY(s);
-  if (way.ends_with("east_west")) transformShape(s, false, false, 1);
+  if (way.ends_with("east_west")) transformShape(s, false, false, 3);
   return s;
 }
 
@@ -878,6 +897,14 @@ Shape bed(const BlockSpec &b) {
   return directed(s, intState(b, "direction"));
 }
 
+/** What a tub holds: flat between its walls, `height` sixteenths up. */
+void fillTub(Shape &s, double height, TexFace tex) {
+  Quad q = flat(height / 16, tex);
+  q.o.x = q.o.z = 2.0 / 16, q.u.x = q.v.z = 12.0 / 16;
+  q.t0u = q.t0v = 2.0f / 16, q.t1u = q.t1v = 14.0f / 16;
+  s.quads.push_back(q);
+}
+
 /** A tub: walls 2 thick around a bottom, on the floor or on legs. */
 Shape tub(bool legs) {
   const int y = legs ? 3 : 0, bottom = legs ? 4 : 2;
@@ -947,6 +974,78 @@ Shape pistonHead(const BlockSpec &b) {
   return facing(s, f ^ 1);
 }
 
+/** Legs, body, arms, the head with its nose, and the rod on it; it looks where its direction says. */
+Shape golem(const BlockSpec &b) {
+  Shape s = boxes({{4, 0, 6, 7, 3, 10}, {9, 0, 6, 12, 3, 10}, {4, 3, 5, 12, 8, 11}, {2, 2, 6, 4, 8, 10}, {12, 2, 6, 14, 8, 10},
+                   {4, 8, 3, 12, 13, 12}, {7, 13, 7, 9, 16, 9}});
+  append(s, boxes({{7, 7, 1, 9, 10, 3}}));
+  for (std::size_t i = s.quads.size() - 6; i < s.quads.size(); i++) s.quads[i].shade *= 0.6f; // told from the face behind it
+  const IVec front = facingOf(b);
+  return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+}
+
+/** Two leaves out of the wall, one slanting up, one down; coral_direction is where they point: west, east, north, south. */
+Shape wallFan(const BlockSpec &b) {
+  Shape s;
+  for (const double slant : {22.5, -22.5}) {
+    Shape leaf;
+    leaf.quads.push_back(flat(0.5, TexFace::Side));
+    tilt(leaf, 0, 8, 8, 14, slant);
+    append(s, leaf);
+  }
+  constexpr int kFacing[4] = {4, 5, 2, 3};
+  return facing(s, kFacing[intState(b, "coral_direction") & 3]);
+}
+
+/** The sensor and its crystal, which stands on the line from the side it is given a signal on. */
+Shape calibratedSensor(const BlockSpec &b) {
+  Shape s = boxes({{0, 0, 0, 16, 8, 16}});
+  Quad crystal = wallQuad(2);
+  crystal.o.x = 0.5, crystal.o.y = 20.0 / 16, crystal.v.y = -12.0 / 16, crystal.t0v = 4.0f / 16;
+  crystal.tex = TexFace::Front;
+  s.quads.push_back(crystal);
+  if (facingOf(b)[0] != 0) transformShape(s, false, false, 1);
+  return s;
+}
+
+/** A mat, and at its head a roll across it; made with the head to the north. */
+Shape strawBed(const BlockSpec &b) {
+  Shape s;
+  addPatched(s, {0, 0, 0, 16, 4, 16}, {4, 7, 12, 10}, {4, 7, 8, 10});
+  if (intState(b, "head_piece_bit")) addPatched(s, {1, 4, 1, 15, 7, 6}, {2, 0, 9, 2}, {2, 0, 9, 2});
+  const IVec front = facingOf(b);
+  return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+}
+
+/** Petals and leaves on the ground: one to four quarters of the picture, from the north-west against the clock. */
+Shape litter(const BlockSpec &b) {
+  Shape s;
+  constexpr int kCorner[4][2] = {{0, 0}, {0, 8}, {8, 8}, {8, 0}};
+  for (int i = 0; i <= std::clamp(intState(b, "growth", 3), 0, 3); i++) {
+    const auto [x, z] = std::pair(kCorner[i][0], kCorner[i][1]);
+    Quad q = flat(1.0 / 64, TexFace::Up);
+    q.o.x = x / 16.0, q.o.z = z / 16.0, q.u.x = q.v.z = 0.5;
+    q.t0u = float(x) / 16, q.t0v = float(z) / 16, q.t1u = float(x + 8) / 16, q.t1v = float(z + 8) / 16;
+    s.quads.push_back(q);
+  }
+  const IVec front = facingOf(b);
+  return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
+}
+
+/** The carpet, and what of it climbs the sides around; the upper half has no carpet. */
+Shape paleMossCarpet(const BlockSpec &b) {
+  Shape s;
+  constexpr std::string_view kSides[4] = {"pale_moss_carpet_side_north", "pale_moss_carpet_side_south", "pale_moss_carpet_side_west",
+                                          "pale_moss_carpet_side_east"};
+  for (int i = 0; i < 4; i++)
+    if (const auto side = strState(b, kSides[i]); side == "short" || side == "tall") {
+      s.quads.push_back(wallQuad(i));
+      s.quads.back().tex = side == "tall" ? TexFace::Front : TexFace::Back;
+    }
+  if (!intState(b, "upper_block_bit") || s.quads.empty()) append(s, boxes({{0, 0, 0, 16, 1, 16}}));
+  return s;
+}
+
 /** Glow lichen and the like: flat on each side multi_face_direction_bits names (1 down, 2 up, 4 south, 8 west, 16, 32). */
 Shape onSides(int bits) {
   Shape s;
@@ -1004,7 +1103,7 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   const int face = intState(b, "facing_direction", 1);
   if (n.ends_with("button")) return button(b);
   if (n == "lever") return lever(b);
-  if (n == "torch" || n.ends_with("_torch")) return torch(b);
+  if (isTorchName(n)) return torch(b);
   if (n.ends_with("_sign")) return sign(b, n);
   if (n == "standing_banner" || n == "wall_banner") return banner(b, n);
   if (n == "candle" || n.ends_with("_candle")) return candles(b);
@@ -1020,8 +1119,18 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   if (n == "bell") return bell(b);
   if (n == "grindstone") return grindstone(b);
   if (n == "lectern") return lectern(b);
-  if (n.ends_with("cauldron")) return tub(true);
-  if (n == "composter") return tub(false);
+  if (n.ends_with("cauldron")) { // Front is its water, Back lava, Beside powder snow
+    Shape s = tub(true);
+    const auto in = strState(b, "cauldron_liquid");
+    if (const int level = std::clamp(intState(b, "fill_level"), 0, 6))
+      fillTub(s, 6 + 1.5 * level, in == "lava" || n == "lava_cauldron" ? TexFace::Back : in == "powder_snow" ? TexFace::Beside : TexFace::Front);
+    return s;
+  }
+  if (n == "composter") {
+    Shape s = tub(false);
+    if (const int level = std::clamp(intState(b, "composter_fill_level"), 0, 8)) fillTub(s, std::min(1 + 2 * level, 15), TexFace::Front);
+    return s;
+  }
   if (n == "anvil" || n.ends_with("_anvil")) { // north and south: along z
     Shape s = boxes({{2, 0, 2, 14, 4, 14}, {4, 4, 3, 12, 5, 13}, {6, 5, 4, 10, 10, 12}, {3, 10, 0, 13, 16, 16}});
     if (facingOf(b)[0] != 0) transformShape(s, false, false, 1);
@@ -1060,8 +1169,9 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   if (n == "scaffolding")
     return boxes({{0, 14, 0, 16, 16, 16}, {0, 0, 0, 2, 14, 2}, {14, 0, 0, 16, 14, 2}, {0, 0, 14, 2, 14, 16}, {14, 0, 14, 16, 14, 16}});
   if (n == "big_dripleaf") { // blocks.json: the stem north, the leaf from above south
-    Shape s = cross();
-    for (auto &q : s.quads) q.tex = TexFace::North;
+    Shape s = cross(5.0 / 16);
+    move(s, 0, 0, 3);
+    for (auto &q : s.quads) q.tex = TexFace::North, q.t0u = 5.0f / 16, q.t1u = 11.0f / 16;
     if (intState(b, "big_dripleaf_head")) append(s, flatAt(15.0 / 16, TexFace::South));
     const IVec front = facingOf(b);
     return facing(s, front[2] > 0 ? 3 : front[0] < 0 ? 4 : front[0] > 0 ? 5 : 2);
@@ -1083,7 +1193,7 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   if (n.ends_with("glazed_terracotta")) return glazedTerracotta(b);
   if (n.ends_with("repeater") || n.ends_with("comparator")) return repeater(b, n);
   if (n == "pitcher_crop") return pitcherCrop(b);
-  if (n.ends_with("copper_golem_statue")) return boxes({{3, 0, 3, 13, 14, 13}});
+  if (n.ends_with("copper_golem_statue")) return golem(b);
   if (n == "conduit") return boxes({{5, 5, 5, 11, 11, 11}});
   if (n == "heavy_core") {
     Shape s;
@@ -1092,6 +1202,17 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   }
   if (n == "azalea" || n == "flowering_azalea") return boxes({{0, 5, 0, 16, 16, 16}});
   if (n == "chorus_plant") return boxes({{4, 0, 4, 12, 16, 12}});
+  if (n.ends_with("_coral_wall_fan")) return wallFan(b);
+  if (n == "calibrated_sculk_sensor") return calibratedSensor(b);
+  if (n == "straw_bed") return strawBed(b);
+  if (n == "pink_petals" || n == "wildflowers" || n == "leaf_litter") return litter(b);
+  if (n == "pale_moss_carpet") return paleMossCarpet(b);
+  if (n == "end_portal_frame") {
+    Shape s = boxes({{0, 0, 0, 16, 13, 16}});
+    const Skin side{TexFace::Front, {4, 0, 12, 3}}, eye{TexFace::Front, {4, 4, 12, 12}};
+    if (intState(b, "end_portal_eye_bit")) addSkinned(s, {4, 13, 4, 12, 16, 12}, side, eye, eye);
+    return s;
+  }
   return {};
 }
 
@@ -1195,11 +1316,11 @@ static std::optional<Fill> fillByName(std::string_view n) {
   // Whole cubes one sees through (before the plants: azalea leaves have flowers).
   if (has(n, "leaves") || has(n, "glass") || has(n, "spawner") || has(n, "copper_grate") || n.ends_with("water") ||
       n.ends_with("lava") || is({"ice", "frosted_ice", "slime", "honey_block", "barrier", "beacon", "vault", "bubble_column",
-                                 "chorus_flower", "chorus_plant", "pointed_dripstone", "amethyst_cluster",
-                                 "powder_snow", "mangrove_roots"}) ||
+                                 "chorus_flower", "chorus_plant", "pointed_dripstone", "sulfur_spike", "icicle",
+                                 "amethyst_cluster", "ice_crystal", "powder_snow", "mangrove_roots"}) ||
       n.ends_with("amethyst_bud"))
     return Fill::Part;
-  if (isCrossName(n) || isRailName(n) || n == "torch" || n.ends_with("_torch") || n.ends_with("button") ||
+  if (isCrossName(n) || isRailName(n) || isTorchName(n) || n.ends_with("button") ||
       n.ends_with("pressure_plate") || (n.ends_with("_sign") && !n.ends_with("hanging_sign")) || n.starts_with("light_block") ||
       n.ends_with("_banner") ||
       is({"air", "structure_void", "redstone_wire", "lever", "trip_wire", "tripwire", "tripwire_hook", "vine", "glow_lichen",
@@ -1216,21 +1337,122 @@ Fill fillOf(const BlockSpec &b) {
   return isFullCube(b) ? Fill::Full : Fill::Part;
 }
 
-int standingHeight(const BlockSpec &b) {
+namespace {
+
+/** The post and arms of a fence, pane or wall: one piece along x, one along z, `thick` wide. */
+Standing armed(int height, int thick, unsigned arms) {
+  const auto lo = std::uint8_t(8 - thick / 2), hi = std::uint8_t(8 + thick / 2);
+  Standing s;
+  s.height = std::uint8_t(height), s.parts = 2;
+  s.part[0] = {std::uint8_t(arms & 8 ? 0 : lo), lo, std::uint8_t(arms & 2 ? 16 : hi), hi};
+  s.part[1] = {lo, std::uint8_t(arms & 1 ? 0 : lo), hi, std::uint8_t(arms & 4 ? 16 : hi)};
+  return s;
+}
+
+/** The sides a block's states say it reaches out to (Arm bits). */
+unsigned armsIn(const BlockSpec &b, std::string_view prefix) {
+  constexpr std::string_view kSides[4] = {"north", "east", "south", "west"};
+  unsigned arms = 0;
+  for (int i = 0; i < 4; i++) {
+    const auto key = std::string(prefix) + std::string(kSides[i]);
+    const auto text = strState(b, key);
+    if (text.empty() ? intState(b, key) != 0 : text != "none") arms |= 1u << i;
+  }
+  return arms;
+}
+
+/** How high one stands on blocks the game makes higher or lower there than they look; -1: as they look. */
+int ownHeight(const BlockSpec &b, std::string_view n) {
+  if (n.ends_with("fence_gate") || n == "border_block") return 24;
+  if (n == "snow_layer") return 2 * std::clamp(intState(b, "height"), 0, 7); // one sinks into the uppermost layer
+  if (n == "soul_sand" || n == "mud") return 14;
+  if (n == "waterlily" || n == "lily_pad" || n.ends_with("repeater") || n.ends_with("comparator")) return 2;
+  if (n.ends_with("chest")) return 15;
+  if (n == "lectern") return 14;
+  if (n.ends_with("candle_cake")) return 8;
+  if (n == "sea_pickle" || n == "chalkboard") return 0;
+  if (n == "conduit") return 8;
+  if (n == "straw_bed") return 4;
+  if (n == "end_portal_frame") return 13;
+  if (n.ends_with("copper_golem_statue")) return 14;
+  if (n.ends_with("hanging_sign")) return intState(b, "hanging") ? 0 : 16;
+  if (n == "pale_moss_carpet") return intState(b, "upper_block_bit") ? 0 : 1;
+  if (n.ends_with("lantern") && n != "sea_lantern" && n != "jack_o_lantern" && !intState(b, "hanging")) return 8;
+  if (n == "bell") return strState(b, "attachment") == "standing" ? 13 : -1;
+  if (n == "chorus_plant") return intState(b, "minecraft:connection_up", 1) ? 16 : 14;
+  if (n == "big_dripleaf") {
+    const auto tilt = strState(b, "big_dripleaf_tilt");
+    return !intState(b, "big_dripleaf_head") || tilt == "full_tilt" ? 0 : tilt == "partial_tilt" ? 13 : 15;
+  }
+  if (n == "pointed_dripstone" || n == "sulfur_spike" || n == "icicle")
+    return strState(b, "dripstone_thickness") == "tip" && !intState(b, "hanging") ? 11 : 16;
+  if (n.ends_with("amethyst_bud") || n == "amethyst_cluster" || n == "ice_crystal") {
+    const auto face = strState(b, "minecraft:block_face");
+    const bool small = n.starts_with("small");
+    if (face == "up") return small ? 3 : n.starts_with("medium") ? 4 : n.starts_with("large") ? 5 : 7;
+    return face == "down" ? 16 : small ? 12 : 13;
+  }
+  return -1;
+}
+
+/** Which part of the cell that is, for blocks whose box is wider or narrower than they look. */
+std::optional<Standing::Part> ownPart(const BlockSpec &b, std::string_view n) {
+  using Part = Standing::Part;
+  if (n.ends_with("fence_gate")) return facingOf(b)[0] == 0 ? Part{0, 6, 16, 10} : Part{6, 0, 10, 16};
+  if (n.ends_with("hanging_sign")) return intState(b, "facing_direction", 2) < 4 ? Part{0, 6, 16, 10} : Part{6, 0, 10, 16}; // its plank
+  if (n.ends_with("copper_golem_statue")) return Part{3, 3, 13, 13};
+  if (n == "chorus_plant") {
+    const auto reaches = [&](const char *side) { return intState(b, side) != 0; };
+    return Part{std::uint8_t(reaches("minecraft:connection_west") ? 0 : 2), std::uint8_t(reaches("minecraft:connection_north") ? 0 : 2),
+                std::uint8_t(reaches("minecraft:connection_east") ? 16 : 14), std::uint8_t(reaches("minecraft:connection_south") ? 16 : 14)};
+  }
+  if (n.ends_with("amethyst_bud") || n == "amethyst_cluster" || n == "ice_crystal") {
+    const auto face = strState(b, "minecraft:block_face");
+    const bool small = n.starts_with("small");
+    const auto lo = std::uint8_t(small ? 4 : 3), hi = std::uint8_t(16 - lo);
+    const auto depth = std::uint8_t(small ? 3 : n.starts_with("medium") ? 4 : n.starts_with("large") ? 5 : 7);
+    if (face == "north") return Part{lo, std::uint8_t(16 - depth), hi, 16}; // it grows out of the block behind it
+    if (face == "south") return Part{lo, 0, hi, depth};
+    if (face == "west") return Part{std::uint8_t(16 - depth), lo, 16, hi};
+    if (face == "east") return Part{0, lo, depth, hi};
+    return Part{lo, lo, hi, hi};
+  }
+  return std::nullopt;
+}
+
+} // namespace
+
+bool armsFromNeighbours(const BlockSpec &b) {
+  return connectFamily(b.name) != Family::None && b.states.find("minecraft:connection_north") == b.states.end();
+}
+
+Standing standingOn(const BlockSpec &b, unsigned arms) {
   const auto n = shortName(b.name);
-  const bool open = (n.ends_with("trapdoor") || n.ends_with("fence_gate")) && intState(b, "open_bit");
-  if (open || fillOf(b) == Fill::None || n.ends_with("water") || n.ends_with("lava") || n.ends_with("_door") ||
-      n.ends_with("hanging_sign") || n == "bubble_column" || n == "powder_snow" || n == "ladder")
-    return 0;
-  if (n == "waterlily" || n == "lily_pad") return 1;
-  if (n.ends_with("repeater") || n.ends_with("comparator")) return 2; // not on the torches
+  const bool pane = connectFamily(b.name) == Family::Pane;
+  if ((n.ends_with("fence_gate") && intState(b, "open_bit")) || fillOf(b) == Fill::None || n.ends_with("water") || n.ends_with("lava") ||
+      n.ends_with("_door") || n == "bubble_column" || n == "powder_snow" || n == "ladder")
+    return {};
+  if (connectFamily(b.name) != Family::None)
+    return armed(pane ? 16 : 24, pane ? 2 : 4, armsFromNeighbours(b) ? arms : armsIn(b, "minecraft:connection_"));
+  if (n.ends_with("_wall")) return armed(24, 8, armsIn(b, "wall_connection_type_"));
+  Standing s;
   const auto quads = blockShape(b).quads;
   // What is flat stands on something, or grows out of it: fire on logs, a saw in its table.
   const bool boxes = std::any_of(quads.begin(), quads.end(), [](const Quad &q) { return !q.twoSided; });
-  double top = 0;
-  for (const auto &q : quads)
-    if (!boxes || !q.twoSided) top = std::max(top, q.o.y + std::max(0.0, q.u.y) + std::max(0.0, q.v.y));
-  return std::clamp(int(std::lround(top * 16)), 0, 16);
+  double top = 0, x0 = 1, z0 = 1, x1 = 0, z1 = 0;
+  for (const auto &q : quads) {
+    if (boxes && q.twoSided) continue;
+    top = std::max(top, q.o.y + std::max(0.0, q.u.y) + std::max(0.0, q.v.y));
+    x0 = std::min(x0, q.o.x + std::min(0.0, q.u.x) + std::min(0.0, q.v.x));
+    x1 = std::max(x1, q.o.x + std::max(0.0, q.u.x) + std::max(0.0, q.v.x));
+    z0 = std::min(z0, q.o.z + std::min(0.0, q.u.z) + std::min(0.0, q.v.z));
+    z1 = std::max(z1, q.o.z + std::max(0.0, q.u.z) + std::max(0.0, q.v.z));
+  }
+  const int own = ownHeight(b, n);
+  const auto sixteenths = [](double v) { return std::uint8_t(std::clamp(int(std::lround(v * 16)), 0, 16)); };
+  s.height = own >= 0 ? std::uint8_t(own) : sixteenths(top);
+  s.part[0] = ownPart(b, n).value_or(Standing::Part{sixteenths(x0), sixteenths(z0), sixteenths(x1), sixteenths(z1)});
+  return s;
 }
 
 bool isFullCube(const BlockSpec &b) {
@@ -1282,7 +1504,6 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   if (n == "cactus") return boxes({{1, 0, 1, 15, 16, 15}});
   if (n.ends_with("lantern") && n != "sea_lantern" && n != "jack_o_lantern" && !has(n, "pumpkin")) return lantern(b);
   if (n == "flower_pot") return boxes({{5, 0, 5, 11, 6, 11}});
-  if (n == "end_portal_frame") return boxes({{0, 0, 0, 16, 13, 16}});
   if (has(n, "sculk_sensor") || n == "sculk_shrieker") return boxes({{0, 0, 0, 16, 8, 16}});
   if (n == "decorated_pot") return boxes({{1, 0, 1, 15, 16, 15}});
   if (n.ends_with("skull") || n.ends_with("_head")) {
@@ -1307,14 +1528,13 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     s.quads.push_back(flat(1.0 / 16, TexFace::Up));
     return s;
   }
-  if (n == "waterlily" || n == "lily_pad" || n == "pink_petals" || n == "leaf_litter" || n == "wildflowers" ||
-      n == "frog_spawn") {
+  if (n == "waterlily" || n == "lily_pad" || n == "frog_spawn") {
     Shape s;
     s.quads.push_back(flat(1.0 / 64, TexFace::Up));
     return s;
   }
   if (n == "hopper") return hopper(b);
-  if (n.ends_with("amethyst_bud") || n == "amethyst_cluster") {
+  if (n.ends_with("amethyst_bud") || n == "amethyst_cluster" || n == "ice_crystal") {
     const auto face = strState(b, "minecraft:block_face"); // where it points
     Shape s = cross();
     if (face == "down") tilt(s, 0, 8, 8, 8, 180);
@@ -1326,6 +1546,9 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     if (n == "double_plant" || n == "tall_grass" || n == "large_fern" || n == "sunflower" || n == "lilac" || n == "rose_bush" ||
         n == "peony" || n == "pitcher_plant") // two high: blocks.json has the lower half under down, the upper under up
       for (auto &q : s.quads) q.tex = intState(b, "upper_block_bit") ? TexFace::Up : TexFace::Down;
+    if (n == "seagrass") // two high: blocks.json has the upper half north, the lower south
+      if (const auto part = strState(b, "sea_grass_type"); part == "double_top" || part == "double_bot")
+        for (auto &q : s.quads) q.tex = part == "double_top" ? TexFace::North : TexFace::South;
     if (n == "sweet_berry_bush") { // as it grows: down, up, north, south
       static constexpr TexFace kGrowth[4] = {TexFace::Down, TexFace::Up, TexFace::North, TexFace::South};
       for (auto &q : s.quads) q.tex = kGrowth[std::clamp(intState(b, "growth", 3), 0, 3)];

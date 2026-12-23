@@ -300,6 +300,8 @@ Look lookFor(const BlockSpec &want) {
     if (lever->ends_with("north_south")) l.yaws = quarter(0) | quarter(2);
     else if (lever->ends_with("east_west")) l.yaws = quarter(1) | quarter(3);
   }
+  if (const auto turns = turnsThatCount(want); turns == Turns::Half) l.yaws |= std::rotl(l.yaws, 16); // 转半圈还是一样：铁砧、关着的栅栏门
+  else if (turns == Turns::None) l.yaws = ~std::uint32_t(0);
   return l;
 }
 
@@ -965,7 +967,7 @@ bool rewireOnTurn(std::string_view name) {
     if (n.starts_with(p)) n.remove_prefix(p.size());
   return n == "repeater" || n == "comparator" || n == "redstone_torch" || n == "piston" || n == "sticky_piston" ||
          n == "observer" || n == "lever" || n.ends_with("_button") || n == "tripwire_hook" || n.ends_with("lightning_rod") ||
-         n == "calibrated_sculk_sensor" || n == "chest" || n == "trapped_chest";
+         n == "calibrated_sculk_sensor" || (n.ends_with("chest") && n != "ender_chest");
 }
 
 std::optional<BlockSpec> turnedLike(const BlockSpec &have, const BlockSpec &want) {

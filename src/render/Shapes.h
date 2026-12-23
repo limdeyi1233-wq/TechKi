@@ -62,8 +62,19 @@ enum class Fill : std::uint8_t {
 };
 Fill fillOf(const schematic::BlockSpec &b);
 
-/** How high above its cell's floor one stands on it, in sixteenths; 0: one falls through it, or past it. */
-int standingHeight(const schematic::BlockSpec &b);
+/** Where one stands on a block, in sixteenths: how high above its cell's floor, and on which parts of the cell. */
+struct Standing {
+  struct Part {
+    std::uint8_t x0 = 0, z0 = 0, x1 = 16, z1 = 16;
+  };
+  std::uint8_t height = 0; // 0: one falls through it, or past it; fences, walls and closed gates 24
+  std::uint8_t parts = 1;  // 2: a fence, pane or wall, along x and along z
+  Part part[2];
+};
+/** arms: the sides a fence or pane reaches out to (1 north, 2 east, 4 south, 8 west), used where its states do not tell. */
+Standing standingOn(const schematic::BlockSpec &b, unsigned arms = 0);
+/** Whether only the blocks around tell which sides a fence or pane reaches out to: game versions without states for it. */
+bool armsFromNeighbours(const schematic::BlockSpec &b);
 
 /** Whether the arms of a block of family f reach this neighbour, (dx, dz) from it (in the frame of its states). */
 bool joins(Family f, const schematic::BlockSpec &neighbour, int dx, int dz);

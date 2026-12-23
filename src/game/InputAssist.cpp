@@ -16,6 +16,7 @@
 
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
+#include "game/EdgeGuard.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/Memory.h"
@@ -356,61 +357,6 @@ void afterTick(void *self, void *client) {
 
 // ---- edge guard: the move vector itself keeps the player on the block, no sneaking ----
 
-constexpr double kHalf = 0.3, kFriction = 0.546; // body half width; ground speed kept per tick
-struct Guard {
-  SupportGrid grid;
-  double x = 0, z = 0, feet = 0, margin = 0.15;
-  /** Ground within a 0.6 step under the body moved by (dx, dz), kept `margin` inside its sides. */
-  [[nodiscard]] bool supported(double dx, double dz, double m) const {
-    const double x0 = x - kHalf + m + dx, x1 = x + kHalf - m + dx, z0 = z - kHalf + m + dz, z1 = z + kHalf - m + dz;
-    for (int cx = int(std::floor(x0)); cx <= int(std::floor(x1 - 1e-9)); cx++)
-      for (int cz = int(std::floor(z0)); cz <= int(std::floor(z1 - 1e-9)); cz++)
-        if (grid.holds(cx, cz, feet)) return true;
-    return false;
-  }
-  [[nodiscard]] bool clear(double dx, double dz) const {
-    const int steps = std::max(1, int(std::ceil(std::max(std::abs(dx), std::abs(dz)) / 0.1)));
-    for (int i = 1; i <= steps; i++)
-      if (!supported(dx * i / steps, dz * i / steps, margin)) return false;
-    return true;
-  }
-};
-
-/**
- * The input (world x, z) cut down so that the player, sliding to a stop afterwards, stays on the ground: per
- * axis the largest share of the input that does, or a brake against the current velocity when even stopping
- * the input would slide off.
- */
-std::pair<double, double> guardInput(const Guard &g, double x, double z, double vx, double vz, double accel) {
-  const double slide = 1 / (1 - kFriction);
-  const auto axis = [&](double in, double v, bool alongX) {
-    const auto reaches = [&](double i) {
-      const double d = (v * kFriction + i * accel) * slide;
-      return alongX ? g.clear(d, 0) : g.clear(0, d);
-    };
-    if (reaches(in)) return in;
-    const auto best = [&](double good, double bad) { // the furthest from `good` toward `bad` that still reaches
-      for (int i = 0; i < 10; i++) {
-        const double mid = (good + bad) / 2;
-        (reaches(mid) ? good : bad) = mid;
-      }
-      return good;
-    };
-    if (reaches(0)) return in == 0 ? 0.0 : best(0, in);
-    if (v == 0) return 0.0;
-    const double brake = v > 0 ? -1.0 : 1.0;
-    return reaches(brake) ? best(brake, 0) : brake;
-  };
-  double gx = axis(x, vx, true), gz = axis(z, vz, false);
-  if (gx != 0 && gz != 0 && !g.clear((vx * kFriction + gx * accel) * slide, (vz * kFriction + gz * accel) * slide)) {
-    gx = axis(0, vx, true);
-    gz = axis(0, vz, false);
-  }
-  const double len = std::hypot(gx, gz);
-  if (len > 1) gx /= len, gz /= len;
-  return {gx, gz};
-}
-
 struct Motion { // the player's speed, from where the eyes are between ticks (client thread)
   double x = 0, z = 0, vx = 0, vz = 0;
   Clock::time_point at{};
@@ -439,20 +385,20 @@ Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater,
     m.vz = (ez - m.z) / dt * 0.05;
     m.x = ex, m.z = ez, m.at = now;
   }
-  Guard g;
+  EdgeGuard g;
   g.grid = supportGrid();
   const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
   if (!g.grid.valid || ms - g.grid.atMs > 200) return out; // not standing on the ground (or not read)
   g.x = ex, g.z = ez, g.feet = ey - 1.62;
   g.margin = gMargin.load();
-  if (g.feet - g.grid.ly > 1.05 || !g.supported(0, 0, g.margin)) return out; // in the air, or already past the edge
+  if (g.feet - g.grid.ly > 1.05 || !g.settle()) return out; // in the air, or past the edge
   // Input to world: the yaw looked at, facing +z at 0 and turning toward -x.
   const double fl = std::hypot(fx, fz);
   if (fl < 1e-6) return out;
   const double c = fz / fl, s = -fx / fl;
   const double wx = out.x * c - out.y * s, wz = out.x * s + out.y * c;
   const double speed = std::hypot(m.vx, m.vz);
-  const auto [gx, gz] = guardInput(g, wx, wz, m.vx, m.vz, speed > 0.2 ? 0.18 : 0.14);
+  const auto [gx, gz] = g.input(wx, wz, m.vx, m.vz, speed > 0.2 ? 0.18 : 0.14);
   if (std::abs(gx - wx) < 1e-6 && std::abs(gz - wz) < 1e-6) return out;
   const Vec2 guarded{float(gx * c + gz * s), float(-gx * s + gz * c)};
   // What is sent to the server is the input state, not this vector: keep the state to the guarded vector, as an

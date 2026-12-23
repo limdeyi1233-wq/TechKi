@@ -56,6 +56,10 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z);
  */
 bool isPlacedState(const BlockSpec &b, std::string_view key);
 
+/** Turned that far round a block is still the same: an anvil half way, a bell hanging from above any way. */
+enum class Turns { All, Half, None }; // every direction differs; opposite ones do not; none do
+Turns turnsThatCount(const BlockSpec &b);
+
 /**
  * The block's name with what the redstone or the machine running changes taken off: a lit furnace is a furnace,
  * an unlit redstone torch a redstone torch, a powered repeater an unpowered one (without "minecraft:").

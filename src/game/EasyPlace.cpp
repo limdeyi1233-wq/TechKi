@@ -619,7 +619,7 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
   return r;
 }
 
-// ---- 实体：矿车放在它的铁轨上，盔甲架、末影水晶放在它脚下方块的顶上（和手动放一样点那一面） ----
+// ---- 实体：矿车放在它的铁轨上，盔甲架、末地水晶放在它脚下方块的顶上（和手动放一样点那一面） ----
 
 struct EntityTarget {
   std::size_t index = 0; // 结构里的第几个实体

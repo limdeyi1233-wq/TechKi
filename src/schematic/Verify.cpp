@@ -14,6 +14,12 @@ std::string_view shortName(std::string_view n) {
   return n.substr(0, kNs.size()) == kNs ? n.substr(kNs.size()) : n;
 }
 
+std::string_view strState(const StateMap &states, std::string_view key) {
+  const auto it = states.find(key);
+  const auto *v = it == states.end() ? nullptr : std::get_if<std::string>(&it->second);
+  return v ? std::string_view(*v) : std::string_view();
+}
+
 int intState(const StateMap &states, std::string_view key) {
   const auto it = states.find(key);
   const auto *v = it == states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
@@ -100,7 +106,7 @@ bool comesByItselfState(std::string_view key) {
       "age", "age_bit", "growth", "kelp_age", "weeping_vines_age", "twisting_vines_age", "growing_plant_age",
       "propagule_stage", "bamboo_leaf_size", "bamboo_stalk_thickness", "honey_level", "moisturized_amount",
       "rehydration_level", "composter_fill_level", "cracked_state", "brushed_progress", "occupied_bit", "dead_bit",
-      "covered_bit", "creaking_heart_state", "active",
+      "covered_bit", "creaking_heart_state", "active", "liquid_depth", // still or flowing: isLiquidSource
       // what the game works out from the blocks around
       "minecraft:corner", "wall_post_bit", "in_wall_bit", "dripstone_thickness", "bottom", "tip", "suspended_bit",
       "powered_shelf_type", "big_dripleaf_head", "drag_down", "stability", "stability_check", "persistent_bit",
@@ -152,6 +158,18 @@ bool isPlacedState(const BlockSpec &b, std::string_view key) {
   return true;
 }
 
+Turns turnsThatCount(const BlockSpec &b) {
+  const auto n = shortName(b.name);
+  if (n.ends_with("anvil") || n == "stonecutter_block" || n.ends_with("campfire")) return Turns::Half;
+  if (n.ends_with("fence_gate") && !intState(b.states, "open_bit")) return Turns::Half; // opened by hand it turns away from one
+  if (n == "bell" || n == "grindstone") {
+    const auto on = strState(b.states, "attachment");
+    if (on == "hanging" && n == "bell") return Turns::None;
+    if (on == "standing" || on == "hanging" || on == "multiple") return Turns::Half;
+  }
+  return Turns::All;
+}
+
 std::string_view runningName(std::string_view name) {
   static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kSame = {{
       {"lit_furnace", "furnace"},
@@ -175,10 +193,19 @@ std::string_view runningName(std::string_view name) {
 
 namespace {
 
+bool opposite(const StateValue &a, const StateValue &b) {
+  if (const auto *i = std::get_if<std::int32_t>(&a), *j = std::get_if<std::int32_t>(&b); i && j) return ((*i ^ *j) & 3) == 2;
+  const auto *s = std::get_if<std::string>(&a), *t = std::get_if<std::string>(&b);
+  const auto pair = [&](const char *x, const char *y) { return (*s == x && *t == y) || (*s == y && *t == x); };
+  return s && t && (pair("north", "south") || pair("east", "west"));
+}
+
 /** Whether the world's block has this state of the expected one otherwise. */
 bool differs(const BlockSpec &expected, std::string_view key, const StateValue &value, const StateMap &actual) {
   const auto it = actual.find(key);
   if (it == actual.end() || it->second == value || !isPlacedState(expected, key)) return false;
+  if (key == "direction" || key == "minecraft:cardinal_direction")
+    if (const auto turns = turnsThatCount(expected); turns != Turns::All) return turns == Turns::Half && !opposite(value, it->second);
   if (key == "torch_facing_direction") { // standing on the floor: either name
     auto floor = [](const StateValue &v) {
       const auto *s = std::get_if<std::string>(&v);

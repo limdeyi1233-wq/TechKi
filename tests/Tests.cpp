@@ -2766,7 +2766,7 @@ static void testEasyPlace() {
            canSupport("minecraft:chest") && canSupport("minecraft:glass") && canSupport("minecraft:hopper")));
     CHECK((rewireOnTurn("minecraft:powered_repeater") && rewireOnTurn("minecraft:unlit_redstone_torch") &&
            rewireOnTurn("minecraft:stone_button") && rewireOnTurn("minecraft:sticky_piston") &&
-           rewireOnTurn("minecraft:chest") && rewireOnTurn("minecraft:trapped_chest") && !rewireOnTurn("minecraft:barrel") && !rewireOnTurn("minecraft:dispenser") && !rewireOnTurn("minecraft:oak_stairs")));
+           rewireOnTurn("minecraft:chest") && rewireOnTurn("minecraft:trapped_chest") && rewireOnTurn("minecraft:waxed_exposed_copper_chest") && !rewireOnTurn("minecraft:ender_chest") && !rewireOnTurn("minecraft:barrel") && !rewireOnTurn("minecraft:dispenser") && !rewireOnTurn("minecraft:oak_stairs")));
   }
   { // 东西向的铁链：贴着它的那格（东西方向）还没放、那格现在就放得对时，服务器上和扫放先放那格；单人直接点照放再改
     std::vector<BlockSpec> palC = {spec("minecraft:air"), spec("minecraft:iron_chain", {{"pillar_axis", std::string("x")}})};

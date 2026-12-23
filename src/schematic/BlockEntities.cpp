@@ -761,7 +761,7 @@ BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pa
     w.intTag("Type", 0);
     writeJavaPatterns(w, c);
   }
-  if (std::abs(pairDx) + std::abs(pairDz) == 1 && (b == "chest" || b == "trapped_chest")) {
+  if (std::abs(pairDx) + std::abs(pairDz) == 1 && b.ends_with("chest") && b != "ender_chest") {
     out.pairDx = std::int8_t(pairDx);
     out.pairDz = std::int8_t(pairDz);
     w.byteTag("pairlead", lead ? 1 : 0);

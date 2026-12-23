@@ -15,8 +15,8 @@ namespace lamium::render {
  */
 int textureVariant(const schematic::BlockSpec &b, TexFace face);
 
-/** The colour the game gives a grey texture (0xRRGGBB): redstone dust, water, the stems of melons and pumpkins. */
-std::optional<std::uint32_t> textureTint(const schematic::BlockSpec &b);
+/** The colour the game gives a grey texture (0xRRGGBB): redstone dust, water (a cauldron's too), melons' and pumpkins' stems. */
+std::optional<std::uint32_t> textureTint(const schematic::BlockSpec &b, TexFace face = TexFace::Side);
 
 /** The dye a block's texture is coloured with (0..15), -1: none. A bed's pictures are made in its colour already. */
 int textureDye(const schematic::BlockSpec &b);

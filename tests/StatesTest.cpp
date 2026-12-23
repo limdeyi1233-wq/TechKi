@@ -90,6 +90,26 @@ void testCompared() {
   CHECK(right(block("cauldron", {{"cauldron_liquid", "water"s}, {"fill_level", 0}}), {{"cauldron_liquid", "lava"s}, {"fill_level", 0}}));
   CHECK(!right(block("cauldron", {{"cauldron_liquid", "water"s}, {"fill_level", 6}}), {{"cauldron_liquid", "lava"s}, {"fill_level", 6}}));
   CHECK(!right(block("lever", {{"lever_direction", "north"s}, {"open_bit", 1}}), {{"lever_direction", "north"s}, {"open_bit", 0}}));
+  // 转半圈一样的：铁砧、关着的栅栏门、立着的钟；转四分之一圈就不一样。吊着的钟四个方向都一样
+  const auto turned = [](const char *name, StateMap states, const char *key, schematic::StateValue to) {
+    const auto b = block(name, states);
+    states[key] = std::move(to);
+    return right(b, states);
+  };
+  CHECK(turned("anvil", {{"minecraft:cardinal_direction", "north"s}}, "minecraft:cardinal_direction", "south"s));
+  CHECK(!turned("chipped_anvil", {{"minecraft:cardinal_direction", "north"s}}, "minecraft:cardinal_direction", "east"s));
+  CHECK(turned("oak_fence_gate", {{"minecraft:cardinal_direction", "west"s}, {"open_bit", 0}}, "minecraft:cardinal_direction", "east"s));
+  CHECK(!turned("oak_fence_gate", {{"minecraft:cardinal_direction", "west"s}, {"open_bit", 1}}, "minecraft:cardinal_direction", "east"s));
+  CHECK(turned("fence_gate", {{"direction", 1}, {"open_bit", 0}}, "direction", 3) && !turned("fence_gate", {{"direction", 1}, {"open_bit", 0}}, "direction", 2));
+  for (const char *on : {"standing", "multiple"})
+    CHECK(turned("bell", {{"attachment", std::string(on)}, {"direction", 0}}, "direction", 2) &&
+          !turned("bell", {{"attachment", std::string(on)}, {"direction", 0}}, "direction", 1));
+  CHECK(turned("bell", {{"attachment", "hanging"s}, {"direction", 0}}, "direction", 1));
+  CHECK(!turned("bell", {{"attachment", "side"s}, {"direction", 0}}, "direction", 2) && !turned("bell", {{"attachment", "side"s}}, "attachment", "standing"s));
+  CHECK(!turned("chest", {{"minecraft:cardinal_direction", "north"s}}, "minecraft:cardinal_direction", "south"s));
+  // 流着的水：多深不算；要一格水源的地方是流水，就是还没放
+  CHECK(right(block("flowing_water", {{"liquid_depth", 3}}), {{"liquid_depth", 5}}));
+  CHECK(schematic::compareBlock(block("water", {{"liquid_depth", 0}}), "minecraft:water", {{"liquid_depth", 4}}) == schematic::CellStatus::Missing);
   // 悬挂告示牌：两根链子的看朝向，吊在一点上的看转了几格
   const StateMap chains{{"hanging", 1}, {"attached_bit", 0}, {"facing_direction", 2}, {"ground_sign_direction", 0}};
   const StateMap point{{"hanging", 1}, {"attached_bit", 1}, {"facing_direction", 2}, {"ground_sign_direction", 5}};
@@ -300,6 +320,17 @@ bool hasNoDirection(const BlockSpec &b) {
   return false;
 }
 
+/** 状态写不全方向的：地上、天花板上的拉杆只分南北和东西；花瓣左右翻时只换朝向，空着的那角对不上（游戏自己也一样）。 */
+bool turnsOnlyRoughly(const BlockSpec &b, int k) {
+  const std::string_view n = b.name;
+  if (n.ends_with(":lever")) {
+    const auto it = b.states.find("lever_direction");
+    return it != b.states.end() && (it->second == schematic::StateValue("up_north_south"s) || it->second == schematic::StateValue("up_east_west"s) ||
+                                    it->second == schematic::StateValue("down_north_south"s) || it->second == schematic::StateValue("down_east_west"s));
+  }
+  return ((k >> 2) ^ (k >> 3)) & 1 && (n.ends_with(":pink_petals") || n.ends_with(":wildflowers") || n.ends_with(":leaf_litter"));
+}
+
 /** 状态转了再画，和画好再转，应当是同一个样子。分成 parts 份，这是第 part 份。 */
 void testShapesTurn(int part, int parts) {
   int nth = 0;
@@ -319,6 +350,7 @@ void testShapesTurn(int part, int parts) {
     const auto c = schematic::javaToBedrock(schematic::parseJavaState(line.substr(0, tab)));
     if (!c || !done.insert({c->block.name, c->block.states}).second || hasNoDirection(c->block)) continue;
     for (int k : {1, 4, 8, 13}) {
+      if (turnsOnlyRoughly(c->block, k)) continue;
       const schematic::Transform t{k & 3, (k & 4) != 0, (k & 8) != 0};
       auto drawn = render::blockShape(c->block);
       render::transformShape(drawn, t.mirrorX, t.mirrorZ, t.rot);
@@ -366,28 +398,98 @@ void testFill() {
   CHECK(fill("snow_layer", {{"height", 0}}) == Fill::None && fill("snow_layer", {{"height", 2}}) == Fill::Part);
 }
 
-/** 防掉边：一排两格，脚在左边一格上，右边一格还站不站得住。 */
+/** 防掉边：每种方块站上去多高，一排两格时脚在左边一格上，右边一格还站不站得住。 */
 void testStanding() {
-  const auto height = [](const char *name, StateMap states = {}) { return render::standingHeight(block(name, std::move(states))); };
+  const auto height = [](const char *name, StateMap states = {}) { return int(render::standingOn(block(name, std::move(states))).height); };
   CHECK(height("stone") == 16 && height("glass") == 16 && height("oak_slab") == 8 && height("white_carpet") == 1 && height("bed") == 9);
-  CHECK(height("oak_slab", {{"minecraft:vertical_half", "top"s}}) == 16 && height("waterlily") == 1 && height("oak_fence") == 16);
-  for (const char *n : {"air", "water", "flowing_lava", "powder_snow", "torch", "poppy", "wall_sign", "ladder", "rail", "oak_door"})
+  CHECK(height("oak_slab", {{"minecraft:vertical_half", "top"s}}) == 16 && height("waterlily") == 2 && height("soul_sand") == 14);
+  CHECK(height("oak_fence") == 24 && height("fence_gate") == 24 && height("cobblestone_wall") == 24 && height("iron_bars") == 16);
+  CHECK(height("snow_layer", {{"height", 0}}) == 0 && height("snow_layer", {{"height", 1}}) == 2 && height("snow_layer", {{"height", 7}}) == 14);
+  CHECK(height("chest") == 15 && height("lantern", {{"hanging", 0}}) == 8 && height("sea_lantern") == 16 && height("candle_cake") == 8);
+  CHECK(height("big_dripleaf") == 0 && height("big_dripleaf", {{"big_dripleaf_head", 1}, {"big_dripleaf_tilt", "none"s}}) == 15);
+  for (const char *n : {"air", "water", "flowing_lava", "powder_snow", "torch", "colored_torch_red", "poppy", "wall_sign", "ladder", "rail",
+                        "oak_door", "sea_pickle", "end_portal", "pink_petals"})
     CHECK(height(n) == 0);
-  CHECK(height("trapdoor") == 3 && height("trapdoor", {{"open_bit", 1}}) == 0 && height("fence_gate", {{"open_bit", 1}}) == 0);
+  CHECK(height("trapdoor") == 3 && height("trapdoor", {{"open_bit", 1}}) == 16 && height("fence_gate", {{"open_bit", 1}}) == 0);
 
   game::SupportGrid g;
   g.oz = 0, g.ox = 0, g.ly = 63;
+  const auto holds = [&](double feet) { return g.holds(0.2, 0.2, 0.8, 0.8, feet); };
   const auto next = [&](double feet, const char *here, const char *under) {
-    g.here[0] = std::uint8_t(height(here)), g.under[0] = std::uint8_t(height(under));
-    return g.holds(0, 0, feet);
+    g.here[0] = render::standingOn(block(here, {})), g.under[0] = render::standingOn(block(under, {}));
+    return holds(feet);
   };
   CHECK(next(64, "stone", "air") && !next(64, "air", "stone") && !next(64, "air", "air"));        // 平地；低一格；悬空
   CHECK(!next(64, "lava", "stone") && !next(64, "water", "stone") && !next(64, "powder_snow", "stone")); // 同一层的岩浆、水、细雪
   CHECK(!next(64, "torch", "stone") && !next(64, "wall_sign", "air") && next(64, "oak_slab", "air"));    // 火把；半格高的台阶能下去
   CHECK(next(63.5, "air", "stone") && !next(63.5, "air", "oak_slab"));                             // 站在半砖上
-  g.ly = 64; // 站在地毯上：地毯在 64 层，玻璃在下面
+  g.ly = 64; // 站在地毯上：地毯在 64 层，玻璃在下面；站在围墙上：墙在 63 层，高一格半
   CHECK(next(64.0625, "air", "glass") && next(64.0625, "white_carpet", "air") && !next(64.0625, "air", "torch"));
-  CHECK(g.holds(9, 0, 64)); // 没读到的地方不拦
+  CHECK(next(64.5, "air", "cobblestone_wall") && next(64.5, "air", "oak_fence") && !next(64.5, "air", "oak_slab"));
+  CHECK(g.holds(9, 0, 9.6, 0.6, 64)); // 没读到的地方不拦
+
+  // 窄的方块只在自己那一块上站得住：栅栏柱子占中间四格，连着东边的那根横杆伸到格子边上
+  g.under[0] = render::standingOn(block("oak_fence", {}));
+  CHECK(g.holds(0.5, 0.5, 1.1, 1.1, 64.5) && !g.holds(0.65, 0.2, 1.25, 0.8, 64.5));
+  g.under[0] = render::standingOn(block("oak_fence", {}), 2);
+  CHECK(g.holds(0.65, 0.2, 1.25, 0.8, 64.5) && !g.holds(0.2, 0.65, 0.8, 1.25, 64.5) && !g.holds(0, 0.2, 0.3, 0.8, 64.5));
+  const auto arms = [](StateMap states) { return render::standingOn(block("oak_fence", std::move(states)), 15); };
+  CHECK(render::armsFromNeighbours(block("oak_fence", {})) && !render::armsFromNeighbours(block("oak_fence", {{"minecraft:connection_north", 0}})));
+  const auto told = arms({{"minecraft:connection_north", 1}, {"minecraft:connection_east", 0}, {"minecraft:connection_south", 0}, {"minecraft:connection_west", 0}});
+  CHECK(told.part[0].x0 == 6 && told.part[0].x1 == 10 && told.part[1].z0 == 0 && told.part[1].z1 == 10); // 方块自己写着的算数
+}
+
+/**
+ * 防掉边：在随便铺的地面上乱走，脚下一直要有东西（走法照游戏：速度每刻留 0.546，再加上按键的）。看到的地面、速度比真的
+ * 晚一刻，和游戏里一样。
+ */
+void testEdgeGuard() {
+  std::mt19937 rng(7);
+  const auto unit = [&] { return double(rng() % 10001) / 10000; };
+  const char *kFloor[] = {"stone", "stone", "stone", "oak_slab", "glass", "oak_fence", "cobblestone_wall", "chest", "lantern", "air", "torch"};
+  int fell = 0, stuck = 0, moved = 0;
+  for (int round = 0; round < 400; round++) {
+    constexpr int kWide = 24;
+    std::vector<render::Standing> ground(kWide * kWide);
+    const int gaps = int(rng() % 60);
+    const char *odd = kFloor[rng() % std::size(kFloor)];
+    const auto stone = render::standingOn(block("stone", {}));
+    for (auto &g : ground) g = int(rng() % 100) < gaps ? render::standingOn(block(odd, {})) : stone;
+    const double feet = 64, margin = 0.02 + 0.28 * unit(), accel = round % 2 ? 0.13 : 0.1;
+    double x = kWide / 2 + unit(), z = kWide / 2 + unit(), vx = 0, vz = 0, shownX = 0, shownZ = 0, way = unit() * 6.28;
+    const auto around = [&](double px, double pz) {
+      game::EdgeGuard g;
+      g.grid.valid = true, g.grid.ly = 63;
+      g.grid.ox = int(std::floor(px)) - 3, g.grid.oz = int(std::floor(pz)) - 3;
+      for (int i = 0; i < 7; i++)
+        for (int k = 0; k < 7; k++) {
+          const int cx = g.grid.ox + i, cz = g.grid.oz + k;
+          if (cx >= 0 && cz >= 0 && cx < kWide && cz < kWide) g.grid.here[i * 7 + k] = ground[std::size_t(cx * kWide + cz)];
+        }
+      g.x = px, g.z = pz, g.feet = feet, g.margin = margin;
+      return g;
+    };
+    if (!around(x, z).supported(0, 0, 0)) continue; // 一开始脚下就是空的
+    for (int tick = 0; tick < 300; tick++) {
+      if (rng() % 20 == 0) way = unit() * 6.28;
+      const bool walking = rng() % 40 != 0;
+      const double wx = walking ? std::cos(way) : 0, wz = walking ? std::sin(way) : 0;
+      auto g = around(x, z);
+      double gx = wx, gz = wz;
+      if (g.settle()) std::tie(gx, gz) = g.input(wx, wz, shownX, shownZ, accel * 1.4);
+      vx = vx * game::kGroundFriction + gx * accel, vz = vz * game::kGroundFriction + gz * accel;
+      x += vx, z += vz;
+      shownX = vx, shownZ = vz;
+      moved += std::hypot(vx, vz) > 0.05;
+      stuck += walking && std::hypot(vx, vz) < 0.001;
+      if (!around(x, z).supported(0, 0, 0)) {
+        fell++;
+        break;
+      }
+    }
+  }
+  std::printf("  防掉边：走动 %d 刻，停住 %d 刻，掉下去 %d 次\n", moved, stuck, fell);
+  CHECK(fell == 0 && moved > 20000);
 }
 
 void testJoins() {
@@ -416,6 +518,7 @@ int testBlockStates() {
   testPaletteOrder();
   testFill();
   testStanding();
+  testEdgeGuard();
   testCornerShapes();
   testJoins();
   return gFailed;

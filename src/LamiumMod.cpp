@@ -3542,7 +3542,7 @@ private:
         mExtraFiles.clear();
         game::reloadTextures();
         mTextureGen++;
-        std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
+        mIcons.clear(); // made again from the new pictures
         mMenuDirty = true;
       }
       updateUiMode(start);
@@ -5167,9 +5167,9 @@ private:
     for (std::size_t p = 0; p < palette.size(); p++) {
       bool used[render::kTexFaces] = {true, true, true}; // up, down, side: fences, panes and the 2D fallback
       for (const auto &q : shapeOf(int(p)).quads) used[int(q.tex)] = true;
-      const auto tint = render::textureTint(palette[p]);
       for (int f = 0; f < render::kTexFaces; f++) {
         if (!used[f]) continue;
+        const auto tint = render::textureTint(palette[p], render::TexFace(f));
         const auto img = game::blockFaceImage(palette[p], game::BlockFace(f));
         std::string tile(kBytes, '\0');
         for (int y = 0; y < kTile; y++)
@@ -5651,7 +5651,7 @@ private:
         } else if (dye >= 0) {
           for (auto &c : colors) c = (c & 0xFF000000u) | dyeShade(dye, int(c >> 16) & 255, int(c >> 8) & 255, int(c & 255));
         } else if (palette >= 0 && std::size_t(palette) < mExpected.size()) {
-          if (const auto tint = render::textureTint(mExpected[std::size_t(palette)]))
+          if (const auto tint = render::textureTint(mExpected[std::size_t(palette)], render::TexFace(kind)))
             for (auto &c : colors) {
               std::uint32_t out = c & 0xFF000000u;
               for (int shift = 0; shift <= 16; shift += 8)

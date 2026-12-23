@@ -76,7 +76,7 @@ public:
     if (takesColor(c->block.name)) mS.palette.back().color = std::int8_t(dyeFromName(java.name)); // red_bed
     const auto index = std::int32_t(mS.palette.size() - 1);
     // A double chest's half: the other one is clockwise of its facing for the left half, else counter-clockwise.
-    if (java.name == "minecraft:chest" || java.name == "minecraft:trapped_chest") {
+    if (java.name.ends_with("chest")) { // plain, trapped, copper; ender chests have no type
       const auto type = java.props.find("type"), facing = java.props.find("facing");
       if (type != java.props.end() && facing != java.props.end() && type->second != "single") {
         static constexpr std::array<std::string_view, 4> kRound = {"north", "east", "south", "west"};
@@ -150,7 +150,11 @@ public:
 
   void set(std::size_t cell, std::int32_t block, bool wet) {
     mS.blocks[cell] = block;
-    if (!wet) return;
+    if (!mS.blockExtras.empty()) mS.blockExtras.erase(cell); // of a region under this one
+    if (!wet) {
+      if (!mS.waterLayer.empty()) mS.waterLayer[cell] = McStructure::kVoid;
+      return;
+    }
     if (mS.waterLayer.empty()) mS.waterLayer.assign(mS.blocks.size(), McStructure::kVoid);
     mS.waterLayer[cell] = water();
   }

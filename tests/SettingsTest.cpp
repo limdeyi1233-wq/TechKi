@@ -19,17 +19,27 @@ int testSettingsEntities() {
   const auto file = std::filesystem::temp_directory_path() / "lamium_settings_test.json";
   lamium::Settings s;
   s.placement.file = "a.mcstructure";
+  s.placement.world = "AAA=";
   s.placement.dimension = 1;
   s.placedEntitiesFor = "a.mcstructure|3|overworld|1,2,3|0";
   s.placedEntities = {4, 0, 7};
   lamium::schematic::Placement e;
   e.file = "sub/b.litematic";
   e.origin = {-5, 70, 12};
+  e.world = "BBB=";
   e.dimension = 2;
   e.transform.rot = 3;
   e.transform.mirrorZ = true;
   e.visible = false;
   s.extras = {e};
+  s.worlds["AAA="] = {"我的世界", std::nullopt};
+  s.worlds["BBB="] = {"测试", std::nullopt}; // only the extra is there
+  s.worlds["CCC="] = {"没用的", std::nullopt};
+  auto there = e;
+  there.layerMode = lamium::schematic::LayerMode::Below;
+  there.layer = 7;
+  s.worlds["*"] = {"", there};
+  s.placedElsewhere = {{"b|1", {2, 3}}, {"c|1", {0}}};
   s.extrasShown = false;
   s.selX1 = -3, s.selZ2 = 99;
   s.saveName = "仓库";
@@ -42,8 +52,17 @@ int testSettingsEntities() {
   const auto t = lamium::loadSettings(file);
   check(t.placedEntitiesFor == s.placedEntitiesFor, "placedEntitiesFor");
   check(t.placedEntities == s.placedEntities, "placedEntities");
-  check(t.placement.file == "a.mcstructure" && t.placement.dimension == 1, "placement file, dimension");
-  check(t.extras.size() == 1 && t.extras[0].file == "sub/b.litematic" && t.extras[0].origin.x == -5 &&
+  check(t.placement.file == "a.mcstructure" && t.placement.dimension == 1 && t.placement.world == "AAA=",
+        "placement file, world, dimension");
+  check(t.worlds.size() == 3 && t.worlds.at("AAA=").name == "我的世界" && !t.worlds.at("AAA=").placement &&
+            t.worlds.at("BBB=").name == "测试" && t.worlds.count("CCC=") == 0,
+        "the worlds something is in");
+  check(t.worlds.at("*").placement && t.worlds.at("*").placement->world == "*" &&
+            t.worlds.at("*").placement->file == "sub/b.litematic" && t.worlds.at("*").placement->layer == 7 &&
+            t.worlds.at("*").placement->layerMode == lamium::schematic::LayerMode::Below,
+        "the projection kept for another world");
+  check(t.placedElsewhere == s.placedElsewhere, "entities of other placements");
+  check(t.extras.size() == 1 && t.extras[0].file == "sub/b.litematic" && t.extras[0].world == "BBB=" && t.extras[0].origin.x == -5 &&
             t.extras[0].dimension == 2 && t.extras[0].origin.y == 70 && t.extras[0].origin.z == 12 && t.extras[0].transform.rot == 3 &&
             !t.extras[0].transform.mirrorX && t.extras[0].transform.mirrorZ && !t.extras[0].visible,
         "extras");
@@ -54,6 +73,55 @@ int testSettingsEntities() {
             t.replacedIn("sub/b.litematic") == s.replaced["sub/b.litematic"] && t.replacedIn("c.schem").empty(),
         "blocks replaced, for each file");
   std::filesystem::remove(file);
+  return failures;
+}
+
+// A projection is of the world it was put down in, and is there again when the player comes back.
+int testSettingsWorlds() {
+  int failures = 0;
+  auto check = [&](bool ok, const char *what) {
+    if (!ok) std::printf("FAIL worlds: %s\n", what), failures++;
+  };
+  lamium::Settings s;
+  auto &p = s.placement;
+  p.file = "a", p.origin = {1, 2, 3};
+  check(!s.comeInto("A"), "of an older version: not known, shown in all worlds");
+  s.putDown("A", "甲", 0);
+  p.origin = {10, 64, 10}, p.transform.rot = 1;
+  check(p.world == "A" && p.dimension == 0 && s.worlds.at("A").name == "甲" && !s.worlds.at("A").placement, "put down in A");
+  check(!s.comeInto("B") && p.world == "A", "nothing was put down in B: the shown one stays A's");
+  s.putDown("B", "乙", 1); // picked up in B, moved
+  p.origin = {-5, 70, 0}, p.transform.rot = 2, p.file = "b";
+  check(p.world == "B" && p.dimension == 1 && s.worlds.at("A").placement && s.worlds.at("A").placement->origin.x == 10 &&
+            s.worlds.at("A").placement->transform.rot == 1 && s.worlds.at("A").placement->file == "a",
+        "A's stays as it was");
+  check(s.comeInto("A") && p.world == "A" && p.origin.x == 10 && p.transform.rot == 1 && p.file == "a" && p.dimension == 0,
+        "back in A");
+  check(!s.worlds.at("A").placement && s.worlds.at("B").placement && s.worlds.at("B").placement->origin.x == -5, "B's is kept");
+  check(!s.comeInto("A") && !s.comeInto("") && p.world == "A", "again, and the title screen: nothing changes");
+  check(s.comeInto("B") && p.file == "b" && p.origin.x == -5, "back in B");
+  s.putDown("", "", -1); // another file picked on the title screen
+  p.file = "c";
+  check(p.world.empty() && p.dimension == -1 && s.worlds.at("B").placement->file == "b", "on the title screen: of no world yet");
+  check(!s.comeInto("A") && p.file == "c", "it is what the player wants to see, in whichever world comes next");
+  s.putDown("A", "甲二", 0);
+  check(p.file == "c" && !s.worlds.at("A").placement && s.worlds.at("A").name == "甲二", "put down in A: what A had is replaced");
+  check(!s.comeInto("A") && p.file == "c", "and stays so");
+  s.putDown(lamium::schematic::Placement::kServer, "", -1);
+  check(p.world == "*" && s.worlds.at("A").placement && s.comeInto("A") && p.world == "A" && s.worlds.at("*").placement,
+        "a server is a world of its own");
+
+  s.placedEntitiesFor = "x", s.placedEntities = {1};
+  check(!s.trackEntities("x", {}) && s.placedEntities == std::vector<int>{1}, "entities: nothing new");
+  check(s.trackEntities("x", {1, 4}) && s.placedEntities == (std::vector<int>{1, 4}), "entities: one more");
+  check(s.trackEntities("y", {5}) && s.placedEntitiesFor == "y" && s.placedEntities.empty() && s.placedElsewhere.size() == 1 &&
+            s.placedElsewhere[0].second == (std::vector<int>{1, 4, 5}),
+        "entities: moved, the last ones went down where it was");
+  check(!s.trackEntities("z", {}) && s.placedElsewhere.size() == 1, "entities: an empty list is not kept");
+  check(s.trackEntities("x", {}) && s.placedEntities == (std::vector<int>{1, 4, 5}) && s.placedElsewhere.empty(),
+        "entities: moved back");
+  for (int i = 0; i < 100; i++) s.trackEntities("k" + std::to_string(i), {}), s.trackEntities("k" + std::to_string(i), {std::size_t(i)});
+  check(s.placedElsewhere.size() == 40 && s.placedElsewhere.back().first == "k98", "entities: the latest placements only");
   return failures;
 }
 
@@ -75,6 +143,7 @@ int testBadJson() {
   const auto file = dir / "settings.json";
   put(file, R"({"radius":"far","fovY":[1],"showAll":1,"easyRate":12,"saveName":5,"placement":{"file":7,"x":"a","y":9},
               "extras":[{"file":"b.schem","x":null},3],"placedEntities":{"for":2,"done":["a",3]},"replace":{"for":[]},
+              "worlds":{"A":3,"B":{"name":4,"placement":[]},"":{"name":"x"}},"placedElsewhere":[1,{"for":"k","done":["a"]}],
               "replaced":{"a":3,"b":[["x"],["x","y"],["x",1],7],"c":[]}})");
   auto s = lamium::loadSettings(file);
   const lamium::Settings def;

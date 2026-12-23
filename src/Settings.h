@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -13,7 +14,19 @@ namespace lamium {
 
 struct Settings {
   schematic::Placement placement; // the projection everything works on
-  // 多个投影: more projections shown with it (file, place, turn, shown); at most kMaxExtras
+  /** The worlds something was put down in, by Placement::world: the name shown for it, and its projection while the shown
+   *  one (placement) is another world's. */
+  struct World {
+    std::string name;
+    std::optional<schematic::Placement> placement;
+  };
+  std::map<std::string, World> worlds;
+  /** The projection is about to be moved, or changed to another file, by a player in this world and dimension (empty, -1:
+   *  not known): it is of here from now on. If it was in another world, it stays there as it is. */
+  void putDown(const std::string &world, const std::string &name, int dimension);
+  /** The player came into a world. If its own projection was put away for another world's, they change places: true. */
+  bool comeInto(const std::string &world);
+  // 多个投影: more projections shown with it (file, place, turn, shown); at most kMaxExtras in a world
   static constexpr std::size_t kMaxExtras = 8;
   std::vector<schematic::Placement> extras;
   bool extrasShown = true;
@@ -21,6 +34,10 @@ struct Settings {
   // placement): not put down again, not drawn.
   std::string placedEntitiesFor;
   std::vector<int> placedEntities;
+  std::vector<std::pair<std::string, std::vector<int>>> placedElsewhere; // of placements before, the latest last
+  /** The projection is `key` now. `fresh` were put down since the last call, when it still was placedEntitiesFor. True
+   *  when a list changed. */
+  bool trackEntities(const std::string &key, const std::vector<std::size_t> &fresh);
   // Blocks shown and built as another (by name), for each structure file: in the order made.
   using Replaced = std::vector<std::pair<std::string, std::string>>;
   std::map<std::string, Replaced> replaced;

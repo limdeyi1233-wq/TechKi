@@ -10,49 +10,130 @@ namespace lamium {
 using jsonfile::get;
 using nlohmann::json;
 
+namespace {
+
+constexpr std::size_t kMaxKept = 200;       // extras of all worlds; worlds
+constexpr std::size_t kMaxEntityLists = 40; // placements whose entities are remembered
+
+schematic::Placement readPlacement(const json &q) {
+  schematic::Placement p;
+  p.file = get(q, "file", std::string());
+  p.world = get(q, "world", std::string());
+  p.dimension = std::clamp(get(q, "dimension", -1), -1, 2); // before 0.91 always the same word: not known
+  p.origin.x = get(q, "x", 0);
+  p.origin.y = get(q, "y", 64);
+  p.origin.z = get(q, "z", 0);
+  p.transform.rot = get(q, "rot", 0) & 3;
+  p.transform.mirrorX = get(q, "mirrorX", false);
+  p.transform.mirrorZ = get(q, "mirrorZ", false);
+  p.visible = get(q, "visible", true);
+  p.layerMode = static_cast<schematic::LayerMode>(std::clamp(get(q, "layerMode", 0), 0, 2));
+  p.layer = std::max(0, get(q, "layer", 0));
+  return p;
+}
+
+json writePlacement(const schematic::Placement &p) {
+  return {{"file", p.file},
+          {"world", p.world},
+          {"dimension", p.dimension},
+          {"x", p.origin.x},
+          {"y", p.origin.y},
+          {"z", p.origin.z},
+          {"rot", p.transform.rot},
+          {"mirrorX", p.transform.mirrorX},
+          {"mirrorZ", p.transform.mirrorZ},
+          {"visible", p.visible},
+          {"layerMode", static_cast<int>(p.layerMode)},
+          {"layer", p.layer}};
+}
+
+std::vector<int> readIndices(const json &o) {
+  std::vector<int> out;
+  if (auto d = o.find("done"); d != o.end() && d->is_array())
+    for (const auto &v : *d)
+      if (v.is_number_integer() && v.get<int>() >= 0 && out.size() < 4096) out.push_back(v.get<int>());
+  return out;
+}
+
+} // namespace
+
+void Settings::putDown(const std::string &world, const std::string &name, int dimension) {
+  auto &p = placement;
+  if (p.world != world) {
+    if (!p.world.empty()) worlds[p.world].placement = p;
+    p.world = world;
+  }
+  if (!world.empty()) worlds[world] = {name, std::nullopt};
+  p.dimension = dimension;
+}
+
+bool Settings::comeInto(const std::string &world) {
+  auto &p = placement;
+  if (world.empty() || p.world.empty() || p.world == world) return false;
+  const auto it = worlds.find(world);
+  if (it == worlds.end() || !it->second.placement) return false;
+  auto back = std::move(*it->second.placement);
+  it->second.placement.reset();
+  worlds[p.world].placement = std::move(p);
+  p = std::move(back);
+  return true;
+}
+
+bool Settings::trackEntities(const std::string &key, const std::vector<std::size_t> &fresh) {
+  bool changed = false;
+  for (const auto i : fresh)
+    if (placedEntities.size() < 4096 &&
+        std::find(placedEntities.begin(), placedEntities.end(), int(i)) == placedEntities.end()) {
+      placedEntities.push_back(int(i));
+      changed = true;
+    }
+  if (key == placedEntitiesFor) return changed;
+  changed = changed || !placedEntities.empty();
+  if (!placedEntities.empty()) placedElsewhere.emplace_back(std::move(placedEntitiesFor), std::move(placedEntities));
+  if (placedElsewhere.size() > kMaxEntityLists) placedElsewhere.erase(placedElsewhere.begin());
+  placedEntitiesFor = key;
+  placedEntities.clear();
+  const auto it = std::find_if(placedElsewhere.begin(), placedElsewhere.end(), [&](const auto &l) { return l.first == key; });
+  if (it != placedElsewhere.end()) {
+    placedEntities = std::move(it->second);
+    placedElsewhere.erase(it);
+    changed = true;
+  }
+  return changed;
+}
+
 Settings loadSettings(const std::filesystem::path &file) {
   Settings s;
   const auto read = jsonfile::read(file);
   if (!read) return s;
   const json &j = *read;
-  auto &p = s.placement;
-  if (auto it = j.find("placement"); it != j.end() && it->is_object()) {
-    const json &q = *it;
-    p.file = get(q, "file", p.file);
-    p.dimension = std::clamp(get(q, "dimension", -1), -1, 2); // before 0.91 always the same word: not known
-    p.origin.x = get(q, "x", 0);
-    p.origin.y = get(q, "y", 64);
-    p.origin.z = get(q, "z", 0);
-    p.transform.rot = get(q, "rot", 0) & 3;
-    p.transform.mirrorX = get(q, "mirrorX", false);
-    p.transform.mirrorZ = get(q, "mirrorZ", false);
-    p.visible = get(q, "visible", true);
-    p.layerMode = static_cast<schematic::LayerMode>(std::clamp(get(q, "layerMode", 0), 0, 2));
-    p.layer = std::max(0, get(q, "layer", 0));
-  }
+  if (auto it = j.find("placement"); it != j.end() && it->is_object()) s.placement = readPlacement(*it);
+  if (auto it = j.find("worlds"); it != j.end() && it->is_object())
+    for (const auto &[id, w] : it->items()) {
+      if (id.empty() || !w.is_object() || s.worlds.size() >= kMaxKept) continue;
+      auto &to = s.worlds[id];
+      to.name = get(w, "name", std::string());
+      if (auto q = w.find("placement"); q != w.end() && q->is_object() && id != s.placement.world) {
+        to.placement = readPlacement(*q);
+        to.placement->world = id;
+      }
+    }
   if (auto it = j.find("extras"); it != j.end() && it->is_array())
     for (const auto &q : *it) {
-      if (!q.is_object() || s.extras.size() >= Settings::kMaxExtras) continue;
-      schematic::Placement e;
-      e.file = get(q, "file", std::string());
-      e.dimension = std::clamp(get(q, "dimension", -1), -1, 2);
-      e.origin.x = get(q, "x", 0);
-      e.origin.y = get(q, "y", 64);
-      e.origin.z = get(q, "z", 0);
-      e.transform.rot = get(q, "rot", 0) & 3;
-      e.transform.mirrorX = get(q, "mirrorX", false);
-      e.transform.mirrorZ = get(q, "mirrorZ", false);
-      e.visible = get(q, "visible", true);
-      if (!e.file.empty()) s.extras.push_back(std::move(e));
+      if (!q.is_object() || s.extras.size() >= kMaxKept) continue;
+      if (auto e = readPlacement(q); !e.file.empty()) s.extras.push_back(std::move(e));
     }
   s.extrasShown = get(j, "extrasShown", s.extrasShown);
   if (auto it = j.find("placedEntities"); it != j.end() && it->is_object()) {
     s.placedEntitiesFor = get(*it, "for", std::string());
-    if (auto d = it->find("done"); d != it->end() && d->is_array())
-      for (const auto &v : *d)
-        if (v.is_number_integer() && v.get<int>() >= 0 && s.placedEntities.size() < 4096)
-          s.placedEntities.push_back(v.get<int>());
+    s.placedEntities = readIndices(*it);
   }
+  if (auto it = j.find("placedElsewhere"); it != j.end() && it->is_array())
+    for (const auto &q : *it) {
+      if (!q.is_object() || s.placedElsewhere.size() >= kMaxEntityLists) continue;
+      auto key = get(q, "for", std::string());
+      if (auto done = readIndices(q); !done.empty()) s.placedElsewhere.emplace_back(std::move(key), std::move(done));
+    }
   const auto readReplaced = [&](const std::string &file, const json &pairs) {
     if (file.empty() || !pairs.is_array() || s.replaced.size() >= 500) return;
     Settings::Replaced list;
@@ -200,35 +281,27 @@ Settings loadSettings(const std::filesystem::path &file) {
 }
 
 bool saveSettings(const std::filesystem::path &file, const Settings &s) {
-  const auto &p = s.placement;
   json extrasJson = json::array();
-  for (const auto &e : s.extras)
-    extrasJson.push_back({{"file", e.file},
-                          {"dimension", e.dimension},
-                          {"x", e.origin.x},
-                          {"y", e.origin.y},
-                          {"z", e.origin.z},
-                          {"rot", e.transform.rot},
-                          {"mirrorX", e.transform.mirrorX},
-                          {"mirrorZ", e.transform.mirrorZ},
-                          {"visible", e.visible}});
+  for (const auto &e : s.extras) extrasJson.push_back(writePlacement(e));
+  json worldsJson = json::object();
+  for (const auto &[id, w] : s.worlds) { // those nothing is in any more are left out
+    const bool used = w.placement || s.placement.world == id ||
+                      std::any_of(s.extras.begin(), s.extras.end(), [&](const auto &e) { return e.world == id; });
+    if (id.empty() || !used) continue;
+    json o = {{"name", w.name}};
+    if (w.placement) o["placement"] = writePlacement(*w.placement);
+    worldsJson[id] = std::move(o);
+  }
+  json listsJson = json::array();
+  for (const auto &[key, done] : s.placedElsewhere) listsJson.push_back({{"for", key}, {"done", done}});
   json replacedJson = json::object();
   for (const auto &[file, pairs] : s.replaced)
     if (!file.empty() && !pairs.empty()) replacedJson[file] = pairs;
   json j = {
-      {"placement",
-       {{"file", p.file},
-        {"dimension", p.dimension},
-        {"x", p.origin.x},
-        {"y", p.origin.y},
-        {"z", p.origin.z},
-        {"rot", p.transform.rot},
-        {"mirrorX", p.transform.mirrorX},
-        {"mirrorZ", p.transform.mirrorZ},
-        {"visible", p.visible},
-        {"layerMode", static_cast<int>(p.layerMode)},
-        {"layer", p.layer}}},
+      {"placement", writePlacement(s.placement)},
+      {"worlds", worldsJson},
       {"placedEntities", {{"for", s.placedEntitiesFor}, {"done", s.placedEntities}}},
+      {"placedElsewhere", listsJson},
       {"extras", extrasJson},
       {"extrasShown", s.extrasShown},
       {"replaced", replacedJson},

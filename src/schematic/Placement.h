@@ -31,7 +31,11 @@ struct Transform {
 };
 
 struct Placement {
+  /** Any server's word for `world`: they cannot be told apart. */
+  static constexpr const char *kServer = "*";
+
   std::string file; // relative to the schematics folder
+  std::string world;  // the one it was put down in: a local one's folder, kServer; empty: not known, shown in all
   int dimension = -1; // the one it was put down in: 0 overworld, 1 nether, 2 the end; -1 not known: shown in all
   Vec3i origin;
   Transform transform;

@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -884,8 +885,10 @@ std::atomic<std::uint64_t> gSweepTaps{0}, gSwept{0};
 struct SweepTried {
   int times = 0;
   int rest = 0; // 那几下之后还差几个（Click::rest）：变了就是加上去了，重新算
+  std::int64_t at = 0; // 最近那下的时间：隔得久了，是玩家自己拆掉的
   std::vector<schematic::Vec3i> supports;
 };
+constexpr std::int64_t kTriedNs = 30000000000;
 std::unordered_map<std::uint64_t, SweepTried> gSweepTried; // 客户端线程
 std::atomic<std::uint64_t> gSweepLost{0};                  // 放了没留下的次数
 std::string gSweepLostNote;                                 // gMutex：最近一次是哪格、点的什么
@@ -1351,12 +1354,17 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
   // 点过却没留下的格子：这次别点上次点的那些方块
   const auto avoidFor = [&](const se::Decision &t) {
     const auto it = gSweepTried.find(cellKey(t.target.x, t.target.y, t.target.z));
-    if (it != gSweepTried.end() && it->second.times >= 1 && it->second.rest == t.click.rest) q.avoid = it->second.supports;
+    if (it != gSweepTried.end() && it->second.times >= 1 && it->second.rest == t.click.rest && now - it->second.at < kTriedNs)
+      q.avoid = it->second.supports;
   };
   auto d = decideFor(c, plan, q, true, skip);
   if (d.action == se::Action::Redirect && q.avoid.empty()) {
     avoidFor(d);
-    if (!q.avoid.empty()) d = decideFor(c, plan, q, true, skip);
+    if (!q.avoid.empty()) {
+      auto other = decideFor(c, plan, q, true, skip);
+      if (other.action == se::Action::Redirect && other.target == d.target) d = std::move(other);
+      else q.avoid.clear(); // 能点的都点过了：还照原来的点
+    }
   }
   // 现在放不下的（方向一定会错的也是）：要等旁边那格的，旁边那格马上能放（物品在手上或快捷栏里）就先放它；不然这一下
   // 不白按，放射线后面的
@@ -1402,7 +1410,8 @@ bool sweepPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, boo
     // 记下点的哪个方块：这格要是过一会儿还缺着（sweepWants 又看中它），下次换一个点
     if (gSweepTried.size() > 4096) gSweepTried.clear();
     auto &t = gSweepTried[cellKey(d.target.x, d.target.y, d.target.z)];
-    if (std::exchange(t.rest, d.click.rest) != d.click.rest) t.times = 0, t.supports.clear();
+    if (std::exchange(t.rest, d.click.rest) != d.click.rest || now - t.at > kTriedNs) t.times = 0, t.supports.clear();
+    t.at = now;
     if (std::find(t.supports.begin(), t.supports.end(), d.click.support) == t.supports.end())
       t.supports.push_back(d.click.support);
     if (++t.times >= 2) {
@@ -1733,9 +1742,16 @@ std::atomic_bool gHandOn{false};
 std::atomic_int gHandRate{8}; // 每秒放几个
 std::shared_ptr<const std::vector<HandOp>> gHandOps; // gMutex
 std::uint64_t gHandPlaced = 0, gHandFailed = 0;      // gMutex
-std::unordered_map<std::uint64_t, int> gHandFails;  // gMutex：格子（handKey）点了几次游戏没放
-std::unordered_set<std::uint64_t> gHandGaveUp;       // gMutex：不再点的
-std::set<std::array<int, 3>> gHandGaveUpCells;       // gMutex：其中的方块格子
+// 点了没放成的格子（handKey）：游戏没放两次（人、生物挡着……），或者放了又没了四次（服务器没收下：反作弊、没权限），
+// 就先不点它，20 秒后再试，还不行就等得更久
+struct HandFail {
+  int refused = 0;  // 游戏没放
+  int vanished = 0; // 游戏也放了、过后又缺
+  int gaveUp = 0;
+  std::int64_t last = 0, until = 0; // 最近一次；到这个时间前不点
+};
+std::unordered_map<std::uint64_t, HandFail> gHandFails;   // gMutex
+std::map<std::array<int, 3>, std::int64_t> gHandGaveUp;   // gMutex：其中不点的方块格子，到什么时候
 std::string gHandNote;                               // gMutex：在等什么
 // 只在客户端线程：
 double gHandBudget = 0;          // 攒下能放的份数（按设的速度攒，最多 0.25 秒的量）
@@ -1744,7 +1760,6 @@ std::string gHandWant;      // 叫服务器那边拿到手上的
 std::int64_t gHandWantAt = 0;
 std::unordered_map<std::string, std::int64_t> gHandSkip; // 拿不到手上的物品：到这个时间前先放别的
 std::unordered_map<std::uint64_t, std::int64_t> gHandTried; // 刚点过的格子：等世界里那格变过来
-std::unordered_map<std::uint64_t, int> gHandVanished;       // gMutex：点了游戏也放了、过后又缺的次数（服务器没收下）
 
 /** rest：点这一下以后那格还差几个（要叠好几个的，每一个分开算）。 */
 std::uint64_t handKey(const HandOp &op, int rest) {
@@ -1857,13 +1872,17 @@ HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bo
   }
   const auto key = handKey(*pick, pickClick.rest);
   gHandTried[key] = now;
-  // 放下了又出现在缺的里：服务器没收下（反作弊、没权限），四次以后不再点
   std::lock_guard lock(gMutex);
-  const bool vanished = r && pick->palette >= 0 && ++gHandVanished[key] >= 4;
   (r ? gHandPlaced : gHandFailed)++;
-  if (((!r && ++gHandFails[key] >= 2) || vanished) && gHandGaveUp.size() < 4096) {
-    gHandGaveUp.insert(key);
-    if (pick->palette >= 0) gHandGaveUpCells.insert({pick->cell.x, pick->cell.y, pick->cell.z});
+  if (gHandFails.size() > 8192) std::erase_if(gHandFails, [&](const auto &kv) { return now > kv.second.last + 60000000000; });
+  auto &f = gHandFails[key];
+  if (now - std::max(f.last, f.until) > 60000000000) f = {}; // 隔了这么久：是玩家拆了重新放
+  f.last = now;
+  (r ? f.vanished : f.refused)++;
+  if (f.refused >= 2 || (f.vanished >= 4 && pick->palette >= 0)) {
+    f.refused = f.vanished = 0;
+    f.until = now + (20000000000LL << std::min(f.gaveUp++, 3));
+    if (pick->palette >= 0) gHandGaveUp[{pick->cell.x, pick->cell.y, pick->cell.z}] = f.until;
   }
   return r ? HandStep::Placed : HandStep::Failed;
 }
@@ -1880,7 +1899,8 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
     std::lock_guard lock(gMutex);
     ops = gHandOps;
     done = gDone;
-    gaveUp = gHandGaveUp;
+    for (const auto &[key, f] : gHandFails)
+      if (now < f.until) gaveUp.insert(key);
   }
   if (!ops || ops->empty()) {
     gHandIdleUntil = now + 1000000000;
@@ -2145,8 +2165,12 @@ void setHandOps(std::vector<HandOp> ops) {
 bool handReady() { return gHooked && input::tapsReady(); }
 
 std::set<std::array<int, 3>> handGaveUp() {
+  const auto now = nowNs();
+  std::set<std::array<int, 3>> out;
   std::lock_guard lock(gMutex);
-  return gHandGaveUpCells;
+  std::erase_if(gHandGaveUp, [&](const auto &kv) { return now >= kv.second; });
+  for (const auto &[cell, until] : gHandGaveUp) out.insert(out.end(), cell);
+  return out;
 }
 
 std::string handStatus() {
@@ -2317,12 +2341,12 @@ void setPlan(std::shared_ptr<const Plan> plan) {
   std::lock_guard lock(gMutex);
   if (plan && plan->structure) { // 换了结构或摆放：放下的实体重新算
     const auto &p = plan->placement;
-    char key[128];
-    std::snprintf(key, sizeof(key), "%d,%d,%d|%d%d%d", p.origin.x, p.origin.y, p.origin.z, p.transform.rot,
-                  int(p.transform.mirrorX), int(p.transform.mirrorZ));
-    if (gDoneFor != key || gDoneStructure.lock() != plan->structure) {
-      gDone.clear(), gDoneFor = key, gDoneStructure = plan->structure;
-      gHandFails.clear(), gHandGaveUp.clear(), gHandGaveUpCells.clear(), gHandVanished.clear();
+    char at[128];
+    std::snprintf(at, sizeof(at), "%d,%d,%d|%d%d%d|%d|", p.origin.x, p.origin.y, p.origin.z, p.transform.rot,
+                  int(p.transform.mirrorX), int(p.transform.mirrorZ), p.dimension);
+    if (auto key = at + p.world; gDoneFor != key || gDoneStructure.lock() != plan->structure) {
+      gDone.clear(), gDoneFor = std::move(key), gDoneStructure = plan->structure;
+      gHandFails.clear(), gHandGaveUp.clear();
     }
   }
   if (plan && (!gPlan || gPlan->handles != plan->handles)) gWantMap = true; // 换了世界：方块、物品都是新做的

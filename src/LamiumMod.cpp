@@ -354,10 +354,23 @@ public:
         mFigures = loadFigures(figuresFile());
         mFigSel = 0;
         mFiguresGen++;
+        mExtraSel = 0;
         menu = true;
       }
-      if (info.valid) mDimension = info.dimension;
-      else if (worldId.empty()) mDimension = -1;
+      if (open && !worldId.empty()) mWorldFilesSeen = true;
+      if (worldId.empty() && (!info.valid || mWorldFilesSeen)) mDimension = -1; // the last tick was in the one just left
+      else if (info.valid) mDimension = info.dimension;
+      // No local world is open, yet one is drawn: a server. Not at once: the last world's files close a little before.
+      const bool server = open && worldId.empty() && cam.valid && !info.valid && !game::server::inLocalWorld() &&
+                          !game::screen::outOfWorld();
+      mServerSeen = server ? std::min(mServerSeen + 1, 3) : 0;
+      if (mSettings.comeInto(worldHere())) { // what was shown here last time, for what was put down elsewhere since
+        const auto &p = mSettings.placement;
+        saveSettings(settingsFile(), mSettings);
+        notes.push_back("换回了这个世界里的投影：" + p.file + "，" + std::to_string(p.origin.x) + ", " +
+                        std::to_string(p.origin.y) + ", " + std::to_string(p.origin.z));
+        menu = true;
+      }
 
       if (s.waypoints && s.deathPoints && info.valid && info.died && !worldId.empty()) {
         const std::array<int, 4> key{info.deathX, info.deathY, info.deathZ, info.deathDimension};
@@ -876,15 +889,18 @@ private:
   // Waypoints, under mMutex: the open world's list, the selected one, the player's dimension.
   std::string mWorldId;
   bool mWorldKnown = false;
+  bool mWorldFilesSeen = false; // a world's files were found open once: when none are, no world of this device is open
   int mWorldMisses = 0; // times in a row it could not be looked up
   std::string mWorldName;
   WorldWaypoints mWp;
   int mWpSel = 0;
   int mExtraSel = 0; // 多个投影: the one picked in the menu (under mMutex)
   int mDimension = -1;
-  std::string mElsewhereTold; // the last projection that was said to be in another dimension
+  int mServerSeen = 0;        // seconds a world was drawn while none of this device's was open, at most 3
+  std::string mElsewhereWhy;  // whyElsewhere() in this round (worker thread)
+  std::string mElsewhereTold; // the last projection that was said to be elsewhere, and where that was said
   bool mObserversQuiet = false; // 放置时侦测器不触发: on for the projection now (worker thread)
-  std::atomic_bool mElsewhere{false}; // the shown projection was put down in another dimension than the player is in
+  std::atomic_bool mElsewhere{false}; // the projection was put down in another world or dimension than the player is in
   std::atomic_bool mAddWaypoint{false};
   std::atomic_bool mWpMoveHere{false};
   // Shapes, under mMutex: the open world's, the selected one, a count bumped with each change.
@@ -1239,13 +1255,17 @@ private:
     using Item = MenuItem;
     Settings s;
     std::vector<std::string> files;
+    std::vector<std::size_t> extras;
     int extraSel = 0, dimension = -1;
+    bool elsewhere = false;
     {
       std::lock_guard lock(mMutex);
       s = mSettings;
       files = mFiles;
+      extras = extrasListed();
       extraSel = mExtraSel;
       dimension = mDimension;
+      elsewhere = !whyElsewhere().empty() && (!worldHere().empty() || mDimension >= 0);
     }
     const auto &p = s.placement;
     int fileIndex = 0;
@@ -1301,7 +1321,8 @@ private:
              "（可以建子文件夹；压缩包先解压）。手机「Download」文件夹里的也会列出来（前面带「下载/」，启动器能读到时）"},
         {"place", "结构文件", "hotReload", "热加载", ConfigType::Toggle, b(s.hotReload), "", "",
          "打开：放进新的结构文件会自动出现在列表里，正在用的文件被改过或换掉会自动重新读取（每 2 秒查一次）"},
-        {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "", ""},
+        {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "",
+         "每个世界记着自己的投影：到别的世界换文件、挪位置，这个世界里的不变，回来还在原处"},
         {"place", "位置", "moveSaved", "移到存的时候的位置", ConfigType::Button, "", "", "",
          "回到这个结构文件存下来时在世界里的地方（不转、不镜像）；TechKi 存的 .sgpk、TechKi 或结构方块存的 .mcstructure "
          "记着位置。分块存的几个 .mcstructure 各自按一下，就拼在原处"},
@@ -1637,23 +1658,29 @@ private:
       items.push_back({"shape", "样子", "shDelete", "删除这个形状", ConfigType::Button, "", "", "", ""});
     }
 
+    if (elsewhere)
+      items.insert(std::find_if(items.begin(), items.end(), [](const Item &i) { return i.key == "moveHere"; }) + 1,
+                   {"place", "位置", "placeHere", "把投影拿到这里（坐标不变）", ConfigType::Button, "", "", "",
+                    "投影不在这个世界或维度里，所以现在不显示；按一下就放在这里的同一个坐标"});
     { // 多个投影
       items.push_back({"place", "其他投影", "extrasShown", "显示其他投影", ConfigType::Toggle, b(s.extrasShown), "", "",
                        "列表里的投影和当前投影一起显示。它们只画缺的方块（3D 绘制时带材质，不然画线框），放对了的不画，"
                        "外框淡紫色、上面写着文件名；轻松放置、打印机、粘贴、错误列表、材料清单只对当前投影"});
       items.push_back({"place", "其他投影", "extraAdd", "把当前投影留一份在这里", ConfigType::Button, "", "", "",
                        "当前投影（文件、位置、方向）加进列表，一直显示在原地；然后在上面换文件或挪位置，"
-                       "就是另一个投影。最多 8 个，按世界不分开"});
-      if (!s.extras.empty()) {
+                       "就是另一个投影。每个世界最多 8 个"});
+      if (!extras.empty()) {
         std::vector<std::string> names;
-        for (const auto &e : s.extras)
+        for (const auto i : extras) {
+          const auto &e = s.extras[i];
           names.push_back(e.file + " @ " + std::to_string(e.origin.x) + "," + std::to_string(e.origin.y) + "," +
                           std::to_string(e.origin.z) +
                           (sameDimension(e.dimension, dimension) ? std::string()
                                                                  : std::string("（") + dimensionName(e.dimension) + "）") +
                           (e.visible ? "" : "（隐藏）"));
-        const int sel = std::clamp(extraSel, 0, int(s.extras.size()) - 1);
-        const auto &e = s.extras[std::size_t(sel)];
+        }
+        const int sel = std::clamp(extraSel, 0, int(extras.size()) - 1);
+        const auto &e = s.extras[extras[std::size_t(sel)]];
         items.push_back({"place", "投影列表", "extraSel", "选一个", ConfigType::Radio, std::to_string(sel), joinOptions(names),
                          "", ""});
         items.push_back({"place", "投影列表", "extraVisible", "显示这一个", ConfigType::Toggle, b(e.visible), "", "", ""});
@@ -1895,6 +1922,8 @@ private:
     if (key == "mirrorX") return parseBool(value) != p.transform.mirrorX;
     if (key == "mirrorZ") return parseBool(value) != p.transform.mirrorZ;
     if (key == "file") return v && *v >= 0 && std::size_t(*v) < mFiles.size() && mFiles[std::size_t(*v)] != p.file;
+    if (key == "layerMode") return v && *v != int(p.layerMode);
+    if (key == "layer") return v && *v != p.layer;
     return true; // moveHere
   }
 
@@ -1937,8 +1966,8 @@ private:
       editWaypoint(key, value);
       return;
     }
-    if (key == "moveHere" || key == "moveSaved" || key == "file" || key == "x" || key == "y" || key == "z" ||
-        key == "rot" || key == "mirrorX" || key == "mirrorZ" || key == "extraSwap") {
+    if (key == "moveHere" || key == "moveSaved" || key == "placeHere" || key == "file" || key == "x" || key == "y" ||
+        key == "z" || key == "rot" || key == "mirrorX" || key == "mirrorZ" || key == "extraSwap") {
       std::lock_guard lock(mMutex);
       if (mSettings.locked && changesPlacement(key, value)) {
         mNotice = "投影已锁定：先关掉菜单里的「锁定投影位置」再改";
@@ -2041,12 +2070,22 @@ private:
     }
     std::lock_guard lock(mMutex);
     auto &p = mSettings.placement;
-    const auto change = [&](auto &what, const auto &to) { // of the projection: it is put down in this dimension then
+    const auto change = [&](auto &what, const auto &to) { // of the projection: it is put down here then
       if (what == to) return;
+      changeHere(true, static_cast<const void *>(&what) == &p.file);
       what = to;
-      p.dimension = mDimension;
     };
-    if (key == "file") {
+    if ((key == "rot" || key == "mirrorX" || key == "mirrorZ" || key == "layerMode" || key == "layer" || key == "layerUp" ||
+         key == "layerDown") &&
+        changesPlacement(key, value))
+      changeHere(false);
+    if (key == "placeHere") {
+      changeHere(true);
+      mNotice = "投影拿到这里了：" + std::to_string(p.origin.x) + ", " + std::to_string(p.origin.y) + ", " +
+                std::to_string(p.origin.z);
+      mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      mMenuDirty = true;
+    } else if (key == "file") {
       if (auto i = parseInt(value); i && *i >= 0 && std::size_t(*i) < mFiles.size()) change(p.file, mFiles[std::size_t(*i)]);
     } else if (key == "x") {
       if (auto v = parseInt(value)) change(p.origin.x, *v);
@@ -2230,6 +2269,7 @@ private:
     } else if (key == "extraAdd" || key == "extraSel" || key == "extraVisible" || key == "extraSwap" ||
                key == "extraDelete") {
       auto &list = mSettings.extras;
+      auto listed = extrasListed(); // mExtraSel counts these
       auto say = [&](std::string t) {
         mNotice = std::move(t);
         mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -2237,42 +2277,54 @@ private:
       mMenuDirty = true;
       if (key == "extraAdd") {
         if (p.file.empty()) return say("还没有当前投影");
-        if (list.size() >= Settings::kMaxExtras) return say("其他投影最多 8 个：先删掉一个");
+        if (!inThisWorld(p.world) && !worldHere().empty()) return say(whyElsewhere() + "：先把它拿到这里来");
+        if (listed.size() >= Settings::kMaxExtras) return say("其他投影最多 8 个：先删掉一个");
         schematic::Placement e = p;
         e.visible = true;
         e.layerMode = schematic::LayerMode::All;
         e.layer = 0;
         list.push_back(std::move(e));
-        mExtraSel = int(list.size()) - 1;
+        mExtraSel = int(listed.size());
         mSettings.extrasShown = true;
-        say("已留一份在原地（其他投影 " + std::to_string(list.size()) + " 个）：现在换文件或挪位置就是另一个投影");
-      } else if (list.empty()) {
+        say("已留一份在原地（其他投影 " + std::to_string(listed.size() + 1) +
+            " 个）：现在换文件或挪位置就是另一个投影");
+      } else if (listed.empty()) {
         return;
       } else {
-        const int sel = std::clamp(mExtraSel, 0, int(list.size()) - 1);
-        auto &e = list[std::size_t(sel)];
+        const int sel = std::clamp(mExtraSel, 0, int(listed.size()) - 1);
+        const auto at = listed[std::size_t(sel)];
+        auto &e = list[at];
         if (key == "extraSel") {
-          if (auto v = parseInt(value)) mExtraSel = std::clamp(*v, 0, int(list.size()) - 1);
+          if (auto v = parseInt(value)) mExtraSel = std::clamp(*v, 0, int(listed.size()) - 1);
         } else if (key == "extraVisible") {
           e.visible = parseBool(value);
         } else if (key == "extraSwap") {
+          const bool stays = !inThisWorld(p.world) && !worldHere().empty(); // another world's: it is left there
+          if (stays) mSettings.putDown(worldHere(), mWorldName, mDimension);
           schematic::Placement now = p;
           p.file = e.file;
+          p.world = e.world;
           p.origin = e.origin;
           p.dimension = e.dimension;
           p.transform = e.transform;
           p.layerMode = schematic::LayerMode::All;
           p.layer = 0;
-          e.file = now.file;
-          e.origin = now.origin;
-          e.dimension = now.dimension;
-          e.transform = now.transform;
-          e.visible = true;
-          say("当前投影换成了 " + p.file + "，原来的 " + now.file + " 放进了列表");
+          if (stays) {
+            say("当前投影换成了 " + p.file);
+            list.erase(list.begin() + std::ptrdiff_t(at));
+          } else {
+            e.file = now.file;
+            e.world = now.world;
+            e.origin = now.origin;
+            e.dimension = now.dimension;
+            e.transform = now.transform;
+            e.visible = true;
+            say("当前投影换成了 " + p.file + "，原来的 " + now.file + " 放进了列表");
+          }
         } else {
           say("已删掉 " + e.file);
-          list.erase(list.begin() + sel);
-          mExtraSel = std::clamp(sel, 0, std::max(0, int(list.size()) - 1));
+          list.erase(list.begin() + std::ptrdiff_t(at));
+          mExtraSel = std::clamp(sel, 0, std::max(0, int(listed.size()) - 2));
         }
       }
     } else if (key == "selShow") {
@@ -3301,15 +3353,52 @@ private:
   /** Whether what was put down in one dimension (-1: not known) belongs in the one the player is in. */
   static bool sameDimension(int of, int now) { return of < 0 || now < 0 || of == now; }
 
-  /** The dimension the player is in, -1 on a server and before it is known. */
-  int dimensionNow() {
-    std::lock_guard lock(mMutex);
-    return mDimension;
+  static constexpr const char *kBringHere =
+      "：这里不显示。要拿过来，按「投影」页的「把投影移到我脚下」或「把投影拿到这里（坐标不变）」";
+
+  /** The world the player is in, as Placement::world: empty on the title screen, and when it cannot be told. mMutex held. */
+  std::string worldHere() const {
+    return !mWorldId.empty() ? mWorldId : mServerSeen >= 3 ? std::string(schematic::Placement::kServer) : std::string();
   }
 
-  /** "投影在主世界", for what does not work from here. */
-  static std::string elsewhereNote(const Settings &s) {
-    return std::string("投影在") + dimensionName(s.placement.dimension) + "，你在别的维度";
+  /** Whether what was put down in this world (Placement::world) is where the player is. mMutex held. */
+  bool inThisWorld(const std::string &world) const {
+    if (world.empty() || !mWorldKnown) return true; // not known
+    return world == schematic::Placement::kServer ? mWorldId.empty() : world == mWorldId;
+  }
+
+  /** Why the projection is not shown here: "投影在下界，你在别的维度". Empty when it is. mMutex held. */
+  std::string whyElsewhere() const {
+    const auto &p = mSettings.placement;
+    if (!inThisWorld(p.world)) {
+      if (p.world == schematic::Placement::kServer) return "投影是在服务器上放的，不在这个世界";
+      const auto it = mSettings.worlds.find(p.world);
+      return "投影在世界「" + (it != mSettings.worlds.end() && !it->second.name.empty() ? it->second.name : p.world) + "」里，" +
+             (mWorldId.empty() ? "不在这里" : "不在这个世界");
+    }
+    if (!sameDimension(p.dimension, mDimension))
+      return std::string("投影在") + dimensionName(p.dimension) + "，你在别的维度";
+    return {};
+  }
+
+  /** 其他投影: which of Settings::extras are this world's (on the title screen: the shown projection's). mMutex held. */
+  std::vector<std::size_t> extrasListed() const {
+    const auto here = worldHere();
+    const auto &of = here.empty() ? mSettings.placement.world : here;
+    std::vector<std::size_t> out;
+    for (std::size_t i = 0; i < mSettings.extras.size(); i++)
+      if (const auto &w = mSettings.extras[i].world; w.empty() || of.empty() || w == of) out.push_back(i);
+    return out;
+  }
+
+  /**
+   * Before the projection is changed. Moved or another file (`place`): it is put down here now. Turned, another layer: it
+   * is brought here only if it is another world's, whose own stays as it was. mMutex held.
+   */
+  void changeHere(bool place, bool otherFile = false) {
+    const auto here = worldHere();
+    if (here.empty() && mDimension < 0 && !otherFile) return; // from the title screen: it stays where it is
+    if (place || (!here.empty() && !inThisWorld(mSettings.placement.world))) mSettings.putDown(here, mWorldName, mDimension);
   }
 
   /** "0.87.1 · 1.26.66": this version, and the game version this package is for. */
@@ -3338,8 +3427,8 @@ private:
     auto f = feetBlock(cam);
     {
       std::lock_guard lock(mMutex);
+      changeHere(true);
       mSettings.placement.origin = {f.x, f.y + 1, f.z}; // bottom layer at the feet
-      mSettings.placement.dimension = mDimension;
       saveSettings(settingsFile(), mSettings);
     }
     mRescan = true; // refresh the X/Y/Z fields in the menu
@@ -3619,18 +3708,27 @@ private:
         submitHud(mModuleOn ? wrongPackageFrame(wrong) : std::vector<DrawCommand>{});
       } else if (mModuleOn) {
         Settings s;
+        std::string here;
+        bool inWorld = false;
         {
           std::lock_guard lock(mMutex);
           s = mSettings;
-          mElsewhere = !sameDimension(s.placement.dimension, mDimension);
+          here = worldHere();
+          inWorld = !here.empty() || mDimension >= 0;
+          if (auto why = whyElsewhere(); why != mElsewhereWhy) {
+            mElsewhereWhy = std::move(why);
+            mMenuDirty = true; // the button that brings it here
+          }
+          mElsewhere = !mElsewhereWhy.empty();
         }
         auto lf = ensureLoaded(s.placement.file);
-        if (mElsewhere && lf->structure && projectionsOn()) { // said once, not on every way through a portal
+        if (mElsewhere && inWorld && lf->structure && projectionsOn()) { // said once, not on every way through a portal
           const auto &o = s.placement.origin;
-          auto which = s.placement.file + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," + std::to_string(o.z);
+          auto which = here + "|" + s.placement.file + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," +
+                       std::to_string(o.z);
           if (which != mElsewhereTold) {
             mElsewhereTold = std::move(which);
-            notice(elsewhereNote(s) + "：这里不显示。要挪过来，按「投影」页的「把投影移到我脚下」");
+            notice(mElsewhereWhy + kBringHere);
           }
         }
         if (lf->structure) { // the layer slider ends at the structure's top layer
@@ -3655,7 +3753,7 @@ private:
             notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（菜单「放置」页）"
                    : !game::easy::handReady()    ? "扫放：自动按键没挂上，用不了"
                    : !projectionsOn()            ? "扫放：开了，不过投影现在隐藏着"
-                   : !projectionShown()          ? "扫放：开了，不过" + elsewhereNote(s)
+                   : !projectionShown()          ? "扫放：开了，不过" + mElsewhereWhy
                                                  : "扫放：开了。准星扫到投影里缺的格子就放，再点一下关掉");
         }
         game::easy::setSweep(sweeping(s), s.flipForward);
@@ -3989,12 +4087,11 @@ private:
       y += 26;
       text(out, x, y, "投影离你太远，看不到：走过去，或者按「投影」页的「把投影移到我脚下」", kYellow, 20);
     }
+    std::string hiddenWhy;
     if (lf.structure && !projectionShown()) {
       y += 26;
-      text(out, x, y,
-           projectionsOn() ? elsewhereNote(s) + "：这里不显示。要挪过来，按「投影」页的「把投影移到我脚下」"
-                           : "投影已隐藏：点屏幕上的「投影」开关显示",
-           kYellow, 20);
+      hiddenWhy = projectionsOn() ? mElsewhereWhy + kBringHere : "投影已隐藏：点屏幕上的「投影」开关显示";
+      text(out, x, y, hiddenWhy, kYellow, 20);
     }
     if (!mExtraViews.empty()) {
       y += 26;
@@ -4205,8 +4302,10 @@ private:
       std::lock_guard lock(mMutex);
       if (!mNotice.empty() && std::chrono::steady_clock::now() < mNoticeUntil) {
         activeNotice = mNotice;
-        y += 26;
-        text(out, x, y, mNotice, kYellow, 20);
+        if (mNotice != hiddenWhy) { // else it is there already
+          y += 26;
+          text(out, x, y, mNotice, kYellow, 20);
+        }
       }
       if (!mLastDump.empty() && (s.debugText || !cam.valid)) {
         y += 24;
@@ -4779,11 +4878,12 @@ private:
     return out;
   }
 
-  /** Which structure and placement Settings::placedEntities is for: the file, its entity count, where and how (the word
-   *  is from the versions before 0.91, whose lists are still read). */
+  /** Which structure and placement Settings::placedEntities is for: the world, the file, its entity count, where and how
+   *  (the word is from the versions before 0.91, whose lists are still read). */
   static std::string placedEntitiesKey(const Settings &s, const LoadedFile &lf) {
     const auto &p = s.placement;
-    return p.file + "|" + std::to_string(lf.structure ? lf.structure->entities.size() : 0) + "|" +
+    return (p.world.empty() ? std::string() : p.world + "|") + p.file + "|" +
+           std::to_string(lf.structure ? lf.structure->entities.size() : 0) + "|" +
            (p.dimension <= 0 ? "overworld" : std::to_string(p.dimension)) + "|" +
            std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) + "," + std::to_string(p.origin.z) + "|" +
            std::to_string(p.transform.rot) + (p.transform.mirrorX ? "x" : "") + (p.transform.mirrorZ ? "z" : "");
@@ -4800,20 +4900,7 @@ private:
     const auto key = placedEntitiesKey(s, lf);
     if (key != s.placedEntitiesFor || !fresh.empty()) {
       std::lock_guard lock(mMutex);
-      bool changed = false;
-      if (mSettings.placedEntitiesFor != key) {
-        changed = !mSettings.placedEntities.empty() || !mSettings.placedEntitiesFor.empty();
-        mSettings.placedEntitiesFor = key;
-        mSettings.placedEntities.clear();
-      }
-      const std::size_t n = lf.structure ? lf.structure->entities.size() : 0;
-      for (auto i : fresh)
-        if (i < n && std::find(mSettings.placedEntities.begin(), mSettings.placedEntities.end(), int(i)) ==
-                         mSettings.placedEntities.end()) {
-          mSettings.placedEntities.push_back(int(i));
-          changed = true;
-        }
-      if (changed) saveSettings(settingsFile(), mSettings);
+      if (mSettings.trackEntities(key, fresh)) saveSettings(settingsFile(), mSettings);
       s.placedEntitiesFor = mSettings.placedEntitiesFor;
       s.placedEntities = mSettings.placedEntities;
     }
@@ -5379,11 +5466,20 @@ private:
   void updateExtras(const Settings &s, const game::CameraState &cam, float W, float H) {
     std::vector<ExtraView> next;
     const auto pal = game::server::palette();
-    const int dimension = dimensionNow();
-    if (s.extrasShown && projectionsOn() && cam.valid)
+    std::vector<const schematic::Placement *> shown;
+    std::unordered_set<std::string> files; // of this world's: kept loaded while they are hidden, too
+    {
+      std::lock_guard lock(mMutex);
       for (const auto &e : s.extras) {
-        if (!e.visible || e.file.empty() || next.size() >= Settings::kMaxExtras || !sameDimension(e.dimension, dimension))
-          continue;
+        if (!inThisWorld(e.world)) continue;
+        files.insert(e.file);
+        if (e.visible && !e.file.empty() && shown.size() < Settings::kMaxExtras && sameDimension(e.dimension, mDimension))
+          shown.push_back(&e);
+      }
+    }
+    if (s.extrasShown && projectionsOn() && cam.valid)
+      for (const auto *shownOne : shown) {
+        const auto &e = *shownOne;
         const auto &list = s.replacedIn(e.file);
         const auto key = extraKey(e) + replaceKey(list, pal.get());
         auto it = std::find_if(mExtraViews.begin(), mExtraViews.end(), [&](const ExtraView &v) { return v.key == key; });
@@ -5409,9 +5505,7 @@ private:
         next.push_back(std::move(v));
       }
     mExtraViews = std::move(next);
-    std::erase_if(mExtraFiles, [&](const auto &f) { // taken off the list: its memory is given back
-      return std::none_of(s.extras.begin(), s.extras.end(), [&](const auto &e) { return e.file == f.first; });
-    });
+    std::erase_if(mExtraFiles, [&](const auto &f) { return !files.contains(f.first); }); // its memory is given back
 
     // The cells to read and check, again when the camera moves a few blocks.
     const int R = s.radius, q = std::max(2, R / 4), RQ = R + q;
@@ -5953,7 +6047,7 @@ private:
     if (!game::server::inLocalWorld()) {
       lines.emplace_back("错误列表：只在单人或本机开的世界", kGrey);
     } else if (mElsewhere) {
-      lines.emplace_back("错误列表：" + elsewhereNote(s), kGrey);
+      lines.emplace_back("错误列表：" + mElsewhereWhy, kGrey);
     } else if (!mErrorScan || !report || report->scan != mErrorScan.get()) {
       lines.emplace_back("错误列表：正在检查…", kGrey);
     } else {
@@ -6197,9 +6291,9 @@ private:
     }
     {
       std::lock_guard lock(mMutex);
+      changeHere(true);
       auto &p = mSettings.placement;
       p.origin = {(*o)[0], (*o)[1], (*o)[2]};
-      p.dimension = mDimension;
       p.transform = {};
       saveSettings(settingsFile(), mSettings);
     }
@@ -7113,7 +7207,7 @@ private:
       return;
     }
     if (mElsewhere) {
-      notice(elsewhereNote(s) + "：过去了再粘贴，或者先按「把投影移到我脚下」");
+      notice(mElsewhereWhy + "：过去了再粘贴，或者先按「把投影移到我脚下」");
       return;
     }
     ensureExpected(s, lf);
@@ -7371,7 +7465,7 @@ private:
         op.item = std::move(c.op.item);
         handOps.push_back(std::move(op));
       }
-      game::server::setPrinterPlan(mHandlesFrom, std::move(plan));
+      game::server::setPrinterPlan(mHandlesFrom, std::move(plan), s.placement.dimension);
       auto entities = planPrinterEntities(s, st, snap.get(), ex, ey, ez);
       if (hand) {
         for (auto &e : entities) {

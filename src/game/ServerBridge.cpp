@@ -234,6 +234,7 @@ TickStats gTickStats;    // server -> worker
 bool gPrinterOn = false;
 int gPrinterRate = 8;
 std::shared_ptr<const std::vector<PrintOp>> gPrintPlan;
+int gPrintDimension = -1; // the one gPrintPlan and gEntityOps are for; -1: any
 std::shared_ptr<const std::vector<EntityPrintOp>> gEntityOps;
 std::string gEntityKey;
 std::vector<std::size_t> gPrintedEntities; // server -> worker
@@ -542,6 +543,7 @@ struct Server {
   std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
   // 村庄：Dimension 里放 VillageManager 的字段（0 = 还没找），核对过代码的 VillageManager 虚表
   std::size_t villageOff = 0;
+  std::uintptr_t dimension = 0; // the player's Dimension in the last tick
   std::uint64_t villageMapNext = 0; // 从这一刻起才能再为找村庄管理器要一张新的内存表
   int villageFails = 0;             // 连着几次读村庄读不到（内存表旧了）
   std::uint64_t nextInfo = 0;
@@ -2627,9 +2629,11 @@ void forgetWorld() {
   gHoppers.clear();
   gHopperCounts.clear();
   gFixQueue.clear();
+  gReselect = false; // asked for on a server perhaps, where nobody takes it
   gPrintPlan = nullptr;
   gErrorScan = nullptr;
   gErrorReport.reset();
+  gEntityOps = nullptr;
   gErrorLive.reset();
   gComparators.reset();
   // The game freed its blocks and made them anew: nothing may be placed by the old ones' addresses.
@@ -2809,8 +2813,16 @@ void serverTick(void *self) {
     return;
   }
   const auto source = reinterpret_cast<std::uintptr_t>(src);
-  gOwnDimension.store(gCode.dimensionOff ? rd(source + gCode.dimensionOff) : 0, std::memory_order_relaxed);
+  const auto dimension = gCode.dimensionOff ? rd(source + gCode.dimensionOff) : 0;
+  gOwnDimension.store(dimension, std::memory_order_relaxed);
   gOwnSource.store(source, std::memory_order_relaxed);
+  if (dimension != S.dimension) { // through a portal: what is asked for the last one is not for this one
+    if (S.dimension) {
+      S.fixes.clear();
+      readPlayerInfo(self);
+    }
+    S.dimension = dimension;
+  }
 
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
   std::shared_ptr<const std::vector<BlockData>> pasteData;
@@ -2840,7 +2852,7 @@ void serverTick(void *self) {
     plan = gPrintPlan;
     entityOps = gEntityOps;
     entityKey = gEntityKey;
-    printerOn = gPrinterOn;
+    printerOn = gPrinterOn && (gPrintDimension < 0 || gPlayerInfo.dimension < 0 || gPrintDimension == gPlayerInfo.dimension);
     rate = gPrinterRate;
     autoSelect = gAutoSelect;
     restock = gRestock;
@@ -2899,6 +2911,9 @@ void serverTick(void *self) {
     {
       std::lock_guard lock(gMutex);
       scan = gErrorScan;
+      if (scan && scan->placement.dimension >= 0 && gPlayerInfo.dimension >= 0 &&
+          scan->placement.dimension != gPlayerInfo.dimension)
+        scan = nullptr; // through a portal just now: the worker does not know yet
     }
     runErrorScan(src, scan, pal.get());
   }
@@ -3415,11 +3430,12 @@ void setPrinter(bool on, int blocksPerSecond) {
   if (!on) gPrintMissing.clear();
 }
 
-void setPrinterPlan(const Blocks &from, std::vector<PrintOp> ops) {
+void setPrinterPlan(const Blocks &from, std::vector<PrintOp> ops, int dimension) {
   auto p = std::make_shared<const std::vector<PrintOp>>(std::move(ops));
   std::lock_guard lock(gMutex);
   if (!from || from != gPalette) p = nullptr; // worked out for the last world, whose blocks are gone
   gPrintPlan = std::move(p);
+  gPrintDimension = dimension;
 }
 
 void clearPrinterPlan() {

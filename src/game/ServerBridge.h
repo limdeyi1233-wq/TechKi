@@ -116,8 +116,11 @@ TickStats tickStats();
 
 /** B: places planned cells near the player with items from the inventory. */
 void setPrinter(bool on, int blocksPerSecond);
-/** from: as for startPaste (a plan of blocks that are gone is dropped). */
-void setPrinterPlan(const Blocks &from, std::vector<PrintOp> ops);
+/**
+ * from: as for startPaste (a plan of blocks that are gone is dropped). dimension: the one the cells are in (-1: any),
+ * for setPrinterEntities' too; nothing is placed while the player is in another.
+ */
+void setPrinterPlan(const Blocks &from, std::vector<PrintOp> ops, int dimension);
 void clearPrinterPlan();
 
 /**

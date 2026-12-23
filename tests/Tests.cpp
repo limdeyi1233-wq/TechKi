@@ -3119,6 +3119,7 @@ static void testEasyPlace() {
 
 #ifdef LAMIUM_TEST_JSON
 int testSettingsEntities(); // tests/SettingsTest.cpp: failures
+int testSettingsWorlds();
 int testBadJson();
 #endif
 
@@ -3791,6 +3792,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
 #ifdef LAMIUM_TEST_JSON
   TEST(testEntityGeometry());
   TEST(gFailures += testSettingsEntities());
+  TEST(gFailures += testSettingsWorlds());
   TEST(gFailures += testBadJson());
 #else
   std::printf("(entity models not tested: no nlohmann/json)\n");

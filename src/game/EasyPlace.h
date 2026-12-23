@@ -103,7 +103,7 @@ void setSweepCells(const std::vector<schematic::Vec3i> &missing,
                    const std::vector<std::pair<schematic::Vec3i, float>> &solid);
 bool noInteractReady();
 std::string noInteractStatus();
-/** 点了两次游戏都没放的方块格子（种子要耕地这类）：打印机改成直接放。换了结构或摆放就清掉。 */
+/** 点了几次没放成、先不点的方块格子（种子要耕地、有生物挡着这类）：打印机改成直接放；过一阵再点。换了结构或摆放就清掉。 */
 std::set<std::array<int, 3>> handGaveUp();
 
 /** 被拦下的一次（最多每 0.4 秒一条）；取一次就清掉。 */

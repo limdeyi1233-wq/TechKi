@@ -439,6 +439,43 @@ void openings() {
   lamium::schematic::learnBlockItems({});
 }
 
+/** 旁边的架子刚放下、方向马上会被改过来：改完是正面的那一面也不点（点到时物品会放进架子里）。 */
+void turnedShelf() {
+  static const std::string kAirName = "minecraft:air", kShelf = "minecraft:acacia_shelf";
+  static const StateMap kNoStates, kNorth{{"minecraft:cardinal_direction", "north"s}}, kSouth{{"minecraft:cardinal_direction", "south"s}};
+  const auto want = block("stone");
+  const StateMap *is = &kNorth;
+  const WorldFn world = [&](int x, int y, int z) -> WorldBlock { // 只有北边有架子，朝着 is
+    return !x && !y && z == -1 ? WorldBlock(&kShelf, is) : WorldBlock(&kAirName, &kNoStates);
+  };
+  Query q;
+  q.held = "minecraft:stone";
+  auto c = clickInto(q, want, {0, 0, 0}, world);
+  CHECK(c && c->support.z == -1 && c->face == 3);
+  q.turned = [&](int, int, int z) { return z == -1 ? WorldBlock(&kShelf, &kSouth) : WorldBlock(); };
+  CHECK(!clickInto(q, want, {0, 0, 0}, world));
+  q.sneaking = true; // 蹲着：放不进去，照点
+  CHECK(clickInto(q, want, {0, 0, 0}, world));
+  q.sneaking = false, q.turned = nullptr, is = &kSouth;
+  CHECK(!clickInto(q, want, {0, 0, 0}, world));
+  // 下面那块同样的半砖现在是上半、马上会改成下半：点它的顶面会并成双层
+  static const std::string kSlab = "minecraft:oak_slab";
+  static const StateMap kTop{{"minecraft:vertical_half", "top"s}}, kBottom{{"minecraft:vertical_half", "bottom"s}};
+  const StateMap *half = &kTop;
+  const WorldFn over = [&](int x, int y, int z) -> WorldBlock { // 只有下面有半砖
+    return !x && y == -1 && !z ? WorldBlock(&kSlab, half) : WorldBlock(&kAirName, &kNoStates);
+  };
+  const auto slab = block("oak_slab", {{"minecraft:vertical_half", "bottom"s}});
+  Query s;
+  s.held = "minecraft:oak_slab";
+  c = clickInto(s, slab, {0, 0, 0}, over); // 下面是上半砖：点它的顶面
+  CHECK(c && c->support.y == -1 && c->face == 1);
+  s.turned = [&](int, int y, int) { return y == -1 ? WorldBlock(&kSlab, &kBottom) : WorldBlock(); };
+  CHECK(!clickInto(s, slab, {0, 0, 0}, over));
+  s.turned = nullptr, half = &kBottom;
+  CHECK(!clickInto(s, slab, {0, 0, 0}, over));
+}
+
 /** 手上不对的时候：放不下的说原因，不说要换物品；拿对了就能放的才说。 */
 void otherItem() {
   static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone";
@@ -506,6 +543,7 @@ int testPlaceRules() {
   stances();
   crouching();
   openings();
+  turnedShelf();
   otherItem();
   chains();
   return failures;

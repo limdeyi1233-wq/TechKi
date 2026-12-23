@@ -682,17 +682,19 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
   const auto need = needAt(want, there, q.held, q.creative);
   if (need.item.empty()) return std::nullopt;
   auto avoided = [&](const Vec3i &c) { return std::find(q.avoid.begin(), q.avoid.end(), c) != q.avoid.end(); };
-  // 单层半砖空着的那一面，拿着同样的半砖点会把它变成双层，放不到外面那格
-  auto merges = [&](const WorldBlock &b, int face) {
-    return *b == need.item && openFace(shortOf(*b), b.states) == face;
+  // 单层半砖空着的那一面，拿着同样的半砖点会把它变成双层，放不到外面那格（上下半马上会被改过来的，改完的样子也算）
+  auto merges = [&](int x, int y, int z, int face) {
+    const auto open = [&](const WorldBlock &b) { return b && *b == need.item && openFace(shortOf(*b), b.states) == face; };
+    return open(world(x, y, z)) || (q.turned && open(q.turned(x, y, z)));
   };
   auto canClick = [&](int x, int y, int z) {
     const auto b = world(x, y, z);
     int face = -1; // 点的是它朝着目标格的那一面
     for (int f = 0; f < 6; f++)
       if (x + kFaceDir[f][0] == target.x && y + kFaceDir[f][1] == target.y && z + kFaceDir[f][2] == target.z) face = f;
-    if (!b || !canSupport(*b) || (reactsTo(b, face) && !sneaksOn(q, need.item, *b))) return false;
-    return !avoided({x, y, z}) && !(y < target.y && merges(b, 1)) && !(y > target.y && merges(b, 0));
+    if (!b || !canSupport(*b)) return false;
+    if ((reactsTo(b, face) || (q.turned && reactsTo(q.turned(x, y, z), face))) && !sneaksOn(q, need.item, *b)) return false;
+    return !avoided({x, y, z}) && !(y < target.y && merges(x, y, z, 1)) && !(y > target.y && merges(x, y, z, 0));
   };
   auto hasBlock = [&](int x, int y, int z) {
     const auto b = world(x, y, z);
@@ -708,8 +710,7 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
     if (c && !c->exact) c.reset();
   } else if (!need.part) {
     // 对着空气放：这格是水、岩浆时不行（点的是液体，服务器不收）；点过没留下的也不再这样放；下面是一样的下半砖时会并进去
-    const auto below = world(target.x, target.y - 1, target.z);
-    const bool air = q.airPlace && !avoided(target) && liquidFamily(*there).empty() && !(below && merges(below, 1));
+    const bool air = q.airPlace && !avoided(target) && liquidFamily(*there).empty() && !merges(target.x, target.y - 1, target.z, 1);
     c = chooseClick(want, target, canClick, preferFace, air, hasBlock);
   } else if (!avoided(target)) { // 点这块自己
     c.emplace();

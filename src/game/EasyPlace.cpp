@@ -421,6 +421,20 @@ schematic::Vec3i placedCell(const Ctx &c, const BlockPos &pos, int face, const s
   return {pos.x + se::kFaceDir[face][0], pos.y + se::kFaceDir[face][1], pos.z + se::kFaceDir[face][2]};
 }
 
+/** 放下后能不能替玩家把方向改成投影的（单人，改方向开着）。 */
+bool canFixFor(const Plan &plan) {
+  return gFix.load(std::memory_order_relaxed) && !plan.handles.empty() && server::inLocalWorld();
+}
+
+/** 这格的方块和投影里的是同一种（单人放下后方向马上会改成投影的）：改完的样子；不是同一种就空的。 */
+se::WorldBlock turnedAt(const Ctx &c, const Plan &plan, int x, int y, int z) {
+  const int i = expectedAt(plan, x, y, z);
+  if (i < 0 || std::size_t(i) >= plan.expected.size()) return {};
+  const auto &want = plan.expected[std::size_t(i)];
+  const auto there = blockAt(c, x, y, z);
+  return there && *there == want.name ? se::WorldBlock(&want.name, &want.states) : se::WorldBlock();
+}
+
 /** 拿着 item 往 cell 放投影要的（调色板 palette）：现在点哪里。放好了、要的是别的、没有能点的地方：空的。拿着 gReadMutex。 */
 std::optional<se::Click> clickFor(const Ctx &c, const Plan &plan, const schematic::Vec3i &cell, int palette,
                                   const std::string &item) {
@@ -433,6 +447,7 @@ std::optional<se::Click> clickFor(const Ctx &c, const Plan &plan, const schemati
   q.sneakClicks = sneakClicks();
   q.sneaking = sneaking(c.player);
   q.airPlace = gAir.load(std::memory_order_relaxed);
+  if (canFixFor(plan)) q.turned = [&](int x, int y, int z) { return turnedAt(c, plan, x, y, z); };
   return se::clickInto(q, want, cell, [&](int x, int y, int z) { return blockAt(c, x, y, z); });
 }
 
@@ -724,11 +739,6 @@ std::shared_ptr<const Plan> currentPlan() {
 int lookFacing();
 se::Stance stanceOf(void *player);
 
-/** 放下后能不能替玩家把方向改成投影的（单人，改方向开着）。 */
-bool canFixFor(const Plan &plan) {
-  return gFix.load(std::memory_order_relaxed) && !plan.handles.empty() && server::inLocalWorld();
-}
-
 /** exactRay：不找射线旁边的（扫放）；skip(x,y,z)：射线上这些格子先不放（扫放刚放不下的）。 */
 se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false,
                        const std::function<bool(int, int, int)> &skip = {}) {
@@ -745,6 +755,8 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactR
   q.airPlace = gAir.load(std::memory_order_relaxed);
   q.tolerance = !exactRay && gNearby.load(std::memory_order_relaxed) ? kNearTolerance : 0.0f;
   q.skip = skip;
+  q.turned = nullptr;
+  if (q.canFix) q.turned = [&](int x, int y, int z) { return turnedAt(c, plan, x, y, z); };
   return se::decide(
       q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
       [&](int x, int y, int z) { return blockAt(c, x, y, z); });

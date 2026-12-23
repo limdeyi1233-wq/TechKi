@@ -224,6 +224,8 @@ struct Query {
   // 这次先不放的格子：找射线上的目标时跳过（还算投影里要放的，贴着它的火把照样等它）
   std::function<bool(int, int, int)> skip;
   bool creative = true; // 创造模式：耕地、土径有物品；生存里放泥土
+  // 单人：放下后方向马上会被改对的方块，改完的样子（没有就空的）。点到的时候可能已经改过了，两种样子都点不开的面才点
+  std::function<WorldBlock(int, int, int)> turned;
 };
 
 /** 床脚（投影里的）要人面朝的方向（面号 2..5），不是床脚 -1。 */

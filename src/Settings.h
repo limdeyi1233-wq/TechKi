@@ -2,6 +2,7 @@
 #pragma once
 
 #include <filesystem>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,9 +21,14 @@ struct Settings {
   // placement): not put down again, not drawn.
   std::string placedEntitiesFor;
   std::vector<int> placedEntities;
-  // Blocks of the structure shown and built as another (by name), for the file replaceFor: in the order made.
-  std::string replaceFor;
-  std::vector<std::pair<std::string, std::string>> replaceBlocks;
+  // Blocks shown and built as another (by name), for each structure file: in the order made.
+  using Replaced = std::vector<std::pair<std::string, std::string>>;
+  std::map<std::string, Replaced> replaced;
+  const Replaced &replacedIn(const std::string &file) const {
+    static const Replaced none;
+    const auto it = replaced.find(file);
+    return it != replaced.end() ? it->second : none;
+  }
   bool preview = true;            // rotating preview panel
   int maxBoxes = 1000;            // block outlines near the camera; the overlay also caps lines at 4096
   int radius = 16;
@@ -112,8 +118,9 @@ struct Settings {
   bool easyProtect = true;  // stop placements that do not match the projection
   bool easyFix = true;      // single player: turn placed blocks the projection's way
   bool easyAir = true;      // place in mid-air when nothing is next to the cell
+  bool quietObservers = false; // while easy place or the printer is on, observers in the projection give no signal
   bool noInteract = true;   // standing: a block in hand goes against furnaces, chests… instead of opening them
-  bool easyPick = true;
+  bool easyPick = true;     // put the item the cell under the crosshair needs in the hand, then place it
   int placeRestrict = 0;     // 放置限制：0 关、1 同一平面、2 直线、3 同一列、4 同一面
   // 保存选区: two corners (both inside the box), drawn as a box; the file name it is saved as
   int selX1 = 0, selY1 = 0, selZ1 = 0, selX2 = 0, selY2 = 0, selZ2 = 0;
@@ -121,10 +128,10 @@ struct Settings {
   std::string saveName = "选区";
   int saveFormat = 0; // 0 .sgpk (one file, any size), 1 .mcstructure (a folder of files past 256x256x256)
   bool hopperCounter = false; // 漏斗计数器: the panel
-  bool easyAuto = true;
-  bool easyAttachLast = true; // Easy Place: torches, buttons… wait until the block they hang on is placed     // Easy Place: a missing cell under the crosshair is placed without a tap
+  bool easyAuto = true;       // Easy Place: a missing cell under the crosshair is placed without a tap
+  bool easyAttachLast = true; // Easy Place: torches, buttons… wait until the block they hang on is placed
   bool easyLook = true;     // Easy Place: the cell is looked for along the view (the screen's middle), not the tap
-  bool easyNear = true;     // Easy Place: a missing cell next to the crosshair ray counts too (touch aims loosely)     // put the item the cell under the crosshair needs in the hand, then place it
+  bool easyNear = true;     // Easy Place: a missing cell next to the crosshair ray counts too (touch aims loosely)
   int easyRate = 20;        // blocks per second while the place button is held (5 = the game's own pace)
   // TechKi's own screen drawing (menu, floating ball, switches, HUD) instead of the launcher's overlay and module list.
   bool ownUi = true;

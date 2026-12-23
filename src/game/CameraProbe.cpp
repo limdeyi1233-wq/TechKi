@@ -19,6 +19,7 @@
 #include "game/CameraScan.h"
 #include "game/Memory.h"
 #include "game/GameModule.h"
+#include "game/Hooks.h"
 #include "game/ServerBridge.h"
 #include "game/SoulFreecam.h"
 #include "game/Textures.h"
@@ -345,8 +346,8 @@ void onFrame(void *self) {
 }
 
 void frameUpdateDetour(void *self, void *ctx) {
-  gOriginal(self, ctx);
-  onFrame(self);
+  original(gOriginal)(self, ctx);
+  guarded("读画面", [&] { onFrame(self); });
 }
 
 } // namespace

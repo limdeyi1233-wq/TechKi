@@ -15,6 +15,13 @@ inline bool stillThere(GLuint program, const char *uniform, GLint at) {
   return glIsProgram(program) && glGetUniformLocation(program, uniform) == at;
 }
 
+/** Forgets the errors so far. Not without end: a lost context can report the same one forever. */
+inline void clearErrors() {
+  for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {
+  }
+}
+
+/** Put back at the latest when it goes out of scope. */
 struct SavedState {
   GLint program, vao, arrayBuf, activeTex, tex0, sampler0, drawFbo, readFbo, rbo, viewport[4];
   GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA, depthFunc, unpackAlign, unpackBuf,
@@ -22,8 +29,15 @@ struct SavedState {
   GLboolean blend, depthTest, cull, scissor, stencil, dither, polyOffset, alphaCoverage, sampleCoverage, rasterDiscard,
       depthMask, colorMask[4];
   GLfloat clearColor[4], clearDepth;
+  bool saved = false;
+
+  SavedState() = default;
+  SavedState(const SavedState &) = delete;
+  SavedState &operator=(const SavedState &) = delete;
+  ~SavedState() { restore(); }
 
   void save() {
+    saved = true;
     glGetIntegerv(GL_CURRENT_PROGRAM, &program);
     glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuf);
@@ -67,7 +81,9 @@ struct SavedState {
 
   static void set(GLenum cap, GLboolean on) { on ? glEnable(cap) : glDisable(cap); }
 
-  void restore() const {
+  void restore() {
+    if (!saved) return;
+    saved = false;
     glUseProgram(GLuint(program));
     glBindVertexArray(GLuint(vao));
     glBindBuffer(GL_ARRAY_BUFFER, GLuint(arrayBuf));

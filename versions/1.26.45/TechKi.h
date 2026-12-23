@@ -40,6 +40,7 @@ inline constexpr GameData kGame_1_26_45 = {
     .hovertextSlot = 55,
     .hostingFlag = 0xbc2,
     .villagePoi = 0x80,
+    .observer = {.changed = 74, .moved = 54},
 };
 
 } // namespace lamium::game

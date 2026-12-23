@@ -309,6 +309,7 @@ GLuint compile(GLenum type, const char *src, std::string &err) {
 }
 
 bool init() {
+  if (!gCanvas) gCanvas = std::make_unique<render::Canvas>(2048); // the largest thing here: may fail, so first
   std::string err;
   GLuint v = compile(GL_VERTEX_SHADER, kVs, err);
   GLuint f = v ? compile(GL_FRAGMENT_SHADER, kFs, err) : 0;
@@ -356,7 +357,6 @@ bool init() {
   glVertexAttribPointer(5, 1, GL_FLOAT, GL_FALSE, stride, at(offsetof(render::Vertex, mode)));
   glBindVertexArray(0);
 
-  if (!gCanvas) gCanvas = std::make_unique<render::Canvas>(2048);
   const int size = gCanvas->atlasSize();
   glGenTextures(1, &gGL.atlas);
   glBindTexture(GL_TEXTURE_2D, gGL.atlas);
@@ -418,8 +418,7 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
     gGL.ctx = ctx;
   }
   if (gGL.failed) return;
-  while (glGetError() != GL_NO_ERROR) {
-  }
+  clearErrors();
   SavedState saved;
   saved.save();
   if (!gGL.prog && !init()) {

@@ -14,6 +14,7 @@
 
 #include "game/GameData.h"
 #include "game/GameModule.h"
+#include "game/Hooks.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "schematic/Materials.h"
@@ -145,9 +146,8 @@ std::string listText(const std::unordered_map<std::string, int> &items) {
   return out;
 }
 
-void listDetour(void *out, const void *tag) {
-  reinterpret_cast<ListFn>(gOriginal)(out, tag);
-  if (!gOn.load(std::memory_order_relaxed) || !tag || !out) return;
+/** `frame`: where our detour's own part of the stack begins; the callers are found from there. */
+void rewrite(void *out, const void *tag, std::uintptr_t frame) {
   static std::mutex mapMutex;
   static ReadableMap map;
   static std::chrono::steady_clock::time_point loaded{};
@@ -157,7 +157,6 @@ void listDetour(void *out, const void *tag) {
   {
     std::lock_guard lock(mapMutex);
     const auto data = reinterpret_cast<std::uintptr_t>(tag);
-    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
     const auto look = [&] { // false: not all of it is in the map
       if (!map.readable(frame, 16)) return false;
       tapped = gGrid.load(std::memory_order_relaxed) && forTappedItem(map, frame);
@@ -184,6 +183,13 @@ void listDetour(void *out, const void *tag) {
   gGrids.fetch_add(1, std::memory_order_relaxed);
   std::lock_guard lock(gTappedMutex);
   gTapped = Tapped{std::move(title), std::move(items), std::chrono::steady_clock::now()};
+}
+
+void listDetour(void *out, const void *tag) {
+  reinterpret_cast<ListFn>(original(gOriginal))(out, tag);
+  if (!gOn.load(std::memory_order_relaxed) || !tag || !out) return;
+  const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+  guarded("潜影盒内容", [&] { rewrite(out, tag, frame); });
 }
 
 } // namespace

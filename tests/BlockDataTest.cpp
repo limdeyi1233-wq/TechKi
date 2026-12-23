@@ -349,6 +349,206 @@ void javaContents() {
 }
 
 /** Bedrock block entities: the ways they face are taken out of the data, to be turned. */
+/** A WorldEdit file of version 1, 2 or 3 with these blocks in a row along x; rest: more at the top of it. */
+McStructure schemRow(int version, const std::vector<JavaCell> &cells, int dataVersion, const Fill &rest = {}) {
+  nbt::Writer w(nbt::Endian::Big);
+  if (version == 3) w.beginCompound("Schematic");
+  w.intTag("Version", version);
+  w.intTag("DataVersion", dataVersion);
+  w.shortTag("Width", std::int16_t(cells.size())), w.shortTag("Height", 1), w.shortTag("Length", 1);
+  if (version == 3) w.beginCompound("Blocks");
+  nbt::Tag data;
+  data.type = TagType::ByteArray;
+  auto &ids = data.value.emplace<std::vector<std::int8_t>>();
+  w.beginCompound("Palette");
+  for (std::size_t i = 0; i < cells.size(); i++) w.intTag(cells[i].state, std::int32_t(i)), ids.push_back(std::int8_t(i));
+  w.endCompound();
+  w.tag(version == 3 ? "Data" : "BlockData", data);
+  w.beginList(version == 1 ? "TileEntities" : "BlockEntities", TagType::Compound);
+  for (std::size_t i = 0; i < cells.size(); i++) {
+    if (!cells[i].entity) continue;
+    w.beginCompound({});
+    nbt::Tag pos;
+    pos.type = TagType::IntArray;
+    pos.value = std::vector<std::int32_t>{int(i), 0, 0};
+    w.tag("Pos", pos);
+    w.stringTag("Id", "minecraft:some");
+    if (version == 3) w.beginCompound("Data");
+    cells[i].entity(w);
+    if (version == 3) w.endCompound();
+    w.endCompound();
+  }
+  w.endList();
+  if (version == 3) w.endCompound();
+  if (rest) rest(w);
+  if (version == 3) w.endCompound();
+  const std::string bytes = std::string("\x0a\0\0", 3) + w.finish();
+  return parseSpongeSchematic({reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()});
+}
+
+void stand(nbt::Writer &w, double x, double y, double z) {
+  w.beginCompound({});
+  w.stringTag("Id", "minecraft:armor_stand");
+  w.beginList("Pos", TagType::Double);
+  for (const double v : {x, y, z}) {
+    nbt::Tag t;
+    t.type = TagType::Double;
+    t.value = v;
+    w.tag({}, t);
+  }
+  w.endList();
+  w.endCompound();
+}
+
+/** WorldEdit's files: block entities under two names and in two forms, entities where they stood in the world. */
+void worldEdit() {
+  const auto chest = [](nbt::Writer &w) {
+    w.beginList("Items", TagType::Compound);
+    w.beginCompound({});
+    item(w, "minecraft:dirt", 3, 5);
+    w.endCompound();
+    w.endList();
+  };
+  for (const int version : {1, 2, 3}) {
+    const auto s = schemRow(version, {{"minecraft:stone"}, {"minecraft:chest[facing=north,type=single,waterlogged=false]", chest}}, 2586);
+    nbt::NamedRoot keep;
+    const auto &c = loaded(s, 1, keep);
+    const auto *items = c.find("Items");
+    CHECK(blockAt(s, 1).name == "minecraft:chest" && s.blockExtras.size() == 1 && !s.javaOld);
+    CHECK(items && items->asList() && items->asList()->items.size() == 1 && num(*items->asList()->items[0]->asCompound(), "Slot") == 5);
+  }
+  const auto corner = [](nbt::Writer &w, int x, int y, int z) {
+    nbt::Tag t;
+    t.type = TagType::IntArray;
+    t.value = std::vector<std::int32_t>{x, y, z};
+    w.tag("Offset", t);
+  };
+  for (const bool inWorld : {true, false}) { // as WorldEdit writes version 2, and as the format has it
+    const auto s = schemRow(2, {{"minecraft:stone"}, {"minecraft:dirt"}}, 2586, [&](nbt::Writer &w) {
+      corner(w, -120, 63, 4000);
+      w.beginList("Entities", TagType::Compound);
+      if (inWorld) stand(w, -119.5, 64, 4000.25), stand(w, -118.5, 64, 4000.5), stand(w, 5, 5, 5);
+      else stand(w, 0.5, 1, 0.25), stand(w, 1.5, 1, 0.5), stand(w, -119.5, 64, 4000.25);
+      w.endList();
+    });
+    CHECK(s.entities.size() == 2 && s.entities[0].x == 0.5 && s.entities[0].y == 1 && s.entities[0].z == 0.25);
+  }
+}
+
+/** Blocks and items under the names Java had for them before. */
+void oldNames() {
+  const auto s = schemRow(2, {{"minecraft:sign[rotation=4,waterlogged=false]"},
+                              {"minecraft:wall_sign[facing=east,waterlogged=false]"},
+                              {"minecraft:stone_slab[type=bottom,waterlogged=false]"},
+                              {"minecraft:cauldron[level=0]"},
+                              {"minecraft:cauldron[level=3]"},
+                              {"minecraft:cobblestone_wall[east=true,north=false,south=false,up=true,waterlogged=false,west=false]"},
+                              {"minecraft:grass_path"},
+                              {"minecraft:grass"}}, 1631);
+  CHECK(s.javaUnknown.empty() && !s.javaOld);
+  CHECK(blockAt(s, 0).name == "minecraft:standing_sign" && blockAt(s, 1).name == "minecraft:wall_sign");
+  CHECK(blockAt(s, 2).name == "minecraft:smooth_stone_slab");
+  const auto level = [&](int x) { return std::get<std::int32_t>(blockAt(s, x).states.at("fill_level")); };
+  CHECK(blockAt(s, 3).name == "minecraft:cauldron" && level(3) == 0);
+  CHECK(blockAt(s, 4).name == "minecraft:cauldron" && level(4) == 6);
+  const auto side = [&](const char *key) { return std::get<std::string>(blockAt(s, 5).states.at(key)); };
+  CHECK(side("wall_connection_type_east") == "short" && side("wall_connection_type_north") == "none");
+  CHECK(blockAt(s, 6).name == "minecraft:grass_path" && blockAt(s, 7).name == "minecraft:short_grass");
+  const auto now = schemRow(2, {{"minecraft:stone_slab[type=bottom,waterlogged=false]"}}, 3465);
+  CHECK(blockAt(now, 0).name == "minecraft:normal_stone_slab" || blockAt(now, 0).name == "minecraft:stone_block_slab4");
+  CHECK(schemRow(2, {{"minecraft:stone"}}, 1343).javaOld);
+}
+
+/** Items as they were kept before 1.20.5 (tag) and since (components). */
+void javaItems() {
+  const auto tagged = [](nbt::Writer &w, const char *id, int slot, const Fill &tag) {
+    w.beginCompound({});
+    w.byteTag("Slot", std::int8_t(slot));
+    w.stringTag("id", id);
+    w.byteTag("Count", 2);
+    w.beginCompound("tag");
+    tag(w);
+    w.endCompound();
+    w.endCompound();
+  };
+  const auto component = [](nbt::Writer &w, const char *id, int slot, const Fill &components) {
+    w.beginCompound({});
+    item(w, id, 1, slot);
+    w.beginCompound("components");
+    components(w);
+    w.endCompound();
+    w.endCompound();
+  };
+  const auto s = javaRow({{"minecraft:barrel[facing=up,open=false]", [&](nbt::Writer &w) {
+    w.beginList("Items", TagType::Compound);
+    tagged(w, "minecraft:diamond_sword", 0, [](nbt::Writer &t) {
+      t.intTag("Damage", 7);
+      t.beginCompound("display");
+      t.stringTag("Name", "{\"text\":\"刀\"}");
+      t.endCompound();
+      t.beginList("Enchantments", TagType::Compound);
+      t.beginCompound({});
+      t.stringTag("id", "minecraft:sharpness");
+      t.shortTag("lvl", 5);
+      t.endCompound();
+      t.endList();
+    });
+    tagged(w, "minecraft:potion", 1, [](nbt::Writer &t) { t.stringTag("Potion", "minecraft:strong_healing"); });
+    tagged(w, "minecraft:shulker_box", 2, [&](nbt::Writer &t) {
+      t.beginCompound("BlockEntityTag");
+      t.beginList("Items", TagType::Compound);
+      tagged(t, "minecraft:rose_red", 3, [](nbt::Writer &) {});
+      t.endList();
+      t.endCompound();
+    });
+    component(w, "minecraft:splash_potion", 3, [](nbt::Writer &c) {
+      c.beginCompound("minecraft:potion_contents");
+      c.stringTag("potion", "minecraft:strong_slowness");
+      c.endCompound();
+    });
+    component(w, "minecraft:tipped_arrow", 4, [](nbt::Writer &c) { c.stringTag("minecraft:potion_contents", "minecraft:swiftness"); });
+    component(w, "minecraft:tipped_arrow", 5, [](nbt::Writer &) {});
+    component(w, "minecraft:goat_horn", 6, [](nbt::Writer &c) { c.stringTag("minecraft:instrument", "minecraft:dream_goat_horn"); });
+    component(w, "minecraft:iron_spear", 7, [](nbt::Writer &c) {
+      c.beginCompound("minecraft:enchantments");
+      c.intTag("minecraft:lunge", 3);
+      c.endCompound();
+    });
+    component(w, "minecraft:spectral_arrow", 8, [](nbt::Writer &) {});
+    w.endList();
+  }}});
+  nbt::NamedRoot keep;
+  const auto &c = loaded(s, 0, keep);
+  CHECK(c.find("Items") && c.find("Items")->asList() && c.find("Items")->asList()->items.size() == 9);
+  if (!c.find("Items") || !c.find("Items")->asList() || c.find("Items")->asList()->items.size() != 9) return;
+  const auto at = [&](int i) -> const Compound & { return *c.find("Items")->asList()->items[std::size_t(i)]->asCompound(); };
+  const auto tagOf = [&](const Compound &i) -> const Compound & {
+    static const Compound none;
+    return i.find("tag") && i.find("tag")->asCompound() ? *i.find("tag")->asCompound() : none;
+  };
+  const auto &sword = tagOf(at(0));
+  CHECK(str(at(0), "Name") == "minecraft:diamond_sword" && num(at(0), "Count") == 2 && num(sword, "Damage") == 7);
+  CHECK(sword.find("display") && str(*sword.find("display")->asCompound(), "Name") == "刀");
+  const auto ench = [&](const Compound &t) {
+    const auto *l = t.find("ench") ? t.find("ench")->asList() : nullptr;
+    return l && l->items.size() == 1 ? std::pair(num(*l->items[0]->asCompound(), "id"), num(*l->items[0]->asCompound(), "lvl"))
+                                     : std::pair<std::int64_t, std::int64_t>(-1, -1);
+  };
+  CHECK(ench(sword) == std::pair<std::int64_t, std::int64_t>(9, 5));
+  CHECK(str(at(1), "Name") == "minecraft:potion" && num(at(1), "Damage") == 22);
+  const auto *inside = tagOf(at(2)).find("Items");
+  CHECK(inside && inside->asList() && inside->asList()->items.size() == 1);
+  if (inside && inside->asList() && inside->asList()->items.size() == 1) {
+    const auto &dye = *inside->asList()->items[0]->asCompound();
+    CHECK(str(dye, "Name") == "minecraft:red_dye" && num(dye, "Slot") == 3 && num(dye, "Count") == 2);
+  }
+  CHECK(num(at(3), "Damage") == 42);
+  CHECK(str(at(4), "Name") == "minecraft:arrow" && num(at(4), "Damage") == 15 && num(at(5), "Damage") == 0);
+  CHECK(str(at(6), "Name") == "minecraft:goat_horn" && num(at(6), "Damage") == 7);
+  CHECK(ench(tagOf(at(7))) == std::pair<std::int64_t, std::int64_t>(41, 3));
+  CHECK(str(at(8), "Name") == "minecraft:arrow");
+}
+
 void bedrock() {
   const auto read = [](const Fill &fill) {
     nbt::Writer w;
@@ -528,6 +728,9 @@ void placing() {
 int testBlockData() {
   javaStates();
   javaContents();
+  worldEdit();
+  oldNames();
+  javaItems();
   regionsOverlap();
   bedrock();
   text();

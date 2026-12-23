@@ -39,6 +39,7 @@
 #include "MenuLimits.h"
 #include "Settings.h"
 #include "Waypoints.h"
+#include "Worker.h"
 #include "FigureStore.h"
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
@@ -60,6 +61,7 @@
 #include "game/GhostGL.h"
 #include "game/Overlay.h"
 #include "game/GameScreen.h"
+#include "game/Hooks.h"
 #include "game/TextBox.h"
 #include "render/Canvas.h"
 #include "game/Helpers.h"
@@ -67,6 +69,7 @@
 #include "game/Memory.h"
 #include "game/ShulkerTip.h"
 #include "game/NightVision.h"
+#include "game/Observers.h"
 #include "game/SoulFreecam.h"
 #include "schematic/BlockEntities.h"
 #include "schematic/JavaStructure.h"
@@ -89,7 +92,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.90.0";
+constexpr const char *kVersion = "0.91.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -344,6 +347,7 @@ public:
       if (!mWorldKnown || worldId != mWorldId) {
         mWorldId = worldId;
         mWorldKnown = true;
+        mDimension = -1; // of the world before
         mWorldName = worldName(open.value_or(OpenWorld{}));
         mWp = loadWaypoints(waypointsFile());
         mWpSel = 0;
@@ -597,20 +601,25 @@ public:
     }
     static std::once_flag inputOnce; // the launcher keeps callbacks for good: once, even if enabled again
     std::call_once(inputOnce, [] {
-      pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) { return instance().uiTouch(e); });
-      pl::input::registerTextInputCallback([](const pl::input::TextInputEvent &e) {
-        return instance().panelText(e.text);
+      pl::input::registerTouchCallback([](const pl::input::TouchEvent &e) {
+        return game::guarded("触摸", false, [&] { return instance().uiTouch(e); });
       });
-      pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) { return instance().panelKey(e); });
+      pl::input::registerTextInputCallback([](const pl::input::TextInputEvent &e) {
+        return game::guarded("打字", false, [&] { return instance().panelText(e.text); });
+      });
+      pl::input::registerKeyCallback([](const pl::input::KeyEvent &e) {
+        return game::guarded("按键", false, [&] { return instance().panelKey(e); });
+      });
     });
-    if (!mRunning.exchange(true)) mWorker = std::thread([this] { workerLoop(); });
+    static std::once_flag exitOnce;
+    std::call_once(exitOnce, [] { std::atexit([] { instance().mWorker.stopAtExit(); }); });
+    mWorker.start([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
     return true;
   }
 
   bool disable() {
-    mRunning = false;
-    if (mWorker.joinable()) mWorker.join();
+    mWorker.stop();
     if (mEntityLoader.joinable()) mEntityLoader.join();
     if (mExportThread.joinable()) mExportThread.join();
     if (mKeyboardOn) { // the worker is done: its fields are this thread's now
@@ -663,7 +672,6 @@ private:
   std::optional<FileStamp> mPendingStamp;       // hot reload: the shown file's new stamp, seen once (worker only)
   std::unordered_set<std::string> mOthersNoted;  // hot reload: files that are not structures, noted once (worker only)
   std::atomic_bool mModuleOn{true};
-  std::atomic_bool mRunning{false};
   std::atomic_bool mRescan{false};
   bool mMenuPages = false; // registered, with its category pages (registerMenu: enable, then the worker only)
   std::atomic_bool mMenuDirty{false};       // re-register the menu (layer changed by a button, new height)
@@ -714,7 +722,7 @@ private:
   std::atomic_bool mSaveRequest{false};
   std::atomic_bool mSelectProjection{false}; // the selection to the projection's box (the worker has the structure)
   std::atomic_int mSelHere{0};               // corner 1 or 2 to where the player is
-  std::string mRoundFailure; // worker: what roundFailed said last
+  std::set<std::string> mRoundFailures; // worker: what roundFailed said already
   bool mSaving = false; // worker
   std::string mSaveWorld;                             // the world it is of
   std::chrono::steady_clock::time_point mSaveSeen{};  // when the game last ran
@@ -803,7 +811,7 @@ private:
   };
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
-  // The structure's palette with the blocks replaced (Settings::replaceBlocks), not turned; for mPaletteFor
+  // The structure's palette with the blocks replaced (Settings::replaced), not turned; for mPaletteFor
   std::vector<schematic::BlockSpec> mPalette;
   const schematic::McStructure *mPaletteFor = nullptr;
   bool mReplaced = false; // some palette entry is replaced
@@ -874,6 +882,9 @@ private:
   int mWpSel = 0;
   int mExtraSel = 0; // 多个投影: the one picked in the menu (under mMutex)
   int mDimension = -1;
+  std::string mElsewhereTold; // the last projection that was said to be in another dimension
+  bool mObserversQuiet = false; // 放置时侦测器不触发: on for the projection now (worker thread)
+  std::atomic_bool mElsewhere{false}; // the shown projection was put down in another dimension than the player is in
   std::atomic_bool mAddWaypoint{false};
   std::atomic_bool mWpMoveHere{false};
   // Shapes, under mMutex: the open world's, the selected one, a count bumped with each change.
@@ -913,7 +924,7 @@ private:
   std::string mLastDump;                                      // guarded by mMutex
   std::string mNotice; // short message shown on screen, guarded by mMutex
   std::chrono::steady_clock::time_point mNoticeUntil{};
-  std::thread mWorker;
+  Worker mWorker;
 
   /**
    * The mod was called Lamium Projection, then LitematicBE, then BedrockHolo, and LeviLauncher keeps each mod in
@@ -1228,12 +1239,13 @@ private:
     using Item = MenuItem;
     Settings s;
     std::vector<std::string> files;
-    int extraSel = 0;
+    int extraSel = 0, dimension = -1;
     {
       std::lock_guard lock(mMutex);
       s = mSettings;
       files = mFiles;
       extraSel = mExtraSel;
+      dimension = mDimension;
     }
     const auto &p = s.placement;
     int fileIndex = 0;
@@ -1387,6 +1399,9 @@ private:
         {"tools", "漏斗计数器", "hopperReset", "全部清零", ConfigType::Button, "", "", "", ""},
         {"easy", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
+        {"easy", "轻松放置", "quietObservers", "放置时侦测器不触发", ConfigType::Toggle, b(s.quietObservers), "", "",
+         "轻松放置或打印机开着时，投影里的（和紧挨着投影的）侦测器不发信号，机器不会建到一半自己动起来；"
+         "两个都关掉、或者投影隐藏了，侦测器就照常。只在单人或本机开的世界有用，别人的服务器上拦不住"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
          "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）。"
          "服务器上放下后改不了方向：楼梯、箱子这类站得不对会放错方向的也先不放，提示面朝哪边再放"},
@@ -1633,7 +1648,10 @@ private:
         std::vector<std::string> names;
         for (const auto &e : s.extras)
           names.push_back(e.file + " @ " + std::to_string(e.origin.x) + "," + std::to_string(e.origin.y) + "," +
-                          std::to_string(e.origin.z) + (e.visible ? "" : "（隐藏）"));
+                          std::to_string(e.origin.z) +
+                          (sameDimension(e.dimension, dimension) ? std::string()
+                                                                 : std::string("（") + dimensionName(e.dimension) + "）") +
+                          (e.visible ? "" : "（隐藏）"));
         const int sel = std::clamp(extraSel, 0, int(s.extras.size()) - 1);
         const auto &e = s.extras[std::size_t(sel)];
         items.push_back({"place", "投影列表", "extraSel", "选一个", ConfigType::Radio, std::to_string(sel), joinOptions(names),
@@ -2023,14 +2041,19 @@ private:
     }
     std::lock_guard lock(mMutex);
     auto &p = mSettings.placement;
+    const auto change = [&](auto &what, const auto &to) { // of the projection: it is put down in this dimension then
+      if (what == to) return;
+      what = to;
+      p.dimension = mDimension;
+    };
     if (key == "file") {
-      if (auto i = parseInt(value); i && *i >= 0 && std::size_t(*i) < mFiles.size()) p.file = mFiles[std::size_t(*i)];
+      if (auto i = parseInt(value); i && *i >= 0 && std::size_t(*i) < mFiles.size()) change(p.file, mFiles[std::size_t(*i)]);
     } else if (key == "x") {
-      if (auto v = parseInt(value)) p.origin.x = *v;
+      if (auto v = parseInt(value)) change(p.origin.x, *v);
     } else if (key == "y") {
-      if (auto v = parseInt(value)) p.origin.y = *v;
+      if (auto v = parseInt(value)) change(p.origin.y, *v);
     } else if (key == "z") {
-      if (auto v = parseInt(value)) p.origin.z = *v;
+      if (auto v = parseInt(value)) change(p.origin.z, *v);
     } else if (key == "rot") {
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
     } else if (key == "showTarget") {
@@ -2074,6 +2097,8 @@ private:
       mSettings.easyAuto = parseBool(value);
     } else if (key == "easyAttachLast") {
       mSettings.easyAttachLast = parseBool(value);
+    } else if (key == "quietObservers") {
+      mSettings.quietObservers = parseBool(value);
     } else if (key == "noInteract" || key == "noInteractEasy") {
       mSettings.noInteract = parseBool(value);
     } else if (key == "easyAir") {
@@ -2234,11 +2259,13 @@ private:
           schematic::Placement now = p;
           p.file = e.file;
           p.origin = e.origin;
+          p.dimension = e.dimension;
           p.transform = e.transform;
           p.layerMode = schematic::LayerMode::All;
           p.layer = 0;
           e.file = now.file;
           e.origin = now.origin;
+          e.dimension = now.dimension;
           e.transform = now.transform;
           e.visible = true;
           say("当前投影换成了 " + p.file + "，原来的 " + now.file + " 放进了列表");
@@ -3260,7 +3287,30 @@ private:
     if (!button) mSelf.getLogger().warn("Failed to register the floating ball");
   }
 
-  [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }
+  [[nodiscard]] bool projectionsOn() const { return !mSwitchModuleOn || mSwitchOn; }
+  [[nodiscard]] bool projectionShown() const { return projectionsOn() && !mElsewhere; }
+
+  /** 放置时侦测器不触发: the projection's box and the cells next to it, where an observer may look into it. */
+  std::optional<game::observers::Box> quietBox(const Settings &s, const LoadedFile &lf) const {
+    if (!s.quietObservers || !(s.easyPlace || s.printer) || !lf.structure || !projectionShown()) return std::nullopt;
+    const auto fp = schematic::footprint(lf.structure->size, s.placement.transform.rot);
+    const auto &o = s.placement.origin;
+    return game::observers::Box{o.x - 1, o.y - 1, o.z - 1, o.x + fp.x, o.y + fp.y, o.z + fp.z};
+  }
+
+  /** Whether what was put down in one dimension (-1: not known) belongs in the one the player is in. */
+  static bool sameDimension(int of, int now) { return of < 0 || now < 0 || of == now; }
+
+  /** The dimension the player is in, -1 on a server and before it is known. */
+  int dimensionNow() {
+    std::lock_guard lock(mMutex);
+    return mDimension;
+  }
+
+  /** "投影在主世界", for what does not work from here. */
+  static std::string elsewhereNote(const Settings &s) {
+    return std::string("投影在") + dimensionName(s.placement.dimension) + "，你在别的维度";
+  }
 
   /** "0.87.1 · 1.26.66": this version, and the game version this package is for. */
   static std::string versionLabel() {
@@ -3289,6 +3339,7 @@ private:
     {
       std::lock_guard lock(mMutex);
       mSettings.placement.origin = {f.x, f.y + 1, f.z}; // bottom layer at the feet
+      mSettings.placement.dimension = mDimension;
       saveSettings(settingsFile(), mSettings);
     }
     mRescan = true; // refresh the X/Y/Z fields in the menu
@@ -3376,7 +3427,7 @@ private:
     auto nextGlInstall = steady_clock::now();
     auto nextNightInstall = steady_clock::now();
     auto nextInputInstall = steady_clock::now();
-    bool inputDone = false, shulkerDone = false, soulDone = false, easyDone = false;
+    bool inputDone = false, shulkerDone = false, soulDone = false, easyDone = false, observersDone = false;
     steady_clock::time_point soulOtherCheck{};
     auto nextShulkerInstall = steady_clock::now() + seconds(5);
     std::string inputNoted;
@@ -3467,6 +3518,19 @@ private:
         }
       }
       if (easyDone) game::easy::workerUpdate();
+      if (serverDone && !observersDone) {
+        bool want;
+        {
+          std::lock_guard lock(mMutex);
+          want = mSettings.quietObservers;
+        }
+        if (want) { // hooked only when used
+          std::string status;
+          observersDone = game::observers::install(status);
+          mSelf.getLogger().info("Observers: {}", status);
+          if (status.find("用不了") != std::string::npos) notice(status);
+        }
+      }
       if (hooked && !shulkerDone && steady_clock::now() >= nextShulkerInstall) {
         bool want;
         {
@@ -3558,13 +3622,25 @@ private:
         {
           std::lock_guard lock(mMutex);
           s = mSettings;
+          mElsewhere = !sameDimension(s.placement.dimension, mDimension);
         }
         auto lf = ensureLoaded(s.placement.file);
+        if (mElsewhere && lf->structure && projectionsOn()) { // said once, not on every way through a portal
+          const auto &o = s.placement.origin;
+          auto which = s.placement.file + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," + std::to_string(o.z);
+          if (which != mElsewhereTold) {
+            mElsewhereTold = std::move(which);
+            notice(elsewhereNote(s) + "：这里不显示。要挪过来，按「投影」页的「把投影移到我脚下」");
+          }
+        }
         if (lf->structure) { // the layer slider ends at the structure's top layer
           const int top = schematic::footprint(lf->structure->size, s.placement.transform.rot).y - 1;
           if (top >= 0 && mLayerMax.exchange(top) != top) mMenuDirty = true;
         }
         if (lf->structure && s.entities && s.gl3d && !lf->structure->entities.empty()) requestEntityModels(*lf);
+        const auto quiet = quietBox(s, *lf);
+        mObserversQuiet = quiet.has_value();
+        game::observers::setQuiet(quiet);
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
@@ -3578,7 +3654,8 @@ private:
           if (sweep)
             notice(!s.easyPlace                  ? "扫放：要先打开轻松放置（菜单「放置」页）"
                    : !game::easy::handReady()    ? "扫放：自动按键没挂上，用不了"
-                   : !projectionShown()          ? "扫放：开了，不过投影现在隐藏着"
+                   : !projectionsOn()            ? "扫放：开了，不过投影现在隐藏着"
+                   : !projectionShown()          ? "扫放：开了，不过" + elsewhereNote(s)
                                                  : "扫放：开了。准星扫到投影里缺的格子就放，再点一下关掉");
         }
         game::easy::setSweep(sweeping(s), s.flipForward);
@@ -3662,7 +3739,8 @@ private:
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && (s.easyFix || s.easyPick)) || s.materials || s.restock ||
+        game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && (s.easyFix || s.easyPick)) || mObserversQuiet ||
+                                s.materials || s.restock ||
                                 s.toolSwitch || s.toolGuard ||
                                 s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown || s.redstonePower || s.errorList ||
@@ -3713,8 +3791,9 @@ private:
         if (mSaving) pollSave(); // like a paste, a save going on is finished
       }
     };
-    while (mRunning) {
+    while (mWorker.running()) {
       try {
+        if (const auto what = game::takeHookError(); !what.empty()) roundFailed(what);
         round();
       } catch (const std::exception &e) { // a folder gone while it is read, no memory left: the game goes on
         roundFailed(e.what());
@@ -3731,11 +3810,13 @@ private:
   }
 
   /** One round of the worker was cut short: logged and said on the screen, once for each cause. */
-  void roundFailed(const std::string &what) {
-    if (what == mRoundFailure) return;
-    mRoundFailure = what;
-    mSelf.getLogger().error("Worker: {}", what);
-    notice("TechKi 有一步没做成：" + what);
+  void roundFailed(const std::string &what) noexcept {
+    try {
+      if (mRoundFailures.size() >= 50 || !mRoundFailures.insert(what).second) return;
+      mSelf.getLogger().error("Worker: {}", what);
+      notice("TechKi 有一步没做成：" + what);
+    } catch (const std::exception &) { // no memory even for that: the worker goes on
+    }
   }
 
   /** TechKi switched off: all that does something in the game stops (a paste going on is finished). */
@@ -3753,6 +3834,8 @@ private:
     game::easy::setNoInteract(false);
     game::easy::setSweep(false, false);
     mSweepWas = false; // on again: says so again
+    game::observers::setQuiet({});
+    mObserversQuiet = false;
     game::server::setPrinter(false, 1);
     game::server::setAutoSelect(false);
     game::server::setRestock(false);
@@ -3869,6 +3952,8 @@ private:
           if (st.javaUnknown.size() > 3) line += " 等";
         }
         if (st.javaInexact > 0) line += "；" + std::to_string(st.javaInexact) + " 种方向/状态没完全对上，取了最接近的";
+        if (st.javaOld)
+          line += "。它是 Java 版 1.12 或更早存的，方块用的是旧名字，很多认不出、认不准：在 1.13 以上的 Litematica 里打开，另存一份再用";
         y += 24;
         text(out, x, y, line, st.javaUnknown.empty() && st.javaInexact == 0 ? kGrey : kYellow, 18);
       }
@@ -3892,7 +3977,7 @@ private:
     y += 30;
     const auto &o = s.placement.origin;
     const auto cam = game::latestCamera();
-    const double away = lf.structure && cam.valid ? schematic::distanceTo(s.placement, lf.structure->size, cam.position[0],
+    const double away = lf.structure && cam.valid && !mElsewhere ? schematic::distanceTo(s.placement, lf.structure->size, cam.position[0],
                                                                           cam.position[1], cam.position[2])
                                                   : 0;
     text(out, x, y,
@@ -3906,7 +3991,10 @@ private:
     }
     if (lf.structure && !projectionShown()) {
       y += 26;
-      text(out, x, y, "投影已隐藏：点屏幕上的「投影」开关显示", kYellow, 20);
+      text(out, x, y,
+           projectionsOn() ? elsewhereNote(s) + "：这里不显示。要挪过来，按「投影」页的「把投影移到我脚下」"
+                           : "投影已隐藏：点屏幕上的「投影」开关显示",
+           kYellow, 20);
     }
     if (!mExtraViews.empty()) {
       y += 26;
@@ -3935,6 +4023,14 @@ private:
     if (handPrinting(s)) {
       y += 22;
       text(out, x, y, game::easy::handStatus(), kGreen, 18);
+    }
+    if (mObserversQuiet && game::observers::ready() && game::server::inLocalWorld()) { // or the machine would seem broken
+      y += 22;
+      text(out, x, y,
+           std::string("侦测器：投影里的现在不触发，关掉") +
+               (s.easyPlace && s.printer ? "轻松放置和打印机" : s.easyPlace ? "轻松放置" : "打印机") + "就恢复" +
+               (s.debugText ? "（没理会 " + std::to_string(game::observers::held()) + " 次变化）" : std::string()),
+           kGreen, 18);
     }
     if (s.noInteract)
       if (const auto line = game::easy::noInteractStatus(); !line.empty()) {
@@ -4022,7 +4118,7 @@ private:
       text(out, x, y, std::to_string(mUnknown) + " 种方块这个版本的游戏里没有（如 " + mUnknownNote + "），不会放",
            kYellow, 18);
     }
-    if (cam.valid && lf.structure) {
+    if (cam.valid && lf.structure && !mElsewhere) {
       y += 24;
       using schematic::CellStatus;
       auto n = [&](CellStatus st) { return std::to_string(mCounts[std::size_t(st)]); };
@@ -4122,7 +4218,7 @@ private:
     const float previewSize = fullPreview * (mRightCrowded ? 0.6f : 1.0f);
     const float freeTo = std::min({preview ? W - previewSize - 34 : W - 12, mRightFrom > 0 ? mRightFrom - 10 : W, W - 12});
     const float targetTo = preview ? W - previewSize - 24 : s.infoHud && s.hudCorner == 1 && mRightFrom > 0 ? mRightFrom : W;
-    const float textTo = s.showTarget && lf.structure ? std::min(freeTo, targetTo - kTargetWidth - 20) : freeTo;
+    const float textTo = s.showTarget && lf.structure && !mElsewhere ? std::min(freeTo, targetTo - kTargetWidth - 20) : freeTo;
     mRightFrom = 0; // set again by the boxes drawn there now
     y += wrapLines(out, std::max(textTo - 12 - x, 360.0f));
     float widest = 0; // only as wide as its text: the rest of the screen stays free
@@ -4165,7 +4261,7 @@ private:
     mEasyPreview.reset();
     if (s.easyPlace && cam.valid && lf.structure && projectionShown()) mEasyPreview = easyPreview(s, *lf.structure, cam);
     float targetBottom = 0;
-    if (s.showTarget && cam.valid && lf.structure)
+    if (s.showTarget && cam.valid && lf.structure && !mElsewhere)
       targetBottom = drawTarget(out, s, lf, cam, W, panelRight,
                                 preview          ? W - previewSize - 24
                                 : mRightFrom > 0 ? mRightFrom
@@ -4683,10 +4779,12 @@ private:
     return out;
   }
 
-  /** Which structure and placement Settings::placedEntities is for: the file, its entity count, where and how. */
+  /** Which structure and placement Settings::placedEntities is for: the file, its entity count, where and how (the word
+   *  is from the versions before 0.91, whose lists are still read). */
   static std::string placedEntitiesKey(const Settings &s, const LoadedFile &lf) {
     const auto &p = s.placement;
-    return p.file + "|" + std::to_string(lf.structure ? lf.structure->entities.size() : 0) + "|" + p.dimension + "|" +
+    return p.file + "|" + std::to_string(lf.structure ? lf.structure->entities.size() : 0) + "|" +
+           (p.dimension <= 0 ? "overworld" : std::to_string(p.dimension)) + "|" +
            std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) + "," + std::to_string(p.origin.z) + "|" +
            std::to_string(p.transform.rot) + (p.transform.mirrorX ? "x" : "") + (p.transform.mirrorZ ? "z" : "");
   }
@@ -5223,7 +5321,8 @@ private:
     std::string key; // file, place and turn
     schematic::Placement placement;
     std::shared_ptr<LoadedFile> lf;
-    std::vector<schematic::BlockSpec> expected; // the palette turned with the placement
+    std::vector<schematic::BlockSpec> palette;  // the file's, with the blocks replaced in it
+    std::vector<schematic::BlockSpec> expected; // the same turned with the placement
     std::vector<std::optional<render::Shape>> shapes;
     std::shared_ptr<const game::ghostgl::Atlas> atlas;
     int atlasTextures = -1;
@@ -5241,6 +5340,7 @@ private:
   };
   std::vector<ExtraView> mExtraViews;
   std::map<std::string, std::shared_ptr<LoadedFile>> mExtraFiles;
+  std::unordered_set<std::string> mExtraNoted; // files of theirs that could not be read: said once each
   std::string mSignsFor;                // the file mSignCells is of
   std::vector<std::size_t> mSignCells;  // its cells with text
   std::vector<schematic::Vec3i> mMainQueries, mMainWater, mExtraQueries; // what the block reader reads
@@ -5260,7 +5360,7 @@ private:
     auto &slot = v.shapes[std::size_t(i)];
     if (!slot) {
       const auto &t = v.placement.transform;
-      auto shape = render::blockShape(st.palette[std::size_t(i)]);
+      auto shape = render::blockShape(v.palette[std::size_t(i)]);
       render::transformShape(shape, t.mirrorX, t.mirrorZ, t.rot);
       slot = std::move(shape);
     }
@@ -5278,10 +5378,14 @@ private:
    */
   void updateExtras(const Settings &s, const game::CameraState &cam, float W, float H) {
     std::vector<ExtraView> next;
-    if (s.extrasShown && projectionShown() && cam.valid)
+    const auto pal = game::server::palette();
+    const int dimension = dimensionNow();
+    if (s.extrasShown && projectionsOn() && cam.valid)
       for (const auto &e : s.extras) {
-        if (!e.visible || e.file.empty() || next.size() >= Settings::kMaxExtras) continue;
-        const auto key = extraKey(e);
+        if (!e.visible || e.file.empty() || next.size() >= Settings::kMaxExtras || !sameDimension(e.dimension, dimension))
+          continue;
+        const auto &list = s.replacedIn(e.file);
+        const auto key = extraKey(e) + replaceKey(list, pal.get());
         auto it = std::find_if(mExtraViews.begin(), mExtraViews.end(), [&](const ExtraView &v) { return v.key == key; });
         ExtraView v;
         if (it != mExtraViews.end()) v = std::move(*it);
@@ -5292,10 +5396,14 @@ private:
           v.placement = e;
           v.lf = lf;
         }
-        if (!lf->structure) continue;
+        if (!lf->structure) {
+          if (mExtraNoted.insert(lf->id()).second) notice("其他投影「" + e.file + "」画不出来：" + lf->error);
+          continue;
+        }
         if (v.expected.empty()) {
           const auto &t = e.transform;
-          v.expected = lf->structure->palette;
+          v.palette = replacedPalette(list, lf->structure->palette, pal.get());
+          v.expected = v.palette;
           for (auto &b : v.expected) b = schematic::transformBlock(std::move(b), t);
         }
         next.push_back(std::move(v));
@@ -5315,7 +5423,7 @@ private:
     const std::string ckey = qkey + "|" + std::to_string(cx) + "," + std::to_string(cy) + "," + std::to_string(cz);
     std::string allKey;
     for (auto &v : mExtraViews) {
-      allKey += v.key + "@" + qkey + ";";
+      allKey += v.lf->id() + v.key + "@" + qkey + ";";
       if (v.cellsKey == ckey) continue;
       v.cellsKey = ckey;
       v.classified = false;
@@ -5414,7 +5522,7 @@ private:
         const auto &st = *v.lf->structure;
         auto shapeOf = [&](int i) -> const render::Shape & { return extraShape(v, i); };
         if (!v.atlas || v.atlasTextures != textures) {
-          v.atlas = buildAtlas(st.palette, shapeOf);
+          v.atlas = buildAtlas(v.palette, shapeOf);
           v.atlasTextures = textures;
           v.mesh.reset();
         }
@@ -5433,7 +5541,7 @@ private:
           v.mesh = render::ghostMesh(
               v.placement.origin, v.missing, v.atlas, shapeOf,
               [&](const MeshCell &c, render::Shape &out) {
-                return joinedShapeFor(v.placement, st, st.palette, c.x, c.y, c.z, c.palette, out);
+                return joinedShapeFor(v.placement, st, v.palette, c.x, c.y, c.z, c.palette, out);
               },
               &world);
         }
@@ -5766,7 +5874,7 @@ private:
 
   /** The error list's scan for the server: the structure as placed, made again when any of it changes. */
   void updateErrorScan(const Settings &s, const LoadedFile &lf) {
-    if (!s.errorList || !lf.structure || !game::server::inLocalWorld()) {
+    if (!s.errorList || !lf.structure || mElsewhere || !game::server::inLocalWorld()) {
       if (mErrorScan) {
         mErrorScan.reset();
         mErrorScanKey.clear();
@@ -5844,6 +5952,8 @@ private:
     const auto report = game::server::errorReport();
     if (!game::server::inLocalWorld()) {
       lines.emplace_back("错误列表：只在单人或本机开的世界", kGrey);
+    } else if (mElsewhere) {
+      lines.emplace_back("错误列表：" + elsewhereNote(s), kGrey);
     } else if (!mErrorScan || !report || report->scan != mErrorScan.get()) {
       lines.emplace_back("错误列表：正在检查…", kGrey);
     } else {
@@ -6089,6 +6199,7 @@ private:
       std::lock_guard lock(mMutex);
       auto &p = mSettings.placement;
       p.origin = {(*o)[0], (*o)[1], (*o)[2]};
+      p.dimension = mDimension;
       p.transform = {};
       saveSettings(settingsFile(), mSettings);
     }
@@ -6525,24 +6636,21 @@ private:
     std::string text;
     {
       std::lock_guard lock(mMutex);
-      auto &m = mSettings;
-      if (m.replaceFor != m.placement.file) {
-        m.replaceFor = m.placement.file;
-        m.replaceBlocks.clear();
-      }
-      if (ask != 1 && m.replaceBlocks.empty()) {
+      auto &list = mSettings.replaced[lf.name]; // each file has its own
+      if (ask != 1 && list.empty()) {
         text = "没有替换";
       } else if (ask == 2) {
-        const auto [a, b] = m.replaceBlocks.back();
-        m.replaceBlocks.pop_back();
+        const auto [a, b] = list.back();
+        list.pop_back();
         text = "撤销替换：" + schematic::displayName(b, s.chineseNames) + " 换回 " + schematic::displayName(a, s.chineseNames);
       } else if (ask == 3) {
-        m.replaceBlocks.clear();
+        list.clear();
         text = "已撤销所有替换";
       } else {
-        std::erase_if(m.replaceBlocks, [&](const auto &r) { return r.first == from; });
-        if (to != from) m.replaceBlocks.emplace_back(from, to);
+        std::erase_if(list, [&](const auto &r) { return r.first == from; });
+        if (to != from) list.emplace_back(from, to);
       }
+      if (list.empty()) mSettings.replaced.erase(lf.name);
       saveSettings(settingsFile(), mSettings);
       mMenuDirty = true;
     }
@@ -6567,18 +6675,19 @@ private:
     return mPaletteFor == &st && mPalette.size() == st.palette.size() ? mPalette : st.palette;
   }
 
-  /** The replacements that apply to this placement's file ("" none), for the keys. */
-  static std::string replaceKey(const Settings &s) {
-    if (s.replaceFor != s.placement.file || s.replaceBlocks.empty()) return {};
-    std::string k;
-    for (const auto &[from, to] : s.replaceBlocks) k += from + ">" + to + ";";
-    return k;
+  /** The replacements in a structure file ("" none), for the keys; with whether the game's block list is there. */
+  static std::string replaceKey(const Settings::Replaced &list, const schematic::PaletteIndex *pal) {
+    if (list.empty()) return {};
+    std::string k = "|";
+    for (const auto &[from, to] : list) k += from + ">" + to + ";";
+    return k + (pal ? "+" : "-");
   }
 
   static std::string replaceSummary(const Settings &s) {
-    if (s.replaceFor != s.placement.file || s.replaceBlocks.empty()) return "现在没有替换";
+    const auto &list = s.replacedIn(s.placement.file);
+    if (list.empty()) return "现在没有替换";
     std::string out = "现在：";
-    for (const auto &[from, to] : s.replaceBlocks) {
+    for (const auto &[from, to] : list) {
       if (out.size() > 400) {
         out += "……";
         break;
@@ -6590,18 +6699,17 @@ private:
 
   /**
    * The palette with the replacements: the new block with the old one's states where it has them (the game's
-   * closest state once its block list is read, so a plank turned into a log gets an axis).
+   * closest state once its block list is read, so a plank turned into a log gets an axis). `any`: one was replaced.
    */
-  void buildPalette(const Settings &s, const schematic::McStructure &st, const schematic::PaletteIndex *pal) {
-    mPalette = st.palette;
-    mPaletteFor = &st;
-    mReplaced = false;
-    if (s.replaceFor != s.placement.file) return;
-    for (auto &b : mPalette) {
-      const auto it = std::find_if(s.replaceBlocks.begin(), s.replaceBlocks.end(),
-                                   [&](const auto &r) { return r.first == b.name; });
-      if (it == s.replaceBlocks.end() || it->second == b.name) continue;
-      mReplaced = true;
+  static std::vector<schematic::BlockSpec> replacedPalette(const Settings::Replaced &list,
+                                                           const std::vector<schematic::BlockSpec> &palette,
+                                                           const schematic::PaletteIndex *pal, bool *any = nullptr) {
+    auto out = palette;
+    if (any) *any = false;
+    for (auto &b : out) {
+      const auto it = std::find_if(list.begin(), list.end(), [&](const auto &r) { return r.first == b.name; });
+      if (it == list.end() || it->second == b.name) continue;
+      if (any) *any = true;
       schematic::BlockSpec next = b;
       next.name = it->second;
       next.color = -1;
@@ -6615,18 +6723,20 @@ private:
       next.turn = turn; // a box in another colour opens to the same side
       b = std::move(next);
     }
+    return out;
   }
 
   /** Expected palette with the placement's turned / mirrored states. */
   void ensureExpected(const Settings &s, const LoadedFile &lf) {
     const auto &t = s.placement.transform;
     const auto pal = game::server::palette();
-    const std::string replace = replaceKey(s);
+    const auto &list = s.replacedIn(lf.name);
     const std::string key = lf.id() + "|" + std::to_string(t.rot) + std::to_string(t.mirrorX) + std::to_string(t.mirrorZ) +
-                            (replace.empty() ? "" : "|" + replace + (pal ? "+" : "-"));
+                            replaceKey(list, pal.get());
     if (key == mExpectedKey && mPaletteFor == lf.structure.get()) return;
     mExpectedKey = key;
-    buildPalette(s, *lf.structure, replace.empty() ? nullptr : pal.get());
+    mPalette = replacedPalette(list, lf.structure->palette, pal.get(), &mReplaced);
+    mPaletteFor = lf.structure.get();
     mExpected = mPalette;
     for (auto &b : mExpected) b = schematic::transformBlock(std::move(b), t);
   }
@@ -6637,7 +6747,7 @@ private:
    * and the settings are the same (mChecksGen counts the times it was).
    */
   void verify(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
-    if (!lf.structure || !cam.valid) {
+    if (!lf.structure || !cam.valid || mElsewhere) {
       if (!mMainQueries.empty()) { // the other projections keep theirs
         mMainQueries.clear();
         mMainWater.clear();
@@ -6949,7 +7059,7 @@ private:
     for (std::size_t i = 0; i < mExpected.size(); i++) {
       const auto &want = mExpected[i];
       if (want.isVoid()) continue;
-      auto m = pal->find(want);
+      auto m = pal->find(schematic::atRest(want));
       if (!m) {
         if (unknown.insert(want.name).second && mUnknownNote.empty()) mUnknownNote = shortName(want.name);
         continue;
@@ -7000,6 +7110,10 @@ private:
     }
     if (!game::server::inLocalWorld()) {
       notice("一键粘贴只能在单人世界或本机开的世界里用");
+      return;
+    }
+    if (mElsewhere) {
+      notice(elsewhereNote(s) + "：过去了再粘贴，或者先按「把投影移到我脚下」");
       return;
     }
     ensureExpected(s, lf);

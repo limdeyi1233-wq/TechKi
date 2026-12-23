@@ -1,4 +1,4 @@
-// 方块状态：哪些算「放错方向」、楼梯拐角、门的两半、Java 文件里的状态、虚影的形状和状态转得一不一致。
+// 方块状态：哪些算「放错方向」、放下时哪些要回到平常的样子、楼梯拐角、门的两半、Java 文件里的状态、虚影的形状和状态转得一不一致。
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -506,12 +506,56 @@ void testJoins() {
   CHECK(!joins(Family::Fence, block("oak_leaves", {}), 1, 0) && !joins(Family::Fence, block("pumpkin", {}), 1, 0));
 }
 
+/** 存的时候正按着的按钮、有人躺的床：放下去要是平常的样子，不然没有东西让它们松开。 */
+void testAtRest() {
+  using schematic::atRest;
+  const auto one = [](std::string name, std::string key, schematic::StateValue was, schematic::StateValue is) {
+    const StateMap others{{"direction", 2}, {"facing_direction", 3}, {"minecraft:cardinal_direction", "west"s}};
+    auto states = others;
+    states[key] = std::move(was);
+    const auto b = atRest(block(name, states));
+    states[key] = std::move(is);
+    CHECK(b.name == "minecraft:" + name && b.states == states);
+    CHECK(atRest(b).states == states);
+    CHECK(atRest(block(name, others)).states == others); // 没有的状态不加
+  };
+  for (const char *n : {"observer", "trip_wire", "tripwire_hook", "lectern", "lightning_rod", "waxed_oxidized_lightning_rod"})
+    one(n, "powered_bit", 1, 0), one(n, "powered_bit", 0, 0);
+  for (const char *n : {"stone_button", "wooden_button", "pale_oak_button", "polished_blackstone_button"})
+    one(n, "button_pressed_bit", 1, 0);
+  for (const char *n : {"stone_pressure_plate", "light_weighted_pressure_plate", "bamboo_pressure_plate"})
+    one(n, "redstone_signal", 15, 0), one(n, "redstone_signal", 3, 0);
+  one("detector_rail", "rail_data_bit", 1, 0);
+  one("sculk_sensor", "sculk_sensor_phase", 2, 0), one("calibrated_sculk_sensor", "sculk_sensor_phase", 1, 0);
+  one("sculk_shrieker", "active", 1, 0), one("sculk_catalyst", "bloom", 1, 0);
+  one("big_dripleaf", "big_dripleaf_tilt", "full_tilt"s, "none"s), one("big_dripleaf", "big_dripleaf_tilt", "none"s, "none"s);
+  one("crafter", "crafting", 1, 0), one("bed", "occupied_bit", 1, 0), one("barrel", "open_bit", 1, 0);
+  one("suspicious_sand", "brushed_progress", 3, 0);
+  one("composter", "composter_fill_level", 7, 8), one("composter", "composter_fill_level", 8, 8), one("composter", "composter_fill_level", 3, 3);
+  // 跟着旁边的红石走的、放的人决定的、长出来的：不动
+  one("lever", "open_bit", 1, 1), one("oak_door", "open_bit", 1, 1), one("iron_trapdoor", "open_bit", 1, 1);
+  one("golden_rail", "rail_data_bit", 1, 1), one("activator_rail", "rail_data_bit", 1, 1);
+  one("dispenser", "triggered_bit", 1, 1), one("crafter", "triggered_bit", 1, 1), one("copper_bulb", "powered_bit", 1, 1);
+  one("copper_bulb", "lit", 1, 1), one("trip_wire", "attached_bit", 1, 1), one("tripwire_hook", "attached_bit", 1, 1);
+  one("redstone_wire", "redstone_signal", 9, 9), one("daylight_detector", "redstone_signal", 9, 9), one("wheat", "growth", 5, 5);
+  one("bed", "head_piece_bit", 1, 1), one("sculk_shrieker", "can_summon", 1, 1), one("snow_layer", "covered_bit", 1, 1);
+  // 只改「不算放错」的状态：投影比对的结果不变
+  for (const auto &[name, key] : std::vector<std::pair<const char *, const char *>>{
+           {"observer", "powered_bit"}, {"stone_button", "button_pressed_bit"}, {"detector_rail", "rail_data_bit"}, {"bed", "occupied_bit"},
+           {"barrel", "open_bit"}, {"crafter", "crafting"}, {"sculk_shrieker", "active"}, {"composter", "composter_fill_level"},
+           {"big_dripleaf", "big_dripleaf_tilt"}, {"suspicious_gravel", "brushed_progress"}, {"stone_pressure_plate", "redstone_signal"}})
+    CHECK(!schematic::isPlacedState(block(name, {{key, 1}}), key));
+  // 类型不对的（坏文件）不动
+  CHECK(std::get<std::string>(atRest(block("observer", {{"powered_bit", "1"s}})).states.at("powered_bit")) == "1");
+}
+
 } // namespace
 
 int testBlockStates() {
   gFailed = 0;
   std::printf("  block states\n");
   testCompared();
+  testAtRest();
   testJavaStates();
   testStairCorners();
   testDoorHalves();

@@ -43,17 +43,21 @@
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 
+#include "Worker.h"
 #include "bot/BotCommand.h"
 #include "bot/BotData.h"
+#include "game/Hooks.h"
 #include "versions/Games.h"
 #include "versions/Loaded.h"
 
 namespace {
+using lamium::game::guarded;
+using lamium::game::original;
 
 using techki::bot::Build;
 using techki::bot::Inlined;
 
-constexpr const char *kVersion = "1.5.0";
+constexpr const char *kVersion = "1.5.1";
 constexpr const char *kModuleId = "techki.bot";
 
 constexpr float kEyeHeight = 1.62f;
@@ -277,7 +281,7 @@ std::atomic<bool> gActive{false};  // enable() 到 disable() 之间
 bool working() { return gEnabled.load(std::memory_order_relaxed) && gActive.load(std::memory_order_relaxed); }
 
 void *simDtorDetour(void *self) {
-    {
+    guarded("假人离开", [&] {
         std::lock_guard lock(gBotMutex);
         for (auto &b : gBots) {
             if (b.player == self) {
@@ -285,8 +289,8 @@ void *simDtorDetour(void *self) {
                 gLeft.push_back(b.name);
             }
         }
-    }
-    return gOrigDtor ? gOrigDtor(self) : self;
+    });
+    return original(gOrigDtor)(self);
 }
 
 bool readStdString(const char *base, std::string &out) {
@@ -525,29 +529,28 @@ bool onlyAnswers(lamium::bot::Verb v) {
     return v == Verb::Panel || v == Verb::Help || v == Verb::List || v == Verb::Bad;
 }
 
-void handleDetour(void *snh, void *netId, void *packet) {
-    if (working() && snh && packet) {
-        std::string text;
-        if (readStdString(static_cast<const char *>(packet) + gB->cmdOff, text)) {
-            const auto c = lamium::bot::parse(text);
-            if (c.verb != lamium::bot::Verb::None) {
-                using GetPlayerFn = void *(*)(void *, void *, std::uint8_t);
-                const auto sub = *(static_cast<const std::uint8_t *>(packet) + gB->subOff);
-                void *who = reinterpret_cast<GetPlayerFn>(at(gB->getServerPlayer))(snh, netId, sub);
-                const bool mine = who && isHosting(who);  // 朋友在你的世界里也能发：面板和「我」只认你自己
-                if (mine) gHost.store(who);
-                if (mine || !who || !onlyAnswers(c.verb)) {
-                    runCommand(snh, who, c);
-                    return;  // 吞掉：不交给游戏，免得提示「未知命令」
-                }
-            }
-        }
-    }
-    if (gOrigHandle) gOrigHandle(snh, netId, packet);
+/** 发来的是 /bot 指令：照做，返回 true（不交给游戏，免得提示「未知命令」）。 */
+bool handleCommand(void *snh, void *netId, void *packet) {
+    std::string text;
+    if (!readStdString(static_cast<const char *>(packet) + gB->cmdOff, text)) return false;
+    const auto c = lamium::bot::parse(text);
+    if (c.verb == lamium::bot::Verb::None) return false;
+    using GetPlayerFn = void *(*)(void *, void *, std::uint8_t);
+    const auto sub = *(static_cast<const std::uint8_t *>(packet) + gB->subOff);
+    void *who = reinterpret_cast<GetPlayerFn>(at(gB->getServerPlayer))(snh, netId, sub);
+    const bool mine = who && isHosting(who);  // 朋友在你的世界里也能发：面板和「我」只认你自己
+    if (mine) gHost.store(who);
+    if (!mine && who && onlyAnswers(c.verb)) return false;
+    runCommand(snh, who, c);
+    return true;
 }
 
-void tickDetour(void *snh) {
-    if (gOrigTick) gOrigTick(snh);
+void handleDetour(void *snh, void *netId, void *packet) {
+    if (working() && snh && packet && guarded("指令", false, [&] { return handleCommand(snh, netId, packet); })) return;
+    original(gOrigHandle)(snh, netId, packet);
+}
+
+void afterTick(void *snh) {
     std::lock_guard lock(gBotMutex);
     ++gTick;
     if (!gClosing)
@@ -578,6 +581,11 @@ void tickDetour(void *snh) {
     }
 }
 
+void tickDetour(void *snh) {
+    original(gOrigTick)(snh);
+    guarded("假人动作", [&] { afterTick(snh); });
+}
+
 // 自己（发 /bot 的玩家）没了：退出世界之类，面板收起，不再用这个指针
 DtorFn gOrigPlayerDtor = nullptr;
 void *playerDtorDetour(void *self) {
@@ -592,7 +600,7 @@ void *playerDtorDetour(void *self) {
         gPanelBots.clear();
         gPanelQueue.clear();
     }
-    return gOrigPlayerDtor ? gOrigPlayerDtor(self) : self;
+    return original(gOrigPlayerDtor)(self);
 }
 
 // ---- 面板按钮 ----
@@ -759,7 +767,8 @@ public:
             const bool c = hookAt(gB->simDtor, reinterpret_cast<void *>(&simDtorDetour), &gOrigDtor);
             const bool d = hookAt(gB->playerDtor, reinterpret_cast<void *>(&playerDtorDetour), &gOrigPlayerDtor);
             mStatus = a && b && c && d ? "" : "TechKi 假人：有函数没挂上，可能用不了";
-            pl::input::registerTouchCallback(&onTouch);
+            pl::input::registerTouchCallback(
+                [](const pl::input::TouchEvent &e) { return guarded("触摸", false, [&] { return onTouch(e); }); });
         }
         mSelf.getLogger().info("Bot: {}", mStatus.empty() ? "ok" : mStatus);
         if (!mStatus.empty()) notice(mStatus, 60);  // 游戏还在加载，显示久一点
@@ -779,15 +788,16 @@ public:
             .registerModule();
         if (!registered) mSelf.getLogger().warn("Mod Menu module not registered");
         gActive = true;
-        if (!mRunning.exchange(true)) mWorker = std::thread([this] { drawLoop(); });
+        static std::once_flag exitOnce;
+        std::call_once(exitOnce, [] { std::atexit([] { instance().mWorker.stopAtExit(); }); });
+        mWorker.start([this] { drawLoop(); });
         return true;
     }
 
     bool disable() {
         gActive = false;
         gPanelOpen = false;  // 画面没了，不能再吞那一块的触摸
-        mRunning = false;
-        if (mWorker.joinable()) mWorker.join();
+        mWorker.stop();
         pl::modmenu::unregisterModule(kModuleId);
         return true;
     }
@@ -942,56 +952,68 @@ private:
     }
 
     void drawLoop() {
-        using namespace std::chrono;
         bool shown = false;
-        while (mRunning) {
-            std::vector<std::string> lines;
-            {
-                std::lock_guard lock(gNoteMutex);
-                const auto now = steady_clock::now();
-                while (!gNotes.empty() && gNotes.front().second < now) gNotes.pop_front();
-                for (const auto &n : gNotes) lines.push_back(n.first);
+        while (mWorker.running()) {
+            try {
+                shown = draw(shown);
+            } catch (const std::exception &e) {  // 比如内存不够：这一次不画，游戏照常
+                guarded("画面", [&] { mSelf.getLogger().error("Draw: {}", e.what()); });
             }
-            const bool panel = gPanelOpen.load();
-            if (!lines.empty() || panel || shown) {
-                std::vector<Cmd> cmds;
-                const auto surface = pl::modmenu::getHudSurfaceSize();
-                const float H = surface.height > 0 ? surface.height : 1080.0f;
-                const float W = surface.width > 0 ? surface.width : 1920.0f;
-                if (!lines.empty()) {
-                    const float size = std::clamp(H * 0.026f, 24.f, 48.f), step = size * 1.25f;  // 高分屏上 24 太小
-                    const float y0 = H * 0.42f;
-                    const float room = (panel ? panelLeft(W) - 24.f : W - 24.f) - 12.f;  // 不伸到面板下面
-                    std::vector<std::string> rows;
-                    for (const auto &l : lines)
-                        for (auto &r : wrapText(l, room - 24.f, size)) rows.push_back(std::move(r));
-                    const std::size_t most = std::size_t(std::max(1.f, (H - y0) / step));
-                    if (rows.size() > most) rows.erase(rows.begin(), rows.end() - std::ptrdiff_t(most));
-                    float w = 0;
-                    for (const auto &r : rows) w = std::max(w, textWidth(r, size) + 24.f);
-                    rect(cmds, 12, y0 - step, std::min(w, room), step * float(rows.size()) + size * 0.6f, 0x99000000u, 10);
-                    float y = y0;
-                    for (auto &r : rows) {
-                        text(cmds, 24, y, std::move(r), 0xFFFFE08Au, size);
-                        y += step;
-                    }
-                }
-                if (panel) {
-                    std::lock_guard lock(gPanelMutex);
-                    buildPanel(cmds, W, H);
-                }
-                pl::modmenu::submitDrawCommands(kModuleId, cmds);
-                shown = !lines.empty() || panel;
-            }
-            std::this_thread::sleep_for(milliseconds(panel ? 50 : 100));
+            std::this_thread::sleep_for(std::chrono::milliseconds(gPanelOpen.load() ? 50 : 100));
         }
         pl::modmenu::submitDrawCommands(kModuleId, {});
     }
 
+    /** 画提示和面板；shown：上一次画了东西（没了要擦掉）。返回这一次画没画。 */
+    bool draw(bool shown) {
+        if (const auto what = lamium::game::takeHookError(); !what.empty() && what != mFailure) {
+            mFailure = what;
+            mSelf.getLogger().error("Hook: {}", what);
+            notice("假人：有一步没做成：" + what);
+        }
+        std::vector<std::string> lines;
+        {
+            std::lock_guard lock(gNoteMutex);
+            const auto now = std::chrono::steady_clock::now();
+            while (!gNotes.empty() && gNotes.front().second < now) gNotes.pop_front();
+            for (const auto &n : gNotes) lines.push_back(n.first);
+        }
+        const bool panel = gPanelOpen.load();
+        if (lines.empty() && !panel && !shown) return false;
+        std::vector<Cmd> cmds;
+        const auto surface = pl::modmenu::getHudSurfaceSize();
+        const float H = surface.height > 0 ? surface.height : 1080.0f;
+        const float W = surface.width > 0 ? surface.width : 1920.0f;
+        if (!lines.empty()) {
+            const float size = std::clamp(H * 0.026f, 24.f, 48.f), step = size * 1.25f;  // 高分屏上 24 太小
+            const float y0 = H * 0.42f;
+            const float room = (panel ? panelLeft(W) - 24.f : W - 24.f) - 12.f;  // 不伸到面板下面
+            std::vector<std::string> rows;
+            for (const auto &l : lines)
+                for (auto &r : wrapText(l, room - 24.f, size)) rows.push_back(std::move(r));
+            const std::size_t most = std::size_t(std::max(1.f, (H - y0) / step));
+            if (rows.size() > most) rows.erase(rows.begin(), rows.end() - std::ptrdiff_t(most));
+            float w = 0;
+            for (const auto &r : rows) w = std::max(w, textWidth(r, size) + 24.f);
+            rect(cmds, 12, y0 - step, std::min(w, room), step * float(rows.size()) + size * 0.6f, 0x99000000u, 10);
+            float y = y0;
+            for (auto &r : rows) {
+                text(cmds, 24, y, std::move(r), 0xFFFFE08Au, size);
+                y += step;
+            }
+        }
+        if (panel) {
+            std::lock_guard lock(gPanelMutex);
+            buildPanel(cmds, W, H);
+        }
+        pl::modmenu::submitDrawCommands(kModuleId, cmds);
+        return !lines.empty() || panel;
+    }
+
     ll::mod::NativeMod &mSelf;
     std::string mStatus;
-    std::atomic<bool> mRunning{false};
-    std::thread mWorker;
+    std::string mFailure;  // 上次说过的出错原因，一样的不再说
+    lamium::Worker mWorker;
 };
 
 }  // namespace

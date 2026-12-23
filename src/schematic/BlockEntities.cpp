@@ -27,6 +27,11 @@ constexpr std::array<std::string_view, 16> kDyes = {
     "white", "orange", "magenta", "light_blue", "yellow", "lime", "pink", "gray",
     "light_gray", "cyan", "purple", "blue", "brown", "green", "red", "black"};
 
+std::string_view shortOf(std::string_view name) {
+  if (const auto p = name.find(':'); p != std::string_view::npos) name.remove_prefix(p + 1);
+  return name;
+}
+
 const Compound *compoundAt(const Compound &c, std::string_view name) {
   const Tag *t = c.find(name);
   return t ? t->asCompound() : nullptr;
@@ -333,6 +338,47 @@ void writeJavaContents(nbt::Writer &w, const Compound &item, int depth) {
   w.endList();
 }
 
+/** The game's number for a potion, from its Java id; 0 is water, and what Bedrock has not (luck). */
+int potionNumber(std::string_view javaId) {
+  static constexpr std::array<std::string_view, 47> kIds = {
+      "water", "mundane", "long_mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility",
+      "long_invisibility", "leaping", "long_leaping", "strong_leaping", "fire_resistance", "long_fire_resistance",
+      "swiftness", "long_swiftness", "strong_swiftness", "slowness", "long_slowness", "water_breathing",
+      "long_water_breathing", "healing", "strong_healing", "harming", "strong_harming", "poison", "long_poison",
+      "strong_poison", "regeneration", "long_regeneration", "strong_regeneration", "strength", "long_strength",
+      "strong_strength", "weakness", "long_weakness", "wither", "turtle_master", "long_turtle_master",
+      "strong_turtle_master", "slow_falling", "long_slow_falling", "strong_slowness", "wind_charged", "weaving",
+      "oozing", "infested"};
+  const auto it = std::find(kIds.begin(), kIds.end(), shortOf(javaId));
+  return it == kIds.end() ? 0 : int(it - kIds.begin());
+}
+
+/** What Java keeps in the item's data and Bedrock in its number: which potion, which goat horn. */
+int javaItemNumber(const Compound &item) {
+  const auto id = stringAt(item, "id");
+  const auto kind = shortOf(id);
+  const Compound *comp = compoundAt(item, "components"), *tag = compoundAt(item, "tag");
+  const bool arrow = kind == "tipped_arrow";
+  if (arrow || kind == "potion" || kind == "splash_potion" || kind == "lingering_potion") {
+    std::string which = tag ? stringAt(*tag, "Potion") : std::string();
+    if (const Tag *contents = comp ? comp->find("minecraft:potion_contents") : nullptr) // {potion: …}, or just the potion
+      which = contents->asCompound() ? stringAt(*contents->asCompound(), "potion")
+                                     : contents->asString() ? *contents->asString() : std::string();
+    const int number = potionNumber(which);
+    return arrow ? (number > 4 ? number + 1 : 0) : number; // one with water or nothing in it is a plain arrow
+  }
+  if (kind == "goat_horn") {
+    static constexpr std::array<std::string_view, 8> kHorns = {"ponder", "sing", "seek", "feel",
+                                                               "admire", "call", "yearn", "dream"};
+    const auto which = comp ? stringAt(*comp, "minecraft:instrument") : tag ? stringAt(*tag, "instrument") : std::string();
+    const auto name = shortOf(which);
+    for (std::size_t i = 0; i < kHorns.size(); i++)
+      if (name.starts_with(kHorns[i])) return int(i);
+  }
+  if (kind == "ominous_bottle" && comp) return int(std::clamp<std::int64_t>(intAt(*comp, "minecraft:ominous_bottle_amplifier", 0), 0, 4));
+  return 0;
+}
+
 /** A Java book's own compound: its component (1.20.5+) or tag. */
 const Compound *javaBook(const Compound &item) {
   if (const Compound *comp = compoundAt(item, "components"))
@@ -370,6 +416,7 @@ void writeJavaBook(nbt::Writer &w, const Compound &item) {
 void writeJavaItem(nbt::Writer &w, const Compound &item, int slot, int depth) {
   int aux = 0;
   const auto id = javaItemToBedrock(stringAt(item, "id"), &aux);
+  if (!aux) aux = javaItemNumber(item);
   const auto count = item.find("Count") ? intAt(item, "Count", 1) : intAt(item, "count", 1);
   w.stringTag("Name", id);
   w.byteTag("Count", std::int8_t(std::clamp<std::int64_t>(count, 1, 127)));
@@ -547,11 +594,6 @@ BlockExtra readBlockEntity(const Compound &c) {
 }
 
 namespace {
-
-std::string_view shortOf(std::string_view name) {
-  if (const auto p = name.find(':'); p != std::string_view::npos) name.remove_prefix(p + 1);
-  return name;
-}
 
 std::string_view propOf(const JavaBlock &java, std::string_view key) {
   const auto it = java.props.find(key);
@@ -840,6 +882,10 @@ std::string javaItemToBedrock(std::string_view javaId, int *aux) {
       {"minecraft:scute", "minecraft:turtle_scute"},
       {"minecraft:zombified_piglin_spawn_egg", "minecraft:zombie_pigman_spawn_egg"},
       {"minecraft:tipped_arrow", "minecraft:arrow"},
+      {"minecraft:spectral_arrow", "minecraft:arrow"}, // Java's own
+      {"minecraft:cactus_green", "minecraft:green_dye"}, // 1.13
+      {"minecraft:rose_red", "minecraft:red_dye"},
+      {"minecraft:dandelion_yellow", "minecraft:yellow_dye"},
   };
   if (auto it = kRenamed.find(id); it != kRenamed.end()) return it->second;
   JavaBlock java;
@@ -860,13 +906,13 @@ std::string javaItemToBedrock(std::string_view javaId, int *aux) {
 
 int bedrockEnchantment(std::string_view javaId) {
   if (auto p = javaId.find(':'); p != std::string_view::npos) javaId.remove_prefix(p + 1);
-  static constexpr std::array<std::string_view, 41> kIds = {
+  static constexpr std::array<std::string_view, 42> kIds = {
       "protection", "fire_protection", "feather_falling", "blast_protection", "projectile_protection", "thorns",
       "respiration", "depth_strider", "aqua_affinity", "sharpness", "smite", "bane_of_arthropods", "knockback",
       "fire_aspect", "looting", "efficiency", "silk_touch", "unbreaking", "fortune", "power", "punch", "flame",
       "infinity", "luck_of_the_sea", "lure", "frost_walker", "mending", "binding_curse", "vanishing_curse",
       "impaling", "riptide", "loyalty", "channeling", "multishot", "piercing", "quick_charge", "soul_speed",
-      "swift_sneak", "wind_burst", "density", "breach"};
+      "swift_sneak", "wind_burst", "density", "breach", "lunge"};
   for (std::size_t i = 0; i < kIds.size(); i++)
     if (kIds[i] == javaId) return int(i);
   return -1;

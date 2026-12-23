@@ -24,6 +24,7 @@
 #include "game/CameraProbe.h"
 #include "game/GameScreen.h"
 #include "game/GlState.h"
+#include "game/Hooks.h"
 #include "game/Overlay.h"
 #include "render/GhostMesh.h"
 
@@ -897,7 +898,6 @@ bool renderShapes(const ShapeMesh &mesh, const std::shared_ptr<const ShapeMesh> 
 thread_local bool tInSwap = false;
 
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
-  if (tInSwap) return; // one swap calling the other
   const auto idle = [] { gLastIdleMs = nowMs(); };
   if (screen::hideHud()) return idle(); // a chest, the inventory, the pause menu… is over the world
   std::shared_ptr<const Mesh> mesh;
@@ -964,8 +964,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     return;
   enterContext(ctx);
   if (gGL.failed) return;
-  while (glGetError() != GL_NO_ERROR) {
-  }
+  clearErrors();
   SavedState saved;
   saved.save();
   // The ghost blocks, the other projections and the entities: one pass for those seen alike (usually all).
@@ -1021,10 +1020,16 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   }
 }
 
+/** All of ours, over the frame about to be shown. */
+void drawOurs(EGLDisplay dpy, EGLSurface surf) {
+  if (tInSwap) return; // one swap calling the other
+  guarded("画投影", [&] { drawFrame(dpy, surf); });
+  guarded("画界面", [&] { overlay::drawInFrame(dpy, surf); });
+}
+
 EGLBoolean swapDetour(EGLDisplay dpy, EGLSurface surf) {
   void *orig = __atomic_load_n(&gOrigSwap, __ATOMIC_ACQUIRE);
-  drawFrame(dpy, surf);
-  if (!tInSwap) overlay::drawInFrame(dpy, surf);
+  drawOurs(dpy, surf);
   tInSwap = true;
   const auto r = reinterpret_cast<SwapFn>(orig)(dpy, surf);
   tInSwap = false;
@@ -1033,8 +1038,7 @@ EGLBoolean swapDetour(EGLDisplay dpy, EGLSurface surf) {
 
 EGLBoolean swapDamageDetour(EGLDisplay dpy, EGLSurface surf, EGLint *rects, EGLint n) {
   void *orig = __atomic_load_n(&gOrigSwapDamage, __ATOMIC_ACQUIRE);
-  drawFrame(dpy, surf);
-  if (!tInSwap) overlay::drawInFrame(dpy, surf);
+  drawOurs(dpy, surf);
   tInSwap = true;
   const auto r = reinterpret_cast<SwapDamageFn>(orig)(dpy, surf, rects, n);
   tInSwap = false;

@@ -91,6 +91,9 @@ target_include_directories(lamium_core PUBLIC src .)
 target_link_libraries(lamium_core PUBLIC z) # zlib: the system's (Android has it)
 target_include_directories(lamium_core SYSTEM PRIVATE third_party/stb)
 set_target_properties(lamium_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(ANDROID)
+    target_compile_options(lamium_core PRIVATE -fno-c++-static-destructors)
+endif()
 
 if(NOT ANDROID)
     # Host build: unit tests only.
@@ -119,7 +122,7 @@ if(NOT ANDROID)
         add_executable(techki_realcheck EXCLUDE_FROM_ALL
             tools/realcheck/RealCheck.cpp tools/realcheck/LightCheck.cpp
             src/game/ServerBridge.cpp src/game/EasyPlace.cpp src/game/InputAssist.cpp src/game/NightVision.cpp
-            src/game/SoulFreecam.cpp src/game/ShulkerTip.cpp src/game/CameraProbe.cpp
+            src/game/Observers.cpp src/game/SoulFreecam.cpp src/game/ShulkerTip.cpp src/game/CameraProbe.cpp
             "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp" "${CMAKE_BINARY_DIR}/gen/AllBot.cpp" "${CMAKE_BINARY_DIR}/gen/AllItemFlat.cpp")
         target_include_directories(techki_realcheck SYSTEM PRIVATE "${LAMIUM_PRELOADER_INCLUDE}")
         target_link_libraries(techki_realcheck PRIVATE lamium_core ${CMAKE_DL_LIBS})
@@ -166,6 +169,7 @@ add_library(techki_code OBJECT
     src/game/EntityModels.cpp
     src/render/EntityGeo.cpp
     src/game/NightVision.cpp
+    src/game/Observers.cpp
     src/game/SoulFreecam.cpp
     src/game/EasyPlace.cpp
     src/game/Textures.cpp)
@@ -176,7 +180,8 @@ add_library(techki_itemflat_code OBJECT itemflat/ItemFlatMod.cpp)
 foreach(code techki_code techki_bot_code techki_itemflat_code)
     target_include_directories(${code} PUBLIC . src "${PRELOADER_ANDROID_ROOT}/include")
     target_link_libraries(${code} PUBLIC preloader fmt::fmt ${LOG_LIB})
-    target_compile_options(${code} PUBLIC -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+    target_compile_options(${code} PUBLIC -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden
+        -fno-c++-static-destructors) # the game's threads use our globals until the very end (src/Worker.h)
     target_link_options(${code} PUBLIC -Wl,--gc-sections -Wl,-z,max-page-size=16384)
     set_target_properties(${code} PROPERTIES POSITION_INDEPENDENT_CODE ON)
 endforeach()

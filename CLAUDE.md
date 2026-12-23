@@ -35,6 +35,6 @@
 1. `versions/Games.h` 加一行（build-id、版本名）。
 2. 假人：`tools/port_bot.py <so> --write <版本>`（需要 pyelftools capstone numpy；游戏类没有 RTTI 名的版本加 `--vt 类名=虚表地址`）写出 `versions/<版本>/Bot.h`，核对 check 行（尤其位置偏移，1.26.66 是 +0x228/+0x238）。
 3. 平躺掉落物：`tools/port_itemflat.py <so> --write <版本>` 写出 `ItemFlat.h`。
-4. 本体：从最接近的版本复制 `TechKi.h`，逐项核对；灵魂出窍那块（`.soul`）用 `tools/port_soul.py <so>` 打印的（没有 RTTI 类名的版本先填好 `.vtables` 和 `SystemAdapters.txt`，再加 `--known <版本>`）。`villagePoi`（村庄）按 docs/开发.md「村庄」看两个函数。
+4. 本体：从最接近的版本复制 `TechKi.h`，逐项核对；灵魂出窍那块（`.soul`）用 `tools/port_soul.py <so>` 打印的（没有 RTTI 类名的版本先填好 `.vtables` 和 `SystemAdapters.txt`，再加 `--known <版本>`）。`villagePoi`（村庄）、`observer`（侦测器）按 docs/开发.md 的「村庄」「侦测器」两节找。
 5. `tools/check_game.sh <so>` 拿真实的游戏文件跑模组自己的检查，每一行都要对上；它看不出来的几项列在 docs/开发.md「在真实游戏文件上检查」，另外核对。改了和版本有关的代码也对七个版本都跑一遍。
 6. README 的下载表、docs/功能详解.md、docs/开发.md 里的版本列表加上它，升版本号，按上面的流程发布。

@@ -95,6 +95,7 @@ public:
   std::string javaFormat;               // "Litematica" etc. when converted from a Java edition file, else empty
   std::vector<std::string> javaUnknown; // Java blocks with no Bedrock equivalent: left out (kept as void)
   int javaInexact = 0;                  // Java states whose properties did not all match: closest state taken
+  bool javaOld = false;                 // saved with Minecraft 1.12 or before: the blocks' old names, many not known here
   std::map<std::size_t, BlockExtra> blockExtras; // by cell index; block entities with something to show or paste
   std::vector<EntityInfo> entities;
   // Where its lowest corner was in the world when it was saved (.mcstructure's structure_world_origin), if known.

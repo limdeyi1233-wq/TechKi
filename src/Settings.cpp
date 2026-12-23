@@ -19,7 +19,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   if (auto it = j.find("placement"); it != j.end() && it->is_object()) {
     const json &q = *it;
     p.file = get(q, "file", p.file);
-    p.dimension = get(q, "dimension", p.dimension);
+    p.dimension = std::clamp(get(q, "dimension", -1), -1, 2); // before 0.91 always the same word: not known
     p.origin.x = get(q, "x", 0);
     p.origin.y = get(q, "y", 64);
     p.origin.z = get(q, "z", 0);
@@ -35,6 +35,7 @@ Settings loadSettings(const std::filesystem::path &file) {
       if (!q.is_object() || s.extras.size() >= Settings::kMaxExtras) continue;
       schematic::Placement e;
       e.file = get(q, "file", std::string());
+      e.dimension = std::clamp(get(q, "dimension", -1), -1, 2);
       e.origin.x = get(q, "x", 0);
       e.origin.y = get(q, "y", 64);
       e.origin.z = get(q, "z", 0);
@@ -52,13 +53,18 @@ Settings loadSettings(const std::filesystem::path &file) {
         if (v.is_number_integer() && v.get<int>() >= 0 && s.placedEntities.size() < 4096)
           s.placedEntities.push_back(v.get<int>());
   }
-  if (auto it = j.find("replace"); it != j.end() && it->is_object()) {
-    s.replaceFor = get(*it, "for", std::string());
-    if (auto d = it->find("pairs"); d != it->end() && d->is_array())
-      for (const auto &v : *d)
-        if (v.is_array() && v.size() == 2 && v[0].is_string() && v[1].is_string() && s.replaceBlocks.size() < 512)
-          s.replaceBlocks.emplace_back(v[0].get<std::string>(), v[1].get<std::string>());
-  }
+  const auto readReplaced = [&](const std::string &file, const json &pairs) {
+    if (file.empty() || !pairs.is_array() || s.replaced.size() >= 500) return;
+    Settings::Replaced list;
+    for (const auto &v : pairs)
+      if (v.is_array() && v.size() == 2 && v[0].is_string() && v[1].is_string() && list.size() < 512)
+        list.emplace_back(v[0].get<std::string>(), v[1].get<std::string>());
+    if (!list.empty()) s.replaced[file] = std::move(list);
+  };
+  if (auto it = j.find("replace"); it != j.end() && it->is_object()) // before 0.91: the last file's only
+    if (auto d = it->find("pairs"); d != it->end()) readReplaced(get(*it, "for", std::string()), *d);
+  if (auto it = j.find("replaced"); it != j.end() && it->is_object())
+    for (const auto &[file, pairs] : it->items()) readReplaced(file, pairs);
   s.preview = get(j, "preview", s.preview);
   s.maxBoxes = std::clamp(get(j, "maxBoxes", s.maxBoxes), 10, 2000);
   s.radius = std::clamp(get(j, "radius", s.radius), 2, 64);
@@ -183,6 +189,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.saveFormat = std::clamp(get(j, "saveFormat", s.saveFormat), 0, 1);
   s.hopperCounter = get(j, "hopperCounter", s.hopperCounter);
   s.noInteract = get(j, "noInteract", s.noInteract);
+  s.quietObservers = get(j, "quietObservers", s.quietObservers);
   s.easyRate = std::clamp(get(j, "easyRate", s.easyRate), 5, 40);
   s.printer = get(j, "printer", s.printer);
   s.printerSpeed = std::clamp(get(j, "printerSpeed", s.printerSpeed), 1, 60);
@@ -197,6 +204,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
   json extrasJson = json::array();
   for (const auto &e : s.extras)
     extrasJson.push_back({{"file", e.file},
+                          {"dimension", e.dimension},
                           {"x", e.origin.x},
                           {"y", e.origin.y},
                           {"z", e.origin.z},
@@ -204,6 +212,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
                           {"mirrorX", e.transform.mirrorX},
                           {"mirrorZ", e.transform.mirrorZ},
                           {"visible", e.visible}});
+  json replacedJson = json::object();
+  for (const auto &[file, pairs] : s.replaced)
+    if (!file.empty() && !pairs.empty()) replacedJson[file] = pairs;
   json j = {
       {"placement",
        {{"file", p.file},
@@ -220,7 +231,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"placedEntities", {{"for", s.placedEntitiesFor}, {"done", s.placedEntities}}},
       {"extras", extrasJson},
       {"extrasShown", s.extrasShown},
-      {"replace", {{"for", s.replaceFor}, {"pairs", s.replaceBlocks}}},
+      {"replaced", replacedJson},
       {"preview", s.preview},
       {"maxBoxes", s.maxBoxes},
       {"radius", s.radius},
@@ -345,6 +356,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"saveFormat", s.saveFormat},
       {"hopperCounter", s.hopperCounter},
       {"noInteract", s.noInteract},
+      {"quietObservers", s.quietObservers},
       {"easyRate", s.easyRate},
       {"printer", s.printer},
       {"printerSpeed", s.printerSpeed},

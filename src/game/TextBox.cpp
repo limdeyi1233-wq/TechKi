@@ -1,5 +1,6 @@
 #include "game/TextBox.h"
 
+#include "game/Hooks.h"
 #include "game/TextBoxDex.h"
 
 #include <atomic>
@@ -92,10 +93,12 @@ void JNICALL onChanged(JNIEnv *env, jclass, jstring text) {
   const jsize n = env->GetStringLength(text);
   const jchar *chars = env->GetStringChars(text, nullptr);
   if (!chars) return;
-  std::string s = toUtf8(chars, n);
+  guarded("打字", [&] {
+    std::string s = toUtf8(chars, n);
+    std::lock_guard lock(gMutex);
+    gText = std::move(s);
+  });
   env->ReleaseStringChars(text, chars);
-  std::lock_guard lock(gMutex);
-  gText = std::move(s);
 }
 
 void JNICALL onDone(JNIEnv *, jclass) { gDone = true; }

@@ -23,6 +23,7 @@
 #include "game/CameraProbe.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
+#include "game/Hooks.h"
 #include "game/KnownVtables.h"
 #include "game/InputAssist.h"
 #include "game/Memory.h"
@@ -115,15 +116,23 @@ struct PlaceAnchor {
   bool set = false;
   schematic::Vec3i cell{};
   std::uint8_t face = 0;
-  int lineAxis = -1; // 直线：第二个放下时定
+  int lineAxis = -1; // 直线：第二个放下时定（placedUnderRestriction）
 };
 PlaceAnchor gAnchor; // 只在放的那个线程（客户端）用
 
 int coord(const schematic::Vec3i &v, int axis) { return axis == 0 ? v.x : axis == 1 ? v.y : v.z; }
 int faceAxis(std::uint8_t face) { return face < 2 ? 1 : face < 4 ? 2 : 0; } // 下上 y，北南 z，西东 x
 
+/** cell 和第一个格子只差在一个方向上时是哪个（0 x、1 y、2 z）；同一格 -1，差在好几个方向上 -2。 */
+int axisFromAnchor(const schematic::Vec3i &cell) {
+  int axis = -1;
+  for (int i = 0; i < 3; ++i)
+    if (coord(cell, i) != coord(gAnchor.cell, i)) axis = axis == -1 ? i : -2;
+  return axis;
+}
+
 /**
- * 放置限制：这一下要放到 cell（点的 face 那一面）能不能放。按下去那一下（不是连着放的）总能放，并记下来当基准；
+ * 放置限制：这一下要放到 cell（点的 face 那一面）是不是不许放。按下去那一下（不是连着放的）总能放，并记下来当基准；
  * 连着放的只放在：同一平面 1（和第一下点的面平行、过第一个格子）、同一直线 2（第一、二个定方向）、
  * 同一列 3（沿第一下点的面朝外那条线）、同一面 4（点的面和第一下一样）。
  */
@@ -140,13 +149,8 @@ bool restricted(const schematic::Vec3i &cell, std::uint8_t face, bool hold) {
   switch (mode) {
   case 1: return coord(cell, ax) != coord(a.cell, ax);
   case 2: {
-    int diff = -1, n = 0;
-    for (int i = 0; i < 3; ++i)
-      if (coord(cell, i) != coord(a.cell, i)) diff = i, ++n;
-    if (n == 0) return false;
-    if (n > 1 || (a.lineAxis >= 0 && diff != a.lineAxis)) return true;
-    a.lineAxis = diff;
-    return false;
+    const int axis = axisFromAnchor(cell);
+    return axis == -2 || (axis >= 0 && a.lineAxis >= 0 && axis != a.lineAxis);
   }
   case 3:
     for (int i = 0; i < 3; ++i)
@@ -155,6 +159,12 @@ bool restricted(const schematic::Vec3i &cell, std::uint8_t face, bool hold) {
   case 4: return face != a.face;
   default: return false;
   }
+}
+
+/** 放进 cell 了：放置限制的「直线」，方向由第二个定。 */
+void placedUnderRestriction(const schematic::Vec3i &cell) {
+  if (gAnchor.set && gAnchor.lineAxis < 0)
+    if (const int axis = axisFromAnchor(cell); axis >= 0) gAnchor.lineAxis = axis;
 }
 
 std::int64_t nowNs() {
@@ -198,14 +208,18 @@ void notePlacedLocked(const schematic::Vec3i &cell) {
 bool gPressPlanned = false;
 std::int64_t gPressAt = 0; // 上一次调用（按下、按着）的时间
 constexpr std::int64_t kPressGapNs = 400000000; // 对着空中：隔这么久没有调用就是松开过（按着时游戏每 0.2 秒调一次）
+constexpr std::int64_t kAirHoldNs = 260000000;  // 放置限制看的：对着空中隔得比这短才算一直按着（点得快的分不清）
 constexpr auto kJustPlaced = std::chrono::milliseconds(400); // 看到放好了、来不及不点
 std::atomic<std::uint64_t> gExtraTaps{0};                    // 没放的多点的
 
 /** 玩家按着放置键的每一次调用。点着方块的，游戏分得清按下去那一下（Down）和按着（Held）；对着空中的分不清（Air）。 */
 enum class Press : std::uint8_t { Down, Held, Air };
-void pressSeen(std::int64_t now, Press p) {
+/** 返回是不是接着上一次一直按着的。 */
+bool pressSeen(std::int64_t now, Press p) {
   if (p == Press::Down || (p == Press::Air && now - gPressAt > kPressGapNs)) gPressPlanned = false;
+  const bool held = p == Press::Held || (p == Press::Air && now - gPressAt <= kAirHoldNs);
   gPressAt = now;
+  return held;
 }
 
 /** 射线到点中的方块为止，有没有穿过刚放好的投影格子。 */
@@ -249,14 +263,14 @@ void slotClicked(void *player);
 
 /** 原来的 buildBlock / continueBuildBlock（没有 hand 参数的版本不传它）。 */
 bool callBuild(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
-  const bool r = gB->noHand ? reinterpret_cast<BuildNoHandFn>(gBuildOrig)(gm, pos, face, sim)
-                            : reinterpret_cast<BuildFn>(gBuildOrig)(gm, pos, face, hand, sim);
+  const bool r = gB->noHand ? reinterpret_cast<BuildNoHandFn>(original(gBuildOrig))(gm, pos, face, sim)
+                            : reinterpret_cast<BuildFn>(original(gBuildOrig))(gm, pos, face, hand, sim);
   if (hand == 0) slotClicked(*reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8));
   return r;
 }
 void callContinue(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, float scale) {
-  if (gB->noHand) return reinterpret_cast<ContinueNoHandFn>(gContinueOrig)(gm, pos, face, scale);
-  reinterpret_cast<ContinueFn>(gContinueOrig)(gm, pos, face, hand, scale);
+  if (gB->noHand) return reinterpret_cast<ContinueNoHandFn>(original(gContinueOrig))(gm, pos, face, scale);
+  reinterpret_cast<ContinueFn>(original(gContinueOrig))(gm, pos, face, hand, scale);
 }
 
 bool clientSide(void *player) {
@@ -1293,7 +1307,7 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
   d.action = se::Action::Redirect;
   d.click = *click;
   const bool r = redirect(gm, c, plan, d, hand, sim);
-  if (r) gHoldLast = now;
+  if (r) gHoldLast = now, placedUnderRestriction(d.target);
   else missed(c, d, now);
   return r;
 }
@@ -1452,13 +1466,34 @@ bool vanillaPlace(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t
                   std::int64_t now, bool check) {
   const auto orig = &callBuild;
   if (!due(false, hold, now)) return false;
+  std::optional<schematic::Vec3i> cell; // 放置限制开着：放到哪一格
   if (check && gRestrict.load(std::memory_order_relaxed) && pos && face <= 5) {
     Ctx c;
     if (context(gm, c))
-      if (const auto held = heldName(c.player, hand); !held.empty() && restricted(placedCell(c, *pos, face, held), face, hold))
-        return false;
+      if (const auto held = heldName(c.player, hand); !held.empty()) cell = placedCell(c, *pos, face, held);
+    if (cell && restricted(*cell, face, hold)) return false;
   }
-  return orig(gm, pos, face, hand, sim);
+  const bool r = orig(gm, pos, face, hand, sim);
+  if (r && cell) placedUnderRestriction(*cell);
+  return r;
+}
+
+/** 射线从哪一面穿进 cell（对着空中点到那格时，点的就算这一面）；射线没穿过它时是 click。 */
+std::uint8_t sideSeen(const se::Query &q, const schematic::Vec3i &cell, int click) {
+  const auto at = std::find(q.ray.begin(), q.ray.end(), cell);
+  if (at == q.ray.end()) return std::uint8_t(std::clamp(click, 0, 5));
+  const schematic::Vec3i from = at != q.ray.begin() ? *std::prev(at)
+                                                    : schematic::Vec3i{int(std::floor(q.from[0])), int(std::floor(q.from[1])),
+                                                                       int(std::floor(q.from[2]))};
+  if (from.y != cell.y) return from.y < cell.y ? 0 : 1;
+  if (from.z != cell.z) return from.z < cell.z ? 2 : 3;
+  return from.x < cell.x ? 4 : 5;
+}
+
+/** 放置限制不让放的格子：不放，要的物品也不去拿。手上拿着吃的、工具时不管。 */
+bool restrictedTarget(const Plan &plan, const se::Query &q, const se::Decision &d, std::uint8_t face, bool hold) {
+  return (d.action == se::Action::Redirect || (d.wantsItem() && buildingItem(plan, q.held))) &&
+         restricted(d.target, face, hold);
 }
 
 /** 玩家自己点的、游戏没让放：说一声为什么。 */
@@ -1466,7 +1501,8 @@ void noteRefused(const Ctx &c, const se::Decision &d) {
   note(d, standingIn(c.player, d.target) ? se::Why::InBody : se::Why::Refused);
 }
 
-bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
+/** 点了一个方块，手上的要放上去：照原样放、放到投影要的那格，或者不放。 */
+bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = &callBuild;
   if (bool r; tapDetour(gm, hand, sim, r)) return r;
   const bool hold = std::exchange(tHold, false);
@@ -1484,13 +1520,16 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   q.hit = {pos->x, pos->y, pos->z};
   q.hitFace = face;
   q.held = heldName(c.player, hand);
-  // 矿车、盔甲架这类：点到投影里那个实体的铁轨 / 脚下；附近没有就照原样，不拦
+  // 矿车、盔甲架这类：点到投影里那个实体的铁轨 / 脚下；附近没有就照原样，不拦（放好了还没松开的不算）
   if (schematic::isEntityItem(q.held)) {
     const auto t = findEntityTarget(c, plan, q.held);
-    if (!t) return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    if (!t) {
+      if (hold && gPressPlanned && gProtect.load(std::memory_order_relaxed)) return false;
+      return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
+    }
     if (!due(true, hold, now)) return false;
     const bool r = placeEntity(gm, c, *t, hand, sim);
-    if (r) gHoldLast = now;
+    if (r) gHoldLast = now, gPressPlanned = true;
     return r;
   }
   auto d = decideFor(c, *plan, q);
@@ -1504,12 +1543,14 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     firstInstead(c, *plan, q, d);
     exact = d.why != se::Why::WaitSupport; // 换成旁边那格了：再看时也照那格（射线只有它）
   }
+  if (restrictedTarget(*plan, q, d, face, hold)) return false;
   if (hand == 0) switch (pickFor(c, *plan, d, q.held, now)) {
     case Pick::Waiting: return false; // 到手后按一下使用键放
     case Pick::Switched: // 快捷栏里的已经切到手上：照新拿的再看一遍，这一下就放
       q.held = d.item;
       d = decideFor(c, *plan, q, exact);
       if (d.action == se::Action::Vanilla && !d.onRay) return false; // 为它换的那格又不放了：不照原版放到别处
+      if (restrictedTarget(*plan, q, d, face, hold)) return false; // 换到手后看中的可能是另一格
       break;
     default: break;
     }
@@ -1521,8 +1562,10 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   switch (d.action) {
   case se::Action::Redirect:
     if (!due(true, hold, now)) return false;
-    if (restricted(d.target, face, hold)) return false;
-    if (stamp(redirect(gm, c, *plan, d, hand, sim))) return gPressPlanned = true;
+    if (stamp(redirect(gm, c, *plan, d, hand, sim))) {
+      placedUnderRestriction(d.target);
+      return gPressPlanned = true;
+    }
     if (!hold) noteRefused(c, d);
     return false;
   case se::Action::Block:
@@ -1564,6 +1607,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   if (!due(cellIdx >= 0, hold, now)) return false;
   if (!q.held.empty() && restricted(cell, face, hold)) return false;
   const bool r = orig(gm, pos, face, hand, sim);
+  if (r && !q.held.empty()) placedUnderRestriction(cell);
   if (r && inPlan) {
     gPressPlanned = true;
     sweepUnskip(cell);
@@ -1574,8 +1618,9 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   return stamp(r);
 }
 
-bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
-  const auto orig = reinterpret_cast<UseItemFn>(gUseOrig);
+/** 对着空中用手上的：准星前面有投影要的格子就放。 */
+bool useInAir(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
+  const auto orig = reinterpret_cast<UseItemFn>(original(gUseOrig));
   if (bool r; tapDetour(gm, 0, false, r)) return r;
   if (tBusy || !gOn.load(std::memory_order_relaxed)) return orig(gm, stack, a2, a3);
   Busy busy;
@@ -1585,7 +1630,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   std::int32_t type;
   std::memcpy(&type, c.hr + kHrType, sizeof(type));
   if (type == 0) return orig(gm, stack, a2, a3); // 点中方块走 buildBlock
-  pressSeen(nowNs(), Press::Air);
+  const bool held = pressSeen(nowNs(), Press::Air);
   se::Query q;
   q.ray = rayOf(c, 6.0, q.from, q.dir);
   q.hitBlock = false;
@@ -1596,7 +1641,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     const std::int64_t now = nowNs();
     if (!due(true, false, now)) return false;
     const bool r = placeEntity(gm, c, *t, 0, false);
-    if (r) gHoldLast = now;
+    if (r) gHoldLast = now, gPressPlanned = true;
     return r;
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
@@ -1607,11 +1652,13 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   }
   if (d.onRay || d.palette >= 0) gPressPlanned = true;
   const bool exact = d.why == se::Why::WaitSupport && firstInstead(c, *plan, q, d); // 换成旁边那格了：射线只有它
+  if (restrictedTarget(*plan, q, d, sideSeen(q, d.target, d.click.face), held)) return false;
   switch (pickFor(c, *plan, d, q.held, nowNs())) {
   case Pick::Waiting: return false;
   case Pick::Switched:
     q.held = d.item;
     d = decideFor(c, *plan, q, exact);
+    if (restrictedTarget(*plan, q, d, sideSeen(q, d.target, d.click.face), held)) return false;
     break;
   default: break;
   }
@@ -1625,13 +1672,21 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     // 和点方块放的同一个节奏：设得比游戏自己的快时，游戏「对着空中用过后 0.2 秒内不理」也去掉
     const bool ready = due(true, false, now);
     const bool r = ready && redirect(gm, c, *plan, d, 0, false);
-    if (r) gHoldLast = now, gPressPlanned = true;
+    if (r) gHoldLast = now, gPressPlanned = true, placedUnderRestriction(d.target);
     else if (ready) noteRefused(c, d);
     if (gHoldMs.load(std::memory_order_relaxed) > 0) input::letUseThrough();
     return r;
   }
   if (d.palette >= 0 && d.why != se::Why::None && d.why != se::Why::WrongItem && buildingItem(*plan, q.held)) note(d, d.why);
   return orig(gm, stack, a2, a3);
+}
+
+bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
+  return guarded("放方块", false, [&] { return build(gm, pos, face, hand, sim); });
+}
+
+bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
+  return guarded("使用物品", false, [&] { return useInAir(gm, stack, a2, a3); });
 }
 
 /**
@@ -2127,28 +2182,27 @@ thread_local bool tSneakAs = false;
 /** 站着点它会打开界面、改状态的方块里，拿着方块时该放而不是互动的（门、拉杆、按钮、放东西进去的照旧）。 */
 bool noInteractBlock(std::string_view name) { return se::sneakClickable(name); }
 
-bool sneakInputDetour(void *ctx) { return tSneakAs || reinterpret_cast<SneakInputFn>(gSneakInputOrig)(ctx); }
+bool sneakInputDetour(void *ctx) { return tSneakAs || reinterpret_cast<SneakInputFn>(original(gSneakInputOrig))(ctx); }
 
 /** 站立不互动：拿着方块点箱子这类时当作潜行（call = 调原来的 useItemOn）。 */
 template <class Call> std::uint32_t useItemOnCommon(void *gm, void *stack, const BlockPos *pos, Call call) {
   if (!gNoInteract.load(std::memory_order_relaxed) || tSneakAs || !gm || !stack || !pos || !server::inLocalWorld())
     return call();
-  bool as = false;
   void *player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
   const bool client = player && clientSide(player);
-  // 服务器那边只管自己的这个玩家：来玩的朋友、假人点箱子照常打开
-  if (player && (client || server::isOwnPlayer(player)))
-    if (void *region = reinterpret_cast<PtrFn>(at(gB->region))(player)) {
-      std::lock_guard lock(gReadMutex);
-      ensureMap();
-      const auto item = itemName(stack);
-      if (!item.empty() && item.find("bucket") == std::string::npos && schematic::isBlockItem(item)) {
-        const auto vt = *reinterpret_cast<const std::uintptr_t *>(region);
-        const auto *block = (*reinterpret_cast<const GetBlockFn *>(vt + kGetBlockSlot * 8))(region, pos);
-        const auto *name = blockName(block);
-        as = name && noInteractBlock(*name);
-      }
-    }
+  const bool as = guarded("站立不互动", false, [&] {
+    // 服务器那边只管自己的这个玩家：来玩的朋友、假人点箱子照常打开
+    if (!player || !(client || server::isOwnPlayer(player))) return false;
+    void *region = reinterpret_cast<PtrFn>(at(gB->region))(player);
+    if (!region) return false;
+    std::lock_guard lock(gReadMutex);
+    ensureMap();
+    const auto item = itemName(stack);
+    if (item.empty() || item.find("bucket") != std::string::npos || !schematic::isBlockItem(item)) return false;
+    const auto vt = *reinterpret_cast<const std::uintptr_t *>(region);
+    const auto *name = blockName((*reinterpret_cast<const GetBlockFn *>(vt + kGetBlockSlot * 8))(region, pos));
+    return name && noInteractBlock(*name);
+  });
   if (!as) return call();
   if (gB->sneakInput) { // useItemOn 问的那个小函数挂上了：这一下里答「按着」
     if (client) gSneakAs++;
@@ -2172,14 +2226,14 @@ template <class Call> std::uint32_t useItemOnCommon(void *gm, void *stack, const
 std::uint32_t useItemOnDetour(void *gm, void *stack, const BlockPos *pos, std::uint8_t face, const float *hit,
                               std::int32_t hand, const void *expected, bool firstEvent) {
   return useItemOnCommon(gm, stack, pos, [&] {
-    return reinterpret_cast<UseItemOnFn>(gUseItemOnOrig)(gm, stack, pos, face, hit, hand, expected, firstEvent);
+    return reinterpret_cast<UseItemOnFn>(original(gUseItemOnOrig))(gm, stack, pos, face, hit, hand, expected, firstEvent);
   });
 }
 
 std::uint32_t useItemOnNoHandDetour(void *gm, void *stack, const BlockPos *pos, std::uint8_t face, const float *hit,
                                     const void *expected, bool firstEvent) {
   return useItemOnCommon(gm, stack, pos, [&] {
-    return reinterpret_cast<UseItemOnNoHandFn>(gUseItemOnOrig)(gm, stack, pos, face, hit, expected, firstEvent);
+    return reinterpret_cast<UseItemOnNoHandFn>(original(gUseItemOnOrig))(gm, stack, pos, face, hit, expected, firstEvent);
   });
 }
 

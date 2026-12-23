@@ -158,6 +158,27 @@ bool isPlacedState(const BlockSpec &b, std::string_view key) {
   return true;
 }
 
+BlockSpec atRest(BlockSpec b) {
+  const auto n = shortName(b.name);
+  const auto set = [&](std::string_view key, StateValue to) {
+    if (const auto it = b.states.find(key); it != b.states.end() && it->second.index() == to.index()) it->second = std::move(to);
+  };
+  if (n == "observer" || n == "trip_wire" || n == "tripwire_hook" || n == "lectern" || n.ends_with("lightning_rod")) set("powered_bit", 0);
+  else if (n.ends_with("_button")) set("button_pressed_bit", 0);
+  else if (n.ends_with("_pressure_plate")) set("redstone_signal", 0);
+  else if (n == "detector_rail") set("rail_data_bit", 0);
+  else if (n == "sculk_sensor" || n == "calibrated_sculk_sensor") set("sculk_sensor_phase", 0);
+  else if (n == "sculk_shrieker") set("active", 0);
+  else if (n == "sculk_catalyst") set("bloom", 0);
+  else if (n == "big_dripleaf") set("big_dripleaf_tilt", std::string("none"));
+  else if (n == "crafter") set("crafting", 0);
+  else if (n == "bed") set("occupied_bit", 0);
+  else if (n == "barrel") set("open_bit", 0); // someone was looking inside
+  else if (n.starts_with("suspicious_")) set("brushed_progress", 0);
+  else if (n == "composter" && intState(b.states, "composter_fill_level") == 7) set("composter_fill_level", 8); // full: ready a second later
+  return b;
+}
+
 Turns turnsThatCount(const BlockSpec &b) {
   const auto n = shortName(b.name);
   if (n.ends_with("anvil") || n == "stonecutter_block" || n.ends_with("campfire")) return Turns::Half;

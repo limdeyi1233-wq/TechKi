@@ -230,6 +230,8 @@ void setActive(bool active);
 bool inLocalWorld();
 /** Whether this player, on the server side of this game, is the one who plays on this device (not a friend or a bot). */
 bool isOwnPlayer(const void *player);
+/** Whether this BlockSource is one of the dimension that player is in, on the server side, as of the last tick. */
+bool inOwnDimension(const void *source);
 
 /** One or two short lines for the overlay. */
 std::vector<std::string> statusLines();

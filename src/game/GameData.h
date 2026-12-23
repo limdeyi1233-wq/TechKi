@@ -62,6 +62,14 @@ struct EasyPlaceAt {
 };
 
 /**
+ * 侦测器（Observers）：ObserverBlock 虚表里的两格，装之前核对代码。changed：旁边的方块变了（neighborChanged，是看着的那格就
+ * 排一次亮起）；moved：被活塞推到了（movedByPiston，直接亮起）。
+ */
+struct ObserverSlots {
+  std::size_t changed, moved;
+};
+
+/**
  * 灵魂出窍（SoulFreecam）：tools/port_soul.py 从 RTTI 类名、选项名和代码里的常量找出来的。1.26.66 的推导见
  * docs/灵魂出窍.md；其他版本按同样的结构找到，布局（CameraComponent 0x118 字节、位置 +0x38、朝向 +0x28，
  * MoveInputComponent，DirectLook，entt 注册表）脚本都核对过一样。
@@ -103,6 +111,7 @@ struct GameData {
   std::size_t hovertextSlot; // Item::appendFormattedHovertext(stack, level, text, showCategory)
   std::size_t hostingFlag;   // Player 里的一个字节：是不是开这个世界的人（在这台设备上玩的那个）
   std::size_t villagePoi;    // 村庄：POIInstance → 位置（三个 int）；认领数、容量、类型跟在后面，间隔各版本一样
+  ObserverSlots observer;
   KnownVtable vtables[48]{}; // 有 RTTI 类名的版本是空的；没用到的是 0
 
   [[nodiscard]] std::span<const KnownVtable> knownVtables() const {

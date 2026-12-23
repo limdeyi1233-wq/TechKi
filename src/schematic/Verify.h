@@ -56,6 +56,14 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z);
  */
 bool isPlacedState(const BlockSpec &b, std::string_view key);
 
+/**
+ * The block as it is once what was going on when the file was saved is over: a button let go, a pressure plate with
+ * nobody on it, an observer between two pulses, a bed nobody sleeps in… In the game only a tick queued by the event itself
+ * ends these states: put down with them, a block keeps them for good (a button that stays pressed, a bed that is always
+ * occupied). What the redstone around decides (levers, rails, dispensers…) stays as it is.
+ */
+BlockSpec atRest(BlockSpec b);
+
 /** Turned that far round a block is still the same: an anvil half way, a bell hanging from above any way. */
 enum class Turns { All, Half, None }; // every direction differs; opposite ones do not; none do
 Turns turnsThatCount(const BlockSpec &b);

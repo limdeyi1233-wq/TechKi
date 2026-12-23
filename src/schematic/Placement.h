@@ -32,7 +32,7 @@ struct Transform {
 
 struct Placement {
   std::string file; // relative to the schematics folder
-  std::string dimension = "overworld";
+  int dimension = -1; // the one it was put down in: 0 overworld, 1 nether, 2 the end; -1 not known: shown in all
   Vec3i origin;
   Transform transform;
   bool visible = true;

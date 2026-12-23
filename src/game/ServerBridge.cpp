@@ -26,6 +26,7 @@
 #include "game/GameData.h"
 #include "game/GameNames.h"
 #include "game/GameModule.h"
+#include "game/Hooks.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "game/OwnPlayer.h"
@@ -52,6 +53,7 @@ ServerSlots gSlots{};
 constexpr std::size_t kSlotNormalTick = 25;     // ServerPlayer::normalTick(): hooked
 constexpr std::size_t kSlotGetBlock = 2;        // BlockSource::getBlock(BlockPos const&) const
 constexpr std::size_t kSlotGetExtraBlock = 5;   // getExtraBlock(BlockPos const&) const: the second layer
+constexpr std::size_t kSlotGetDimension = 37;   // getDimension(): two or three in a row read it, this one in every version
 constexpr std::size_t kSlotSetNull = 5; // ItemStack::setNull(std::optional<std::string>)
 constexpr std::size_t kSlotReinitName = 4; // ItemStack::reinit(std::string_view name, int count, int aux)
 // Player: what the recovery compass uses, as Player::addAdditionalSaveData calls them for DeathPositionX/Y/Z and
@@ -192,6 +194,7 @@ struct Code {
   std::size_t stackItemOff = 0;  // ItemStack -> WeakPtr<Item> (counter whose first field is the Item*)
   std::size_t stackValidOff = 0; // ItemStack::mValid; mCount is the byte before
   std::size_t minHeightOff = 0, maxHeightOff = 0; // shorts in BlockSource (0 = unknown)
+  std::size_t dimensionOff = 0; // BlockSource -> Dimension* (0 = unknown)
   std::uintptr_t survivalVt = 0; // SurvivalMode: the player's GameMode in survival; other modes use plain GameMode
   bool place = false, extra = false, select = false, sendInventory = false, stacks = false, reinit = false;
   bool death = false; // the last-death getters
@@ -249,6 +252,7 @@ std::atomic<std::uint64_t> gTicksNow{0};                  // S.ticks, for the cl
 std::array<std::atomic<std::uint64_t>, 9> gSlotClicked{}; // hotbarSlotUsed: the tick of the last click; 0: none
 std::optional<HotbarLayout> gLayout; // gMutex
 std::atomic<void *> gServerPlayer{nullptr};
+std::atomic<std::uintptr_t> gOwnSource{0}, gOwnDimension{0}; // that player's BlockSource and what it says of its dimension
 struct FixRequest {
   PlaceOp op;
   BlockData data;
@@ -345,7 +349,7 @@ bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, c
   const bool server = std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed);
   (server ? gContinueServer : gContinueClient).fetch_add(1, std::memory_order_relaxed);
   applyCooldown(gameMode);
-  return reinterpret_cast<ContinueDestroyFn>(gContinueOriginal)(gameMode, pos, face, playerPos, destroyed);
+  return reinterpret_cast<ContinueDestroyFn>(original(gContinueOriginal))(gameMode, pos, face, playerPos, destroyed);
 }
 // Auto elytra
 bool gAutoElytra = false;
@@ -1815,9 +1819,9 @@ bool startDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, bool
       std::lock_guard lock(gMutex);
       on = gToolSwitch;
     }
-    if (on) chooseTool(*static_cast<const BlockPos *>(pos));
+    if (on) guarded("自动换工具", [&] { chooseTool(*static_cast<const BlockPos *>(pos)); });
   }
-  return reinterpret_cast<StartDestroyFn>(gStartDestroyOriginal)(gameMode, pos, face, destroyed);
+  return reinterpret_cast<StartDestroyFn>(original(gStartDestroyOriginal))(gameMode, pos, face, destroyed);
 }
 
 /** Server thread, each tick: a tool about to break leaves the hand (for a fresh one of it, or an empty slot). */
@@ -2754,6 +2758,7 @@ void serverTick(void *self) {
   S.lastTick = now;
   S.ticks++;
   gTicksNow.store(S.ticks, std::memory_order_relaxed);
+  if (!S.found) gOwnSource.store(0, std::memory_order_relaxed);
   S.map.takeNewer(); // read on the worker thread: here it would hold up the tick
   const bool perhapsNew = S.worldAsked == now;
   {
@@ -2803,6 +2808,9 @@ void serverTick(void *self) {
     S.nextDiscover = S.ticks;
     return;
   }
+  const auto source = reinterpret_cast<std::uintptr_t>(src);
+  gOwnDimension.store(gCode.dimensionOff ? rd(source + gCode.dimensionOff) : 0, std::memory_order_relaxed);
+  gOwnSource.store(source, std::memory_order_relaxed);
 
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
   std::shared_ptr<const std::vector<BlockData>> pasteData;
@@ -2973,11 +2981,8 @@ void serverTick(void *self) {
 
 void tickDetour(void *self) {
   gServerThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
-  void *orig;
-  // The hook library stores the original right after patching: wait for it in that short window.
-  while (!(orig = __atomic_load_n(&gOriginal, __ATOMIC_ACQUIRE))) std::this_thread::yield();
-  reinterpret_cast<TickFn>(orig)(self);
-  serverTick(self);
+  reinterpret_cast<TickFn>(original(gOriginal))(self);
+  guarded("世界每一刻", [&] { serverTick(self); });
 }
 
 /** The one place in the game's code that starts with these words; 0 if none or several. */
@@ -3052,6 +3057,8 @@ bool install(std::string &status) {
     if (!mod->isCode(fn) || word(fn + 4) != kRet) continue;
     if (auto off = ldrImm(word(fn), kLdrh, 2, 0, 0)) *out = *off;
   }
+  if (const auto fn = slotOf(c.sourceVt, kSlotGetDimension); mod->isCode(fn) && word(fn + 4) == kRet)
+    if (auto off = ldrImm(word(fn), kLdr64, 8, 0, 0)) c.dimensionOff = *off;
 
   // ServerPlayer slot 226 sends the hand slot: its first calls are getSupplies() and getSelectedSlot().
   const auto selFn = slotOf(c.playerVt, gSlots.sendSelected);
@@ -3303,12 +3310,12 @@ bool install(std::string &status) {
   if (c.continueDestroy) hookNote += gCode.continueDestroy ? "，继续挖已挂钩" : "，继续挖没挂上";
   gHookNote = hookNote;
   gInstallDone = true;
-  char buf[512];
+  char buf[640];
   std::snprintf(buf, sizeof(buf),
                 "server: extra=%d sendArmor=%d save=%d removeItem=%d blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
-                "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
+                "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx dimension=0x%zx\n",
                 c.extra, c.sendArmor, c.save, c.removeItem != 0, c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
-                c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
+                c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff, c.dimensionOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
   status = gInstallStatus + (c.place ? "" : "（放方块的函数不一致，粘贴/打印不可用）");
@@ -3577,6 +3584,14 @@ void requestSelect(const std::string &item) {
 }
 
 bool isOwnPlayer(const void *player) { return player && player == gServerPlayer.load(); }
+
+bool inOwnDimension(const void *source) {
+  const auto own = gOwnSource.load(std::memory_order_relaxed);
+  if (!own || !source) return false;
+  // Ticking areas and commands have a BlockSource of their own for the same dimension.
+  const auto s = reinterpret_cast<std::uintptr_t>(source);
+  return s == own || (gCode.dimensionOff && rd(s + gCode.dimensionOff) == gOwnDimension.load(std::memory_order_relaxed));
+}
 
 bool inLocalWorld() {
   std::lock_guard lock(gMutex);

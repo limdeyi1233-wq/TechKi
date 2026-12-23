@@ -41,6 +41,7 @@ inline constexpr GameData kGame_1_26_71 = {
     .hovertextSlot = 54,
     .hostingFlag = 0xbfa,
     .villagePoi = 0x98,
+    .observer = {.changed = 75, .moved = 54},
     .vtables = {
         {"12ServerPlayer", 0x13dba9a8},
         {"6Player", 0x13e7b6a0},
@@ -87,6 +88,7 @@ inline constexpr GameData kGame_1_26_71 = {
         {"20LoopbackPacketSender", 0x13cc0a88},
         {"15SimulatedPlayer", 0x13db6d08},
         {"14ClientInstance", 0x13aa5838},
+        {"13ObserverBlock", 0x13ecb0f8},
     },
 };
 

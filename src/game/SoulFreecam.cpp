@@ -40,17 +40,15 @@
 #include <string_view>
 #include <utility>
 
-#include <cerrno>
-#include <sys/mman.h>
-#include <unistd.h>
-
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
 
 #include "game/SoulFreecam.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
+#include "game/Hooks.h"
 #include "game/SoulLogic.h"
+#include "game/VtableSlot.h"
 
 namespace lamium::game::soulcam {
 
@@ -134,7 +132,7 @@ bool worldAlive() {
 
 template <std::size_t N>
 void writerTickDetour(void *a, void *b, void *c, void *d) {
-    if (gWriterOrig[N]) gWriterOrig[N](a, b, c, d);
+    original(gWriterOrig[N])(a, b, c, d);
     if (gSoulOn && gActiveCam && worldAlive()) {
         auto *pos = reinterpret_cast<soul::Vec3 *>(static_cast<char *>(gActiveCam) + kCameraPos);
         *pos = gSoulPos;
@@ -165,7 +163,7 @@ soul::Input gLastInput{};
 
 std::uintptr_t clientUpdateDetour(void *self, void *a, void *b, void *c) {
     gClient.store(self, std::memory_order_relaxed);
-    return gOrigClientUpdate ? gOrigClientUpdate(self, a, b, c) : 0;
+    return original(gOrigClientUpdate)(self, a, b, c);
 }
 
 const char *findStorage(const char *reg, std::uint32_t hash);
@@ -227,7 +225,7 @@ bool gCapturedGameSprinting = false;
 std::atomic<unsigned> gInputTicks{0};
 
 void inputUpdateDetour(void *a, void *b, void *c, void *d) {
-    if (gOrigInputUpdate) gOrigInputUpdate(a, b, c, d);
+    original(gOrigInputUpdate)(a, b, c, d);
     if (!gEatInput.load(std::memory_order_relaxed)) return;
     const soul::Input in = takeMoveInput();
     std::lock_guard lock(gCapturedMutex);
@@ -452,26 +450,9 @@ constexpr std::array<void *, sizeof...(I)> makeGuardDetours(std::index_sequence<
 }
 const auto kGuardDetours = makeGuardDetours(std::make_index_sequence<kGuardCount>{});
 
-// v0.8.0 用 SDK 的 writeBytes 改 vtable，真机上 22 个全失败（guard:0/22）。
-// writeBytes 会把页改成 RWX；vtable 在 .data.rel.ro（文件映射），安卓对普通应用禁止把改过的
-// 文件映射页设成可执行（SELinux execmod），所以 mprotect 失败。vtable 只需要可写，不需要可执行：
-// 这里自己 mprotect 成 R+W，写完改回只读。
 std::uintptr_t gGuardOrigSlot[kGuardCount]{};
 int gGuardMismatch = 0;
 int gGuardErrno = 0;
-
-bool writeSlot(std::uintptr_t slotAddr, std::uintptr_t value) {
-    const auto page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
-    const std::uintptr_t start = slotAddr & ~(page - 1);
-    const std::size_t len = ((slotAddr + 8 + page - 1) & ~(page - 1)) - start;
-    if (mprotect(reinterpret_cast<void *>(start), len, PROT_READ | PROT_WRITE) != 0) {
-        gGuardErrno = errno;
-        return false;
-    }
-    __atomic_store_n(reinterpret_cast<std::uintptr_t *>(slotAddr), value, __ATOMIC_RELEASE);
-    mprotect(reinterpret_cast<void *>(start), len, PROT_READ);
-    return true;
-}
 
 void installGuard() {
     gGuardMismatch = 0;
@@ -487,7 +468,9 @@ void installGuard() {
         }
         gGuardOrig[i] = reinterpret_cast<GuardFn>(fn);
         gGuardOrigSlot[i] = fn;
-        if (writeSlot(slotAddr, reinterpret_cast<std::uintptr_t>(kGuardDetours[i]))) {
+        if (const int err = writeVtableSlot(slotAddr, reinterpret_cast<std::uintptr_t>(kGuardDetours[i]))) {
+            gGuardErrno = err;
+        } else {
             gGuardPatched[i] = true;
             ++gGuardCount;
         }
@@ -506,11 +489,11 @@ std::uintptr_t gHideHandTarget = 0;
 
 bool hideHudDetour(void *self) {
     if (gOut.load(std::memory_order_relaxed) && gHideHud.load(std::memory_order_relaxed)) return true;
-    return gOrigHideHud ? gOrigHideHud(self) : false;
+    return original(gOrigHideHud)(self);
 }
 bool hideHandDetour(void *self) {
     if (gOut.load(std::memory_order_relaxed) && gHideHand.load(std::memory_order_relaxed)) return true;
-    return gOrigHideHand ? gOrigHideHand(self) : false;
+    return original(gOrigHideHand)(self);
 }
 
 // ---- 第一人称也能看到身体：CameraRenderPlayerModelComponent ----
@@ -566,7 +549,7 @@ void tagBodyVisible() {
 }
 
 void visibilityDetour(void *a, void *b, void *c, void *d) {
-    if (gOrigVisibility) gOrigVisibility(a, b, c, d);
+    original(gOrigVisibility)(a, b, c, d);
     if (gOut.load(std::memory_order_relaxed) && gSeeBody.load(std::memory_order_relaxed)) {
         tagBodyVisible();
     } else {
@@ -604,7 +587,7 @@ void entityEventDetour(void *self, std::uint32_t event, std::int32_t data) {
             gForceReturn.store(kForceHit, std::memory_order_relaxed);
         }
     }
-    if (gOrigEntityEvent) gOrigEntityEvent(self, event, data);
+    original(gOrigEntityEvent)(self, event, data);
 }
 
 // 身体所在维度；读不到返回 -1
@@ -678,7 +661,8 @@ void endSoulNow(void *camera, void *player, const char *msg) {
     notice(msg);
 }
 
-void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
+/** 每帧一次。返回要不要再跑游戏自己的（它让身体跟着视角转）。 */
+bool soulFrame(void *camera, void *player) {
     ++gCalls;
     const auto now = std::chrono::steady_clock::now();
     float dt = std::chrono::duration<float>(now - gLast).count();
@@ -700,10 +684,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
     gLast = now;
     gLastFrame.store(now.time_since_epoch().count(), std::memory_order_relaxed);
 
-    if (!camera) {
-        if (gOrig) gOrig(camera, a1, player);
-        return;
-    }
+    if (!camera) return true;
 
     auto *pos = reinterpret_cast<soul::Vec3 *>(static_cast<char *>(camera) + kCameraPos);
     const auto *rot = reinterpret_cast<const soul::Quat *>(static_cast<char *>(camera) + kCameraRot);
@@ -724,7 +705,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             endSoulNow(camera, player, kWhy[reason]);
             if (player) gLocalPlayer.store(player, std::memory_order_relaxed);
             publish();
-            return;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
+            return false;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
         }
     }
     if (player) gLocalPlayer.store(player, std::memory_order_relaxed);
@@ -753,7 +734,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         } else {
             endSoulNow(camera, player, "灵魂出窍：回到身体");
             publish();
-            return;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
+            return false;  // 朝向下一帧才按写回的角度重算，这一帧别让身体转
         }
     } else if (want && gSoul.returning()) {
         gSoul.cancelReturn();  // 飞回途中又输了 /fc：接着飞
@@ -784,7 +765,7 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
             gSoulPos = *pos;
             gSoulOn = true;
             publish();
-            return;  // 不调原函数：身体不跟着视角转
+            return false;  // 不调原函数：身体不跟着视角转
         }
         // 到了：恢复正常（相机系统重新按身体算位置，身体跟视角）。
         // 朝向精确写回；这一帧四元数还是旧的，所以这一帧仍不调原函数，下一帧起身体按写回的朝向。
@@ -795,12 +776,16 @@ void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
         restoreLook(camera, player, 1.f);
         notice("灵魂出窍：回到身体");
         publish();
-        return;
+        return false;
     }
 
     gLastInput = {};
     publish();
-    if (gOrig) gOrig(camera, a1, player);
+    return true;
+}
+
+void updatePlayerFromCameraDetour(void *camera, void *a1, void *player) {
+    if (guarded("灵魂出窍", true, [&] { return soulFrame(camera, player); })) original(gOrig)(camera, a1, player);
 }
 
 // 从 CommandRequestPacket 里找出命令字符串（libc++ std::string，短串/长串两种布局都认）
@@ -836,34 +821,37 @@ soul::FcCommand parseFcPacket(void *packet) {
     return {};
 }
 
-void sendDetour(void *self, void *packet) {
-    if (packet && gEnabled.load(std::memory_order_relaxed)) {
-        using GetIdFn = int (*)(void *);
-        auto **vt = *reinterpret_cast<void ***>(packet);
-        const int id = reinterpret_cast<GetIdFn>(vt[2])(packet);  // Packet::getId 在槽 2
-        if (id == kCommandRequestPacketId) {
-            const soul::FcCommand c = parseFcPacket(packet);
-            switch (c.kind) {
-            case soul::FcCommand::Toggle:
-                gWant.store(!gWant.load(std::memory_order_relaxed), std::memory_order_relaxed);
-                return;  // 吞掉，不发给服务器（否则会提示「未知命令」）
-            case soul::FcCommand::Speed: {
-                gSpeed.store(c.value, std::memory_order_relaxed);
-                gSpeedChanged.store(c.value, std::memory_order_relaxed);
-                char buf[64];
-                std::snprintf(buf, sizeof buf, "灵魂出窍：速度 %.1f 格/秒", c.value);
-                notice(buf);
-                return;
-            }
-            case soul::FcCommand::BadSpeed:
-                notice("灵魂出窍：用法 /fc 或 /fc speed 1~100");
-                return;
-            case soul::FcCommand::None:
-                break;
-            }
-        }
+// 聊天里输的是 /fc：照做，返回 true（不发给服务器，否则会提示「未知命令」）
+bool fcCommand(void *packet) {
+    using GetIdFn = int (*)(void *);
+    auto **vt = *reinterpret_cast<void ***>(packet);
+    if (reinterpret_cast<GetIdFn>(vt[2])(packet) != kCommandRequestPacketId) return false;  // Packet::getId 在槽 2
+    const soul::FcCommand c = parseFcPacket(packet);
+    switch (c.kind) {
+    case soul::FcCommand::None:
+        return false;
+    case soul::FcCommand::Toggle:
+        gWant.store(!gWant.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        break;
+    case soul::FcCommand::Speed: {
+        gSpeed.store(c.value, std::memory_order_relaxed);
+        gSpeedChanged.store(c.value, std::memory_order_relaxed);
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "灵魂出窍：速度 %.1f 格/秒", c.value);
+        notice(buf);
+        break;
     }
-    if (gOrigSend) gOrigSend(self, packet);
+    case soul::FcCommand::BadSpeed:
+        notice("灵魂出窍：用法 /fc 或 /fc speed 1~100");
+        break;
+    }
+    return true;
+}
+
+void sendDetour(void *self, void *packet) {
+    if (packet && gEnabled.load(std::memory_order_relaxed) && guarded("/fc", false, [&] { return fcCommand(packet); }))
+        return;
+    original(gOrigSend)(self, packet);
 }
 std::mutex gInstallMutex;
 bool gInstalled = false;

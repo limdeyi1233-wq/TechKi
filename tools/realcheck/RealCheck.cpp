@@ -29,6 +29,7 @@
 #include "game/InputAssist.h"
 #include "game/LibFile.h"
 #include "game/NightVision.h"
+#include "game/Observers.h"
 #include "game/ServerBridge.h"
 #include "game/ShulkerTip.h"
 #include "game/SoulFreecam.h"
@@ -268,13 +269,14 @@ int main(int argc, char **argv) {
   check(game != nullptr, "build-id 在 versions/Games.h 里");
   install("server", "服务器那边（打印机、粘贴、补货、换工具……）", 3, [](std::string &s) { return server::install(s); });
   {
-    // report() 第一行："server: save=1 removeItem=1 …"，0 就是没对上
+    // report() 第一行："server: save=1 removeItem=1 … dimension=0x38"，0 就是没对上
     const std::string report = server::report();
     std::string missing;
     for (std::size_t i = report.find(' '); i != std::string::npos && i < report.find('\n');) {
       const auto j = report.find_first_of(" \n", i + 1), eq = report.find('=', i);
       if (j == std::string::npos || eq > j) break;
-      if (report.substr(eq + 1, j - eq - 1) == "0") missing += report.substr(i, eq - i);
+      const std::string value = report.substr(eq + 1, j - eq - 1);
+      if (value == "0" || value == "0x0" || value.starts_with("0x0/") || value.ends_with("/0x0")) missing += report.substr(i, eq - i);
       i = report[j] == '\n' ? std::string::npos : j;
     }
     check(report.starts_with("server: ") && missing.empty(), "服务器那边每一项" + (missing.empty() ? std::string() : "，没对上的：" + missing));
@@ -284,6 +286,21 @@ int main(int argc, char **argv) {
     const auto player = mod->findVtable("ServerPlayer"), bot = mod->findVtable("SimulatedPlayer");
     const auto tick = [](std::uintptr_t vt) { return vt ? *reinterpret_cast<const std::uintptr_t *>(vt + 25 * 8) : 0; };
     check(player && bot && player != bot && tick(player) == tick(bot), "认得出假人");
+  }
+  {
+    // 换掉的是虚表里的两格，不是挂钩子：换完再看这两格是不是已经不在游戏的代码里、别的格子没动
+    const auto vt = mod->findVtable("ObserverBlock");
+    std::vector<std::uintptr_t> before;
+    for (std::size_t i = 0; vt && mod->isCode(reinterpret_cast<const std::uintptr_t *>(vt)[i]); i++)
+      before.push_back(reinterpret_cast<const std::uintptr_t *>(vt)[i]);
+    std::string status, changed;
+    const bool done = observers::install(status);
+    for (std::size_t i = 0; i < before.size(); i++)
+      if (const auto now = reinterpret_cast<const std::uintptr_t *>(vt)[i]; now != before[i])
+        changed += " " + std::to_string(i) + (mod->isCode(now) ? "（还是游戏的函数）" : "");
+    const auto &o = data.observer;
+    check(done && observers::ready() && changed == " " + std::to_string(o.moved) + " " + std::to_string(o.changed),
+          status + "，" + std::to_string(before.size()) + " 格里换了第" + (changed.empty() ? " 0" : changed) + " 格");
   }
   install("camera", "世界相机", 1, [](std::string &s) { return installCameraProbe(s); });
   install("shulker", "潜影盒内容", 1, [](std::string &s) { return shulkertip::install(s); });

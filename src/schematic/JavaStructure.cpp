@@ -57,12 +57,37 @@ void checkSize(const Size &s) {
 }
 
 /** Turns Java palette entries into Bedrock ones, and tracks the water layer and what did not convert. */
+/** Names and states of Minecraft 1.13 to 1.16 as they are written now. version: the file's data version, 0 not known. */
+void upgradeJava(JavaBlock &b, std::int64_t version) {
+  std::string_view name = b.name;
+  name.remove_prefix(std::min(name.size(), name.find(':') + 1));
+  if (name == "sign") b.name = "minecraft:oak_sign";
+  else if (name == "wall_sign") b.name = "minecraft:oak_wall_sign";
+  else if (name == "stone_slab" && version > 0 && version < 1802) b.name = "minecraft:smooth_stone_slab";
+  else if (name == "cauldron") {
+    if (const auto level = b.props.find("level"); level != b.props.end()) {
+      if (level->second == "0") b.props.erase(level);
+      else b.name = "minecraft:water_cauldron";
+    }
+  } else if (name.ends_with("_wall")) {
+    for (const char *side : {"north", "east", "south", "west"})
+      if (const auto it = b.props.find(side); it != b.props.end()) {
+        if (it->second == "true") it->second = "low";
+        else if (it->second == "false") it->second = "none";
+      }
+  }
+}
+
 class Builder {
 public:
-  explicit Builder(McStructure &s) : mS(s) {}
+  /** version: the Java data version the file was saved with, 0 when it does not say. */
+  explicit Builder(McStructure &s, std::int64_t version = 0) : mS(s), mVersion(version) {
+    s.javaOld = version > 0 && version < 1451;
+  }
 
   /** The Bedrock palette index for a Java state; kVoid for blocks with no Bedrock form. */
-  std::int32_t add(const JavaBlock &java, bool *wet) {
+  std::int32_t add(JavaBlock java, bool *wet) {
+    upgradeJava(java, mVersion);
     const auto c = javaToBedrock(java);
     if (!c) {
       if (std::find(mS.javaUnknown.begin(), mS.javaUnknown.end(), java.name) == mS.javaUnknown.end())
@@ -165,6 +190,7 @@ private:
     bool lead = false;
   };
   McStructure &mS;
+  std::int64_t mVersion;
   std::int32_t mWater = -1;
   std::unordered_map<std::int32_t, Pair> mChestPair; // palette index -> where the other half of the chest is
   std::unordered_map<std::int32_t, JavaBlock> mJava; // palette index -> a state that goes into the block entity
@@ -296,7 +322,7 @@ McStructure parseLitematic(std::span<const std::uint8_t> data) {
   s.size = {int(hi[0] - lo[0]), int(hi[1] - lo[1]), int(hi[2] - lo[2])};
   checkSize(s.size);
   s.blocks.assign(std::size_t(s.size.volume()), McStructure::kVoid);
-  Builder b(s);
+  Builder b(s, intAt(top, "MinecraftDataVersion"));
 
   for (const auto &g : list) {
     const List *palette = listAt(*g.c, "BlockStatePalette");
@@ -369,7 +395,7 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
             int(std::uint16_t(intAt(*top, "Length")))};
   checkSize(s.size);
   s.blocks.assign(std::size_t(s.size.volume()), McStructure::kVoid);
-  Builder b(s);
+  Builder b(s, intAt(*top, "DataVersion"));
 
   std::unordered_map<std::int64_t, std::pair<std::int32_t, bool>> map;
   for (const auto &[state, idTag] : palette->entries) {
@@ -392,19 +418,33 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
     const int x = int(i % width), z = int((i / width) % length), y = int(i / (width * length));
     b.set(s.index(x, y, z), it->second.first, it->second.second);
   }
-  // Block entities: {Pos, Id, data} (version 2) or {Pos, Id, Data{...}} (version 3).
-  if (const List *list = listAt(holder, "BlockEntities"))
-    for (const auto &t : list->items)
+  // Block entities: {Pos, Id, data} (versions 1 and 2) or {Pos, Id, Data{...}} (version 3).
+  const List *tiles = listAt(holder, "BlockEntities");
+  if (!tiles) tiles = listAt(holder, "TileEntities"); // version 1
+  if (tiles)
+    for (const auto &t : tiles->items)
       if (const Compound *c = t->asCompound())
         if (const auto pos = int3(c->find("Pos")); pos && inside(s, (*pos)[0], (*pos)[1], (*pos)[2])) {
           const Compound *d = compoundAt(*c, "Data");
           b.blockEntity(s.index((*pos)[0], (*pos)[1], (*pos)[2]), d ? *d : *c);
         }
   b.finish();
-  // Entities: Pos from the lowest corner.
-  if (const List *ents = listAt(*top, "Entities"))
-    for (const auto &t : ents->items)
-      if (const Compound *c = t->asCompound()) addEntity(s, *c, {0, 0, 0});
+  // Entities: Pos from the lowest corner. WorldEdit writes the place in the world into version 2 files instead, and
+  // where the corner was as the Offset: the reading that puts more of them inside is the right one.
+  if (const List *ents = listAt(*top, "Entities")) {
+    const auto corner = int3(top->find("Offset"));
+    const auto read = [&](McStructure &into, const std::array<double, 3> &origin) {
+      for (const auto &t : ents->items)
+        if (const Compound *c = t->asCompound()) addEntity(into, *c, origin);
+    };
+    read(s, {0, 0, 0});
+    if (corner && s.entities.size() < ents->items.size()) {
+      McStructure other;
+      other.size = s.size;
+      read(other, {double((*corner)[0]), double((*corner)[1]), double((*corner)[2])});
+      if (other.entities.size() > s.entities.size()) s.entities = std::move(other.entities);
+    }
+  }
   return s;
 }
 
@@ -425,7 +465,7 @@ McStructure parseJavaNbtStructure(std::span<const std::uint8_t> data) {
   s.size = {size->ints[0], size->ints[1], size->ints[2]};
   checkSize(s.size);
   s.blocks.assign(std::size_t(s.size.volume()), McStructure::kVoid);
-  Builder b(s);
+  Builder b(s, intAt(top, "DataVersion"));
 
   std::vector<std::int32_t> map(palette->items.size());
   std::vector<bool> wet(palette->items.size());

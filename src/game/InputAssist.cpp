@@ -19,6 +19,7 @@
 #include "game/EdgeGuard.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
+#include "game/Hooks.h"
 #include "game/Memory.h"
 #include "game/ServerBridge.h"
 #include "game/SoulFreecam.h"
@@ -362,8 +363,8 @@ struct Motion { // the player's speed, from where the eyes are between ticks (cl
   Clock::time_point at{};
 } gMotion;
 
-Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking) {
-  const Vec2 out = reinterpret_cast<MoveFn>(gMoveOriginal)(state, flying, flags, inWater, sneaking);
+/** `out`: where the game's own function would go. */
+Vec2 keepOnBlock(const void *state, bool flying, bool inWater, const Vec2 out) {
   if (!gWantSneak.load(std::memory_order_relaxed) ||
       std::this_thread::get_id() != gClientThread.load(std::memory_order_relaxed))
     return out;
@@ -420,10 +421,15 @@ Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater,
   return guarded;
 }
 
+Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking) {
+  const Vec2 out = reinterpret_cast<MoveFn>(original(gMoveOriginal))(state, flying, flags, inWater, sneaking);
+  return guarded("防掉边", out, [&] { return keepOnBlock(state, flying, inWater, out); });
+}
+
 void tickDetour(void *self, void *clientInstance, void *client, void *context, std::uint32_t multi) {
   gClientThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
-  reinterpret_cast<TickFn>(gOriginal)(self, clientInstance, client, context, multi);
-  if (self && client) afterTick(self, client);
+  reinterpret_cast<TickFn>(original(gOriginal))(self, clientInstance, client, context, multi);
+  if (self && client) guarded("自动按键", [&] { afterTick(self, client); });
 }
 
 } // namespace

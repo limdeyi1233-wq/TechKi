@@ -30,6 +30,7 @@
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
 
+#include "game/Hooks.h"
 #include "itemflat/ItemFlatData.h"
 #include "versions/Games.h"
 #include "versions/Loaded.h"
@@ -38,7 +39,7 @@ namespace {
 
 using techki::itemflat::Build;
 
-constexpr const char *kVersion = "1.4.1";
+constexpr const char *kVersion = "1.4.2";
 constexpr const char *kModuleId = "techki.itemflat";
 constexpr std::size_t kItemBlockSlot = 7;  // Item 虚表：对应方块（1.21.130 返回 WeakPtr<BlockLegacy> const&）
 constexpr std::size_t kStackItem = 8;      // ItemStack：指向 Item 的 WeakPtr
@@ -195,27 +196,28 @@ float tumbleOf(const std::uint8_t *actor, bool &solid) {
 void renderDetour(void *self, void *ctx, void *data) {
     const auto *item = data ? *static_cast<const std::uint8_t *const *>(data) : nullptr;
     tItem = gOn.load(std::memory_order_relaxed) && item && !(item[gB->skipFlag] & 1) ? item : nullptr;
-    gOrigRender(self, ctx, data);
+    lamium::game::original(gOrigRender)(self, ctx, data);
     tItem = nullptr;
 }
 
 Mat4 rotateDetour(const Mat4 &m, float angle, const Vec3 &axis) {
+    const auto rotate = lamium::game::original(gOrigRotate);
     const std::uint8_t *item = tItem;
-    if (!item) return gOrigRotate(m, angle, axis);
+    if (!item) return rotate(m, angle, axis);
     tItem = nullptr;  // 只换转圈那一次
     float yaw;
     std::memcpy(&yaw, item + gB->bobOffset, sizeof yaw);
     if (!std::isfinite(yaw)) yaw = 0;
     bool solid = false;
-    const float tumble = tumbleOf(item, solid);
+    const float tumble = lamium::game::guarded("平躺掉落物", 0.0f, [&] { return tumbleOf(item, solid); });
     const bool flat = !solid && gFlat.load(std::memory_order_relaxed);
     Mat4 t = m;
     const float h = solid ? gBlockHeight.load(std::memory_order_relaxed)
                   : flat ? gHeight.load(std::memory_order_relaxed) : 0.0f;
     for (int i = 0; i < 4; ++i) t.m[12 + i] += m.m[4 + i] * h;  // 先沿竖直方向挪 h 格
-    Mat4 r = gOrigRotate(t, yaw, Vec3{0, 1, 0});
+    Mat4 r = rotate(t, yaw, Vec3{0, 1, 0});
     const float tilt = (flat ? -1.5707964f : 0.0f) + tumble;  // -90 度：正面朝上
-    if (tilt != 0) r = gOrigRotate(r, tilt, Vec3{1, 0, 0});
+    if (tilt != 0) r = rotate(r, tilt, Vec3{1, 0, 0});
     return r;
 }
 

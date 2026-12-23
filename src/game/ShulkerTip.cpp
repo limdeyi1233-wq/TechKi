@@ -156,16 +156,23 @@ void listDetour(void *out, const void *tag) {
   bool tapped = false;
   {
     std::lock_guard lock(mapMutex);
-    const auto now = std::chrono::steady_clock::now();
-    if (now - loaded > std::chrono::seconds(2)) {
-      map.load();
-      loaded = now;
-    }
     const auto data = reinterpret_cast<std::uintptr_t>(tag);
-    tapped = gGrid.load(std::memory_order_relaxed) &&
-             forTappedItem(map, reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)));
-    items = containedItems(map, data, tapped);
-    if (tapped) title = customName(map, data);
+    const auto frame = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
+    const auto look = [&] { // false: not all of it is in the map
+      if (!map.readable(frame, 16)) return false;
+      tapped = gGrid.load(std::memory_order_relaxed) && forTappedItem(map, frame);
+      (void)map.missed(); // the walk up the callers ends where nothing is
+      items = containedItems(map, data, tapped);
+      title = tapped ? customName(map, data) : std::string();
+      return !map.missed();
+    };
+    // Reading the map takes a while and this is asked for every slot: only when some of the box's contents are in
+    // memory the game got after it was read.
+    if (!look() && std::chrono::steady_clock::now() - loaded > std::chrono::milliseconds(300)) {
+      map.load();
+      loaded = std::chrono::steady_clock::now();
+      look();
+    }
   }
   if (items.empty()) return; // empty, or not readable: the game's own text stays
   std::unordered_map<std::string, int> merged;

@@ -133,6 +133,35 @@ bool functionStart(const lamium::game::GameModule &mod, std::uintptr_t va) {
          (ends(word(va)) || ends(word(va + 4)) || ends(word(va + 8)) || ends(word(va + 12)));
 }
 
+/**
+ * 钩子把函数开头的 16 个字节改成跳转。函数比这还短会写坏后面那个函数，函数里有地方跳回这 16 字节中间也不行。
+ * 没有问题时返回空的。
+ */
+std::string noRoomForHook(std::uintptr_t va) {
+  constexpr std::uintptr_t kPatch = 16;
+  const auto next = std::upper_bound(gStarts.begin(), gStarts.end(), va);
+  const auto end = next == gStarts.end() ? va + kPatch : *next;
+  if (end - va < kPatch) return "只有 " + std::to_string(end - va) + " 字节";
+  for (auto a = va; a < end; a += 4) {
+    const auto w = *reinterpret_cast<const std::uint32_t *>(gBase + a);
+    if (a < va + kPatch - 4 && (w == 0xD65F03C0u || (w & 0xFC000000u) == 0x14000000u || (w & 0xFFFFFC1Fu) == 0xD61F0000u))
+      return "第 " + std::to_string((a - va) / 4 + 1) + " 条指令就结束了"; // ret、b、br
+    std::int64_t to = 0; // 跳到哪：b / bl，b.cond / cbz / cbnz，tbz / tbnz
+    if ((w & 0x7C000000u) == 0x14000000u) to = std::int64_t(std::int32_t(w << 6) >> 6) * 4;
+    else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) to = std::int64_t(std::int32_t(w << 8) >> 13) * 4;
+    else if ((w & 0x7E000000u) == 0x36000000u) to = std::int64_t(std::int32_t(w << 13) >> 18) * 4;
+    if (to && a + std::uintptr_t(to) > va && a + std::uintptr_t(to) < va + kPatch) return hex(a) + " 跳回开头";
+  }
+  return {};
+}
+
+void checkRoom(const std::string &what, const std::vector<std::uintptr_t> &list) {
+  std::string bad;
+  for (const auto va : list)
+    if (const auto why = noRoomForHook(va); !why.empty()) bad += "，" + hex(va) + " " + why;
+  check(bad.empty() && !list.empty(), what + "：" + std::to_string(list.size()) + " 个挂钩子的函数都够长" + (bad.empty() ? "" : "，除了" + bad.substr(3)));
+}
+
 /** 村庄代码里读一个 POI 用的偏移：认领数、容量（ldp）、类型、位置挨在一起读的，整个库里只有一处。 */
 std::vector<std::size_t> villagePoiInCode(const lamium::game::GameModule &mod) {
   std::vector<std::size_t> out;
@@ -310,6 +339,12 @@ int main(int argc, char **argv) {
                     {"soul.writers[6]", o.writers[6]}, {"soul.writers[7]", o.writers[7]}, {"soul.writers[8]", o.writers[8]}});
   }
 
+  {
+    std::vector<std::uintptr_t> all;
+    for (const auto &[stage, list] : gHooks) all.insert(all.end(), list.begin(), list.end());
+    checkRoom("本体", all);
+  }
+
   std::printf("假人\n");
   const auto running = runningGame();
   const techki::bot::Build *bot = nullptr;
@@ -325,6 +360,7 @@ int main(int argc, char **argv) {
                     {"localMove", bot->localMove}, {"stopMoving", bot->stopMoving}, {"respawn", bot->respawn},
                     {"stopDestroying", bot->stopDestroying}, {"stopInteracting", bot->stopInteracting},
                     {"stopUsingItem", bot->stopUsingItem}, {"dropSelected", bot->dropSelected}});
+    checkRoom("假人", {bot->handle, bot->onTick, bot->simDtor, bot->playerDtor});
     check(mod->findVtable("SimulatedPlayer") == gBase + bot->simVt, "SimulatedPlayer 的虚表 " + hex(bot->simVt));
   }
 
@@ -337,6 +373,7 @@ int main(int argc, char **argv) {
     checkAddresses(*mod, "ItemFlat.h", {{"render", flat->render}, {"rotate", flat->rotate}, {"blockGraphics", flat->blockGraphics},
                                         {"shapeIs3D", flat->shapeIs3D}, {"stackHasTag", flat->stackHasTag},
                                         {"stackBlock", flat->stackBlock}, {"stackItem", flat->stackItem}});
+    checkRoom("平躺掉落物", {flat->render, flat->rotate});
     const auto word = [&](std::uintptr_t va) { return *reinterpret_cast<const std::uint32_t *>(gBase + va); };
     check(word(flat->sinCalls[0]) == flat->sinInsn && word(flat->sinCalls[1]) == flat->sinInsn2, "要改的两条指令");
   }

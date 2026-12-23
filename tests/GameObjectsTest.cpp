@@ -176,6 +176,69 @@ void testBlocks() {
   CHECK(names.get(map, i) == "minecraft:torch");
 }
 
+/** 内存表比这个世界旧，有的东西放在后来才有的内存里：读不全就当没读到，等新的表，不能拿半个方块、旁边的方块当成它。 */
+void testOldMap() {
+  constexpr std::size_t kPage = 0x10000;
+  auto blocks = std::make_unique<std::array<Block, 3>>();
+  auto world = std::make_unique<World>();
+  world->build((*blocks)[0], "minecraft:furnace", {{"minecraft:cardinal_direction", std::string("south")}});
+  world->build((*blocks)[1], "minecraft:oak_stairs", {{"upside_down_bit", 1}, {"weirdo_direction", 2}});
+  world->build((*blocks)[2], "minecraft:stone", {});
+  auto item = std::make_unique<Item>();
+  const auto group = cxxString("minecraft:itemGroup.name.planks"); // 物品里排在名字后面的
+  std::memcpy(&item->rest[8], group.data(), group.size());
+  const auto find = [&](std::size_t from, const char *key) {
+    for (auto i = from; i < world->nodes.size(); i++)
+      if (const auto k = cxxString(key); world->nodes[i].key == k) return &world->nodes[i];
+    return static_cast<Node *>(nullptr);
+  };
+  game::ReadableMap old;
+  old.load();
+  const auto from = ::mmap(nullptr, 4 * kPage, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  CHECK(from != MAP_FAILED);
+  if (from == MAP_FAILED) return;
+  auto *late = reinterpret_cast<Node *>(static_cast<std::uint8_t *>(from) + kPage);
+  CHECK(!old.readable(reinterpret_cast<std::uintptr_t>(late), 8));
+  const auto at = [&](int i) { return reinterpret_cast<std::uintptr_t>(&(*blocks)[std::size_t(i)]); };
+  // 第一个方块的名字、第二个方块的一个状态搬过去
+  auto *name = find(0, "name"), *turn = find(0, "weirdo_direction");
+  CHECK(name && turn);
+  if (!name || !turn) return;
+  const auto move = [&](Node *n) {
+    auto *to = new (late++) Node(*n);
+    for (auto &other : world->nodes)
+      if (other.right == n) other.right = to;
+    for (auto &b : *blocks)
+      if (b.tag.root == n) b.tag.root = to;
+    for (auto &other : world->nodes)
+      if (auto *c = reinterpret_cast<Compound *>(other.value.data()); &other != n && c->root == n) c->root = to;
+    return to;
+  };
+  move(name);
+  move(turn);
+  const std::string itemName = "minecraft:light_weighted_pressure_plate";
+  auto *text = reinterpret_cast<char *>(late + 4);
+  std::strcpy(text, itemName.c_str());
+  item->name = cxxString(itemName);
+  std::memcpy(item->name.data() + 16, &text, 8);
+  item->other[2] = fnv1a(itemName);
+
+  game::BlockCache cache;
+  game::ItemNames names;
+  CHECK(!cache.get(old, at(0)) && cache.tagOffset() == SIZE_MAX); // 没有认成后面那个方块的
+  const auto *stone = cache.get(old, at(2));
+  CHECK(stone && stone->name == "minecraft:stone");
+  CHECK(!cache.get(old, at(0)) && !cache.get(old, at(1)));
+  CHECK(names.get(old, reinterpret_cast<std::uintptr_t>(item.get())).empty());
+  auto now = old;
+  now.load();
+  const auto *furnace = cache.get(now, at(0)), *stairs = cache.get(now, at(1));
+  CHECK(furnace && furnace->name == "minecraft:furnace" && furnace->states.size() == 1);
+  CHECK(stairs && stairs->name == "minecraft:oak_stairs" && stairs->states.size() == 2);
+  CHECK(names.get(now, reinterpret_cast<std::uintptr_t>(item.get())) == itemName);
+  ::munmap(from, 4 * kPage);
+}
+
 /** 读过内存表以后才还给系统的内存（退出世界、换维度时常有）：旧指针还指着它，读的时候不能崩。 */
 void testGoneMemory() {
   constexpr std::size_t kPage = 0x10000; // 哪种页大小都够
@@ -228,6 +291,7 @@ int testGameObjects() {
   std::printf("  game objects\n");
   gFailed = 0;
   testBlocks();
+  testOldMap();
   testGoneMemory();
   testOpenWorld();
   return gFailed;

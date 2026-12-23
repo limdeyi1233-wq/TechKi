@@ -52,6 +52,7 @@ private:
     std::size_t at = 0; // where in the Item it is
   };
   std::unordered_map<std::uintptr_t, Seen> mSeen;
+  std::unordered_map<std::uintptr_t, std::uint64_t> mWaiting; // whose name was not in the map, and which map that was
 };
 
 } // namespace lamium::game

@@ -30,7 +30,13 @@ public:
   [[nodiscard]] std::uint64_t generation() const { return mGeneration; }
   /** Contiguous readable bytes from addr, at most want. */
   [[nodiscard]] std::size_t span(std::uintptr_t addr, std::size_t want) const;
-  [[nodiscard]] bool readable(std::uintptr_t addr, std::size_t len) const { return span(addr, len) == len; }
+  [[nodiscard]] bool readable(std::uintptr_t addr, std::size_t len) const {
+    if (span(addr, len) == len) return true;
+    mMissed = true;
+    return false;
+  }
+  /** Whether something asked for since the last call was not in the map: in what is alive, memory newer than the map. */
+  bool missed() const { return std::exchange(mMissed, false); }
   [[nodiscard]] bool empty() const { return mRanges.empty(); }
 
   /**
@@ -56,6 +62,7 @@ private:
   struct Pages;
   std::vector<std::pair<std::uintptr_t, std::uintptr_t>> mRanges; // sorted, merged
   std::uint64_t mGeneration = 0;
+  mutable bool mMissed = false;
   std::shared_ptr<Pages> mPages; // while careful
 };
 

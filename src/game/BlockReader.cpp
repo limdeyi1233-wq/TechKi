@@ -742,6 +742,13 @@ static void forgetReads() {
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
                       std::uintptr_t moduleLo, std::uintptr_t moduleHi, const CameraState &camera) {
   const float *cameraPos = camera.position;
+  static std::chrono::steady_clock::time_point last{};
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last > std::chrono::seconds(1)) { // perhaps another world, its renderer where the last one's was
+    requestMap();
+    gFramesSinceMap = 300;
+  }
+  last = now;
   if (renderer != gLastRenderer) { // new world: everything is found again
     gLastRenderer = renderer;
     gSource = 0;

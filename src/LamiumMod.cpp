@@ -1336,7 +1336,7 @@ private:
         {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置；容器里的东西也算"},
         {"view", "屏幕上的信息", "signText", "告示牌文字", ConfigType::Toggle, b(s.signText), "", "", "结构文件里告示牌写的字，显示在投影上"},
         {"view", "屏幕上的信息", "entities", "实体", ConfigType::Toggle, b(s.entities), "", "",
-         "结构文件里存的生物、矿车、盔甲架、掉落物等：在投影上画出来、标名字。矿车、盔甲架、末影水晶轻松放置和打印机会放，生物不会"},
+         "结构文件里存的生物、矿车、盔甲架、掉落物等：在投影上画出来、标名字。矿车、盔甲架、末地水晶轻松放置和打印机会放，生物不会"},
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
@@ -3637,9 +3637,10 @@ private:
         game::input::setSprint(s.autoSprint);
         game::input::setEdgeGuard(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::setEdgeScan(s.edgeGuard, float(s.edgeMargin) / 100.0f);
-        game::input::setAttack(mAutoAttack, s.attackTicks);
-        game::input::setHoldAttack(mHoldAttack);
-        game::input::setUse(mAutoUse, s.useTicks);
+        const bool menu = mPanelOpen.load(std::memory_order_relaxed); // the game does not know of ours: no clicks behind it
+        game::input::setAttack(mAutoAttack && !menu, s.attackTicks);
+        game::input::setHoldAttack(mHoldAttack && !menu);
+        game::input::setUse(mAutoUse && !menu, s.useTicks);
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
         game::server::setVillageScan(s.villages);
@@ -7361,7 +7362,6 @@ private:
     return std::make_pair(at, idx);
   }
 
-  /** 轻松放置：把当前投影交给钩子（投影、摆放、分层或游戏方块表变了才换）。 */
   /** The printer taps like the player (Easy Place's hooks are in). */
   static bool handPrinting(const Settings &s) { return s.printer && s.printerHand && game::easy::handReady(); }
 
@@ -7469,6 +7469,7 @@ private:
     mStocking = true;
   }
 
+  /** 轻松放置：把当前投影交给钩子（投影、摆放、分层或游戏方块表变了才换）。 */
   void planEasy(const Settings &s, const LoadedFile &lf) {
     const bool hand = handPrinting(s);
     if (!(s.easyPlace || hand) || !lf.structure || !projectionShown()) {

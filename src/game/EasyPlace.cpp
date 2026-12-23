@@ -192,6 +192,33 @@ void notePlacedLocked(const schematic::Vec3i &cell) {
   if (gPlaced.size() >= 64) gPlaced.erase(gPlaced.begin());
   gPlaced.emplace_back(cell, Clock::now());
 }
+
+// 玩家这一次按下（到松开为止）往投影里放过、或者是放好了才点到的：不放到投影外面去。只在客户端线程
+bool gPressPlanned = false;
+std::int64_t gPressAt = 0; // 上一次调用（按下、按着）的时间
+constexpr std::int64_t kPressGapNs = 300000000; // 隔这么久没有调用：松开过
+constexpr auto kJustPlaced = std::chrono::milliseconds(400); // 看到放好了、来不及不点
+std::atomic<std::uint64_t> gExtraTaps{0};                    // 没放的多点的
+
+/** 玩家按着放置键的每一次调用；press：按下去那一下。 */
+void pressSeen(std::int64_t now, bool press) {
+  if (press || now - gPressAt > kPressGapNs) gPressPlanned = false;
+  gPressAt = now;
+}
+
+/** 射线到点中的方块为止，有没有穿过刚放好的投影格子。 */
+bool justPlaced(const std::vector<schematic::Vec3i> &ray, const schematic::Vec3i &hit) {
+  const auto now = Clock::now();
+  std::lock_guard lock(gMutex);
+  for (auto it = gPlaced.rbegin(); it != gPlaced.rend() && now - it->second < kJustPlaced; ++it) {
+    if (it->first == hit) return true;
+    for (const auto &c : ray) {
+      if (c == it->first) return true;
+      if (c == hit) break;
+    }
+  }
+  return false;
+}
 std::string gLast;
 // 放下了的实体（结构里的序号）：这个结构、这个摆放；换了就清掉。gMutex。
 std::set<std::size_t> gDone;
@@ -1043,7 +1070,9 @@ enum class Pick : std::uint8_t { None, Switched, Waiting };
 Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::string &held, std::int64_t now) {
   if (!gPick.load(std::memory_order_relaxed) || d.palette < 0 || d.item.empty() || d.item == held) return Pick::None;
   const bool wrongItem = d.action == se::Action::Block && d.why == se::Why::WrongItem;
-  if (!wrongItem && !(d.action == se::Action::Vanilla && d.onRay)) return Pick::None;
+  // 创造里耕地、土径是单独的物品：手上的泥土也放得进去，能换成它就换
+  const bool better = d.action == se::Action::Redirect && server::creativeMode() && server::inLocalWorld();
+  if (!wrongItem && !better && !(d.action == se::Action::Vanilla && d.onRay)) return Pick::None;
   if (schematic::isEntityItem(d.item) || d.item.find("bucket") != std::string::npos) return Pick::None;
   if (!buildingItem(plan, held)) return Pick::None;
   if (!server::inLocalWorld()) { // 联机：只能切快捷栏里的
@@ -1092,7 +1121,15 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
     pendingMissed(now);
     return false;
   }
-  if (heldName(c.player, hand) != gPending.item) return false; // 还没到手
+  if (heldName(c.player, hand) != gPending.item) { // 还没到手；到了快捷栏、手上又换成别的了（接着点了别处）就切过去
+    int slot = -1;
+    if (hand == 0 && !gClientSwitchBroken) {
+      std::lock_guard lock(gReadMutex);
+      ensureMap();
+      slot = clientHotbarSlot(c.player, gPending.item);
+    }
+    if (slot < 0 || !switchHotbar(c, slot, gPending.item)) return false;
+  }
   gPendingSet = false;
   gPickArrived++;
   std::optional<se::Click> click;
@@ -1299,6 +1336,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   Ctx c;
   const auto plan = currentPlan();
   if (!plan || !plan->structure || !context(gm, c)) return vanillaPlace(gm, pos, face, hand, sim, hold, now, true);
+  pressSeen(now, !hold);
   se::Query q;
   q.ray = rayOf(c, 6.0, q.from, q.dir);
   q.hitBlock = true;
@@ -1337,7 +1375,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
   case se::Action::Redirect:
     if (!due(true, hold, now)) return false;
     if (restricted(d.target, face, hold)) return false;
-    if (stamp(redirect(gm, c, *plan, d, hand, sim))) return true;
+    if (stamp(redirect(gm, c, *plan, d, hand, sim))) return gPressPlanned = true;
     if (!hold) noteRefused(c, d);
     return false;
   case se::Action::Block:
@@ -1362,10 +1400,19 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
       else cellIdx = -1;
     }
   }
+  // 要放到投影外面：拿到物品自动放的、看着就放的刚放好，这一下才点到（来不及不点）；或者按着放投影里的、放完了
+  // 还没松开。都不是想在外面多放一块
+  if (!inPlan && gProtect.load(std::memory_order_relaxed) && !q.held.empty() && buildingItem(*plan, q.held) &&
+      (hold ? gPressPlanned : justPlaced(q.ray, q.hit))) {
+    if (!hold) gExtraTaps++;
+    gPressPlanned = true; // 手指抬起来以前也不放
+    return false;
+  }
   if (!due(cellIdx >= 0, hold, now)) return false;
   if (!q.held.empty() && restricted(cell, face, hold)) return false;
   const bool r = orig(gm, pos, face, hand, sim);
   if (r && inPlan) {
+    gPressPlanned = true;
     sweepUnskip(cell);
     std::lock_guard lock(gMutex);
     if (rest <= 0) notePlacedLocked(cell);
@@ -1385,6 +1432,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   std::int32_t type;
   std::memcpy(&type, c.hr + kHrType, sizeof(type));
   if (type == 0) return orig(gm, stack, a2, a3); // 点中方块走 buildBlock
+  pressSeen(nowNs(), false); // 游戏不说这是刚按下的还是按着的
   se::Query q;
   q.ray = rayOf(c, 6.0, q.from, q.dir);
   q.hitBlock = false;
@@ -1422,7 +1470,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     // 和点方块放的同一个节奏：设得比游戏自己的快时，游戏「对着空中用过后 0.2 秒内不理」也去掉
     const bool ready = due(true, false, now);
     const bool r = ready && redirect(gm, c, *plan, d, 0, false);
-    if (r) gHoldLast = now;
+    if (r) gHoldLast = now, gPressPlanned = true;
     else if (ready) noteRefused(c, d);
     if (gHoldMs.load(std::memory_order_relaxed) > 0) input::letUseThrough();
     return r;
@@ -2057,11 +2105,12 @@ std::optional<Mark> lastMark() {
 
 std::vector<schematic::Vec3i> recentlyPlaced(int ms) {
   std::lock_guard lock(gMutex);
-  const auto from = Clock::now() - std::chrono::milliseconds(ms);
-  std::erase_if(gPlaced, [&](const auto &p) { return p.second < from; });
+  const auto now = Clock::now(), from = now - std::chrono::milliseconds(ms);
+  std::erase_if(gPlaced, [&](const auto &p) { return p.second < std::min(from, now - kJustPlaced); }); // justPlaced 也要看
   std::vector<schematic::Vec3i> out;
   out.reserve(gPlaced.size());
-  for (const auto &[cell, at] : gPlaced) out.push_back(cell);
+  for (const auto &[cell, at] : gPlaced)
+    if (at >= from) out.push_back(cell);
   return out;
 }
 
@@ -2071,6 +2120,9 @@ std::string status() {
   if (gHooked)
     s += "  放了 " + std::to_string(gRedirects) + " 次，拦了 " + std::to_string(gBlocked) + " 次，改方向 " +
          std::to_string(server::fixesDone()) + " 次" +
+         (gExtraTaps.load(std::memory_order_relaxed)
+              ? "，放好了又点到的 " + std::to_string(gExtraTaps.load(std::memory_order_relaxed)) + " 下没放"
+              : "") +
          (gLast.empty() ? "" : "，最后一格 " + gLast) +
          (gAirGapShow.load(std::memory_order_relaxed) > 0
               ? "，对着空中游戏约每 " + std::to_string(gAirGapShow.load(std::memory_order_relaxed)) + " 毫秒调一次"

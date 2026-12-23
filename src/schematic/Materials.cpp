@@ -220,6 +220,12 @@ std::vector<std::pair<std::string, int>> itemsFor(const BlockSpec &b, bool creat
   if (auto item = itemFor(b, creative); item.second) out.push_back(std::move(item));
   if (const auto candle = candleOfCake(shortName(b.name)); !candle.empty() && b.name.starts_with(kNs))
     out.emplace_back(std::string(kNs) + std::string(candle), 1);
+  if (const auto n = shortName(b.name); n == "cauldron" || n == "lava_cauldron")
+    if (const auto *level = number(b.states, "fill_level"); level && *level > 0) { // what is in it: a bucket of it
+      const auto it = b.states.find("cauldron_liquid");
+      const auto *liquid = it == b.states.end() ? nullptr : std::get_if<std::string>(&it->second);
+      out.emplace_back(std::string(kNs) + (n == "lava_cauldron" ? "lava" : liquid ? *liquid : "water") + "_bucket", 1);
+    }
   return out;
 }
 
@@ -248,8 +254,11 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
   for (std::size_t i = 0; i < perPalette.size(); i++) {
     if (!perPalette[i]) continue;
     const auto &block = (*palette)[i];
-    for (const auto &[item, n] : itemsFor(block, creative))
-      add(item, perPalette[i] * n, item.ends_with("candle") ? item : block.name);
+    for (const auto &[item, n] : itemsFor(block, creative)) {
+      constexpr std::string_view kBucket = "_bucket";
+      add(item, perPalette[i] * n,
+          item.ends_with("candle") ? item : item.ends_with(kBucket) ? item.substr(0, item.size() - kBucket.size()) : block.name);
+    }
   }
   for (auto &[name, line] : byName)
     if (keptItem(name)) line.count = 1; // one flint and steel lights them all

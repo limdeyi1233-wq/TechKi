@@ -435,6 +435,61 @@ void worldEdit() {
   }
 }
 
+/** Item frames, entities in Java: blocks here, where nothing else is; the others stay entities. */
+void frames() {
+  const auto frame = [](nbt::Writer &w, const char *id, double x, double y, double z, int facing, const char *what, int rotation) {
+    w.beginCompound({});
+    w.stringTag("id", id);
+    w.beginList("Pos", TagType::Double);
+    for (const double v : {x, y, z}) {
+      nbt::Tag t;
+      t.type = TagType::Double;
+      t.value = v;
+      w.tag({}, t);
+    }
+    w.endList();
+    w.byteTag("Facing", std::int8_t(facing));
+    if (what) {
+      w.beginCompound("Item");
+      item(w, what, 1);
+      w.endCompound();
+      w.byteTag("ItemRotation", std::int8_t(rotation));
+    }
+    w.endCompound();
+  };
+  const auto state = [](const BlockSpec &b, const char *key) { return std::get<std::int32_t>(b.states.at(key)); };
+  const auto of = [&](int dataVersion, int east) {
+    return schemRow(2, {{"minecraft:stone"}, {"minecraft:air"}, {"minecraft:air"}, {"minecraft:air"}}, dataVersion, [&](nbt::Writer &w) {
+      w.beginList("Entities", TagType::Compound);
+      frame(w, "minecraft:item_frame", 1.03125, 0.5, 0.5, east, "minecraft:diamond", 3);
+      frame(w, "minecraft:item_frame", 1.5, 0.5, 0.96875, 2, nullptr, 0); // the cell is taken
+      frame(w, "minecraft:glow_item_frame", 2.5, 0.03125, 0.5, 1, "minecraft:filled_map", 1);
+      frame(w, "minecraft:item_frame", 0.5, 0.5, 0.5, 5, nullptr, 0);  // in the stone
+      frame(w, "minecraft:item_frame", 3.5, 0.5, 0.5, 77, nullptr, 0); // no way it could face
+      w.endList();
+    });
+  };
+  const auto s = of(3465, 5);
+  CHECK(blockAt(s, 0).name == "minecraft:stone" && blockAt(s, 3).isAir());
+  CHECK(blockAt(s, 1).name == "minecraft:frame" && state(blockAt(s, 1), "facing_direction") == 5);
+  CHECK(blockAt(s, 2).name == "minecraft:glow_frame" && state(blockAt(s, 2), "facing_direction") == 1 &&
+        state(blockAt(s, 2), "item_frame_map_bit") == 0);
+  CHECK(s.entities.size() == 3);
+  nbt::NamedRoot k;
+  const auto &b = loaded(s, 1, k);
+  const auto *in = b.find("Item") ? b.find("Item")->asCompound() : nullptr;
+  CHECK(in && str(*in, "Name") == "minecraft:diamond" && num(*in, "Count") == 1 && !in->find("Slot"));
+  CHECK(is(b, "ItemRotation", TagType::Float) && std::get<float>(b.find("ItemRotation")->value) == 135);
+  CHECK(!loaded(s, 2, k).find("Item"));
+  int frames = 0, diamonds = 0;
+  for (const auto &line : countMaterials(s, 0, 0)) {
+    if (line.name == "minecraft:frame" || line.name == "minecraft:glow_frame") frames += int(line.count);
+    if (line.name == "minecraft:diamond") diamonds += int(line.count);
+  }
+  CHECK(frames == 2 && diamonds == 1);
+  CHECK(state(blockAt(of(1343, 3), 1), "facing_direction") == 5); // 1.12 counted them another way
+}
+
 /** Blocks and items under the names Java had for them before. */
 void oldNames() {
   const auto s = schemRow(2, {{"minecraft:sign[rotation=4,waterlogged=false]"},
@@ -547,6 +602,31 @@ void javaItems() {
   CHECK(str(at(6), "Name") == "minecraft:goat_horn" && num(at(6), "Damage") == 7);
   CHECK(ench(tagOf(at(7))) == std::pair<std::int64_t, std::int64_t>(41, 3));
   CHECK(str(at(8), "Name") == "minecraft:arrow");
+}
+
+/** Food on a campfire: a list in Java, a tag for each place in Bedrock. */
+void campfires() {
+  const auto s = javaRow({{"minecraft:campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]", [](nbt::Writer &w) {
+                             w.beginList("Items", TagType::Compound);
+                             for (const int slot : {0, 2, 9}) {
+                               w.beginCompound({});
+                               item(w, slot ? "minecraft:cod" : "minecraft:beef", 1, slot);
+                               w.endCompound();
+                             }
+                             w.endList();
+                           }}});
+  nbt::NamedRoot k;
+  const auto &b = loaded(s, 0, k);
+  const auto name = [&](const char *key) {
+    const auto *t = b.find(key);
+    return t && t->asCompound() ? str(*t->asCompound(), "Name") : std::string();
+  };
+  CHECK(name("Item1") == "minecraft:beef" && name("Item3") == "minecraft:cod" && !b.find("Item2") && !b.find("Item10") && !b.find("Items"));
+  CHECK(is(b, "ItemTime1", TagType::Int) && num(b, "ItemTime3") == 0);
+  const auto back = readBlockEntity(b);
+  CHECK(back.slots.size() == 2 && back.items.size() == 2);
+  if (back.slots.size() == 2)
+    CHECK(back.slots[0].slot == 0 && back.slots[0].id == "minecraft:beef" && back.slots[1].slot == 2 && back.slots[1].count == 1);
 }
 
 void bedrock() {
@@ -728,7 +808,9 @@ void placing() {
 int testBlockData() {
   javaStates();
   javaContents();
+  campfires();
   worldEdit();
+  frames();
   oldNames();
   javaItems();
   regionsOverlap();

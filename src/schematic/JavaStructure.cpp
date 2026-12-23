@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <cmath>
 #include <climits>
 #include <fstream>
 #include <optional>
@@ -75,6 +76,10 @@ void upgradeJava(JavaBlock &b, std::int64_t version) {
         else if (it->second == "false") it->second = "none";
       }
   }
+}
+
+bool inside(const McStructure &s, int x, int y, int z) {
+  return x >= 0 && y >= 0 && z >= 0 && x < s.size.x && y < s.size.y && z < s.size.z;
 }
 
 /** Turns Java palette entries into Bedrock ones, and tracks the water layer and what did not convert. */
@@ -166,6 +171,35 @@ public:
     }
   }
 
+  /**
+   * An entity, once the blocks are all there. Java's item frames are entities, Bedrock's are blocks: one in a free cell
+   * becomes a block.
+   */
+  void entity(const Compound &c, const std::array<double, 3> &origin, const List *pos = nullptr) {
+    const auto before = mS.entities.size();
+    addEntity(mS, c, origin, pos);
+    if (mS.entities.size() == before) return;
+    const auto &e = mS.entities.back();
+    const bool glow = e.id == "minecraft:glow_item_frame";
+    if (!glow && e.id != "minecraft:item_frame") return;
+    const Compound *inner = compoundAt(c, "Data"); // WorldEdit 3
+    const Compound &data = inner ? *inner : c;
+    auto facing = intAt(data, "Facing", -1);
+    if (mVersion > 0 && mVersion < 1519) // before 1.13: south, west, north, east
+      facing = facing >= 0 && facing < 4 ? std::array{3, 4, 2, 5}[std::size_t(facing)] : -1;
+    const int x = int(std::floor(e.x)), y = int(std::floor(e.y)), z = int(std::floor(e.z));
+    if (facing < 0 || facing > 5 || !inside(mS, x, y, z)) return;
+    const auto cell = mS.index(x, y, z);
+    if (const auto there = mS.blocks[cell]; there >= 0 && !mS.palette[std::size_t(there)].isAir()) return;
+    auto &index = mFrames[std::size_t(facing + (glow ? 6 : 0))];
+    if (index < 0)
+      index = addBedrock({glow ? "minecraft:glow_frame" : "minecraft:frame",
+                          {{"facing_direction", std::int32_t(facing)}, {"item_frame_map_bit", 0}, {"item_frame_photo_bit", 0}}});
+    mS.entities.pop_back();
+    mS.blocks[cell] = index;
+    blockEntity(cell, data);
+  }
+
   /** Puts a block in the second (liquid) layer. */
   void setExtra(std::size_t cell, std::int32_t block) {
     if (block < 0) return;
@@ -192,6 +226,7 @@ private:
   McStructure &mS;
   std::int64_t mVersion;
   std::int32_t mWater = -1;
+  std::array<std::int32_t, 12> mFrames = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1}; // facing; + 6 for glow ones
   std::unordered_map<std::int32_t, Pair> mChestPair; // palette index -> where the other half of the chest is
   std::unordered_map<std::int32_t, JavaBlock> mJava; // palette index -> a state that goes into the block entity
 
@@ -212,10 +247,6 @@ std::optional<std::array<int, 3>> int3(const Tag *t) {
   if (const List *l = t->asList(); l && l->elementType == TagType::Int && l->ints.size() == 3)
     return {{l->ints[0], l->ints[1], l->ints[2]}};
   return std::nullopt;
-}
-
-bool inside(const McStructure &s, int x, int y, int z) {
-  return x >= 0 && y >= 0 && z >= 0 && x < s.size.x && y < s.size.y && z < s.size.z;
 }
 
 JavaBlock javaFromCompound(const Compound &c) {
@@ -363,16 +394,16 @@ McStructure parseLitematic(std::span<const std::uint8_t> data) {
           if (x < 0 || y < 0 || z < 0 || x >= g.size[0] || y >= g.size[1] || z >= g.size[2]) continue;
           b.blockEntity(s.index(int(g.min[0] - lo[0] + x), int(g.min[1] - lo[1] + y), int(g.min[2] - lo[2] + z)), *c);
         }
-    // Entities: Pos from the region's Position corner.
+  }
+  b.finish();
+  for (const auto &g : list) // entities: Pos from the region's Position corner
     if (const List *ents = listAt(*g.c, "Entities")) {
       const Compound &pos = *compoundAt(*g.c, "Position");
       const std::array<double, 3> origin{double(lo[0] - intAt(pos, "x")), double(lo[1] - intAt(pos, "y")),
                                          double(lo[2] - intAt(pos, "z"))};
       for (const auto &t : ents->items)
-        if (const Compound *c = t->asCompound()) addEntity(s, *c, origin);
+        if (const Compound *c = t->asCompound()) b.entity(*c, origin);
     }
-  }
-  b.finish();
   return s;
 }
 
@@ -432,18 +463,20 @@ McStructure parseSpongeSchematic(std::span<const std::uint8_t> data) {
   // Entities: Pos from the lowest corner. WorldEdit writes the place in the world into version 2 files instead, and
   // where the corner was as the Offset: the reading that puts more of them inside is the right one.
   if (const List *ents = listAt(*top, "Entities")) {
-    const auto corner = int3(top->find("Offset"));
-    const auto read = [&](McStructure &into, const std::array<double, 3> &origin) {
-      for (const auto &t : ents->items)
-        if (const Compound *c = t->asCompound()) addEntity(into, *c, origin);
-    };
-    read(s, {0, 0, 0});
-    if (corner && s.entities.size() < ents->items.size()) {
+    const auto inside = [&](const std::array<double, 3> &origin) {
       McStructure other;
       other.size = s.size;
-      read(other, {double((*corner)[0]), double((*corner)[1]), double((*corner)[2])});
-      if (other.entities.size() > s.entities.size()) s.entities = std::move(other.entities);
+      for (const auto &t : ents->items)
+        if (const Compound *c = t->asCompound()) addEntity(other, *c, origin);
+      return other.entities.size();
+    };
+    std::array<double, 3> origin{};
+    if (const auto corner = int3(top->find("Offset"))) {
+      const std::array<double, 3> world{double((*corner)[0]), double((*corner)[1]), double((*corner)[2])};
+      if (inside(world) > inside(origin)) origin = world;
     }
+    for (const auto &t : ents->items)
+      if (const Compound *c = t->asCompound()) b.entity(*c, origin);
   }
   return s;
 }
@@ -493,7 +526,7 @@ McStructure parseJavaNbtStructure(std::span<const std::uint8_t> data) {
   if (const List *ents = listAt(top, "entities"))
     for (const auto &t : ents->items)
       if (const Compound *c = t->asCompound())
-        if (const Compound *n = compoundAt(*c, "nbt"); n && listAt(*c, "pos")) addEntity(s, *n, {0, 0, 0}, listAt(*c, "pos"));
+        if (const Compound *n = compoundAt(*c, "nbt"); n && listAt(*c, "pos")) b.entity(*n, {0, 0, 0}, listAt(*c, "pos"));
   return s;
 }
 

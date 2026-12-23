@@ -443,6 +443,7 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
     gCanvas->build(list, [](const std::string &id) { return gImageSnap.count(id) > 0; }, gVerts, gBatches);
     glBindBuffer(GL_ARRAY_BUFFER, gGL.vbo);
     glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(gVerts.size() * sizeof(render::Vertex)), gVerts.data(), GL_DYNAMIC_DRAW);
+    if (glGetError() == GL_OUT_OF_MEMORY) gBatches.clear(); // nothing there to draw from
     gGL.builtLayers = layersVersion;
     gGL.builtImages = imagesVersion;
     gGL.builtHudHidden = hudHidden;

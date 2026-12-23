@@ -222,9 +222,17 @@ void main() {
 }
 )";
 
+/** Vertices and indices on the GPU. No room for them there: empty (drawing from them is not allowed), tried again later. */
+struct Buffers {
+  GLuint vao = 0, vbo = 0, ibo = 0;
+  bool noRoom = false;
+  Clock::time_point retryAt{};
+};
+
 /** The buffers and texture of one textured mesh (the ghost blocks, the entities). */
 struct MeshSlot {
-  GLuint vao = 0, vbo = 0, ibo = 0, tex = 0;
+  Buffers buf;
+  GLuint tex = 0;
   const Mesh *mesh = nullptr; // uploaded (kept alive by meshKeep)
   std::shared_ptr<const Mesh> meshKeep;
   const Atlas *atlas = nullptr;
@@ -255,14 +263,16 @@ struct GL {
   MeshSlot ghosts, entities;
   std::array<MeshSlot, kMaxExtraMeshes> extras;
   // The helpers.
-  GLuint help = 0, helpVao = 0, helpVbo = 0, helpIbo = 0, fontTex = 0;
+  GLuint help = 0, fontTex = 0;
+  Buffers helpBuf;
   GLint uHelpMvp = -1, uFont = -1;
   const HelperMesh *helpers = nullptr;
   std::shared_ptr<const HelperMesh> helpersKeep;
   const Atlas *font = nullptr;
   std::shared_ptr<const Atlas> fontKeep;
   // The shapes.
-  GLuint shape = 0, shapeVao = 0, shapeVbo = 0, shapeIbo = 0;
+  GLuint shape = 0;
+  Buffers shapeBuf;
   GLint uShapeMvp = -1;
   const ShapeMesh *shapes = nullptr;
   std::shared_ptr<const ShapeMesh> shapesKeep;
@@ -345,15 +355,58 @@ bool initGL() {
   return true;
 }
 
+/** Made and bound; the vertices' attributes are the caller's. */
+void initBuffers(Buffers &b) {
+  glGenVertexArrays(1, &b.vao);
+  glGenBuffers(1, &b.vbo);
+  glGenBuffers(1, &b.ibo);
+  glBindVertexArray(b.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b.ibo);
+}
+
+/** Bytes of vertices and the indices into them; nothing for none. */
+void bufferData(const Buffers &b, const void *vertices, std::size_t bytes, const std::uint32_t *indices, std::size_t count) {
+  glBindVertexArray(b.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, b.vbo);
+  glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(bytes), vertices, GL_STATIC_DRAW);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b.ibo);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(count * sizeof(std::uint32_t)), indices, GL_STATIC_DRAW);
+}
+
+/** False when the GPU had no memory for something asked for since the errors were cleared. */
+bool gotMemory() {
+  bool ok = true;
+  for (int i = 0; i < 32; i++) {
+    const GLenum e = glGetError();
+    if (e == GL_NO_ERROR) break;
+    if (e == GL_OUT_OF_MEMORY) ok = false;
+  }
+  return ok;
+}
+
+/** A mesh onto the GPU, when it is another one than there or there was no room for it; false when there is none now. */
+template <class M>
+bool fill(Buffers &b, const M *&there, std::shared_ptr<const M> &keep, const std::shared_ptr<const M> &mesh) {
+  const auto now = Clock::now();
+  if (there == mesh.get() && !(b.noRoom && now >= b.retryAt)) return !b.noRoom;
+  clearErrors();
+  bufferData(b, mesh->vertices.data(), mesh->vertices.size() * sizeof(mesh->vertices[0]), mesh->indices.data(), mesh->indices.size());
+  there = mesh.get();
+  keep = mesh;
+  b.noRoom = !gotMemory();
+  if (b.noRoom) {
+    bufferData(b, nullptr, 0, nullptr, 0);
+    b.retryAt = now + std::chrono::seconds(10);
+    setStatus("3D：显存不够，有投影画不出来（「显示范围」用「附近」、格数调小）");
+  }
+  return !b.noRoom;
+}
+
 /** Buffers and texture for a mesh slot, made on first use. */
 void initSlot(MeshSlot &slot) {
-  if (slot.vao) return;
-  glGenVertexArrays(1, &slot.vao);
-  glGenBuffers(1, &slot.vbo);
-  glGenBuffers(1, &slot.ibo);
-  glBindVertexArray(slot.vao);
-  glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.ibo);
+  if (slot.buf.vao) return;
+  initBuffers(slot.buf);
   const auto stride = GLsizei(sizeof(Vertex));
   auto attr = [&](GLuint i, GLint n, std::size_t off) {
     glEnableVertexAttribArray(i);
@@ -378,12 +431,7 @@ bool initHelpers() {
   }
   gGL.uHelpMvp = glGetUniformLocation(gGL.help, "uMvp");
   gGL.uFont = glGetUniformLocation(gGL.help, "uFont");
-  glGenVertexArrays(1, &gGL.helpVao);
-  glGenBuffers(1, &gGL.helpVbo);
-  glGenBuffers(1, &gGL.helpIbo);
-  glBindVertexArray(gGL.helpVao);
-  glBindBuffer(GL_ARRAY_BUFFER, gGL.helpVbo);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.helpIbo);
+  initBuffers(gGL.helpBuf);
   const auto stride = GLsizei(sizeof(HelperVertex));
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(offsetof(HelperVertex, pos)));
@@ -405,12 +453,7 @@ bool initShapes() {
     return false;
   }
   gGL.uShapeMvp = glGetUniformLocation(gGL.shape, "uMvp");
-  glGenVertexArrays(1, &gGL.shapeVao);
-  glGenBuffers(1, &gGL.shapeVbo);
-  glGenBuffers(1, &gGL.shapeIbo);
-  glBindVertexArray(gGL.shapeVao);
-  glBindBuffer(GL_ARRAY_BUFFER, gGL.shapeVbo);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.shapeIbo);
+  initBuffers(gGL.shapeBuf);
   const auto stride = GLsizei(sizeof(ShapeVertex));
   glEnableVertexAttribArray(0);
   glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(offsetof(ShapeVertex, pos)));
@@ -645,36 +688,23 @@ struct MeshDraw {
   float mvp[16];
 };
 
-/** The mesh's buffers and atlas on the GPU (again only when they changed). */
-void upload(MeshSlot &slot, const std::shared_ptr<const Mesh> &meshPtr) {
+/** The mesh's buffers and atlas on the GPU (again only when they changed); false when they do not fit there. */
+bool upload(MeshSlot &slot, const std::shared_ptr<const Mesh> &mesh) {
   initSlot(slot);
-  const Mesh &mesh = *meshPtr;
-  if (slot.mesh != &mesh) {
-    glBindVertexArray(slot.vao);
-    glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(Vertex)), mesh.vertices.data(),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.ibo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
-                 mesh.indices.data(), GL_STATIC_DRAW);
-    slot.mesh = &mesh;
-    slot.meshKeep = meshPtr;
+  if (!fill(slot.buf, slot.mesh, slot.meshKeep, mesh)) return false;
+  if (slot.atlas != mesh->atlas.get()) {
+    slot.mipLevels = uploadTexture(slot.tex, *mesh->atlas);
+    slot.atlas = mesh->atlas.get();
+    slot.atlasKeep = mesh->atlas;
   }
-  if (slot.atlas != mesh.atlas.get()) {
-    slot.mipLevels = uploadTexture(slot.tex, *mesh.atlas);
-    slot.atlas = mesh.atlas.get();
-    slot.atlasKeep = mesh.atlas;
-  }
+  return true;
 }
 
 /** A mesh not shown any more: a big structure's buffers are worth giving back. */
 void release(MeshSlot &slot) {
   if (!slot.mesh) return;
-  glBindVertexArray(slot.vao);
-  glBindBuffer(GL_ARRAY_BUFFER, slot.vbo);
-  glBufferData(GL_ARRAY_BUFFER, 0, nullptr, GL_STATIC_DRAW);
-  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, slot.ibo);
-  glBufferData(GL_ELEMENT_ARRAY_BUFFER, 0, nullptr, GL_STATIC_DRAW);
+  bufferData(slot.buf, nullptr, 0, nullptr, 0);
+  slot.buf.noRoom = false;
   slot.mesh = nullptr;
   slot.meshKeep.reset();
 }
@@ -695,7 +725,8 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
   if (!gGL.prog && !initGL()) return false;
   std::erase_if(draws, [&](MeshDraw &d) { return !cameraMatrix(d.cam, *d.view, d.mesh->origin, w, h, d.mvp); });
   if (draws.empty() || !ensureTarget(w, h)) return false;
-  for (auto &d : draws) upload(*d.slot, d.mesh);
+  std::erase_if(draws, [](const MeshDraw &d) { return !upload(*d.slot, d.mesh); });
+  if (draws.empty()) return false;
 
   const bool ms = smooth && ensureMsTarget(w, h); // several samples a pixel: smooth edges
   glBindFramebuffer(GL_FRAMEBUFFER, ms ? gGL.msFbo : gGL.fbo);
@@ -736,7 +767,7 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     if (const auto occ = std::min<std::size_t>(d.mesh->occluderIndexCount, d.mesh->indices.size())) {
       cull(d);
       glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, d.mvp);
-      glBindVertexArray(d.slot->vao);
+      glBindVertexArray(d.slot->buf.vao);
       glDrawElements(GL_TRIANGLES, GLsizei(occ), GL_UNSIGNED_INT, nullptr);
     }
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -758,7 +789,7 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     glBindTexture(GL_TEXTURE_2D, d.slot->tex);
     if (d.slot->mipLevels)
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, smooth ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
-    glBindVertexArray(d.slot->vao);
+    glBindVertexArray(d.slot->buf.vao);
     glDrawElements(GL_TRIANGLES, GLsizei(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(from * sizeof(std::uint32_t)));
   };
   for (const auto &d : draws) faces(d, false);
@@ -794,17 +825,7 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
 bool renderHelpers(const HelperMesh &mesh, const std::shared_ptr<const HelperMesh> &meshPtr, const View &view,
                    const CameraState &cam, int w, int h) {
   if (!gGL.help && !initHelpers()) return false;
-  if (gGL.helpers != &mesh) {
-    glBindVertexArray(gGL.helpVao);
-    glBindBuffer(GL_ARRAY_BUFFER, gGL.helpVbo);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(HelperVertex)), mesh.vertices.data(),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.helpIbo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
-                 mesh.indices.data(), GL_STATIC_DRAW);
-    gGL.helpers = &mesh;
-    gGL.helpersKeep = meshPtr;
-  }
+  if (!fill(gGL.helpBuf, gGL.helpers, gGL.helpersKeep, meshPtr)) return false;
   if (gGL.font != mesh.font.get()) {
     uploadTexture(gGL.fontTex, *mesh.font);
     gGL.font = mesh.font.get();
@@ -836,7 +857,7 @@ bool renderHelpers(const HelperMesh &mesh, const std::shared_ptr<const HelperMes
   glActiveTexture(GL_TEXTURE0);
   glBindSampler(0, 0);
   glBindTexture(GL_TEXTURE_2D, gGL.fontTex);
-  glBindVertexArray(gGL.helpVao);
+  glBindVertexArray(gGL.helpBuf.vao);
   // The terrain around, as known: hides what is behind it.
   const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
   if (occ) {
@@ -855,17 +876,7 @@ bool renderHelpers(const HelperMesh &mesh, const std::shared_ptr<const HelperMes
 bool renderShapes(const ShapeMesh &mesh, const std::shared_ptr<const ShapeMesh> &meshPtr, const View &view,
                   const CameraState &cam, int w, int h) {
   if (!gGL.shape && !initShapes()) return false;
-  if (gGL.shapes != &mesh) {
-    glBindVertexArray(gGL.shapeVao);
-    glBindBuffer(GL_ARRAY_BUFFER, gGL.shapeVbo);
-    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(ShapeVertex)), mesh.vertices.data(),
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.shapeIbo);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
-                 mesh.indices.data(), GL_STATIC_DRAW);
-    gGL.shapes = &mesh;
-    gGL.shapesKeep = meshPtr;
-  }
+  if (!fill(gGL.shapeBuf, gGL.shapes, gGL.shapesKeep, meshPtr)) return false;
   float mvp[16];
   if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
   if (!ensureTarget(w, h)) return false;
@@ -888,7 +899,7 @@ bool renderShapes(const ShapeMesh &mesh, const std::shared_ptr<const ShapeMesh> 
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
   glUseProgram(gGL.shape);
   glUniformMatrix4fv(gGL.uShapeMvp, 1, GL_FALSE, mvp);
-  glBindVertexArray(gGL.shapeVao);
+  glBindVertexArray(gGL.shapeBuf.vao);
   glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
   compositeBegin(w, h);
   glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
@@ -1016,9 +1027,12 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
         std::snprintf(smooth, sizeof(smooth), "不支持");
       else if (view.smooth)
         std::snprintf(smooth, sizeof(smooth), "%d×%s", gGL.msSamples, gGL.msImplicit ? "" : "（复制）");
-      char buf[400];
+      const bool noRoom = gGL.ghosts.buf.noRoom || gGL.entities.buf.noRoom || gGL.helpBuf.noRoom || gGL.shapeBuf.noRoom ||
+                          std::any_of(gGL.extras.begin(), gGL.extras.end(), [](const MeshSlot &m) { return m.buf.noRoom; });
+      char buf[440];
       std::snprintf(buf, sizeof(buf),
-                    "3D：正在绘制 画面 %d×%d 界面 %.0f×%.0f 游戏视口 %d×%d FOV %.1f° 宽高比 %.3f（%s，游戏 %.3f） 延迟 %d 帧 平滑 %s",
+                    "3D：%s 画面 %d×%d 界面 %.0f×%.0f 游戏视口 %d×%d FOV %.1f° 宽高比 %.3f（%s，游戏 %.3f） 延迟 %d 帧 平滑 %s",
+                    noRoom ? "显存不够，有的画不出来" : "正在绘制",
                     w, h, double(view.overlayW), double(view.overlayH), saved.viewport[2], saved.viewport[3],
                     gUsed.fovDeg, gUsed.aspect, gUsed.aspectFrom, double(cam.aspect), view.lagFrames, smooth);
       setStatus(buf);

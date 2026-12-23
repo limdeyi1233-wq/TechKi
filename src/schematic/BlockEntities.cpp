@@ -515,6 +515,17 @@ BlockExtra readShown(const Compound &c, bool java) {
         slot.name = itemName(*item);
         out.slots.push_back(std::move(slot));
       }
+  for (int i = 0; i < 4; i++) // Bedrock's campfires
+    if (const Compound *item = compoundAt(c, "Item" + std::to_string(i + 1))) {
+      ItemSlot slot;
+      slot.id = upgradeBedrockItem(stringAt(*item, "Name"), intAt(*item, "Damage", 0));
+      slot.count = int(intAt(*item, "Count", 1));
+      if (stringAt(*item, "Name").empty() || slot.count <= 0) continue;
+      readItem(out, *item, 0, false);
+      slot.slot = i;
+      slot.name = itemName(*item);
+      out.slots.push_back(std::move(slot));
+    }
   // Signs: Bedrock FrontText/BackText {Text} (older: Text), Java front_text/back_text (older: Text1..Text4).
   std::string front = signSide(compoundAt(c, "FrontText"));
   if (front.empty()) front = signSide(compoundAt(c, "front_text"));
@@ -753,6 +764,17 @@ BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pa
     }
     w.endList();
   }
+  if (b.ends_with("campfire"))
+    if (const List *items = listAt(c, "Items"))
+      for (const auto &t : items->items)
+        if (const Compound *item = t->asCompound(); item && javaItemOk(*item))
+          if (const auto slot = intAt(*item, "Slot", -1); slot >= 0 && slot < 4) {
+            const auto n = std::to_string(slot + 1);
+            w.beginCompound("Item" + n);
+            writeJavaItem(w, *item, -1, 0);
+            w.endCompound();
+            w.intTag("ItemTime" + n, 0);
+          }
   if (b == "chiseled_bookshelf") w.intTag("LastInteractedSlot", std::int32_t(intAt(c, "last_interacted_slot", -1)) + 1);
   if (b == "crafter")
     if (const Tag *t = c.find("disabled_slots"))
@@ -786,6 +808,14 @@ BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pa
       w.endCompound();
     }
   }
+  if (b == "frame" || b == "glow_frame") // a map's picture stays in its world: an empty frame
+    if (const Compound *item = compoundAt(c, "Item"); item && javaItemOk(*item) && !stringAt(*item, "id").ends_with("filled_map")) {
+      w.beginCompound("Item");
+      writeJavaItem(w, *item, -1, 0);
+      w.endCompound();
+      w.floatTag("ItemRotation", float(intAt(c, "ItemRotation", 0) & 7) * 45);
+      w.floatTag("ItemDropChance", 1);
+    }
   if (b == "jukebox")
     if (const Compound *record = compoundAt(c, "RecordItem"); record && javaItemOk(*record)) {
       w.beginCompound("RecordItem");

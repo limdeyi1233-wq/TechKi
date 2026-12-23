@@ -1462,7 +1462,7 @@ private:
         {"printer", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
          "开：每次像自己点一下那样放（挥手、有放置声音），需要的方块自动拿到手上，方向不对的放下后改；水、床还是直接放。"
          "联机服务器也能用：只用快捷栏里的方块，水、床不放；放下后改不了方向，先放你现在站得对的，剩下的写着该面朝哪边；"
-         "服务器没收下的同一格点四次就不再点；太快可能被反作弊拦，调低速度。"
+         "服务器没收下的同一格点四次后先放别的，过一会儿再试；太快可能被反作弊拦，调低速度。"
          "关：直接把方块放进世界（没有声音，更快，只能单人或本机开的世界）"},
         {"printer", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
          "从眼睛算"},
@@ -4543,6 +4543,17 @@ private:
     return lines;
   }
 
+  /** What a furnace's or brewing stand's slot is for; "第 3 格" in other containers. */
+  static std::string slotLabel(const std::string &block, int slot) {
+    static constexpr std::array kFurnace = {"要烧的", "燃料", "烧好的"};
+    static constexpr std::array kBrewing = {"材料", "药水 1", "药水 2", "药水 3", "燃料"};
+    const auto i = std::size_t(slot);
+    if ((block.find("furnace") != std::string::npos || block.find("smoker") != std::string::npos) && i < kFurnace.size())
+      return kFurnace[i];
+    if (block.find("brewing_stand") != std::string::npos && i < kBrewing.size()) return kBrewing[i];
+    return "第 " + std::to_string(slot + 1) + " 格";
+  }
+
   /** Container preview: the block under the crosshair and what it holds, right of the crosshair. */
   void drawContainer(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
     const auto view = game::server::containerView();
@@ -4554,18 +4565,10 @@ private:
     lines.push_back({(view.block.empty() ? std::string("容器") : name(view.block)) + "  " +
                          std::to_string(used) + "/" + std::to_string(view.slots.size()) + " 格",
                      kYellow});
-    const bool furnace = view.block.find("furnace") != std::string::npos || view.block.find("smoker") != std::string::npos;
-    if (furnace && view.slots.size() == 3) {
-      const char *labels[3] = {"要烧的", "燃料", "烧好的"};
-      for (int i = 0; i < 3; i++) {
-        const auto &[id, n] = view.slots[std::size_t(i)];
-        lines.push_back({std::string(labels[i]) + "：" + (id.empty() ? "空" : name(id) + " ×" + std::to_string(n)),
-                         id.empty() ? kGrey : kWhite});
-      }
-    } else if (view.slots.size() <= 5) { // brewing stand, hopper, …: slot by slot
+    if (view.slots.size() <= 5) { // furnace, brewing stand, hopper: slot by slot
       for (std::size_t i = 0; i < view.slots.size(); i++) {
         const auto &[id, n] = view.slots[i];
-        lines.push_back({"第 " + std::to_string(i + 1) + " 格：" + (id.empty() ? "空" : name(id) + " ×" + std::to_string(n)),
+        lines.push_back({slotLabel(view.block, int(i)) + "：" + (id.empty() ? "空" : name(id) + " ×" + std::to_string(n)),
                          id.empty() ? kGrey : kWhite});
       }
     } else {
@@ -7995,16 +7998,8 @@ private:
     };
     std::vector<HudLine> lines;
     lines.push_back({"结构里装着（" + std::to_string(extra.slots.size()) + " 格有东西）", kYellow});
-    const bool furnace = block.find("furnace") != std::string::npos || block.find("smoker") != std::string::npos;
-    const bool brewing = block.find("brewing_stand") != std::string::npos;
     if (extra.slots.size() <= 5) {
-      for (const auto &sl : extra.slots) {
-        std::string label = "第 " + std::to_string(sl.slot + 1) + " 格";
-        if (furnace && sl.slot >= 0 && sl.slot < 3) label = std::array{"要烧的", "燃料", "烧好的"}[std::size_t(sl.slot)];
-        if (brewing && sl.slot >= 0 && sl.slot < 5)
-          label = std::array{"材料", "药水 1", "药水 2", "药水 3", "燃料"}[std::size_t(sl.slot)];
-        lines.push_back({label + "：" + name(sl), kWhite});
-      }
+      for (const auto &sl : extra.slots) lines.push_back({slotLabel(block, sl.slot) + "：" + name(sl), kWhite});
     } else {
       std::map<std::pair<std::string, std::string>, int> merged; // (item, given name) -> count
       for (const auto &sl : extra.slots) merged[{sl.id, sl.name}] += sl.count;

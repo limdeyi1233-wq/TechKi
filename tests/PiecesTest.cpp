@@ -115,6 +115,10 @@ void items() {
   CHECK(!restOf(block("candle", {{"candles", 3}}), "minecraft:candle", {{"candles", 1}}));
   CHECK(!restOf(block("oak_double_slab"), "minecraft:air", {}) && !restOf(block("stone"), "minecraft:stone", {}));
   CHECK(itemsFor(block("red_candle_cake")) == std::vector<Item>{item("cake"), item("red_candle")});
+  CHECK(itemsFor(block("cauldron", {{"cauldron_liquid", std::string("water")}, {"fill_level", 0}})) == std::vector<Item>{item("cauldron")});
+  for (const char *in : {"water", "lava", "powder_snow"})
+    CHECK(itemsFor(block("cauldron", {{"cauldron_liquid", std::string(in)}, {"fill_level", 6}})) ==
+          std::vector<Item>{item("cauldron"), item((std::string(in) + "_bucket").c_str())});
   CHECK(itemsFor(block("oak_double_slab")) == std::vector<Item>{item("oak_slab", 2)} && itemsFor(block("air")).empty());
 
   CHECK(stackSize("minecraft:bucket") == 16 && stackSize("minecraft:lava_bucket") == 1 && stackSize("minecraft:cake") == 1);

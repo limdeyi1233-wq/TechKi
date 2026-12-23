@@ -1793,6 +1793,14 @@ void testPaletteIndex() {
     CHECK(!idx.specOf(999));
   }
 
+  // Another state of the same block: a bit that placing does not decide before a way it faces.
+  CHECK(idx.anotherState(200) == 201 && idx.anotherState(201) == 200);
+  CHECK(idx.anotherState(1) == 0 && idx.anotherState(999) == 0); // only one, none
+  idx.add("minecraft:bed", StateMap{{"direction", 0}, {"occupied_bit", 0}}, 400);
+  idx.add("minecraft:bed", StateMap{{"direction", 1}, {"occupied_bit", 0}}, 401);
+  idx.add("minecraft:bed", StateMap{{"direction", 0}, {"occupied_bit", 1}}, 402);
+  CHECK(idx.anotherState(400) == 402 && idx.anotherState(402) == 400 && idx.anotherState(401) == 400);
+
   idx.add("minecraft:rail", StateMap{{"rail_direction", 0}}, 300);
   idx.add("minecraft:golden_rail", StateMap{{"rail_direction", 1}, {"rail_data_bit", 0}}, 301);
   auto rails = idx.handlesWhere(&schematic::isRail);

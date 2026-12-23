@@ -1013,6 +1013,26 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
   return ok;
 }
 
+/**
+ * Players are told what a block entity holds (a sign's text, a double chest's other half, the item in a frame) only
+ * along with a change of its block: before what a block that is there already holds is loaded, it goes to another of its
+ * states and back. Between its states the game does not take a block away, so nothing falls out of it. One with a single
+ * state (a shulker box, a spawner) is emptied, taken off and set again. False when it did not come back.
+ */
+bool showAgain(void *src, const PlaceOp &op, const schematic::PaletteIndex *pal) {
+  if (!pal) return true;
+  PlaceOp other = op;
+  other.block = pal->anotherState(op.block);
+  if (!other.block) {
+    const auto air = pal->find(schematic::BlockSpec{"minecraft:air", {}});
+    BlockData nothing;
+    nothing.nbt = std::make_shared<const std::string>();
+    if (!air || !loadBlockData(src, op.x, op.y, op.z, nothing)) return true;
+    other.block = air->handle;
+  }
+  return !setBlock(src, other, kFlagsPaste) || setBlock(src, op, kFlagsPaste);
+}
+
 bool isOneOf(const std::unordered_set<std::uintptr_t> *handles, std::uintptr_t block) {
   return handles && handles->count(block);
 }
@@ -1120,12 +1140,19 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
   }
   const auto deadline = Clock::now() + std::chrono::milliseconds(5);
+  const auto dataOf = [](const PlaceOp &op) -> const BlockData * {
+    return op.data && S.pasteData && op.data <= S.pasteData->size() ? &(*S.pasteData)[op.data - 1] : nullptr;
+  };
   auto fill = [&](const PlaceOp &op, bool again) {
-    if (!op.data || !S.pasteData || op.data > S.pasteData->size()) return;
-    if (loadBlockData(src, op.x, op.y, op.z, (*S.pasteData)[op.data - 1])) S.paste.filled++;
+    const auto *d = dataOf(op);
+    if (!d) return;
+    if (loadBlockData(src, op.x, op.y, op.z, *d)) S.paste.filled++;
     else if (again) S.pasteFillLater.push_back(op);
   };
-  for (const auto &op : std::exchange(S.pasteFillLater, {})) fill(op, false);
+  for (const auto &op : std::exchange(S.pasteFillLater, {})) {
+    if (getBlock(src, op) == reinterpret_cast<const void *>(op.block)) showAgain(src, op, pal);
+    fill(op, false);
+  }
   const auto airBlock = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt;
   const std::uintptr_t air = airBlock ? airBlock->handle : 0;
   const auto remember = [](const PlaceOp &op, std::uintptr_t old) { // for the undo
@@ -1184,15 +1211,9 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     const void *before = getBlock(src, op);
     if (before == reinterpret_cast<const void *>(op.block)) {
       (dried ? S.paste.placed : S.paste.same)++;
-      // Players are told what a block entity holds only when its block changes: a sign or head that is there already
-      // comes in anew.
-      if (air && op.data && S.pasteData && op.data <= S.pasteData->size() && (*S.pasteData)[op.data - 1].visible) {
-        PlaceOp gone = op;
-        gone.block = air;
-        if (setBlock(src, gone, kFlagsPaste) && !setBlock(src, op, kFlagsPaste)) {
-          retry(op);
-          continue;
-        }
+      if (dataOf(op) && !showAgain(src, op, pal)) {
+        retry(op);
+        continue;
       }
       fill(op, true);
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
@@ -2748,9 +2769,12 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
         }
       }
     }
-    // After the turn, which may take the block out, and in the same tick: the game tells the players what a block
-    // entity holds only along with a change of its block.
-    if (fill && same) f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
+    if (fill && same) { // after the turn, which may take the block out
+      PlaceOp now = f.op;
+      now.block = reinterpret_cast<std::uintptr_t>(getBlock(src, f.op));
+      showAgain(src, now, &pal);
+      f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
+    }
     return !f.turn && f.filled; // only the contents: done once they are in
   });
 }
@@ -3538,7 +3562,6 @@ BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placeme
   const auto &t = p.transform;
   if (it->second.facing >= 0) d.facing = std::int8_t(schematic::turnedFace(it->second.facing, t));
   if (it->second.yaw) d.yaw = std::remainder(schematic::placedYaw(*it->second.yaw, t.mirrorX, t.mirrorZ, t.rot), 360.0f);
-  d.visible = d.yaw || !it->second.text.empty() || it->second.color >= 0;
   if (it->second.pairDx || it->second.pairDz) { // the other half, turned with the placement
     const auto a = schematic::toPlaced(local->x, local->y, local->z, st.size, p.transform);
     const auto b = schematic::toPlaced(local->x + it->second.pairDx, local->y, local->z + it->second.pairDz, st.size,

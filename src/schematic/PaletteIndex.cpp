@@ -77,6 +77,23 @@ const std::string &PaletteIndex::nameOf(std::uintptr_t handle) const {
   return it == mByHandle.end() ? kNone : it->second.first->first;
 }
 
+std::uintptr_t PaletteIndex::anotherState(std::uintptr_t handle) const {
+  const auto it = mByHandle.find(handle);
+  if (it == mByHandle.end()) return 0;
+  const auto &[node, index] = it->second;
+  const BlockSpec now{node->first, node->second[index].states};
+  std::uintptr_t best = 0;
+  int least = std::numeric_limits<int>::max();
+  for (const auto &e : node->second) {
+    int apart = 0;
+    for (const auto &[key, value] : now.states)
+      if (const auto f = e.states.find(key); f == e.states.end() || f->second != value) apart += isPlacedState(now, key) ? 100 : 1;
+    if (e.handle != handle && apart < least) best = e.handle, least = apart;
+    if (least <= 1) break;
+  }
+  return best;
+}
+
 std::optional<BlockSpec> PaletteIndex::specOf(std::uintptr_t handle) const {
   const auto it = mByHandle.find(handle);
   if (it == mByHandle.end()) return std::nullopt;

@@ -81,7 +81,7 @@ public:
 
   std::int32_t readLength() {
     auto n = read<std::int32_t>();
-    if (n < 0) throw ParseError("negative length");
+    if (n < 0) throw ParseError("长度不对");
     return n;
   }
 
@@ -96,7 +96,7 @@ public:
   }
 
   TagPtr readPayload(TagType type, int depth) {
-    if (depth > kMaxDepth) throw ParseError("nesting too deep");
+    if (depth > kMaxDepth) throw ParseError("嵌套太深");
     auto tag = std::make_unique<Tag>();
     tag->type = type;
     switch (type) {
@@ -128,9 +128,9 @@ public:
       List list;
       list.elementType = static_cast<TagType>(read<std::uint8_t>());
       auto n = readLength();
-      if (list.elementType == TagType::End && n > 0) throw ParseError("list of End");
+      if (list.elementType == TagType::End && n > 0) throw ParseError("列表类型不对");
       // Each element takes at least one byte except empty compounds/lists; cap by remaining size.
-      if (static_cast<std::size_t>(n) > remaining() + 1) throw ParseError("list too long");
+      if (static_cast<std::size_t>(n) > remaining() + 1) throw ParseError("数据不完整");
       if (list.elementType == TagType::Int) {
         list.ints = readArray<std::int32_t>(n);
       } else {
@@ -158,7 +158,7 @@ public:
       tag->value = readArray<std::int64_t>(readLength());
       break;
     default:
-      throw ParseError("unknown tag type " + std::to_string(static_cast<int>(type)));
+      throw ParseError("不认识的数据类型 " + std::to_string(static_cast<int>(type)));
     }
     return tag;
   }
@@ -170,7 +170,7 @@ private:
 
   [[nodiscard]] std::size_t remaining() const { return mData.size() - mPos; }
   void need(std::size_t n) const {
-    if (n > remaining()) throw ParseError("unexpected end of data");
+    if (n > remaining()) throw ParseError("数据不完整");
   }
 };
 
@@ -179,7 +179,7 @@ private:
 NamedRoot parse(std::span<const std::uint8_t> data, Endian endian) {
   Reader r(data, endian);
   auto type = static_cast<TagType>(r.read<std::uint8_t>());
-  if (type != TagType::Compound) throw ParseError("root is not a compound");
+  if (type != TagType::Compound) throw ParseError("开头不对");
   NamedRoot root;
   root.name = r.readString();
   root.tag = r.readPayload(type, 0);

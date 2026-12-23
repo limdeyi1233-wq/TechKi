@@ -2249,6 +2249,27 @@ static void testGhostMesh() {
     CHECK(!shapes[0].clear && shapes[1].full && shapes[1].clear && shapes[2].clear);
     CHECK(faces(0, 0) == 10 && faces(0, 1) == 11 && faces(1, 0) == 11 && faces(1, 1) == 10 && faces(1, 2) == 10);
   }
+  // Two panes side by side, and two fences: no ends between their arms.
+  for (const char *name : {"minecraft:glass_pane", "minecraft:oak_fence"}) {
+    const auto alone = render::blockShape({name, {}});
+    const std::vector<render::MeshCell> two = {{0, 0, 0, 0}, {1, 0, 0, 0}};
+    const auto join = [&](const render::MeshCell &c, render::Shape &out) {
+      out = render::blockShape({name, {}}, [&](int dx, int dz) { return dz == 0 && dx == (c.x ? -1 : 1); });
+      return true;
+    };
+    m = render::ghostMesh({0, 0, 0}, two, atlas, [&](int) -> const render::Shape & { return alone; }, join);
+    int between = 0, quads = 0;
+    for (std::size_t i = 0; i + 4 <= m->vertices.size(); i += 4, quads++) {
+      bool on = true;
+      for (std::size_t k = 0; k < 4; k++) on = on && m->vertices[i + k].pos[0] == 1;
+      between += on;
+    }
+    render::Shape arm;
+    join({0, 0, 0, 0}, arm);
+    int ends = 0;
+    for (const auto &q : arm.quads) ends += q.onSide && q.n.x > 0.5;
+    CHECK(ends > 0 && between == 0 && quads == 2 * (int(arm.quads.size()) - ends));
+  }
   // Which blocks of a 3 x 3 x 3 cube one can see: the middle one only through something that is not a whole opaque cube.
   {
     const auto middle = [](const char *in, const char *around, const char *top) {
@@ -3354,6 +3375,18 @@ static void testPanel() {
   tap(box("plus", "x"));
   ch = p.takeChanges();
   CHECK(ch.size() == 1 && ch[0].key == "x" && ch[0].value == "11");
+  // A number being typed: + goes on from it, and nothing is left to overwrite that; the same with a slider's value.
+  tap(box("field", "x"));
+  CHECK(p.editing());
+  p.setEditText("25");
+  tap(box("plus", "x"));
+  ch = p.takeChanges();
+  CHECK(!p.editing() && ch.size() == 2 && ch[0].value == "25" && ch[1].key == "x" && ch[1].value == "26");
+  tap(box("field", "detail"));
+  p.setEditText("1");
+  tap(box("slider", "detail"));
+  ch = p.takeChanges();
+  CHECK(!p.editing() && ch.size() == 1 && ch[0].key == "detail" && ch[0].value != "1");
   tap(box("field", "name"));
   CHECK(p.editing() && p.editText() == "家");
   CHECK(p.textInput("门口"));

@@ -884,7 +884,8 @@ private:
   std::uint64_t mSceneKey = 0;                       // the cells it was built from
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
-  std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
+  std::atomic_int mTextureGen{0};                    // goes up when the textures are read again
+  int mTexturesRead = 0;                             // (worker) how often that was asked for
   std::filesystem::path mHome; // schematics, textures and settings (set in load)
   // Waypoints, under mMutex: the open world's list, the selected one, the player's dimension.
   std::string mWorldId;
@@ -932,6 +933,7 @@ private:
   };
   std::unordered_map<std::uint64_t, schematic::CellStatus> mLastStatus;
   std::shared_ptr<const game::BlockSnapshot> mAlertSnap; // the pass mLastStatus is from
+  std::string mAlertKey;                                 // the projection and place mLastStatus is about
   std::vector<Alert> mAlerts;               // packPos of the blocks still without their water
   std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
   std::chrono::steady_clock::time_point mIconMissesAt{};      // when the "" entries were made
@@ -2450,6 +2452,9 @@ private:
         lf->structure = std::move(s);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         mSelf.getLogger().info("Loaded {} in {} ms", file, ms);
+      } catch (const std::bad_alloc &) {
+        lf->error = "内存不够，读不了这么大的结构";
+        mSelf.getLogger().warn("Cannot load {}: out of memory", file);
       } catch (const std::exception &e) {
         lf->error = e.what();
         mSelf.getLogger().warn("Cannot load {}: {}", file, e.what());
@@ -3694,9 +3699,12 @@ private:
         scanFiles();
         mExtraFiles.clear();
         game::reloadTextures();
-        mTextureGen++;
-        mIcons.clear(); // made again from the new pictures
+        mTexturesRead++;
         mMenuDirty = true;
+      }
+      if (const int gen = mTexturesRead + game::texturesFoundLater(); gen != mTextureGen) {
+        mTextureGen = gen;
+        mIcons.clear(); // made again from the new pictures
       }
       updateUiMode(start);
       if (mMenuDirty.exchange(false) && mUi == Ui::Launcher) registerMenu();
@@ -3731,9 +3739,10 @@ private:
             notice(mElsewhereWhy + kBringHere);
           }
         }
-        if (lf->structure) { // the layer slider ends at the structure's top layer
+        if (lf->structure) { // the layer slider ends at the structure's top layer; so does the layer kept from a taller one
           const int top = schematic::footprint(lf->structure->size, s.placement.transform.rot).y - 1;
           if (top >= 0 && mLayerMax.exchange(top) != top) mMenuDirty = true;
+          s.placement.layer = std::clamp(s.placement.layer, 0, std::max(top, 0));
         }
         if (lf->structure && s.entities && s.gl3d && !lf->structure->entities.empty()) requestEntityModels(*lf);
         const auto quiet = quietBox(s, *lf);
@@ -3809,7 +3818,7 @@ private:
           mNoticeUntil = steady_clock::now() + milliseconds(2500);
         }
         game::nightvision::set(s.nightVision, float(s.nightStrength) / 100.0f);
-        game::input::setSprint(s.autoSprint);
+        game::input::setSprint(s.autoSprint && !game::soulcam::out()); // the soul would always fly twice as fast
         game::input::setEdgeGuard(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::setEdgeScan(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         const bool menu = mPanelOpen.load(std::memory_order_relaxed); // the game does not know of ours: no clicks behind it
@@ -3873,6 +3882,8 @@ private:
           mEntityKey = 0;
         }
         stopActing();
+        mPasteRequest = mSaveRequest = mSelectProjection = mMoveSaved = false; // asked for while it is off: not done later
+        mReplaceAsk = 0;
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
         if (mHelpers) {
@@ -6120,6 +6131,7 @@ private:
         if (const auto it = mErrorLiveCells.find(cellKey(c.x, c.y, c.z)); it != mErrorLiveCells.end()) {
           c.status = it->second.status;
           c.have = it->second.have;
+          c.dry = it->second.dry;
         }
       const int sel = mErrorNear.empty() ? 0 : int(unsigned(mErrorSel.load()) % mErrorNear.size());
       const int room = int((H - 8 - mBelowErrors - top - 14) / (size + 6)) - int(lines.size());
@@ -6127,7 +6139,8 @@ private:
       for (std::size_t k = 0; k < rows; k++) {
         const std::size_t i = sel < int(rows) ? k : k + std::size_t(sel) + 1 - rows; // the chosen one is among them
         const auto &c = mErrorNear[i];
-        const char *what = c.status == schematic::CellStatus::Missing      ? "缺"
+        const char *what = c.dry                                           ? "没灌水"
+                           : c.status == schematic::CellStatus::Missing    ? "缺"
                            : c.status == schematic::CellStatus::WrongBlock ? "放错"
                            : c.status == schematic::CellStatus::WrongState ? "方向不对"
                                                                            : "多余";
@@ -6265,9 +6278,15 @@ private:
     }
   }
 
-  /** A file name from what the player typed: no folders, no characters file systems refuse. */
+  /** A file name from what the player typed, without its ending: no folders, no characters file systems refuse. */
   static std::string safeFileName(std::string name) {
-    if (name.size() > 12 && name.compare(name.size() - 12, 12, ".mcstructure") == 0) name.resize(name.size() - 12);
+    for (const std::string_view end : {".mcstructure", ".sgpk"})
+      if (name.size() > end.size() && name.ends_with(end)) name.resize(name.size() - end.size());
+    if (constexpr std::size_t kLongest = 180; name.size() > kLongest) { // file systems take 255 bytes, the rest is added
+      std::size_t to = kLongest;
+      while (to > 0 && (static_cast<unsigned char>(name[to]) & 0xC0) == 0x80) to--; // not into a character
+      name.resize(to);
+    }
     std::string out;
     for (const char ch : name) {
       const auto c = static_cast<unsigned char>(ch);
@@ -6967,9 +6986,12 @@ private:
       return r;
     };
     // 报错模式: compare each cell with the previous read pass once per pass.
-    if (!s.errorAlert || mLastStatus.size() > 800'000) {
+    const auto alertKey = mExpectedKey + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," + std::to_string(o.z) + "|" +
+                          s.placement.world + "|" + std::to_string(s.placement.dimension);
+    if (!s.errorAlert || alertKey != mAlertKey || mLastStatus.size() > 800'000) { // moved, turned: nothing was put wrong by that
       mLastStatus.clear();
       mAlertSnap.reset();
+      mAlertKey = alertKey;
     }
     if (!s.errorAlert) mAlerts.clear();
     const bool alertPass = s.errorAlert && snap && snap != mAlertSnap;
@@ -7223,14 +7245,17 @@ private:
     std::vector<game::server::BlockData> data; // chests' contents, sign text…: loaded right after their block
     const bool withData = game::server::canLoadBlockData() && !st.blockExtras.empty();
     std::size_t unknown = 0;
-    for (int y = 0; y < fp.y; y++) {
+    static constexpr std::size_t kMost = 8'000'000; // 256 MB of them
+    bool cut = false;
+    for (int y = 0; y < fp.y && !cut; y++) {
       if (!schematic::layerShown(p, y)) continue;
-      for (int z = 0; z < fp.z; z++)
+      for (int z = 0; z < fp.z && !cut; z++)
         for (int x = 0; x < fp.x; x++) {
           auto local = schematic::toLocal(x, y, z, st.size, p.transform);
           if (!local) continue;
           const auto idx = st.at(local->x, local->y, local->z);
           if (idx < 0 || std::size_t(idx) >= mExpected.size()) continue;
+          if (cut = ops.size() >= kMost; cut) break;
           const auto &want = mExpected[std::size_t(idx)];
           if (want.isVoid() || (want.isAir() && !s.pasteAir)) continue;
           const auto h = mHandles[std::size_t(idx)];
@@ -7256,8 +7281,12 @@ private:
             if (mHandles[std::size_t(e)])
               waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(e)], true});
           }
-          if (ops.size() >= 8'000'000) break;
         }
+    }
+    if (ops.empty() && waterOps.empty()) { // not started: the last paste can still be undone
+      notice(unknown ? "没有能粘贴的：投影里的方块这个游戏里都没有（" + std::to_string(unknown) + " 个，附加包的方块？）"
+                     : std::string("没有能粘贴的：显示的这几层是空的"));
+      return;
     }
     const auto n = ops.size();
     ops.insert(ops.end(), waterOps.begin(), waterOps.end()); // the water once the blocks that hold it are in
@@ -7270,7 +7299,8 @@ private:
     notice("开始粘贴 " + std::to_string(n) + " 个方块" +
            (unknown ? "（" + std::to_string(unknown) + " 个游戏里没有对应方块，跳过）" : std::string()) +
            (p.layerMode != schematic::LayerMode::All ? "，只粘贴分层显示的部分" : "") +
-           (filled ? "，连同 " + std::to_string(filled) + " 个方块实体（箱子里的东西、告示牌的字等）" : std::string()));
+           (filled ? "，连同 " + std::to_string(filled) + " 个方块实体（箱子里的东西、告示牌的字等）" : std::string()) +
+           (cut ? "。一次最多 800 万个：上面剩下的没有粘贴" : ""));
   }
 
   /**

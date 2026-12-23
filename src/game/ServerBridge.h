@@ -307,6 +307,8 @@ struct ErrorCell {
   schematic::CellStatus status = schematic::CellStatus::Missing;
   std::int32_t palette = -1;  // what the structure wants there
   std::uintptr_t have = 0;    // the game's Block there now
+  std::int32_t water = -1;    // the water it wants in that block (-1: none)
+  bool dry = false;           // Missing: the block is there, the water in it is not
 };
 struct ErrorReport {
   const ErrorScan *scan = nullptr; // what it is for

@@ -56,7 +56,6 @@ void checkSize(const Size &s) {
   if (s.volume() > McStructure::kMaxVolume) throw LoadError("结构太大（超过 6400 万格）");
 }
 
-/** Turns Java palette entries into Bedrock ones, and tracks the water layer and what did not convert. */
 /** Names and states of Minecraft 1.13 to 1.16 as they are written now. version: the file's data version, 0 not known. */
 void upgradeJava(JavaBlock &b, std::int64_t version) {
   std::string_view name = b.name;
@@ -78,6 +77,7 @@ void upgradeJava(JavaBlock &b, std::int64_t version) {
   }
 }
 
+/** Turns Java palette entries into Bedrock ones, and tracks the water layer and what did not convert. */
 class Builder {
 public:
   /** version: the Java data version the file was saved with, 0 when it does not say. */

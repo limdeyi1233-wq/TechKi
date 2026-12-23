@@ -653,6 +653,17 @@ std::optional<assets::Image> faceImage(const Library &lib, const std::string &sh
   return guessedImage(lib, shortName, face);
 }
 
+int gFoundLater = 0; // how often the game's files were found only on a later look
+
+/** The packs, read on first use. Nothing found: again now and then (the game may not have opened its files yet). */
+void ensureLoaded() {
+  const auto any = [] { return gLib.gameZips > 0 || !gLib.imported.empty(); };
+  const bool again = gLib.loaded;
+  if (again && (any() || std::chrono::steady_clock::now() - gLib.loadedAt < std::chrono::seconds(20))) return;
+  load(gLib);
+  if (again && any()) gFoundLater++;
+}
+
 std::set<std::string> gRegistered; // image ids given to the overlay (it refuses an id twice)
 
 std::string withoutNamespace(const std::string &name) {
@@ -905,12 +916,15 @@ void reloadTextures() {
   gLib.loaded = false;
 }
 
+int texturesFoundLater() {
+  std::lock_guard lock(gMutex);
+  if (gLib.loaded) ensureLoaded();
+  return gFoundLater;
+}
+
 std::string blockIcon(const std::string &blockName) {
   std::lock_guard lock(gMutex);
-  // Nothing found: look again now and then (the game may not have opened its files yet).
-  if (!gLib.loaded || (gLib.gameZips == 0 && gLib.imported.empty() &&
-                       std::chrono::steady_clock::now() - gLib.loadedAt > std::chrono::seconds(20)))
-    load(gLib);
+  ensureLoaded();
   if (auto it = gLib.icons.find(blockName); it != gLib.icons.end()) return it->second;
   auto id = makeIcon(gLib, blockName);
   gLib.icons.emplace(blockName, id);
@@ -919,7 +933,7 @@ std::string blockIcon(const std::string &blockName) {
 
 std::string itemIcon(const std::string &itemName, int damage) {
   std::lock_guard lock(gMutex);
-  if (!gLib.loaded) load(gLib);
+  ensureLoaded();
   const std::string shortName = withoutNamespace(itemName);
   // Only these look different by their damage value; for tools it is wear.
   if (shortName != "banner" && shortName != "bed" && shortName != "arrow" && !shortName.ends_with("potion")) damage = 0;
@@ -942,7 +956,7 @@ std::optional<assets::Image> blockFaceImage(const schematic::BlockSpec &block, B
   std::lock_guard lock(gMutex);
   const std::string shortName = withoutNamespace(block.name);
   if (shortName == "bed") return bedPicture(block, face);
-  if (!gLib.loaded) load(gLib);
+  ensureLoaded();
   auto img = faceImage(gLib, shortName, face, render::textureVariant(block, render::TexFace(face)));
   if (!img || img->width <= 0 || img->height <= 0) return std::nullopt;
   const int side = std::min(img->width, img->height);
@@ -955,7 +969,7 @@ std::vector<std::uint32_t> blockFaceColors(const schematic::BlockSpec &block, Bl
   std::lock_guard lock(gMutex);
   const std::string shortName = withoutNamespace(block.name);
   if (shortName == "bed") return assets::texelGrid(bedPicture(block, face), detail);
-  if (!gLib.loaded) load(gLib);
+  ensureLoaded();
   const int variant = render::textureVariant(block, render::TexFace(face));
   std::string key = shortName;
   for (const int part : {variant, int(face), detail}) key += "|" + std::to_string(part);
@@ -976,7 +990,7 @@ std::string texturesStatus() {
 
 std::vector<PackFile> packFiles(const std::function<bool(const std::string &path)> &want) {
   std::lock_guard lock(gMutex);
-  if (!gLib.loaded) load(gLib);
+  ensureLoaded();
   std::vector<PackFile> out;
   for (std::size_t z = 0; z < gLib.gameZips; z++)
     for (const auto &name : gLib.zips[z].list("")) {
@@ -993,7 +1007,7 @@ std::vector<PackFile> packFiles(const std::function<bool(const std::string &path
 
 std::optional<assets::Image> packImage(const std::string &path) {
   std::lock_guard lock(gMutex);
-  if (!gLib.loaded) load(gLib);
+  ensureLoaded();
   for (const auto &[z, prefix] : gLib.packs) // newest overlay first
     for (const char *ext : {".png", ".tga"})
       if (auto data = gLib.zips[z].read(prefix + path + ext))

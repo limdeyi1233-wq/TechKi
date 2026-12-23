@@ -5,6 +5,7 @@
 #include <unordered_map>
 
 #include "schematic/BlockEntities.h"
+#include "schematic/BlockUpgrade.h"
 #include "schematic/Names.h"
 #include "schematic/Verify.h"
 
@@ -74,7 +75,11 @@ void addEntity(McStructure &s, const Compound &c, const std::array<double, 3> &o
   e.customName = textOf(data->find("CustomName"));
   const auto kind = shortOf(e.id);
   if (kind == "item" || kind == "item_frame" || kind == "glow_item_frame") {
-    if (const Tag *t = data->find("Item")) e.carries = idIn(t->asCompound());
+    if (const Tag *t = data->find("Item"); t && t->asCompound()) {
+      e.carries = idIn(t->asCompound());
+      if (const Tag *damage = t->asCompound()->find("Damage"); damage && !e.carries.empty()) // Java's is in tag, or none
+        e.carries = upgradeBedrockItem(std::move(e.carries), damage->asInt(0));
+    }
   } else if (kind == "falling_block") {
     for (std::string_view k : {"FallingBlock", "Block", "BlockState"})
       if (const Tag *t = data->find(k); t && e.carries.empty()) e.carries = idIn(t->asCompound());

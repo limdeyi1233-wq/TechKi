@@ -37,14 +37,14 @@ namespace {
 const Compound &requireCompound(const Compound &c, std::string_view name) {
   const Tag *t = c.find(name);
   const Compound *r = t ? t->asCompound() : nullptr;
-  if (!r) throw LoadError("missing compound \"" + std::string(name) + "\"");
+  if (!r) throw LoadError("不是有效的 .mcstructure 文件：缺少 " + std::string(name));
   return *r;
 }
 
 const List &requireList(const Compound &c, std::string_view name) {
   const Tag *t = c.find(name);
   const List *r = t ? t->asList() : nullptr;
-  if (!r) throw LoadError("missing list \"" + std::string(name) + "\"");
+  if (!r) throw LoadError("不是有效的 .mcstructure 文件：缺少 " + std::string(name));
   return *r;
 }
 
@@ -152,7 +152,7 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
   try {
     root = nbt::parse(data);
   } catch (const nbt::ParseError &e) {
-    throw LoadError(std::string("not a valid .mcstructure: ") + e.what());
+    throw LoadError(std::string("不是有效的 .mcstructure 文件：") + e.what());
   }
   const Compound &top = *root.tag->asCompound();
 
@@ -160,25 +160,25 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
   if (const Tag *v = top.find("format_version")) s.formatVersion = static_cast<std::int32_t>(v->asInt());
 
   const List &sizeList = requireList(top, "size");
-  if (sizeList.size() != 3 || sizeList.elementType != TagType::Int) throw LoadError("bad size");
+  if (sizeList.size() != 3 || sizeList.elementType != TagType::Int) throw LoadError("结构大小（size）不对");
   s.size = {sizeList.ints[0], sizeList.ints[1], sizeList.ints[2]};
-  if (s.size.x <= 0 || s.size.y <= 0 || s.size.z <= 0) throw LoadError("empty structure");
-  if (s.size.volume() > McStructure::kMaxVolume) throw LoadError("structure too large");
+  if (s.size.x <= 0 || s.size.y <= 0 || s.size.z <= 0) throw LoadError("结构是空的");
+  if (s.size.volume() > McStructure::kMaxVolume) throw LoadError("结构太大（超过 6400 万格）");
 
   const Compound &structure = requireCompound(top, "structure");
   const List &layers = requireList(structure, "block_indices");
-  if (layers.size() < 1 || layers.elementType != TagType::List) throw LoadError("bad block_indices");
+  if (layers.size() < 1 || layers.elementType != TagType::List) throw LoadError("方块数据已损坏");
 
   auto takeLayer = [&](std::size_t i) -> std::vector<std::int32_t> {
     const List *l = layers.items[i]->asList();
-    if (!l) throw LoadError("bad block_indices layer");
+    if (!l) throw LoadError("方块数据已损坏");
     if (l->size() == 0) return {};
     if (l->elementType != TagType::Int || std::int64_t(l->ints.size()) != s.size.volume())
-      throw LoadError("block_indices size does not match structure size");
+      throw LoadError("方块数据和结构大小对不上");
     return l->ints;
   };
   s.blocks = takeLayer(0);
-  if (s.blocks.empty()) throw LoadError("no blocks");
+  if (s.blocks.empty()) throw LoadError("里面没有方块数据");
   if (layers.size() > 1) s.waterLayer = takeLayer(1);
 
   const Compound &paletteRoot = requireCompound(structure, "palette");
@@ -187,7 +187,7 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
   s.palette.reserve(blockPalette.size());
   for (const auto &item : blockPalette.items) {
     const Compound *c = item->asCompound();
-    if (!c) throw LoadError("bad palette entry");
+    if (!c) throw LoadError("方块列表已损坏");
     BlockSpec b;
     if (const Tag *n = c->find("name"); n && n->asString()) b.name = *n->asString();
     if (const Tag *st = c->find("states")) b.states = readStates(st->asCompound());
@@ -225,15 +225,15 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
 
 McStructure loadMcStructure(const std::filesystem::path &path) {
   std::ifstream in(path, std::ios::binary);
-  if (!in) throw LoadError("cannot open " + path.string());
+  if (!in) throw LoadError("打不开 " + path.string());
   in.seekg(0, std::ios::end);
   auto len = in.tellg();
-  if (len <= 0) throw LoadError("empty file");
-  if (len > std::streamoff(512) * 1024 * 1024) throw LoadError("file too large");
+  if (len <= 0) throw LoadError("文件是空的");
+  if (len > std::streamoff(512) * 1024 * 1024) throw LoadError("文件太大");
   in.seekg(0);
   std::vector<std::uint8_t> data(static_cast<std::size_t>(len));
   in.read(reinterpret_cast<char *>(data.data()), len);
-  if (!in) throw LoadError("read failed");
+  if (!in) throw LoadError("读取失败");
   return parseMcStructure(data);
 }
 

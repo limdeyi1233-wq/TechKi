@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -278,6 +279,8 @@ struct ImageTex {
 struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
+  int inits = 0; // that did not work: the context may be a lost one, about to be made anew
+  std::chrono::steady_clock::time_point initAt{}; // when to try again
   GLuint prog = 0, vao = 0, vbo = 0, atlas = 0;
   GLint uScreen = -1, uTex = -1;
   std::map<std::string, ImageTex> images;
@@ -368,6 +371,7 @@ bool init() {
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   gGL.atlasAll = false;
   gCanvas->takeDirtyRows();
+  if (gGL.inits) setGlStatus(""); // what did not work before does now
   return true;
 }
 
@@ -417,13 +421,13 @@ void drawInFrame(EGLDisplay dpy, EGLSurface surf) {
     gGL = GL{};
     gGL.ctx = ctx;
   }
-  if (gGL.failed) return;
+  if (gGL.failed || (gGL.inits && std::chrono::steady_clock::now() < gGL.initAt)) return;
   clearErrors();
   SavedState saved;
   saved.save();
   if (!gGL.prog && !init()) {
-    gGL.failed = true;
-    gFailed = true;
+    if (++gGL.inits >= 5) gGL.failed = gFailed = true;
+    gGL.initAt = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     saved.restore();
     return;
   }

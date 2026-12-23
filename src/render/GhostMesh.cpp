@@ -101,7 +101,7 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
   };
   std::vector<std::uint32_t> clear;
   const int cols = atlas.width / atlas.tile;
-  Shape joinedOut;
+  Shape joinedOut, joinedNext;
   for (const auto &cell : cells) {
     const auto *c = &cell;
     const Shape *shape = &shapeOf(c->palette);
@@ -110,8 +110,12 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
       if (q.onSide) {
         const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
         const auto np = game::packPos(c->x + nx, c->y + ny, c->z + nz);
-        if (auto it = ghosts.find(np); it != ghosts.end())
+        if (auto it = ghosts.find(np); it != ghosts.end()) {
           if (const auto &next = shapeOf(it->second); hiddenBy(q, next) && (!next.clear || shape->clear)) continue;
+          // An arm's end against the next pane's or fence's arm.
+          if (shape == &joinedOut && joined({c->x + nx, c->y + ny, c->z + nz, it->second}, joinedNext) && hiddenBy(q, joinedNext))
+            continue;
+        }
         if (built.count(np)) continue; // against a whole block already there
       }
       // Smooth lighting: each corner of a face on the block's side darker for each whole cube touching it in front.

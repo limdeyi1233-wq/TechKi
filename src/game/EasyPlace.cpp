@@ -1095,7 +1095,8 @@ bool buildingItem(const Plan &plan, const std::string &held) {
 // 换物品的统计（状态行看的）：快捷栏直接切、叫服务器拿、拿来后放下、没拿到；最近一次不顺的原因
 std::atomic<std::uint64_t> gPickAsks{0}, gPickArrived{0}, gPickMissed{0};
 std::string gPickProblem; // gMutex
-bool gClientSwitchBroken = false; // 客户端线程：改了客户端选的格子手上却没变，不再这样切
+std::int64_t gSwitchBroken = 0; // 客户端线程：改了客户端选的格子手上却没变：到这个时间前不这样切
+bool switchBroken() { return nowNs() < gSwitchBroken; }
 
 void pickProblem(std::string why) {
   std::lock_guard lock(gMutex);
@@ -1163,7 +1164,7 @@ int clientHotbarSlot(void *player, const std::string &item) {
 
 /**
  * 单人：快捷栏第 slot 格，客户端和服务器那边一起切（客户端接着发的点击就用它）。联机只切客户端：点击里带着
- * 选的格子和手上的物品，服务器照它换。切完手上不是 item 就切回去，以后不再这样切。
+ * 选的格子和手上的物品，服务器照它换。切完手上不是 item 就切回去，过一阵再这样切。
  */
 bool switchHotbar(const Ctx &c, int slot, const std::string &item) {
   const auto layout = server::hotbarLayout();
@@ -1184,15 +1185,15 @@ bool switchHotbar(const Ctx &c, int slot, const std::string &item) {
   }
   *selected = before;
   if (local) server::setServerSelected(before);
-  gClientSwitchBroken = true;
-  pickProblem("快捷栏直接切没用（改了选的格子手上没变），改用服务器换");
+  gSwitchBroken = nowNs() + 20000000000;
+  pickProblem("快捷栏直接切没用（改了选的格子手上没变），先用服务器换");
   return false;
 }
 
 /** 把 item 换到手上：快捷栏里有就马上切（true）；没有就叫服务器那边拿（false，过一会儿再看）。 */
 bool bringToHand(const Ctx &c, const std::string &item, std::int64_t now) {
   int slot = -1;
-  if (!gClientSwitchBroken) {
+  if (!switchBroken()) {
     std::lock_guard lock(gReadMutex);
     ensureMap();
     slot = clientHotbarSlot(c.player, item);
@@ -1277,7 +1278,7 @@ bool placePending(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, b
   }
   if (heldName(c.player, hand) != gPending.item) { // 还没到手；到了快捷栏、手上又换成别的了（接着点了别处）就切过去
     int slot = -1;
-    if (hand == 0 && !gClientSwitchBroken) {
+    if (hand == 0 && !switchBroken()) {
       std::lock_guard lock(gReadMutex);
       ensureMap();
       slot = clientHotbarSlot(c.player, gPending.item);

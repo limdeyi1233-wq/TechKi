@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -467,6 +468,7 @@ struct Server {
   std::string entityKey;
   std::unordered_set<std::size_t> entityDone;
   std::unordered_map<std::size_t, int> entityTries;
+  std::uint64_t entityTriesReset = 0; // refused ones (something in the way) may be tried again from this tick
   std::uint64_t entityNext = 0;
   Clock::time_point lastTick{};
   std::uint64_t worldGen = 0;     // the opening of a world (gWorldGen) S's pastes, undo list, hoppers… belong to
@@ -497,6 +499,7 @@ struct Server {
   int pasteFixPasses = 0;
   // Fences, panes, stairs, redstone dust: set anew at the end, when all their neighbours are in (refit).
   std::vector<PlaceOp> pasteFitted;
+  std::array<int, 4> pasteBox{}; // of the paste: least and greatest x, least and greatest z
   std::size_t pasteFitCursor = 0;
   // undo: per paste, the blocks it changed as they were before, in the order it changed them
   struct Old {
@@ -1093,6 +1096,12 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     S.pasteFixPasses = 0;
     S.pasteFitted.clear();
     S.pasteFitCursor = 0;
+    S.pasteBox = {INT_MAX, INT_MIN, INT_MAX, INT_MIN};
+    if (ops)
+      for (const auto &op : *ops) {
+        S.pasteBox[0] = std::min(S.pasteBox[0], op.x), S.pasteBox[1] = std::max(S.pasteBox[1], op.x);
+        S.pasteBox[2] = std::min(S.pasteBox[2], op.z), S.pasteBox[3] = std::max(S.pasteBox[3], op.z);
+      }
     S.pasteSource = src;
     S.pasteRetry.clear();
     S.pasteCursor = 0;
@@ -1140,6 +1149,20 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     in.block = air;
     return setBlock(src, in, kFlagsPaste);
   };
+  // A fence, stairs, redstone dust… right outside the paste joins what was put (or taken away) next to it.
+  const auto fitOutside = [&](const PlaceOp &op) {
+    if (op.extra || !fitted) return;
+    const auto beside = [&](int dx, int dz) {
+      PlaceOp out;
+      out.x = op.x + dx, out.y = op.y, out.z = op.z + dz;
+      out.block = reinterpret_cast<std::uintptr_t>(getBlock(src, out));
+      if (isOneOf(fitted, out.block)) S.pasteFitted.push_back(out);
+    };
+    if (op.x == S.pasteBox[0]) beside(-1, 0);
+    if (op.x == S.pasteBox[1]) beside(1, 0);
+    if (op.z == S.pasteBox[2]) beside(0, -1);
+    if (op.z == S.pasteBox[3]) beside(0, 1);
+  };
   const auto retry = [&](PlaceOp op) { // its chunk is not loaded yet, or the game does not want the block there
     if (gCode.chunks && virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, op.x >> 4, op.z >> 4) && ++op.tries > 3)
       S.paste.refused++;
@@ -1184,6 +1207,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       fill(op, true);
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
+      fitOutside(op);
     } else if (op.extra) {
       S.paste.same++; // water cannot be set there: not tried again
     } else if (isOneOf(fitted, op.block) && isOneOf(fitted, reinterpret_cast<std::uintptr_t>(before)) && pal &&
@@ -1222,6 +1246,20 @@ int findItem(const std::vector<InvSlot> &inv, const std::string &item, int n, in
   for (int i = 0; i < kInventorySlots; i++)
     if (fits(inv[std::size_t(i)])) return i;
   return -1;
+}
+
+/** Where to take `n` plain ones from: one stack that has them all, else several together. Empty: not carried. */
+std::vector<int> findItems(const std::vector<InvSlot> &inv, const std::string &item, int n, int selected) {
+  if (const int one = findItem(inv, item, n, selected, true); one >= 0) return {one};
+  std::vector<int> from;
+  for (int i = 0; i < kInventorySlots && n > 0; i++) {
+    const auto &s = inv[std::size_t(i)];
+    if (s.item != item || !s.plain || s.count <= 0) continue;
+    from.push_back(i);
+    n -= s.count;
+  }
+  if (n > 0) from.clear();
+  return from;
 }
 
 void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &plan, int rate,
@@ -1266,8 +1304,8 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       continue;
     }
     // The block goes in as new: a full shulker box or a renamed chest is not used up for it.
-    const int slot = free ? -1 : findItem(inv, op.item, op.count, selected, true);
-    if (!free && slot < 0) {
+    const auto from = free ? std::vector<int>{} : findItems(inv, op.item, op.count, selected);
+    if (!free && from.empty()) {
       if (missing.empty())
         missing = op.item + (findItem(inv, op.item, op.count, selected) >= 0 ? "（装着东西的、改过名的不用）" : "");
       continue;
@@ -1279,7 +1317,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       (placed && getBlock(src, op.place) == reinterpret_cast<const void *>(op.place.block) ? gWaterSet : gWaterRefused)++;
     if (!placed) continue;
     if (!free && !op.keep) {
-      auto &used = inv[std::size_t(slot)];
+      auto &used = inv[std::size_t(from.front())];
       constexpr std::string_view kBucket = "minecraft:bucket", kFull = "_bucket";
       if (gCode.reinit && used.count == 1 && op.item.size() > kFull.size() &&
           op.item.compare(op.item.size() - kFull.size(), kFull.size(), kFull) == 0) {
@@ -1288,7 +1326,13 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
         virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, kBucket.data(), kBucket.size(), 1, 0);
         used.item = std::string(kBucket);
       } else {
-        consume(used, op.count);
+        int left = op.count;
+        for (const int i : from) {
+          auto &stack = inv[std::size_t(i)];
+          const int n = std::min(left, stack.count);
+          consume(stack, n); // empties `stack` when it held no more
+          left -= n;
+        }
       }
       changed = true;
     }
@@ -1322,6 +1366,10 @@ void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityP
     S.entityKey = key;
     S.entityDone.clear();
     S.entityTries.clear();
+  }
+  if (S.ticks >= S.entityTriesReset) {
+    S.entityTries.clear();
+    S.entityTriesReset = S.ticks + 400;
   }
   if (!ops || ops->empty() || !gCode.useItemOn || !S.gameModeOff || !S.inventory || !gCode.sendInventory ||
       !replaceable || S.ticks < S.entityNext)
@@ -2095,6 +2143,14 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     }
     return schematic::CellStatus(it->second);
   };
+  // The right block, but without the water the structure has in it.
+  const auto dryAt = [&](std::int32_t water, const BlockPos &pos) {
+    if (water < 0 || std::size_t(water) >= expected.size() || !gCode.extra) return false;
+    const auto in = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetExtraBlock)(src, &pos));
+    if (!in) return false;
+    const auto status = verdict(water, in);
+    return status != schematic::CellStatus::Correct && status != schematic::CellStatus::Unknown;
+  };
   { // the cells on the list, every tick
     std::vector<ErrorCell> watch;
     {
@@ -2110,6 +2166,8 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
         const BlockPos pos{c.x, c.y, c.z};
         c.have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
         c.status = verdict(c.palette, c.have);
+        c.dry = c.status == schematic::CellStatus::Correct && dryAt(c.water, pos);
+        if (c.dry) c.status = schematic::CellStatus::Missing;
       }
       auto live = std::make_shared<ErrorLive>();
       live->scan = scan.get();
@@ -2149,7 +2207,10 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     r.checked++;
     const BlockPos pos{wx, wy, wz};
     const auto have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
-    const auto status = verdict(idx, have);
+    auto status = verdict(idx, have);
+    const auto water = schematic::waterIn(st, local->x, local->y, local->z);
+    const bool dry = status == schematic::CellStatus::Correct && dryAt(water, pos);
+    if (dry) status = schematic::CellStatus::Missing;
     switch (status) {
     case schematic::CellStatus::Missing: r.missing++; break;
     case schematic::CellStatus::WrongBlock: r.wrongBlock++; break;
@@ -2158,7 +2219,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     default: continue;
     }
     if ((status != schematic::CellStatus::Extra || scan->listExtra) && r.cells.size() < 100000)
-      r.cells.push_back({wx, wy, wz, status, idx, have});
+      r.cells.push_back({wx, wy, wz, status, idx, have, water, dry});
   }
   r.total = total;
   r.scanned = S.errorCursor;

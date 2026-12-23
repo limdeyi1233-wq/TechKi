@@ -159,4 +159,20 @@ bool upgradeBedrockBlock(BlockSpec &b) {
   return changed;
 }
 
+std::string upgradeBedrockItem(std::string id, std::int64_t damage) {
+  static const std::unordered_map<std::string_view, std::string_view> kItems = { // tools/gen_item_upgrades.py says how
+#include "schematic/ItemUpgrades.inc"
+  };
+  if (id.find(':') == std::string::npos) id.insert(0, kNs);
+  if (!id.starts_with(kNs)) return id;
+  const auto it = kItems.find(std::string_view(id).substr(kNs.size()));
+  if (it == kItems.end()) return id;
+  const auto names = split(it->second, ',');
+  auto now = names.front();
+  const auto key = std::to_string(damage) + "=";
+  for (std::size_t i = 1; i < names.size(); i++)
+    if (names[i].starts_with(key)) now = names[i].substr(key.size());
+  return now.empty() ? id : std::string(kNs) + std::string(now);
+}
+
 } // namespace lamium::schematic

@@ -34,6 +34,12 @@ void setTextureImportDir(const std::filesystem::path &dir);
 /** Read the game's and the imported textures again on the next icon request. */
 void reloadTextures();
 
+/**
+ * Counts how often textures were found only on a later look, after there were none (looked for again every 20 s): what
+ * was made without them is worth making again when it changes. Worker thread.
+ */
+int texturesFoundLater();
+
 /** Same order as render::TexFace: blocks.json up / down / side, a side by name, and front / back / beside it. */
 enum class BlockFace { Up, Down, Side, North, South, East, West, Front, Back, Beside };
 

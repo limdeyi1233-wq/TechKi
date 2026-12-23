@@ -238,6 +238,8 @@ using RenderbufferStorageMultisampleFn = void(GL_APIENTRY *)(GLenum, GLsizei, GL
 struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
+  int fails = 0;
+  Clock::time_point retryAt{};
   GLuint prog = 0, comp = 0, emptyVao = 0;
   GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uTint = -1, uSolid = -1, uFill = -1, uScene = -1, uAlpha = -1,
         uKey = -1, uOut = -1;
@@ -963,7 +965,10 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (!eglQuerySurface(dpy, surf, EGL_WIDTH, &w) || !eglQuerySurface(dpy, surf, EGL_HEIGHT, &h) || w <= 0 || h <= 0)
     return;
   enterContext(ctx);
-  if (gGL.failed) return;
+  if (gGL.failed) { // a lost context perhaps, about to be made anew: a few times more
+    if (gGL.fails >= 5 || now < gGL.retryAt) return;
+    gGL.failed = false;
+  }
   clearErrors();
   SavedState saved;
   saved.save();
@@ -1002,6 +1007,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     ok = anyMesh || helpers ? ok : sok;
   }
   saved.restore();
+  if (gGL.failed) gGL.fails++, gGL.retryAt = now + std::chrono::seconds(1);
   if (ok) {
     gLastDrawMs = nowMs();
     if (gFrames.fetch_add(1) % 30 == 0) {

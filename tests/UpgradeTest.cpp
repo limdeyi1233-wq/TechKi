@@ -108,6 +108,27 @@ void testHeads() {
   CHECK(at(2).states == StateMap{{"facing_direction", 1}});
 }
 
+/** 容器里的物品：没有版本号，旧名字加数据值直接换成现在的名字；现在的物品数据值是 0，不能换错。 */
+void testItems() {
+  using schematic::upgradeBedrockItem;
+  CHECK(upgradeBedrockItem("minecraft:skull", 0) == "minecraft:skeleton_skull");
+  CHECK(upgradeBedrockItem("minecraft:skull", 6) == "minecraft:piglin_head");
+  CHECK(upgradeBedrockItem("wool", 14) == "minecraft:red_wool");
+  CHECK(upgradeBedrockItem("minecraft:dye", 4) == "minecraft:lapis_lazuli"); // 两步：染料拆开以后才有的名字
+  CHECK(upgradeBedrockItem("minecraft:stone_slab", 3) == "minecraft:cobblestone_slab");
+  CHECK(upgradeBedrockItem("minecraft:nametag", 5) == "minecraft:name_tag");
+  CHECK(upgradeBedrockItem("minecraft:log", 1) == "minecraft:spruce_log");
+  // 名字现在还在用、数据值 0 就是它自己的
+  for (const char *same : {"stone", "sand", "dirt", "coal", "bucket", "sandstone", "sponge", "anvil", "tnt", "prismarine",
+                           "quartz_block", "purpur_block", "cobblestone_wall", "red_sandstone", "redstone", "hopper"})
+    CHECK(upgradeBedrockItem("minecraft:"s + same, 0) == "minecraft:"s + same);
+  CHECK(upgradeBedrockItem("minecraft:stone", 1) == "minecraft:granite");
+  CHECK(upgradeBedrockItem("minecraft:bucket", 10) == "minecraft:lava_bucket");
+  CHECK(upgradeBedrockItem("minecraft:bed", 14) == "minecraft:bed"); // 床、旗帜、药水现在也靠数据值分
+  CHECK(upgradeBedrockItem("minecraft:diamond_pickaxe", 300) == "minecraft:diamond_pickaxe"); // 1.16 以前是损耗
+  CHECK(upgradeBedrockItem("my:wool", 3) == "my:wool"); // 模组的物品不动
+}
+
 } // namespace
 
 int testBlockUpgrade(const std::string &dir) {
@@ -116,5 +137,6 @@ int testBlockUpgrade(const std::string &dir) {
   testSameVersion();
   testOldBlocks(dir);
   testHeads();
+  testItems();
   return gFailed;
 }

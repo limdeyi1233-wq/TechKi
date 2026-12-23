@@ -382,6 +382,7 @@ bool Panel::handleTouch(int a, int pointerId, float x, float y) {
   if (a == kUp || a == kPointerUp || a == kCancel) {
     if (a != kCancel) {
       if (mSliding) {
+        if (mEditKey == mSlideKey) stopEdit();
         if (const Item *it = find(mSlideKey))
           change(mSlideKey, formatNumber(mSlideValue, sliderStep(*it, true), it->kind == Kind::SliderInt));
       } else if (!mScrolling && !mRepeated && mHasDownArea && mDownArea.contains(x, y, 24 * mUnit)) {
@@ -507,11 +508,13 @@ void Panel::press(const Area &a, float x) {
     mDropKey.clear();
     break;
   case Hit::Slider:
+    if (mEditKey == a.key) stopEdit(); // the slider's value, not what was being typed
     if (const Item *it = find(a.key))
       change(a.key, formatNumber(sliderValue(a, x), sliderStep(*it, true), it->kind == Kind::SliderInt));
     break;
   case Hit::Minus:
   case Hit::Plus: {
+    if (mEditKey == a.key) commitEdit(); // on from what is typed
     const Item *it = find(a.key);
     if (!it) break;
     const int sign = a.hit == Hit::Plus ? 1 : -1;

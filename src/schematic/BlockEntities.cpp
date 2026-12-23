@@ -53,11 +53,11 @@ std::int64_t intAt(const Compound &c, std::string_view name, std::int64_t fallba
   return t ? t->asInt(fallback) : fallback;
 }
 
-void addItem(BlockExtra &out, std::string id, std::int64_t count, bool java) {
+void addItem(BlockExtra &out, std::string id, std::int64_t damage, std::int64_t count, bool java) {
   if (id.empty() || count <= 0) return;
-  if (id.find(':') == std::string::npos) id = "minecraft:" + id;
+  if (java && id.find(':') == std::string::npos) id = "minecraft:" + id;
   if (id == "minecraft:air") return;
-  if (java) id = javaItemToBedrock(id);
+  id = java ? javaItemToBedrock(id) : upgradeBedrockItem(std::move(id), damage);
   for (auto &[name, n] : out.items)
     if (name == id) {
       n += count;
@@ -74,7 +74,7 @@ void readItem(BlockExtra &out, const Compound &item, int depth, bool java) {
   std::string id = stringAt(item, "Name");
   if (id.empty()) id = stringAt(item, "id");
   const auto count = item.find("Count") ? intAt(item, "Count", 1) : intAt(item, "count", 1);
-  addItem(out, id, count, java);
+  addItem(out, id, intAt(item, "Damage", 0), count, java);
   if (depth >= 2) return;
   for (int k = 0; k < count && k < 64; k++) { // every box in the stack (boxes do not stack, but be safe)
     if (const Compound *tag = compoundAt(item, "tag")) {
@@ -507,9 +507,9 @@ BlockExtra readShown(const Compound &c, bool java) {
         slot.id = stringAt(*item, "Name");
         if (slot.id.empty()) slot.id = stringAt(*item, "id");
         if (slot.id.empty()) continue;
-        if (slot.id.find(':') == std::string::npos) slot.id = "minecraft:" + slot.id;
+        if (java && slot.id.find(':') == std::string::npos) slot.id = "minecraft:" + slot.id;
+        slot.id = java ? javaItemToBedrock(slot.id) : upgradeBedrockItem(std::move(slot.id), intAt(*item, "Damage", 0));
         if (slot.id == "minecraft:air") continue;
-        if (java) slot.id = javaItemToBedrock(slot.id);
         slot.count = int(item->find("Count") ? intAt(*item, "Count", 1) : intAt(*item, "count", 1));
         slot.slot = int(intAt(*item, "Slot", std::int64_t(out.slots.size())));
         slot.name = itemName(*item);
@@ -537,7 +537,7 @@ BlockExtra readShown(const Compound &c, bool java) {
 /** A plant that stands in a pot, as the one item it is. */
 void addPlant(BlockExtra &out, BlockSpec plant) {
   upgradeBedrockBlock(plant);
-  if (const auto item = heldItemFor(plant).first; !item.empty()) addItem(out, item, 1, false);
+  if (const auto item = heldItemFor(plant).first; !item.empty()) addItem(out, item, 0, 1, false);
 }
 
 /** Where a head on the floor looks: "Rotation" in degrees, or "Rot" in sixteenths (old files). */

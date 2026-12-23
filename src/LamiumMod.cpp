@@ -7333,9 +7333,11 @@ private:
     std::size_t unknown = 0;
     static constexpr std::size_t kMost = 8'000'000; // 256 MB of them
     bool cut = false;
+    const auto shownAt = [&](int y) { return y >= 0 && y < fp.y && schematic::layerShown(p, y); };
+    const auto inWorld = [&](int y) { return std::int64_t(p.origin.y) + y >= p.bottom && std::int64_t(p.origin.y) + y < p.top; };
     for (int y = 0; y < fp.y && !cut; y++) {
-      const bool shown = schematic::layerShown(p, y);
-      if (!shown && !(y && schematic::layerShown(p, y - 1))) continue;
+      const bool shown = shownAt(y);
+      if (!shown && !(inWorld(y) && (shownAt(y - 1) || shownAt(y + 1)))) continue;
       for (int z = 0; z < fp.z && !cut; z++)
         for (int x = 0; x < fp.x; x++) {
           auto local = schematic::toLocal(x, y, z, st.size, p.transform);
@@ -7344,10 +7346,17 @@ private:
           if (idx < 0 || std::size_t(idx) >= mExpected.size()) continue;
           if (cut = ops.size() >= kMost; cut) break;
           const auto &want = mExpected[std::size_t(idx)];
-          if (!shown) { // above the last layer shown: only the upper halves of the doors and tall plants in that one
-            const auto below = stateIs(want, "upper_block_bit", 1) ? st.at(local->x, local->y - 1, local->z) : -1;
-            if (below < 0 || std::size_t(below) >= mExpected.size() || mExpected[std::size_t(below)].name != want.name) continue;
+          if (!shown) { // next to the shown layers: only what is part of a block in them, a door's upper half, a piston's arm
+            bool part = false;
+            if (shownAt(y - 1) && stateIs(want, "upper_block_bit", 1)) {
+              const auto below = st.at(local->x, local->y - 1, local->z);
+              part = below >= 0 && std::size_t(below) < mExpected.size() && mExpected[std::size_t(below)].name == want.name;
+            }
+            for (const int dy : {-1, 1})
+              part = part || (shownAt(y + dy) && schematic::pistonArm(st, local->x, local->y + dy, local->z) == *local);
+            if (!part) continue;
           }
+          if (stateIs(want, "upper_block_bit", 0) && !inWorld(y + 1)) continue; // no room for its upper half
           if (want.isVoid() || (want.isAir() && !s.pasteAir)) continue;
           const auto h = mHandles[std::size_t(idx)];
           if (!h) {
@@ -7359,11 +7368,14 @@ private:
             continue;
           }
           ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
-          if (withData && !want.isAir())
-            if (auto d = game::server::blockDataAt(st, p, p.origin.x + x, p.origin.y + y, p.origin.z + z)) {
+          if (withData && !want.isAir()) {
+            const auto arm = schematic::pistonArm(st, local->x, local->y, local->z); // for a piston that is out: goes in, too
+            const bool alone = !arm || !inWorld(y + arm->y - local->y);
+            if (auto d = game::server::blockDataAt(st, p, p.origin.x + x, p.origin.y + y, p.origin.z + z, alone)) {
               data.push_back(std::move(d));
               ops.back().data = std::uint32_t(data.size());
             }
+          }
           // The second layer as the file has it: water in a stair, the flower under the snow.
           if (const auto e = st.extraAt(local->x, local->y, local->z);
               e >= 0 && std::size_t(e) < mExpected.size() && !want.isAir() && schematic::liquidFamily(want.name).empty() &&
@@ -7484,7 +7496,7 @@ private:
       // What the projection has beside a block for it to stand on or hang from, as far as it can be put there.
       const auto askedAt = [&](const schematic::Vec3i &p) -> const schematic::BlockSpec * {
         const int i = expectedAt(s, st, p.x, p.y, p.z);
-        return i < 0 || !handleOf(i) || mExpected[std::size_t(i)].isAir() ? nullptr : &mExpected[std::size_t(i)];
+        return i < 0 || !handleOf(i) || schematic::isWild(mExpected[std::size_t(i)].name) ? nullptr : &mExpected[std::size_t(i)];
       };
       const auto thereAt = [&](const game::BlockSnapshot *in, const schematic::Vec3i &p) -> const game::BlockInfo * {
         if (!in) return nullptr;
@@ -7622,7 +7634,7 @@ private:
       for (auto &c : cands) {
         if (!c.hand) {
           if (withData && !c.liquid && !c.op.fix) // creative: the chest goes down with its contents
-            c.op.data = game::server::blockDataAt(st, s.placement, c.op.place.x, c.op.place.y, c.op.place.z);
+            c.op.data = game::server::blockDataAt(st, s.placement, c.op.place.x, c.op.place.y, c.op.place.z, true);
           plan.push_back(std::move(c.op));
           continue;
         }

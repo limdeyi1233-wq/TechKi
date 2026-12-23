@@ -3589,11 +3589,15 @@ bool canLoadBlockData() {
   return gCode.blockData;
 }
 
-BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z) {
+BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z, bool alone) {
   const auto local = schematic::toLocal(x - p.origin.x, y - p.origin.y, z - p.origin.z, st.size, p.transform);
   if (!local) return {};
   const auto it = st.blockExtras.find(st.index(local->x, local->y, local->z));
   if (it == st.blockExtras.end()) return {};
+  if (alone)
+    if (const auto i = st.at(local->x, local->y, local->z);
+        i >= 0 && std::size_t(i) < st.palette.size() && st.palette[std::size_t(i)].name.ends_with("piston"))
+      return {};
   BlockData d;
   d.nbt = it->second.nbt;
   const auto &t = p.transform;

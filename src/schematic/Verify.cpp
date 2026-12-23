@@ -93,6 +93,24 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z) {
   return liquidFamily(w.name) == "water" && isLiquidSource(w) ? e : -1;
 }
 
+std::optional<Vec3i> pistonArm(const McStructure &s, int x, int y, int z) {
+  static constexpr Vec3i kWays[] = {{0, -1, 0}, {0, 1, 0}, {0, 0, 1}, {0, 0, -1}, {1, 0, 0}, {-1, 0, 0}}; // north-south, east-west reversed
+  const auto blockAt = [&](const Vec3i &p) -> const BlockSpec * {
+    if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= s.size.x || p.y >= s.size.y || p.z >= s.size.z) return nullptr;
+    const auto i = s.at(p.x, p.y, p.z);
+    return i < 0 || std::size_t(i) >= s.palette.size() ? nullptr : &s.palette[std::size_t(i)];
+  };
+  const auto *base = blockAt({x, y, z});
+  if (!base) return std::nullopt;
+  if (const auto n = shortName(base->name); n != "piston" && n != "sticky_piston") return std::nullopt;
+  const auto facing = intState(base->states, "facing_direction");
+  if (facing < 0 || facing > 5) return std::nullopt;
+  const Vec3i at{x + kWays[facing].x, y + kWays[facing].y, z + kWays[facing].z};
+  const auto *arm = blockAt(at);
+  if (!arm || !comesByItself(arm->name) || shortName(arm->name).ends_with("lock")) return std::nullopt; // …Collision, not moving_block
+  return intState(arm->states, "facing_direction") == facing ? std::optional(at) : std::nullopt;
+}
+
 namespace {
 
 /** States that come by themselves on every block that has them. */

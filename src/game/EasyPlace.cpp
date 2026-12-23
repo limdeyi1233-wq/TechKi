@@ -566,7 +566,7 @@ bool queueFix(const Plan &plan, const schematic::Vec3i &cell, int palette, bool 
   // 创造模式：箱子、漏斗这些放下后装进结构里的东西（改名的分类物品也一样）
   server::BlockData data;
   if (plan.structure && !plan.structure->blockExtras.empty())
-    data = server::blockDataAt(*plan.structure, plan.placement, cell.x, cell.y, cell.z);
+    data = server::blockDataAt(*plan.structure, plan.placement, cell.x, cell.y, cell.z, true);
   if (!(force || gFix.load(std::memory_order_relaxed))) {
     if (data) server::fixPlaced({cell.x, cell.y, cell.z, plan.handles[std::size_t(palette)]}, std::move(data), false);
     return false;

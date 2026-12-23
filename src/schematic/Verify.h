@@ -1,11 +1,13 @@
 // Compares the block the structure expects with the block in the world.
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "schematic/McStructure.h"
+#include "schematic/Placement.h"
 
 namespace lamium::schematic {
 
@@ -47,6 +49,10 @@ bool isLiquidSource(const BlockSpec &b);
 
 /** Palette index of the water a waterlogged block holds (second layer, structure coordinates), or -1. */
 std::int32_t waterIn(const McStructure &s, int x, int y, int z);
+
+/** Where the arm of the piston in this cell of the structure is: the cell in front of it, if the piston is out there.
+ *  Empty when it is not, when the arm is cut off, and for any other block. */
+std::optional<Vec3i> pistonArm(const McStructure &s, int x, int y, int z);
 
 /**
  * Whether placing a block decides this state of it: its direction, half, whether it is open, how many candles… Only

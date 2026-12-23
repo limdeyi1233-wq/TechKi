@@ -50,8 +50,9 @@ struct BlockData {
   [[nodiscard]] bool onlyTurns() const { return yaw.has_value(); }
 };
 
-/** The block entity of the structure at world cell x, y, z as placed; empty when it has none. */
-BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z);
+/** The block entity of the structure at world cell x, y, z as placed; empty when it has none. `alone`: the block goes in
+ *  without the ones around it, so a piston is not out: there would be no arm in front of it. */
+BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z, bool alone);
 
 /** Whether the game's functions for loading block entities checked out (false until the server side installed). */
 bool canLoadBlockData();

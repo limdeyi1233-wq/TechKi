@@ -2724,6 +2724,35 @@ static void testBot() {
   CHECK(validName("listener") && parse("/bot listener attack").target == "listener");
 }
 
+/** 伸着的活塞，推杆在哪一格；没有推杆的、推杆是别的活塞的不算。 */
+static void testPistonArm() {
+  using namespace schematic;
+  McStructure s;
+  s.size = {3, 3, 3};
+  s.blocks.assign(27, 0);
+  s.palette = {BlockSpec{"minecraft:air", {}, {}}};
+  const auto put = [&](int x, int y, int z, const char *name, std::int32_t facing) {
+    s.blocks[s.index(x, y, z)] = std::int32_t(s.palette.size());
+    s.palette.push_back({name, {{"facing_direction", facing}}, {}});
+  };
+  const Vec3i kWay[6] = {{1, 0, 1}, {1, 2, 1}, {1, 1, 2}, {1, 1, 0}, {2, 1, 1}, {0, 1, 1}}; // 2～5 存的是反的
+  for (int f = 0; f < 6; f++) {
+    for (auto &b : s.blocks) b = 0;
+    put(1, 1, 1, "minecraft:sticky_piston", f);
+    CHECK(!pistonArm(s, 1, 1, 1));
+    put(kWay[f].x, kWay[f].y, kWay[f].z, "minecraft:sticky_piston_arm_collision", f);
+    CHECK(pistonArm(s, 1, 1, 1) == kWay[f]);
+    put(kWay[f].x, kWay[f].y, kWay[f].z, "minecraft:sticky_piston_arm_collision", f ^ 1);
+    CHECK(!pistonArm(s, 1, 1, 1));
+    put(kWay[f].x, kWay[f].y, kWay[f].z, "minecraft:moving_block", f);
+    CHECK(!pistonArm(s, 1, 1, 1));
+  }
+  put(0, 0, 0, "minecraft:piston", 0); // 推杆在结构外面
+  CHECK(!pistonArm(s, 0, 0, 0) && !pistonArm(s, 2, 2, 2));
+  put(0, 0, 0, "minecraft:dispenser", 1);
+  CHECK(!pistonArm(s, 0, 0, 0));
+}
+
 /** 打印机：放下去靠着哪几格才不掉，要不要先有水。 */
 static void testLeans() {
   using namespace schematic;
@@ -3966,6 +3995,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(testSoul());
   TEST(testBot());
   TEST(testEasyPlace());
+  TEST(testPistonArm());
   TEST(testLeans());
 #undef TEST
   return out;

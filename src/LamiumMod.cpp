@@ -89,7 +89,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.88.0";
+constexpr const char *kVersion = "0.89.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1388,7 +1388,8 @@ private:
         {"easy", "轻松放置", "easyPlace", "轻松放置", ConfigType::Toggle, b(s.easyPlace), "", "",
          "点投影里还没放的格子，就把手上的方块放进那一格（方向尽量按投影）；单人和服务器都能用"},
         {"easy", "放对", "easyProtect", "拦下放错的", ConfigType::Toggle, b(s.easyProtect), "", "",
-         "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）"},
+         "手上的方块和投影不一样、或会放到投影里该空着的地方时不放（报错模式打开时提示「由轻松放置模式阻止的操作」）。"
+         "服务器上放下后改不了方向：楼梯、箱子这类站得不对会放错方向的也先不放，提示面朝哪边再放"},
         {"easy", "瞄准", "easyAuto", "看着就放（不用点）", ConfigType::Toggle, b(s.easyAuto), "", "",
          "准星（屏幕中间）对着投影里缺的格子，就自动把那一格放好，不用点屏幕：边走边看着要铺的地方就一路放下去"
          "（像 Java 版投影按住右键）。只放投影里缺的，方向按投影，手上不是要的自动换；速度看「按住连放速度」。"
@@ -1421,9 +1422,9 @@ private:
         {"printer", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
          "1", "60", "手放时每按一下使用键可以放好几个（和 Java 版打印机一样）"},
         {"printer", "打印机", "printerHand", "像手放一样", ConfigType::Toggle, b(s.printerHand), "", "",
-         "开：每次像自己点一下那样放（挥手、有放置声音、一个一个放，最快每秒 20 个），需要的方块自动拿到手上，"
-         "方向不对的放下后改；水、床还是直接放。联机服务器也能用：只用快捷栏里的方块，水、床不放，"
-         "方向点不对的放下后改不了，服务器没收下的同一格点四次就不再点；太快可能被反作弊拦，调低速度。"
+         "开：每次像自己点一下那样放（挥手、有放置声音），需要的方块自动拿到手上，方向不对的放下后改；水、床还是直接放。"
+         "联机服务器也能用：只用快捷栏里的方块，水、床不放；放下后改不了方向，先放你现在站得对的，剩下的写着该面朝哪边；"
+         "服务器没收下的同一格点四次就不再点；太快可能被反作弊拦，调低速度。"
          "关：直接把方块放进世界（没有声音，更快，只能单人或本机开的世界）"},
         {"printer", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
          "从眼睛算"},

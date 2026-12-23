@@ -28,6 +28,15 @@ struct Rule {
 };
 Rule ruleFor(const BlockSpec &want);
 
+/** 游戏让不让放下这种方块，不管方向对不对（照 1.26.66 自己放方块的代码一种一种核对过）。 */
+struct Fit {
+  static constexpr std::uint8_t kAlways = 0x40;
+  std::uint8_t faces = 0x3f;   // 点哪几面放得下它；别的面游戏不理，或者放出来是另一种方块（点侧面的旗帜贴在墙上）
+  std::uint8_t needs = 0;      // 这几面后面至少要有一个方块（和 faces 一样按点的面记：bit 1 下面，bit 0 上面）；0 不用
+  std::uint8_t air = kAlways;  // 能不能对着这格的空气点：0 不能，kAlways 都能，别的：这几面后面有一个方块才能
+};
+Fit fitOf(const BlockSpec &want);
+
 /**
  * 放歪了以后单人世界里能不能改成投影的方向。潜影盒的方向在它的附加数据里，生存里不去动（里面可能装着东西），要一次点对。
  */
@@ -40,9 +49,12 @@ bool isInteractive(std::string_view name);
  * 门、拉杆、按钮、花盆、炼药锅这类不算（照旧互动）。
  */
 bool sneakClickable(std::string_view name);
-/** 贴在别的方块上的（火把、红石火把、按钮、拉杆、梯子、绊线钩、墙上的告示牌和旗帜、紫水晶芽、可可豆……）。 */
+/**
+ * 贴在、吊在别的方块上的（火把、红石火把、按钮、拉杆、梯子、绊线钩、墙上的告示牌和旗帜、展示框、紫水晶芽、可可豆，吊着的
+ * 灯笼、钟、告示牌……）。只给名字不给状态时，吊着、立着都行的（灯笼、钟）算 false。
+ */
 bool attaches(const BlockSpec &want);
-/** 要站在方块上的（铁轨、红石线、中继器、地毯、压力板、花草、门……）：下面没有方块时游戏不让放。 */
+/** 要站在方块上的（铁轨、红石线、中继器、地毯、压力板、花草、门、床、珊瑚块……）：下面没有方块时游戏不让放。 */
 bool needsFloor(const BlockSpec &want);
 
 /**
@@ -72,6 +84,9 @@ struct WorldBlock {
   explicit operator bool() const { return name; }
   const std::string &operator*() const { return *name; }
 };
+
+/** 点 b 的 face 面它会不会打开、触发：会打开的方块（isInteractive）；架子只有正面会（把东西放进去）。 */
+bool reactsTo(const WorldBlock &b, int face);
 
 /** 点哪个方块（support）的哪一面：目标格 = support + kFaceDir[face]。hit 是点中的位置（世界坐标）。 */
 struct Click {
@@ -130,6 +145,7 @@ enum class Why : std::uint8_t {
   InBody,      // 游戏不让放：人站在这一格里
   Refused,     // 游戏不让放：有生物挡着、够不着……
   Full,        // 这格已经放够了（两根蜡烛的已经有两根）：再点会多出来
+  NoCeiling,   // 要吊在方块下的（吊着的灯笼、孢子花……），上面还没有方块
 };
 
 struct Decision {
@@ -201,6 +217,9 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
 
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world);
+
+/** 贴着别的方块的 want 放在 t 时该贴的那一面，后面世界里已经有方块了（点不了它的话，先贴别处、放好再改方向也站得住）。 */
+bool leansThere(const BlockSpec &want, const Vec3i &t, const WorldFn &world);
 
 /** 两个方块名算不算同一种：充能/没充能、亮/不亮的变体（中继器、红石火把、熔炉……）算一种。 */
 bool sameKind(std::string_view a, std::string_view b);

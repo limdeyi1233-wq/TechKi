@@ -2674,7 +2674,7 @@ static void testEasyPlace() {
   CHECK((ruleFor(spec("minecraft:end_rod", {{"facing_direction", 1}})).faces == 1 << 1)); // only sideways the other way round
   CHECK((ruleFor(spec("minecraft:end_rod", {{"facing_direction", 0}})).faces == 1 << 0));
   CHECK((ruleFor(spec("minecraft:waxed_exposed_lightning_rod", {{"facing_direction", 4}})).faces == 1 << 4));
-  CHECK((ruleFor(spec("minecraft:hopper", {{"facing_direction", 0}})).faces == 1 << 1));
+  CHECK((ruleFor(spec("minecraft:hopper", {{"facing_direction", 0}})).faces == 0x03)); // the top and the bottom both point it down
   CHECK((ruleFor(spec("minecraft:furnace", {{"facing_direction", 3}})).faces == 0x3f));
   CHECK((ruleFor(spec("minecraft:lever", {{"lever_direction", std::string("up_east_west")}})).faces == 1 << 1));
   { // fire: only on the top of the block under it, never in the air or from the side
@@ -3679,6 +3679,7 @@ int testVersions(); // tests/VersionsTest.cpp: failures
 int testTurning(int part, int parts); // tests/TurnTest.cpp: failures
 int testBlockStates(); // tests/StatesTest.cpp: failures
 int testPieces(); // tests/PiecesTest.cpp: failures
+int testPlaceRules(); // tests/PlaceRulesTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testShapesTurning(int part, int parts);
 int testGameObjects(); // tests/GameObjectsTest.cpp: failures
@@ -3756,6 +3757,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testVersions());
   TEST(gFailures += testBlockStates());
   TEST(gFailures += testPieces());
+  TEST(gFailures += testPlaceRules());
   TEST(gFailures += testBlockData());
   TEST(gFailures += testGameObjects());
   TEST(gFailures += testItems());

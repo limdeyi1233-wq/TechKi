@@ -758,9 +758,10 @@ struct SweepCells {
 std::shared_ptr<const SweepCells> gSweepCells; // gMutex
 std::int64_t gSweepNext = 0; // 客户端线程：这之前不看准星
 // 扫放按了没放成的原因（状态行看的）
-enum class Miss : std::uint8_t { Body, Refused, Lost, NoReact, NoSupport, NoFloor, Wait, Item, Bed, Gone };
+enum class Miss : std::uint8_t { Body, Refused, Lost, NoReact, NoSupport, NoFloor, NoCeiling, Wait, Item, Bed, Gone };
 constexpr const char *kMissText[] = {"人站在那格里",   "游戏不让放",       "放了没留下",   "按了没反应",       "旁边没有能贴着放的",
-                                     "下面还没有方块", "先等旁边那格放好", "没有要的物品", "床要换个方向站着放", "那格对不着"};
+                                     "下面还没有方块", "上面还没有方块",   "先等旁边那格放好", "没有要的物品",
+                                     "床要换个方向站着放", "那格对不着"};
 std::array<std::uint64_t, std::size(kMissText)> gMisses{}; // gMutex
 std::string gMissNote;                                     // gMutex：最近一次
 struct SweepSkip {
@@ -1075,6 +1076,7 @@ Miss missed(const Ctx &c, const se::Decision &d, std::int64_t now) {
   else if (d.why == se::Why::WaitSupport) why = Miss::Wait;
   else if (d.why == se::Why::FaceBed) why = Miss::Bed;
   else if (d.why == se::Why::NoFloor) why = Miss::NoFloor;
+  else if (d.why == se::Why::NoCeiling) why = Miss::NoCeiling;
   else if (d.why == se::Why::NoSupport) why = Miss::NoSupport;
   countMiss(d.target, why);
   sweepSkip(d.target, why, now);
@@ -1426,7 +1428,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     return r;
   }
   if (d.why == se::Why::WaitSupport || d.why == se::Why::FaceBed || d.why == se::Why::NoFloor ||
-      d.why == se::Why::NoSupport)
+      d.why == se::Why::NoCeiling || d.why == se::Why::NoSupport)
     note(d, d.why);
   return orig(gm, stack, a2, a3);
 }
@@ -1500,8 +1502,11 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
   if (op.palette < 0) return entityFits(c, op.cell, op.onRail);
   const auto choice = clickFor(c, plan, op.cell, op.palette, op.item);
   if (!choice) return false;
-  // 火把、按钮这些：贴不到该贴的那面就先不放（等那面的方块放好）
-  if (!choice->exact && gAttachLast.load(std::memory_order_relaxed) && se::attaches(plan.expected[std::size_t(op.palette)]))
+  // 火把、按钮这些：贴不到该贴的那面就先不放（等那面的方块放好）。那面有方块、只是点了会打开的：单人先贴别处再改过来
+  if (const auto &want = plan.expected[std::size_t(op.palette)];
+      !choice->exact && gAttachLast.load(std::memory_order_relaxed) && se::attaches(want) &&
+      !(server::inLocalWorld() &&
+        se::leansThere(want, op.cell, [&](int x, int y, int z) { return blockAt(c, x, y, z); })))
     return false;
   click = *choice;
   return true;

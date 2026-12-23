@@ -3590,6 +3590,7 @@ private:
             break;
           case schematic::easy::Why::NoSupport: t += "这一格旁边没有能贴着放的方块"; break;
           case schematic::easy::Why::NoFloor: t += "这一格下面要先有方块（铁轨、红石线这类放不到空中）"; break;
+          case schematic::easy::Why::NoCeiling: t += "这一格上面要先有方块（它是吊着的）"; break;
           case schematic::easy::Why::Follows: t += "这一格是活塞头、门的上半这类，自己会出来，不用放"; break;
           case schematic::easy::Why::WaitSupport:
             t += "现在放方向会错（服务器上改不了方向），先放它要贴着的旁边那格";

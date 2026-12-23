@@ -53,6 +53,33 @@ int openFace(std::string_view n, const StateMap *states) {
   return -1;
 }
 
+/** 头颅（世界里的名字：skull、skeleton_skull、creeper_head……）。 */
+bool isSkull(std::string_view n) { return n.find("skull") != std::string_view::npos || n.ends_with("_head"); }
+
+bool isTorch(std::string_view n) { return n.find("torch") != std::string_view::npos && !n.starts_with("torchflower"); }
+
+/** 灯笼、滴水石锥这类：立在下面的方块上，或者吊在上面的方块下（hanging）。两边都有方块时，只有点上面那块的底面才吊着。 */
+bool standsOrHangs(std::string_view n) {
+  return (n.ends_with("lantern") && n != "sea_lantern" && n.find("jack_o") == std::string_view::npos) ||
+         n == "pointed_dripstone" || n == "icicle" || n == "sulfur_spike";
+}
+
+/** 只能吊在上面的方块下的（发光浆果的藤要点那块的底面，别的点哪面都行）。 */
+bool hangsOnly(std::string_view n) {
+  return n == "spore_blossom" || n == "hanging_roots" || n == "pale_hanging_moss" || n == "weeping_vines" ||
+         n.starts_with("cave_vines");
+}
+
+/** 用种子、根茎种下去的：只有点地的顶面才种得下。 */
+bool isPlanted(std::string_view n) {
+  static constexpr std::array<std::string_view, 10> kCrops = {
+      "wheat",       "carrots",     "potatoes",         "beetroot",     "melon_stem",
+      "pumpkin_stem", "nether_wart", "torchflower_crop", "pitcher_crop", "sweet_berry_bush"};
+  for (auto k : kCrops)
+    if (n == k) return true;
+  return false;
+}
+
 /** 藤蔓、荧光地衣这些：记着贴了哪几边的状态名；别的方块 null。 */
 const std::string *sidesKey(std::string_view n) {
   static const std::string kVine = "vine_direction_bits", kFaces = "multi_face_direction_bits";
@@ -66,28 +93,32 @@ Rule ruleFor(const BlockSpec &want) {
   const auto n = shortOf(want.name);
   if (const auto *a = strState(want, "pillar_axis"))
     r.faces = *a == "y" ? bit(0) | bit(1) : *a == "x" ? bit(4) | bit(5) : *a == "z" ? bit(2) | bit(3) : r.faces;
+  // 石英块、平滑石英、錾制石英、紫珀块也有轴向，不过点哪面都是竖着的（石英柱、紫珀柱才跟着点的面）
+  if (n == "quartz_block" || n == "smooth_quartz" || n == "chiseled_quartz_block" || n == "purpur_block") r.faces = 0x3f;
   if (const auto *h = strState(want, "minecraft:vertical_half"); h && n.find("double_") == std::string_view::npos)
     r.half = *h == "top" ? Half::Top : Half::Bottom;
   if (const auto u = numState(want, "upside_down_bit")) r.half = *u ? Half::Top : Half::Bottom;
   // 火把：值是它贴着的那一面（west = 贴在西边的方块上），所以点那个方块朝向火把的面。
   if (const auto *t = strState(want, "torch_facing_direction")) {
-    if (*t == "top") r.faces = bit(1);
+    if (*t == "top" || *t == "unknown") r.faces = bit(1); // 立在地上的，有两个名字
     else if (const int f = faceByName(*t); f >= 0) r.faces = bit(oppositeFace(f));
   }
   if (const auto fd = numState(want, "facing_direction"); fd && *fd >= 0 && *fd <= 5) {
-    // 朝外的方向就是点的面：梯子、按钮、墙上的告示牌和旗帜、避雷针、头颅，立着和倒挂的末地烛。
+    // 朝外的方向就是点的面：梯子、按钮、墙上的告示牌和旗帜、避雷针、头颅、展示框，立着和倒挂的末地烛。
     const bool attached = n == "ladder" || n.ends_with("_button") || n.ends_with("wall_sign") ||
-                          n == "wall_banner" || n.ends_with("lightning_rod") || n.find("skull") != std::string_view::npos ||
-                          n.ends_with("_head") || (n == "end_rod" && *fd < 2);
-    // 指向点的方块：横着的末地烛（基岩版存的是反的）、漏斗（朝点的方块出货）。
-    const bool into = n == "end_rod" || n == "hopper";
+                          n == "wall_banner" || n.ends_with("lightning_rod") || isSkull(n) || n == "frame" ||
+                          n == "glow_frame" || (n == "end_rod" && *fd < 2);
+    // 指向点的方块：横着的末地烛（基岩版存的是反的）、漏斗（朝点的方块出货；点上下两面都朝下）。
     if (attached) r.faces = bit(*fd);
-    else if (into) r.faces = bit(oppositeFace(*fd));
+    else if (n == "end_rod") r.faces = bit(oppositeFace(*fd));
+    else if (n == "hopper") r.faces = *fd < 2 ? bit(0) | bit(1) : bit(oppositeFace(*fd));
+    // 挂着的告示牌靠在旁边的方块上，牌面和它垂直：朝南北的挂在东西两边，朝东西的挂在南北两边
+    if (n.ends_with("hanging_sign")) r.faces = *fd < 2 ? kSides : *fd < 4 ? bit(4) | bit(5) : bit(2) | bit(3);
   }
+  if (n.ends_with("hanging_sign") && numState(want, "hanging").value_or(0)) r.faces = bit(0);
   if (want.turn >= 0 && want.turn < 6 && n.ends_with("shulker_box")) r.faces = bit(want.turn); // 盖子朝点的那一面
-  if (n.find("amethyst") != std::string_view::npos)
-    if (const auto *bf = strState(want, "minecraft:block_face"))
-      if (const int f = faceByName(*bf); f >= 0) r.faces = bit(f);
+  if (const auto *bf = strState(want, "minecraft:block_face")) // 紫水晶芽、冰晶：朝外的方向就是点的面
+    if (const int f = faceByName(*bf); f >= 0) r.faces = bit(f);
   if (n == "fire" || n == "soul_fire") r.faces = bit(1);
   // 藤蔓、荧光地衣这些：每一位是贴着的一边，点那边的方块朝着这格的面
   auto sides = [&](std::string_view key, std::initializer_list<int> faces) {
@@ -109,18 +140,51 @@ Rule ruleFor(const BlockSpec &want) {
   if (n.ends_with("standing_sign") || n == "standing_banner") r.faces = bit(1);
   // 门：基岩版只能点下面方块的顶放（DoorItem 点别的面不放）
   if (isDoorName(n)) r.faces = bit(1);
+  // 贴在旁边方块上的，direction（0..3）按种类各有各的顺序：点旁边那个方块的哪一面
+  auto turned = [&](std::string_view key, std::array<int, 4> face) {
+    if (const auto dir = numState(want, key); dir && *dir >= 0 && *dir <= 3) r.faces = bit(face[std::size_t(*dir)]);
+  };
   // 活板门：点侧面时挂在点的那个方块上，朝向就是点的那一面（direction 0 东、1 西、2 南、3 北）
-  if (n.ends_with("trapdoor"))
-    if (const auto dir = numState(want, "direction"); dir && *dir >= 0 && *dir <= 3) {
-      constexpr int kFace[4] = {5, 4, 3, 2};
-      r.faces = bit(kFace[*dir]);
-    }
-  if (n.ends_with("hanging_sign")) r.faces = numState(want, "hanging").value_or(0) ? bit(0) : kSides;
-  if (n == "pointed_dripstone") r.faces = numState(want, "hanging").value_or(0) ? bit(0) : bit(1);
-  if (n == "bell")
-    if (const auto *a = strState(want, "attachment"))
+  if (n.ends_with("trapdoor")) turned("direction", {5, 4, 3, 2});
+  if (n == "tripwire_hook") turned("direction", {3, 4, 2, 5});
+  if (n == "cocoa") turned("direction", {2, 5, 3, 4});
+  if (n.ends_with("_coral_wall_fan")) turned("coral_direction", {4, 5, 2, 3});
+  if (n == "bell" || n == "grindstone")
+    if (const auto *a = strState(want, "attachment")) {
       r.faces = *a == "standing" ? bit(1) : *a == "hanging" ? bit(0) : kSides;
+      if (r.faces == kSides) turned("direction", {3, 4, 2, 5});
+    }
+  // 下面、上面哪边有方块也有关系，chooseClick 知道了再放宽
+  if (standsOrHangs(n)) r.faces = numState(want, "hanging").value_or(0) ? bit(0) : bit(1);
+  if (n.ends_with("_coral_fan")) r.faces = bit(1);
+  if (hangsOnly(n) && n.starts_with("cave_vines")) r.faces = bit(0);
+  if (isPlanted(n) || n == "conduit") r.faces = bit(1);
   return r;
+}
+
+Fit fitOf(const BlockSpec &want) {
+  constexpr std::uint8_t kFloor = bit(1), kCeiling = bit(0);
+  const auto n = shortOf(want.name);
+  // 只能点下面方块的顶：火、种下去的（对着空气点不行），门、潮涌核心（可以点这格本身）
+  if (n == "fire" || n == "soul_fire" || isPlanted(n)) return {kFloor, kFloor, 0};
+  if (isDoorName(n)) return {kFloor, needsFloor(want) ? kFloor : std::uint8_t(0), kFloor};
+  if (n == "conduit") return {kFloor, kFloor, kFloor};
+  if (hangsOnly(n)) return n.starts_with("cave_vines") ? Fit{kCeiling, kCeiling, 0} : Fit{0x3f, kCeiling, kCeiling};
+  if (standsOrHangs(n)) // 没有另一边的方块也能先放再改，不过改好了没东西挂着，一碰就掉：一样不放
+    return numState(want, "hanging").value_or(0) ? Fit{0x3f, kCeiling, kCeiling} : Fit{0x3f, kFloor, kFloor};
+  if (n == "ladder" || n == "cocoa" || n == "tripwire_hook" || n == "vine") return {kSides, 0, 0};
+  // 立着的和贴墙的是两种方块：点错面出来的是另一种，改不过来
+  if (n.ends_with("standing_sign") || n == "standing_banner") return {kFloor, kFloor, 0};
+  if (n.ends_with("hanging_sign")) return {std::uint8_t(0x3f & ~kFloor), 0, 0};
+  if (n.ends_with("wall_sign") || n == "wall_banner" || n.ends_with("_coral_wall_fan")) return {kSides, 0, 0};
+  if (n.ends_with("_coral_fan")) return {kFloor, kFloor, kFloor};
+  if (isSkull(n)) return {std::uint8_t(0x3f & ~kCeiling), 0, 0};
+  if (isTorch(n)) return {std::uint8_t(0x3f & ~kCeiling), 0, kFloor};
+  if (n.ends_with("button") || n == "lever" || n == "frame" || n == "glow_frame" || n == "bell" ||
+      want.states.count("minecraft:block_face"))
+    return {0x3f, 0, kFloor};
+  if (needsFloor(want)) return {0x3f, kFloor, kFloor};
+  return {};
 }
 
 bool turnsLater(const BlockSpec &want, bool creative) {
@@ -128,29 +192,42 @@ bool turnsLater(const BlockSpec &want, bool creative) {
 }
 
 bool isInteractive(std::string_view name) {
-  static constexpr std::array<std::string_view, 39> kParts = {
+  static constexpr std::array<std::string_view, 37> kParts = {
       "chest",          "barrel",          "shulker_box",     "furnace",       "smoker",
       "crafting_table", "door",            "fence_gate",      "button",        "lever",
       "hopper",         "dispenser",       "dropper",         "anvil",         "enchanting_table",
       "brewing_stand",  "beacon",          "repeater",        "comparator",    "noteblock",
-      "jukebox",        "bed",             "bell",            "loom",          "cartography_table",
-      "stonecutter",    "grindstone",      "smithing_table",  "lectern",       "cake",
-      "daylight_detector", "crafter",      "respawn_anchor",  "bookshelf",     "decorated_pot",
-      "command_block",  "structure_block", "dragon_egg",      "sign"};
+      "jukebox",        "loom",            "cartography_table", "grindstone",  "smithing_table",
+      "lectern",        "cake",            "daylight_detector", "crafter",     "respawn_anchor",
+      "chiseled_bookshelf", "decorated_pot", "command_block", "structure_block", "dragon_egg",
+      "sign",           "copper_golem_statue"};
+  // 名字短的、和别的方块名字有重叠的：整个名字对上才算
+  static constexpr std::array<std::string_view, 17> kNames = {
+      "bed",        "straw_bed", "bell",      "stonecutter_block", "frame",    "glow_frame",
+      "flower_pot", "cauldron",  "composter", "vault",             "jigsaw",   "chalkboard",
+      "lab_table",  "compound_creator", "element_constructor", "material_reducer", "disc_press"};
   const auto n = shortOf(name);
-  if (n == "bedrock") return false;
   for (auto p : kParts)
     if (n.find(p) != std::string_view::npos) return true;
-  return n == "frame" || n == "glow_frame" || n == "flower_pot" || n == "cauldron" || n == "composter" ||
-         n.ends_with("campfire") || n == "vault" || n == "trial_spawner";
+  for (auto k : kNames)
+    if (n == k) return true;
+  return n.ends_with("campfire") || n.ends_with("_shelf");
+}
+
+bool reactsTo(const WorldBlock &b, int face) {
+  if (!b || !isInteractive(*b)) return false;
+  if (!b.states || !shortOf(*b).ends_with("_shelf")) return true;
+  const auto dir = b.states->find("minecraft:cardinal_direction"); // 架子：正面才放东西进去
+  const auto *front = dir == b.states->end() ? nullptr : std::get_if<std::string>(&dir->second);
+  return !front || faceByName(*front) == face;
 }
 
 bool sneakClickable(std::string_view name) {
   if (!isInteractive(name)) return false;
   const auto n = shortOf(name);
   for (std::string_view keep : {"door", "fence_gate", "button", "lever", "flower_pot", "composter", "cauldron",
-                                "campfire", "decorated_pot", "frame", "chiseled_bookshelf", "cake", "respawn_anchor",
-                                "vault", "trial_spawner", "end_portal_frame", "lectern", "jukebox"})
+                                "campfire", "decorated_pot", "frame", "chiseled_bookshelf", "_shelf", "cake",
+                                "respawn_anchor", "vault", "lectern", "jukebox"})
     if (n.find(keep) != std::string_view::npos) return false;
   return true;
 }
@@ -164,55 +241,70 @@ int bedFacing(const BlockSpec &want) {
 
 bool attaches(const BlockSpec &want) {
   const auto n = shortOf(want.name);
-  return n.find("torch") != std::string_view::npos || n.ends_with("button") || n == "lever" || n == "ladder" ||
-         n == "tripwire_hook" || n.ends_with("wall_sign") || n == "wall_banner" || n.ends_with("amethyst_bud") ||
-         n == "amethyst_cluster" || n == "cocoa" || n.ends_with("wall_hanging_sign") || n == "end_rod" ||
-         n.ends_with("lightning_rod") || sidesKey(n);
+  if (isTorch(n) || n.ends_with("button") || n == "lever" || n == "ladder" || n == "tripwire_hook" ||
+      n.ends_with("wall_sign") || n == "wall_banner" || n.ends_with("amethyst_bud") || n == "amethyst_cluster" ||
+      n == "ice_crystal" || n == "cocoa" || n == "frame" || n == "glow_frame" || n.ends_with("_coral_wall_fan") ||
+      n == "end_rod" || n.ends_with("lightning_rod") || sidesKey(n))
+    return true;
+  // 看状态的（canSupport、sightHeight 只知道名字，不到这里）：挂着的告示牌、吊着的灯笼和石锥、贴墙和吊着的钟
+  if (n.ends_with("hanging_sign")) return want.states.count("hanging") > 0;
+  if (standsOrHangs(n)) return numState(want, "hanging").value_or(0) != 0;
+  const auto *a = n == "bell" ? strState(want, "attachment") : nullptr;
+  return a && *a != "standing";
 }
+
+namespace {
+
+/** 立在地上的小东西（铁轨、地毯、花草、灯笼、珊瑚……）：要站在方块上，准星从旁边看得过去，也不拿来贴着放。 */
+bool smallOnFloor(const BlockSpec &want) {
+  const auto n = shortOf(want.name);
+  if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
+      n.ends_with("carpet") || n.ends_with("pressure_plate") || n.ends_with("standing_sign") ||
+      n == "standing_banner" || n.ends_with("candle") || n.ends_with("cake") || n == "snow_layer" ||
+      n == "flower_pot" || n == "sea_pickle" || n.ends_with("sapling") || n.ends_with("_tulip") ||
+      n == "cactus" || n == "reeds" || n == "sugar_cane" || n == "kelp" || n == "seagrass" || isPlanted(n) ||
+      n.ends_with("_coral") || n.ends_with("_coral_fan"))
+    return true;
+  if (n.ends_with("_door")) return !numState(want, "upper_block_bit").value_or(0); // 下半
+  if (standsOrHangs(n) || n == "mangrove_propagule") return !numState(want, "hanging").value_or(0);
+  static constexpr std::array<std::string_view, 49> kSmall = {
+      "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
+      "lily_of_the_valley", "wither_rose", "torchflower", "closed_eyeblossom", "open_eyeblossom", "red_flower",
+      "yellow_flower", "golden_dandelion", "short_grass", "tallgrass", "fern", "deadbush", "short_dry_grass",
+      "tall_dry_grass", "bush", "firefly_bush", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus",
+      "crimson_roots", "warped_roots", "nether_sprouts", "double_plant", "tall_grass", "large_fern", "pink_petals",
+      "wildflowers", "leaf_litter", "sunflower", "lilac", "rose_bush", "peony", "pitcher_plant",
+      "small_dripleaf_block", "cactus_flower", "twisting_vines", "turtle_egg", "conduit", "bamboo", "azalea",
+      "flowering_azalea"};
+  for (auto k : kSmall)
+    if (n == k) return true;
+  return false;
+}
+
+} // namespace
 
 bool canSupport(std::string_view name) {
   if (isReplaceable(name)) return false;
   const auto n = shortOf(name);
   BlockSpec b;
   b.name = std::string(name);
-  if (needsFloor(b) || attaches(b) || n.ends_with("door")) return false;
-  static constexpr std::array<std::string_view, 22> kNot = {
-      "vine",          "web",          "fire",          "soul_fire",    "piston_arm_collision",
-      "sticky_piston_arm_collision", "moving_block", "portal",     "end_portal",   "end_gateway",
-      "glow_lichen",   "sculk_vein",   "frame",         "glow_frame",   "pointed_dripstone",
-      "hanging_roots", "cave_vines",   "cave_vines_body_with_berries", "cave_vines_head_with_berries",
-      "weeping_vines", "twisting_vines", "resin_clump"};
+  if (smallOnFloor(b) || attaches(b) || isSkull(n) || hangsOnly(n) || standsOrHangs(n) || n.ends_with("door") ||
+      n.ends_with("_sign") || n.ends_with("banner"))
+    return false;
+  static constexpr std::array<std::string_view, 13> kNot = {
+      "vine",       "web",          "fire",      "soul_fire", "piston_arm_collision", "sticky_piston_arm_collision",
+      "moving_block", "portal",     "end_portal", "end_gateway", "waterlily",         "frog_spawn",
+      "chorus_plant"};
   for (auto k : kNot)
     if (n == k) return false;
-  return n.find("skull") == std::string_view::npos && !n.ends_with("_head") && !n.ends_with("_sign") &&
-         !n.ends_with("banner");
+  return true;
 }
 
 bool needsFloor(const BlockSpec &want) {
+  if (smallOnFloor(want)) return true;
+  // 一整格的里面，下面没有方块也放不下的：珊瑚块、床、大垂滴叶
   const auto n = shortOf(want.name);
-  if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
-      n.ends_with("carpet") || n.ends_with("pressure_plate") || n.ends_with("standing_sign") ||
-      n == "standing_banner" || n.ends_with("candle") || n.ends_with("cake") || n == "snow_layer" ||
-      n == "flower_pot" || n == "sea_pickle" || n.ends_with("sapling") || n.ends_with("_tulip") ||
-      n == "cactus" || n == "reeds" || n == "sugar_cane" || n == "kelp" || n == "seagrass")
-    return true;
-  if (n.ends_with("_door")) return !numState(want, "upper_block_bit").value_or(0); // 下半
-  if (n.ends_with("lantern") && n != "sea_lantern" && n.find("jack_o") == std::string_view::npos)
-    return !numState(want, "hanging").value_or(0);
-  if (n.ends_with("_stem")) // 西瓜、南瓜茎（不是菌柄、绯红、诡异的茎）
-    return n.find("mushroom") == std::string_view::npos && n.find("crimson") == std::string_view::npos &&
-           n.find("warped") == std::string_view::npos;
-  static constexpr std::array<std::string_view, 48> kPlants = {
-      "dandelion", "poppy", "blue_orchid", "allium", "azure_bluet", "oxeye_daisy", "cornflower",
-      "lily_of_the_valley", "wither_rose", "torchflower", "closed_eyeblossom", "open_eyeblossom", "red_flower",
-      "yellow_flower", "short_grass", "tallgrass", "fern", "deadbush", "short_dry_grass", "tall_dry_grass", "bush",
-      "firefly_bush", "brown_mushroom", "red_mushroom", "crimson_fungus", "warped_fungus", "crimson_roots",
-      "warped_roots", "nether_sprouts", "wheat", "carrots", "potatoes", "beetroot", "sweet_berry_bush",
-      "torchflower_crop", "pitcher_crop", "nether_wart", "double_plant", "tall_grass", "large_fern", "pink_petals",
-      "wildflowers", "leaf_litter", "sunflower", "lilac", "rose_bush", "peony", "pitcher_plant"};
-  for (auto k : kPlants)
-    if (n == k) return true;
-  return false;
+  return n.ends_with("_coral_block") || n == "bed" || n == "straw_bed" || n == "big_dripleaf";
 }
 
 namespace {
@@ -230,25 +322,32 @@ bool faceAllowed(const Rule &r, int f) {
 std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
                                  const std::function<bool(int, int, int)> &canClick, int preferFace,
                                  bool allowAir, const std::function<bool(int, int, int)> &hasBlock) {
-  const Rule r = ruleFor(want);
-  if (hasBlock && needsFloor(want) && !hasBlock(target.x, target.y - 1, target.z)) return std::nullopt;
-  // 火、灵魂火：打火石点下面方块的顶（灵魂火要下面是灵魂沙、灵魂土）；下面还没有方块就不点，空中也点不出来
-  const auto wn = shortOf(want.name);
-  const bool fire = wn == "fire" || wn == "soul_fire";
-  if (fire) allowAir = false;
-  // 门只能点顶面（或者点这一格本身，就是对着空气放）：别的面游戏不放
-  const bool topOnly = fire || isDoorName(wn);
+  Rule r = ruleFor(want);
+  const Fit fit = fitOf(want);
+  // 点 f 面时被点的是哪格
+  auto behind = [&](int f) { return Vec3i{target.x - kFaceDir[f][0], target.y - kFaceDir[f][1], target.z - kFaceDir[f][2]}; };
+  // faces 里有一面后面有方块（没给 hasBlock 时不知道，当作有）
+  auto leans = [&](std::uint8_t faces) {
+    for (int f = 0; f < 6; f++)
+      if (const auto s = behind(f); (faces >> f & 1) && (!hasBlock || hasBlock(s.x, s.y, s.z))) return true;
+    return false;
+  };
+  if (fit.needs && !leans(fit.needs)) return std::nullopt; // 点哪里游戏都不放
+  if (hasBlock && standsOrHangs(shortOf(want.name))) {
+    // 灯笼这类：下面有方块时，只有点上面那块的底面才吊着，点别处都立着；下面没有时点哪面都吊着
+    if (!numState(want, "hanging").value_or(0)) r.faces = 0x3f & ~bit(0);
+    else if (!leans(bit(1))) r.faces = 0x3f;
+  }
   auto allowed = [&](int f) { return faceAllowed(r, f); };
   int order[7], n = 0;
   if (preferFace >= 0 && preferFace < 6) order[n++] = preferFace;
   for (int f : {1, 2, 3, 4, 5, 0})
     if (f != preferFace) order[n++] = f;
   for (const bool strict : {true, false}) {
-    if (topOnly && !strict) break;
     for (int i = 0; i < n; i++) {
       const int f = order[i];
-      if (strict && !allowed(f)) continue;
-      const Vec3i s{target.x - kFaceDir[f][0], target.y - kFaceDir[f][1], target.z - kFaceDir[f][2]};
+      if (!(fit.faces >> f & 1) || (strict && !allowed(f))) continue;
+      const Vec3i s = behind(f);
       if (!canClick(s.x, s.y, s.z)) continue;
       Click c;
       c.support = s;
@@ -260,7 +359,7 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
       return c;
     }
   }
-  if (allowAir) {
+  if (allowAir && fit.air && (fit.air == Fit::kAlways || leans(fit.air))) {
     // 游戏（BlockItem::calculatePlacePos）发现被点的格子能被替换（空气）时，就放在这一格，面当作顶面。
     Click c;
     c.support = target;
@@ -288,9 +387,8 @@ float sightHeight(std::string_view name, const StateMap *states) {
   if (n == "cactus" || n.ends_with("cake") || n.ends_with("_door") || n == "ladder") return 1;
   BlockSpec b;
   b.name = std::string(name);
-  if (attaches(b) || needsFloor(b)) return 0;
-  static constexpr std::array<std::string_view, 9> kSmall = {"trip_wire", "tripWire",    "frame",      "glow_frame", "vine",
-                                                             "glow_lichen", "sculk_vein", "iron_chain", "chain"};
+  if (attaches(b) || smallOnFloor(b) || isSkull(n) || hangsOnly(n)) return 0;
+  static constexpr std::array<std::string_view, 5> kSmall = {"trip_wire", "tripWire", "iron_chain", "chain", "frog_spawn"};
   for (auto k : kSmall)
     if (n == k) return 0;
   return n.ends_with("_sign") || n.ends_with("banner") ? 0.0f : 1.0f;
@@ -444,7 +542,10 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
   };
   auto canClick = [&](int x, int y, int z) {
     const auto b = world(x, y, z);
-    if (!b || !canSupport(*b) || (isInteractive(*b) && !(q.sneakClicks && sneakClickable(*b)))) return false;
+    int face = -1; // 点的是它朝着目标格的那一面
+    for (int f = 0; f < 6; f++)
+      if (x + kFaceDir[f][0] == target.x && y + kFaceDir[f][1] == target.y && z + kFaceDir[f][2] == target.z) face = f;
+    if (!b || !canSupport(*b) || (reactsTo(b, face) && !(q.sneakClicks && sneakClickable(*b)))) return false;
     return !avoided({x, y, z}) && !(y < target.y && merges(b, 1)) && !(y > target.y && merges(b, 0));
   };
   auto hasBlock = [&](int x, int y, int z) {
@@ -477,6 +578,16 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
   return c;
 }
 
+bool leansThere(const BlockSpec &want, const Vec3i &t, const WorldFn &world) {
+  const Rule r = ruleFor(want);
+  for (int f = 0; f < 6; f++) {
+    if (!faceAllowed(r, f)) continue;
+    const auto b = world(t.x - kFaceDir[f][0], t.y - kFaceDir[f][1], t.z - kFaceDir[f][2]);
+    if (b && !isReplaceable(*b, b.states)) return true;
+  }
+  return false;
+}
+
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world) {
   Decision d;
@@ -490,11 +601,15 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.why = why;
     return d;
   };
-  // 要站在方块上的、下面还没有方块：拦下时说清楚（不是旁边没有方块）
-  auto noFloor = [&](const BlockSpec &w, const Vec3i &t) {
-    if (!needsFloor(w)) return false;
-    const auto b = world(t.x, t.y - 1, t.z);
-    return !b || isReplaceable(*b, b.states);
+  // 放不下时为什么：要站在方块上、吊在方块下的，下面、上面还没有方块；不然就是旁边没有能贴着放的
+  auto noPlace = [&](const BlockSpec &w, const Vec3i &t) {
+    const Fit fit = fitOf(w);
+    for (const int f : {1, 0}) {
+      if (!(fit.needs >> f & 1)) continue;
+      const Vec3i s = beyond(t, oppositeFace(f));
+      if (const auto b = world(s.x, s.y, s.z); !b || isReplaceable(*b, b.states)) return f ? Why::NoFloor : Why::NoCeiling;
+    }
+    return Why::NoSupport;
   };
   // 这格要贴着的、投影里还空着的某一格（只看一层：两格互相等着时谁也不等）；ready：那格自己现在就能按投影放对。
   auto pending = [&](const BlockSpec &w, const Vec3i &t, bool ready) -> std::optional<Vec3i> {
@@ -555,7 +670,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       d.action = Action::Redirect;
       d.click = *c;
     } else {
-      d.why = noFloor(w, d.target) ? Why::NoFloor : Why::NoSupport;
+      d.why = noPlace(w, d.target);
       if (!q.redirectOnly) d.action = Action::Block;
     }
     return d;
@@ -602,7 +717,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   };
   if (const auto hit = world(q.hit.x, q.hit.y, q.hit.z)) {
     if (joins(hit, q.held, q.hitFace)) return adding(q.hit, hit);
-    if (isInteractive(*hit)) return d; // 开箱子、按按钮
+    if (reactsTo(hit, q.hitFace)) return d; // 开箱子、按按钮
   }
   const Vec3i p = beyond(q.hit, q.hitFace);
   const int pi = at(p);
@@ -632,8 +747,8 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     if (!c->exact && !fixable(pw) && exactSoon(pw, p)) return block(Why::WaitSupport);
     d.action = Action::Redirect;
     d.click = *c;
-  } else if (noFloor(pw, p)) {
-    return block(Why::NoFloor);
+  } else if (const Why why = noPlace(pw, p); why != Why::NoSupport) {
+    return block(why);
   } else if (needAt(pw, there, q.held, q.creative).item.empty()) {
     return block(Why::Full); // 雪、草：已经有了
   }

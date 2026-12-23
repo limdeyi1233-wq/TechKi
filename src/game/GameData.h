@@ -101,6 +101,7 @@ struct GameData {
   EasyPlaceAt easy;
   SoulAt soul;
   std::size_t hovertextSlot; // Item::appendFormattedHovertext(stack, level, text, showCategory)
+  std::size_t hostingFlag;   // Player 里的一个字节：是不是开这个世界的人（在这台设备上玩的那个）
   std::size_t villagePoi;    // 村庄：POIInstance → 位置（三个 int）；认领数、容量、类型跟在后面，间隔各版本一样
   KnownVtable vtables[48]{}; // 有 RTTI 类名的版本是空的；没用到的是 0
 

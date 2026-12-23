@@ -19,6 +19,7 @@
 //   * Player::setSelectedSlot(int) 0x102039d4（simulateSetItem 0xf42b5a8 里调的）
 //   * Actor+0x1f0 → Level*；*(Actor+0x228) → 位置（玩家是眼睛高度）；*(Actor+0x238) → (pitch, yaw)
 //   * Actor::getDimensionId 0xfd8344c；Actor 虚函数槽 22 = teleportTo（SimulatedPlayer 改写成先停导航）
+//   * Player+0xbe2（一个字节）：是不是开这个世界的人。ServerPlayer 的构造函数第 7 个参数，存档写 “~local_player” 时问的也是它
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -123,6 +124,8 @@ T &field(void *p, std::size_t off) {
     return *reinterpret_cast<T *>(static_cast<char *>(p) + off);
 }
 void *vfn(void *obj, std::size_t slot) { return (*reinterpret_cast<void ***>(obj))[slot]; }
+/** 开这个世界的人（在这台设备上玩的），不是加入进来的朋友。 */
+bool isHosting(void *player) { return field<std::uint8_t>(player, gB->hosting) == 1; }
 bool isAlive(void *p) { return reinterpret_cast<bool (*)(void *)>(vfn(p, gB->in->aliveSlot))(p); }
 
 /** 移动意图换成第 alt 个（0 停下，1 本地方向 x、z），同游戏：先过访问表，不是同一个就析构旧的。 */
@@ -230,6 +233,8 @@ std::recursive_mutex gBotMutex;
 std::vector<Bot> gBots;
 std::uint64_t gTick = 0;
 int gNextAuto = 1;
+std::vector<std::string> gLeft;  // 析构了的假人，下一刻再说「离开了」：关世界时一起析构的不用说
+bool gClosing = false;           // 你自己也析构了：世界关了
 
 void pruneDead() {
     std::erase_if(gBots, [](const Bot &b) { return b.player == nullptr; });
@@ -242,7 +247,7 @@ Bot *findBot(std::string_view name) {
 }
 
 // ---- 面板：/bot 打开。触摸在界面线程、绘制在绘制线程，指令排队到服务器线程（onTick）执行 ----
-std::atomic<void *> gHost{nullptr};  // 最近一次发 /bot 的玩家（ServerPlayer*），析构时清空
+std::atomic<void *> gHost{nullptr};  // 你自己（ServerPlayer*）：发过 /bot 以后才知道，析构时清空
 std::atomic<bool> gPanelOpen{false};
 struct PanelBot {
     std::string name;
@@ -257,6 +262,7 @@ std::vector<PanelBot> gPanelBots;
 std::string gSelected = "all";
 std::vector<lamium::bot::Command> gPanelQueue;
 std::vector<HitBox> gHits;
+std::size_t gChipFrom = 0, gChipNext = 0;  // 假人多了一页放不下：这一页、下一页从第几个开始
 float gPanelRect[4] = {0, 0, 0, 0};
 
 // ---- hook ----
@@ -266,7 +272,9 @@ using TickFn = void (*)(void *snh);
 TickFn gOrigTick = nullptr;
 using DtorFn = void *(*)(void *self);
 DtorFn gOrigDtor = nullptr;
-std::atomic<bool> gEnabled{true};
+std::atomic<bool> gEnabled{true};  // 模组菜单里的开关
+std::atomic<bool> gActive{false};  // enable() 到 disable() 之间
+bool working() { return gEnabled.load(std::memory_order_relaxed) && gActive.load(std::memory_order_relaxed); }
 
 void *simDtorDetour(void *self) {
     {
@@ -274,7 +282,7 @@ void *simDtorDetour(void *self) {
         for (auto &b : gBots) {
             if (b.player == self) {
                 b.player = nullptr;
-                notice("假人 " + b.name + " 离开了");
+                gLeft.push_back(b.name);
             }
         }
     }
@@ -357,11 +365,11 @@ std::string repeatText(int every) {
     return "每 " + std::to_string(every) + " 刻";
 }
 
-// 在一个假人身上做一条指令（Spawn/List/Help 不走这里）
-void apply(Bot &b, const lamium::bot::Command &c, void *host) {
+// 在一个假人身上做一条指令（Spawn/List/Help 不走这里）。返回接在名字后面的一句话，空的不说。
+std::string apply(Bot &b, const lamium::bot::Command &c, void *host) {
     using lamium::bot::Verb;
     void *p = b.player;
-    if (!p) return;
+    if (!p) return {};
     switch (c.verb) {
     case Verb::Kill:
         stopAll(b);
@@ -370,72 +378,63 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
             b.player = nullptr;  // 先从列表里拿掉（析构可能马上来，也可能晚一点）
             call<void>(gB->disconnect, dying);
         }
-        notice("假人 " + b.name + " 已删除");
-        break;
+        return " 已删除";
     case Verb::Tp: {
-        if (!host) break;
+        if (!host) return {};
         // teleportTo 不换维度：你在别的维度时会把它放到它那个维度的同一坐标（可能卡在方块里或掉进虚空）
-        if (dimensionOf(p) != dimensionOf(host)) {
-            notice("假人 " + b.name + " 在别的维度，传送不过来：kill 掉再在这边 spawn，或者让它走传送门");
-            break;
-        }
+        if (dimensionOf(p) != dimensionOf(host))
+            return " 在别的维度，传送不过来：kill 掉再在这边 spawn，或者让它走传送门";
         const Vec3 eye = actorPos(host);
         auto **vt = *reinterpret_cast<void ***>(p);
         using TpFn = void (*)(void *, const Vec3 *, bool, int, int, bool);
         reinterpret_cast<TpFn>(vt[gB->teleportSlot])(p, &eye, true, 0, 1, false);
-        notice("假人 " + b.name + " 传送到你这");
-        break;
+        return " 传送到你这";
     }
     case Verb::Look:
-        if (host) lookLikeHost(p, host);
-        break;
+        if (!host) return {};
+        lookLikeHost(p, host);
+        return " 看向你看的方向";
     case Verb::LookMe:
-        if (host) lookAt(p, actorPos(host));
-        break;
+        if (!host) return {};
+        lookAt(p, actorPos(host));
+        return " 看着你";
     case Verb::Attack:
         b.attackEvery = std::max(0, c.interval);
         if (c.interval == 0) call<bool>(gB->attack, p);
-        notice("假人 " + b.name + "：攻击 " + repeatText(c.interval));
-        break;
+        return "：攻击 " + repeatText(c.interval);
     case Verb::Use:
         b.useEvery = std::max(0, c.interval);
         if (c.interval == 0) doUse(b);
-        notice("假人 " + b.name + "：使用 " + repeatText(c.interval));
-        break;
+        return "：使用 " + repeatText(c.interval);
     case Verb::Jump:
         b.jumpEvery = std::max(0, c.interval);
         if (c.interval == 0) call<bool>(gB->jump, p);
-        break;
+        return "：跳 " + repeatText(c.interval);
     case Verb::Stop:
         stopAll(b);
-        notice("假人 " + b.name + " 停下了");
-        break;
+        return " 停下了";
     case Verb::Move: {
         const Vec3 dir{c.moveX, 0.f, c.moveZ};
         localMove(p, dir);
-        break;
+        return std::string("：一直往") + (c.moveZ > 0 ? "前" : c.moveZ < 0 ? "后" : c.moveX > 0 ? "左" : "右") + "走";
     }
     case Verb::Slot:
         b.slot = c.slot;
         call<void *>(gB->setSelectedSlot, p, c.slot);
-        notice("假人 " + b.name + " 拿第 " + std::to_string(c.slot + 1) + " 格");
-        break;
+        return " 拿第 " + std::to_string(c.slot + 1) + " 格";
     case Verb::Drop:
-        dropSelected(p);
-        break;
+        return dropSelected(p) ? " 丢掉了手上这一组" : " 手上没有东西可丢";
     case Verb::DropAll:
         for (int i = 0; i < 9 && b.player; ++i) {
             call<void *>(gB->setSelectedSlot, b.player, i);
             if (b.player) dropSelected(b.player);
         }
         if (b.player) call<void *>(gB->setSelectedSlot, b.player, b.slot);
-        notice("假人 " + b.name + " 把快捷栏丢光了");
-        break;
+        return " 把快捷栏丢光了";
     case Verb::Respawn:
-        respawn(p);
-        break;
+        return respawn(p) ? " 复活了" : " 没死，不用复活";
     default:
-        break;
+        return {};
     }
 }
 
@@ -464,7 +463,7 @@ void runCommand(void *snh, void *host, const lamium::bot::Command &c) {
             return;
         }
         std::string s = "假人（" + std::to_string(gBots.size()) + "）：";
-        for (const auto &b : gBots) s += b.name + "  ";
+        for (const auto &b : gBots) s += (&b == &gBots.front() ? "" : "  ") + b.name;
         notice(s);
         return;
     }
@@ -496,7 +495,20 @@ void runCommand(void *snh, void *host, const lamium::bot::Command &c) {
     }
     if (c.target == "all") {
         if (gBots.empty()) notice("假人：一个都没有");
-        for (std::size_t i = 0; i < gBots.size(); ++i) apply(gBots[i], c, host);
+        std::vector<std::pair<std::string, std::vector<std::string>>> said;  // 一样的话合在一起说
+        for (std::size_t i = 0; i < gBots.size(); ++i) {
+            const std::string name = gBots[i].name, s = apply(gBots[i], c, host);
+            if (s.empty()) continue;
+            const auto it = std::find_if(said.begin(), said.end(), [&](const auto &e) { return e.first == s; });
+            if (it == said.end()) said.push_back({s, {name}});
+            else it->second.push_back(name);
+        }
+        for (const auto &[s, names] : said) {
+            std::string who;
+            for (const auto &n : names) who += (who.empty() ? "" : "、") + n;
+            if (said.size() == 1 && names.size() > 1) who = "全部 " + std::to_string(names.size()) + " 个";
+            notice("假人 " + who + s);
+        }
         return;
     }
     Bot *b = findBot(c.target);
@@ -504,21 +516,30 @@ void runCommand(void *snh, void *host, const lamium::bot::Command &c) {
         notice("假人：没有叫 " + c.target + " 的（/bot list 看看）");
         return;
     }
-    apply(*b, c, host);
+    if (const auto s = apply(*b, c, host); !s.empty()) notice("假人 " + c.target + s);
+}
+
+/** 朋友发的指令里，回答只能给他看的那些：我们只能画在你的屏幕上，所以还给游戏（他会看到「未知命令」）。 */
+bool onlyAnswers(lamium::bot::Verb v) {
+    using lamium::bot::Verb;
+    return v == Verb::Panel || v == Verb::Help || v == Verb::List || v == Verb::Bad;
 }
 
 void handleDetour(void *snh, void *netId, void *packet) {
-    if (gEnabled.load(std::memory_order_relaxed) && snh && packet) {
+    if (working() && snh && packet) {
         std::string text;
         if (readStdString(static_cast<const char *>(packet) + gB->cmdOff, text)) {
             const auto c = lamium::bot::parse(text);
             if (c.verb != lamium::bot::Verb::None) {
                 using GetPlayerFn = void *(*)(void *, void *, std::uint8_t);
                 const auto sub = *(static_cast<const std::uint8_t *>(packet) + gB->subOff);
-                void *host = reinterpret_cast<GetPlayerFn>(at(gB->getServerPlayer))(snh, netId, sub);
-                if (host) gHost.store(host);
-                runCommand(snh, host, c);
-                return;  // 吞掉：不交给游戏，免得提示「未知命令」
+                void *who = reinterpret_cast<GetPlayerFn>(at(gB->getServerPlayer))(snh, netId, sub);
+                const bool mine = who && isHosting(who);  // 朋友在你的世界里也能发：面板和「我」只认你自己
+                if (mine) gHost.store(who);
+                if (mine || !who || !onlyAnswers(c.verb)) {
+                    runCommand(snh, who, c);
+                    return;  // 吞掉：不交给游戏，免得提示「未知命令」
+                }
             }
         }
     }
@@ -529,6 +550,10 @@ void tickDetour(void *snh) {
     if (gOrigTick) gOrigTick(snh);
     std::lock_guard lock(gBotMutex);
     ++gTick;
+    if (!gClosing)
+        for (const auto &name : gLeft) notice("假人 " + name + " 离开了");
+    gLeft.clear();
+    gClosing = false;
     std::vector<lamium::bot::Command> queued;
     {
         std::lock_guard panel(gPanelMutex);
@@ -537,7 +562,7 @@ void tickDetour(void *snh) {
     for (const auto &c : queued)
         if (void *host = gHost.load()) runCommand(snh, host, c);
     pruneDead();
-    const bool on = gEnabled.load(std::memory_order_relaxed);  // 关掉时不再连续动作，假人还在
+    const bool on = working();  // 关掉时不再连续动作，假人还在
     for (std::size_t i = 0; on && i < gBots.size(); ++i) {
         Bot &b = gBots[i];
         if (b.attackEvery > 0 && b.player && gTick % std::uint64_t(b.attackEvery) == 0) call<bool>(gB->attack, b.player);
@@ -556,15 +581,24 @@ void tickDetour(void *snh) {
 // 自己（发 /bot 的玩家）没了：退出世界之类，面板收起，不再用这个指针
 DtorFn gOrigPlayerDtor = nullptr;
 void *playerDtorDetour(void *self) {
+    if (isHosting(self)) {
+        std::lock_guard lock(gBotMutex);
+        gClosing = true;
+    }
     void *expected = self;
-    if (gHost.compare_exchange_strong(expected, nullptr)) gPanelOpen.store(false);
+    if (gHost.compare_exchange_strong(expected, nullptr)) {
+        gPanelOpen.store(false);
+        std::lock_guard panel(gPanelMutex);
+        gPanelBots.clear();
+        gPanelQueue.clear();
+    }
     return gOrigPlayerDtor ? gOrigPlayerDtor(self) : self;
 }
 
 // ---- 面板按钮 ----
 enum PanelId {
     kClose = 1, kSpawn, kSelAll, kAttack, kAttackHold, kUse, kUseHold, kJump, kFwd, kBack, kLeft, kRight, kStop,
-    kTp, kLook, kLookMe, kDrop, kKill,
+    kTp, kLook, kLookMe, kDrop, kKill, kJumpHold, kRespawn, kDropAll, kMore,
     kSelBot = 100,  // + 第几个假人
     kSlot = 200,    // + 0..8
 };
@@ -582,6 +616,10 @@ void panelPress(int id) {
     }
     if (id == kSelAll) {
         gSelected = "all";
+        return;
+    }
+    if (id == kMore) {
+        gChipFrom = gChipNext;
         return;
     }
     if (id >= kSelBot && id < kSlot) {
@@ -606,6 +644,9 @@ void panelPress(int id) {
     case kUse: c.verb = Verb::Use; break;
     case kUseHold: toggle(Verb::Use, sel ? sel->use : 0); break;
     case kJump: c.verb = Verb::Jump; break;
+    case kJumpHold: toggle(Verb::Jump, sel ? sel->jump : 0); break;
+    case kRespawn: c.verb = Verb::Respawn; break;
+    case kDropAll: c.verb = Verb::DropAll; break;
     case kFwd: c.verb = Verb::Move; c.moveZ = 1.f; break;
     case kBack: c.verb = Verb::Move; c.moveZ = -1.f; break;
     case kLeft: c.verb = Verb::Move; c.moveX = 1.f; break;
@@ -667,6 +708,34 @@ float textWidth(std::string_view text, float size) {
     return w;
 }
 
+/** 一行放不下的分成几行，能在空格处断开就在空格处断开。 */
+std::vector<std::string> wrapText(const std::string &s, float width, float size) {
+    std::vector<std::string> out;
+    std::string line;
+    std::size_t space = std::string::npos;  // 这一行里最后一个空格
+    for (std::size_t i = 0; i < s.size();) {
+        std::size_t n = 1;
+        while (i + n < s.size() && (static_cast<unsigned char>(s[i + n]) & 0xC0) == 0x80) ++n;
+        const std::string ch = s.substr(i, n);
+        i += n;
+        if (!line.empty() && textWidth(line + ch, size) > width) {
+            std::string rest;
+            if (ch != " " && space != std::string::npos && space > 0) {
+                rest = line.substr(space + 1);
+                line.resize(space);
+            }
+            out.push_back(std::move(line));
+            line = std::move(rest);
+            space = std::string::npos;
+            if (ch == " ") continue;
+        }
+        if (ch == " ") space = line.size();
+        line += ch;
+    }
+    out.push_back(std::move(line));
+    return out;
+}
+
 bool hookAt(std::uintptr_t va, void *detour, void *orig) {
     return pl::memory::hook(reinterpret_cast<pl::memory::FuncPtr>(at(va)), reinterpret_cast<pl::memory::FuncPtr>(detour),
                             reinterpret_cast<pl::memory::FuncPtr *>(orig)) == 0;
@@ -709,11 +778,14 @@ public:
             })
             .registerModule();
         if (!registered) mSelf.getLogger().warn("Mod Menu module not registered");
+        gActive = true;
         if (!mRunning.exchange(true)) mWorker = std::thread([this] { drawLoop(); });
         return true;
     }
 
     bool disable() {
+        gActive = false;
+        gPanelOpen = false;  // 画面没了，不能再吞那一块的触摸
         mRunning = false;
         if (mWorker.joinable()) mWorker.join();
         pl::modmenu::unregisterModule(kModuleId);
@@ -746,12 +818,15 @@ private:
         out.push_back(std::move(c));
     }
 
+    static float panelWidth(float W) { return std::min(W * 0.46f, 820.f); }
+    static float panelLeft(float W) { return W - panelWidth(W) - 20.f; }
+
     // 在 gPanelMutex 里调用：画面板，同时记下每个按钮的位置给触摸用
     static void buildPanel(std::vector<Cmd> &out, float W, float H) {
         constexpr std::uint32_t kBg = 0xD8101418u, kBtn = 0xFF2A3340u, kOn = 0xFF2F7FD0u, kRed = 0xFF8A2A2Au,
                                 kText = 0xFFFFFFFFu, kDim = 0xFFB8C0CCu;
-        const float pw = std::min(W * 0.46f, 820.f);
-        const float px = W - pw - 20.f, py = H * 0.10f;
+        const float pw = panelWidth(W);
+        const float px = panelLeft(W), py = H * 0.10f;
         const float pad = 12.f, gap = 8.f;
         const float bh = std::clamp(H * 0.07f, 40.f, 72.f);
         const float fs = bh * 0.42f;
@@ -773,23 +848,37 @@ private:
         text(body, px + pad, y + bh * 0.5f + fs * 0.36f, std::string("TechKi 假人 ") + kVersion, kDim, fs * 0.9f);
         button(px + pw - pad - bh * 1.8f, y, bh * 1.8f, bh * 0.85f, "关闭", kClose, kRed);
         y += bh * 0.85f + gap;
-        // 选假人
+        // 选假人：最多三行，放不下的翻页（下面的按钮不能挤出屏幕）
         {
-            float x = px + pad;
+            const float left = px + pad, right = px + pw - pad;
+            float x = left;
+            int row = 0;
+            auto width = [&](const std::string &label) { return std::min(textWidth(label, fs) + 2 * pad, right - left); };
+            auto fits = [&](float w) { return x + w <= right || x == left; };
             auto chip = [&](const std::string &label, int id, bool on) {
-                const float w = textWidth(label, fs) + 2 * pad;
-                if (x + w > px + pw - pad) {
-                    x = px + pad;
-                    y += bh * 0.8f + gap;
+                const float w = width(label);
+                if (!fits(w)) {
+                    x = left;
+                    ++row;
                 }
-                button(x, y, w, bh * 0.8f, label, id, on ? kOn : kBtn);
+                button(x, y + float(row) * (bh * 0.8f + gap), w, bh * 0.8f, label, id, on ? kOn : kBtn);
                 x += w + gap;
             };
+            const float tail = width("更多") + gap + width("＋ 生成");
+            const std::size_t n = std::min<std::size_t>(gPanelBots.size(), kSlot - kSelBot);
+            if (gChipFrom >= n) gChipFrom = 0;
             chip("全部", kSelAll, !sel);
-            for (std::size_t i = 0; i < gPanelBots.size() && i < 20; ++i)
+            std::size_t i = gChipFrom;
+            for (; i < n; ++i) {
+                const float w = width(gPanelBots[i].name);
+                if (row == 2 && x + w + gap + tail > right && x != left) break;    // 最后一行留出「更多」「＋ 生成」
+                if (row == 1 && !fits(w) && left + w + gap + tail > right) break;  // 换到最后一行也放不下
                 chip(gPanelBots[i].name, kSelBot + int(i), sel == &gPanelBots[i]);
+            }
+            gChipNext = i < n ? i : 0;
+            if (gChipFrom > 0 || i < n) chip("更多", kMore, false);
             chip("＋ 生成", kSpawn, false);
-            y += bh * 0.8f + gap;
+            y += float(row + 1) * (bh * 0.8f + gap);
         }
         // 动作
         const float bw5 = (pw - 2 * pad - 4 * gap) / 5.f;
@@ -801,13 +890,23 @@ private:
             }
             y += bh + gap;
         };
-        const bool atk = sel && sel->attack == 1, use = sel && sel->use == 1;
+        const bool atk = sel && sel->attack == 1, use = sel && sel->use == 1, jmp = sel && sel->jump == 1;
         row5({{"攻击", kAttack, false}, {"连续攻击", kAttackHold, atk}, {"使用", kUse, false}, {"连续使用", kUseHold, use},
               {"跳", kJump, false}});
         row5({{"前进", kFwd, false}, {"后退", kBack, false}, {"左移", kLeft, false}, {"右移", kRight, false},
               {"停下", kStop, false}});
         row5({{"传送到我", kTp, false}, {"看准星", kLook, false}, {"看我", kLookMe, false}, {"丢一组", kDrop, false},
               {"删除", kKill, false}});
+        {
+            const float bw3 = (pw - 2 * pad - 2 * gap) / 3.f;
+            float x = px + pad;
+            for (const auto &[label, id, on] : std::initializer_list<std::tuple<const char *, int, bool>>{
+                     {"连续跳", kJumpHold, jmp}, {"复活", kRespawn, false}, {"丢光快捷栏", kDropAll, false}}) {
+                button(x, y, bw3, bh * 0.8f, label, id, on ? kOn : kBtn);
+                x += bw3 + gap;
+            }
+            y += bh * 0.8f + gap;
+        }
         // 快捷栏
         {
             const float bw9 = (pw - 2 * pad - 8 * gap) / 9.f;
@@ -860,14 +959,21 @@ private:
                 const float H = surface.height > 0 ? surface.height : 1080.0f;
                 const float W = surface.width > 0 ? surface.width : 1920.0f;
                 if (!lines.empty()) {
+                    const float size = std::clamp(H * 0.026f, 24.f, 48.f), step = size * 1.25f;  // 高分屏上 24 太小
                     const float y0 = H * 0.42f;
-                    float w = std::min(W * (panel ? 0.45f : 0.6f), 900.0f);
-                    for (const auto &l : lines) w = std::max(w, textWidth(l, 24) + 24.f);
-                    rect(cmds, 12, y0 - 30, std::min(w, W - 24.f), 30.f * float(lines.size()) + 14.f, 0x99000000u, 10);
+                    const float room = (panel ? panelLeft(W) - 24.f : W - 24.f) - 12.f;  // 不伸到面板下面
+                    std::vector<std::string> rows;
+                    for (const auto &l : lines)
+                        for (auto &r : wrapText(l, room - 24.f, size)) rows.push_back(std::move(r));
+                    const std::size_t most = std::size_t(std::max(1.f, (H - y0) / step));
+                    if (rows.size() > most) rows.erase(rows.begin(), rows.end() - std::ptrdiff_t(most));
+                    float w = 0;
+                    for (const auto &r : rows) w = std::max(w, textWidth(r, size) + 24.f);
+                    rect(cmds, 12, y0 - step, std::min(w, room), step * float(rows.size()) + size * 0.6f, 0x99000000u, 10);
                     float y = y0;
-                    for (auto &l : lines) {
-                        text(cmds, 24, y, std::move(l), 0xFFFFE08Au, 24);
-                        y += 30;
+                    for (auto &r : rows) {
+                        text(cmds, 24, y, std::move(r), 0xFFFFE08Au, size);
+                        y += step;
                     }
                 }
                 if (panel) {

@@ -183,6 +183,54 @@ def imm(op):
     return int(op.split('#')[-1].rstrip(']!'), 16)
 
 
+def vtable_set_by(lib, dtor):
+    """The vtable a destructor puts back first (adrp + add)."""
+    ins = lib.dis(dtor, 40)
+    for k, x in enumerate(ins):
+        if x.mnemonic == 'adrp':
+            reg = x.op_str.split(',')[0]
+            for y in ins[k + 1:k + 6]:
+                if y.mnemonic == 'add' and y.op_str.startswith(f'{reg}, {reg}, #'):
+                    return imm(x.op_str) + imm(y.op_str)
+    return None
+
+
+def follow_flag(lib, fn, reg, n):
+    """Follows a bool argument through the first n instructions of fn: the offsets in an object it is stored to as a
+    byte, and the functions it is handed to in w4."""
+    regs, kept, handed = {reg}, [], []
+    for i in lib.dis(fn, n):
+        ops, mn = i.op_str.split(', '), i.mnemonic
+        if mn in ('bl', 'blr'):
+            if mn == 'bl' and 'w4' in regs:
+                handed.append(int(i.op_str[1:], 16))
+            regs = {x for x in regs if int(x[1:]) >= 19}  # the others do not live through a call
+        elif mn in ('strb', 'sturb'):
+            if ops[0] in regs and '[sp' not in i.op_str and '[x29' not in i.op_str:
+                kept.append(imm(i.op_str))
+        elif mn in ('mov', 'and') and len(ops) >= 2 and ops[1] in regs and (len(ops) == 2 or ops[2] == '#1'):
+            regs.add(ops[0])
+        elif not mn.startswith(('st', 'cb', 'tb', 'cm', 'ccm', 'fcm', 'tst', 'b.', 'ret')) and mn != 'b':
+            for d in ops[:2] if mn.startswith('ldp') else ops[:1]:
+                regs.discard('w' + d[1:])
+    return kept, handed
+
+
+def saved_as_local(lib, flag):
+    """Is the byte at +flag asked (through a getter, or right there) by code around "~local_player"?"""
+    at = lib.va_of_off(lib.data.find(b'~local_player\0'))
+    for ref in lib.adrp_add_refs(at):
+        lo = lib.func_start(ref)
+        for i in lib.dis(min(lo, ref - 0x400), 1200):
+            if i.mnemonic == 'ldrb' and i.op_str.endswith(f'#{flag:#x}]'):
+                return True
+            if i.mnemonic == 'bl' and lib.text_va <= int(i.op_str[1:], 16) < lib.text_va + lib.text_size:
+                got = lib.dis(int(i.op_str[1:], 16), 2)
+                if len(got) == 2 and got[0].op_str == f'w0, [x0, #{flag:#x}]' and got[1].mnemonic == 'ret':
+                    return True
+    return False
+
+
 VT_OVERRIDE = {}
 
 
@@ -529,6 +577,21 @@ def main():
     print('Actor: position at *(+%#x), rotation at *(+%#x)' % (r['pos'], r['rot']))
     notes.append('check: position member is a guess from the getter next to getRotation (1.26.66: +0x228 / +0x238)')
 
+    # Player: does it play on this device? ServerPlayer's constructor is told as its 7th argument (w6), hands that on
+    # to Player's (w4), and Player keeps it in a byte.
+    ctor = [f for f in {lib.func_start(x) for x in lib.adrp_add_refs(vtable_set_by(lib, r['player_dtor']))}
+            if f != r['player_dtor']]
+    need(len(ctor) == 1, 'ServerPlayer constructor')
+    handed = [t for t in follow_flag(lib, ctor[0], 'w6', 60)[1]]
+    need(len(handed) == 1, 'Player constructor')
+    kept = follow_flag(lib, handed[0], 'w4', 700)[0]
+    need(len(kept) == 1, 'the byte the hosting flag is kept in')
+    r['hosting'] = kept[0]
+    print('Player: hosts this world at +%#x' % r['hosting'])
+    saved = saved_as_local(lib, r['hosting'])
+    notes.append('check: the hosting flag +%#x is %sasked where the game picks "~local_player" for a save' % (
+        r['hosting'], '' if saved else 'NOT '))
+
     # what the bot does itself for the inlined methods (bot/BotMod.cpp Inlined), read from their binding lambdas
     inl = None
     if any(r[k] == 0 for k in ('stop_moving', 'stop_using_item', 'stop_interacting', 'drop_selected', 'respawn')):
@@ -593,8 +656,9 @@ def main():
             '    "%s",' % r['note'][16:].hex(),
             '    %#x,' % r['note_va'],
             *wrap(['%#x' % r[f] if r[f] else '0' for f in fields]),
-            '    %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22, %s,' % (
+            '    %#x, %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22, %s,' % (
                 r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot'],
+                r['hosting'],
                 f'&kInlined_{ident}' if inl else 'nullptr'),
             '};', '', '}  // namespace techki::bot']
     put_file(version, 'Bot.h', out, write)

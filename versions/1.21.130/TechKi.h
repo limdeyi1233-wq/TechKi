@@ -38,6 +38,7 @@ inline constexpr GameData kGame_1_21_130 = {
                           0xe9c8e98, 0xe9c8ecc, 0xe9c8eec, 0xe9c8bc0, 0xe9c8b9c},
     },
     .hovertextSlot = 55,
+    .hostingFlag = 0xb8a,
     .villagePoi = 0x80,
 };
 

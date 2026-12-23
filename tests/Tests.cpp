@@ -2654,6 +2654,12 @@ static void testBot() {
   CHECK(parse("/bot a dance").verb == Verb::Bad);
   CHECK(parse("/bot a").verb == Verb::Bad);
   CHECK(validName("Bot_1") && !validName("") && !validName("a b"));
+  // A word of the commands as a name: /bot list attack would be a list, never an order to it.
+  for (const char *word : {"all", "全部", "list", "列表", "help", "spawn", "生成", "panel", "面板"}) {
+    CHECK(!validName(word));
+    CHECK(parse(std::string("/bot spawn ") + word).verb == Verb::Bad);
+  }
+  CHECK(validName("listener") && parse("/bot listener attack").target == "listener");
 }
 
 
@@ -3465,6 +3471,16 @@ static void testOwnPlayer() {
       CHECK(own.tick(&host, away ? 500.f : 0.f, t));
       CHECK(!own.tick(&friend1, 4, t));
     }
+  }
+  { // The game marks the host: nothing else counts, wherever anyone stands and however long the host is gone.
+    OwnPlayer own;
+    CHECK(own.tick(&friend1, 0, t0)); // not seen yet that players are marked
+    CHECK(own.tick(&host, 500, t0 + 50ms, true));
+    for (int i = 2; i < 200; i++) CHECK(!own.tick(&friend1, 0, t0 + i * 1s));
+    CHECK(own.player() == &host);
+    CHECK(own.tick(&again, -1, t0 + 300s, true)); // another world: at once
+    CHECK(own.player() == &again);
+    CHECK(!own.tick(&host, 0, t0 + 301s)); // a friend at the address the old host had
   }
   { // Another world: the new host once the first picture is drawn, and without a picture after a minute.
     OwnPlayer own;

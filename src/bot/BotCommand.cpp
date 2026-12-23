@@ -58,7 +58,9 @@ std::size_t utf8Length(std::string_view s) {
 
 bool validName(std::string_view name) {
     if (name.empty() || utf8Length(name) > 16) return false;
-    if (name == "all" || name == "全部") return false;
+    if (is(name, {"all", "全部"})) return false;
+    // 这些写在名字的位置会当成指令，叫这个名字的假人就指挥不了
+    if (is(name, {"panel", "面板", "help", "帮助", "?", "list", "列表", "spawn", "生成", "召唤"})) return false;
     for (unsigned char ch : name)
         if (ch < 0x21 || ch == 0x7f || ch == '"' || ch == '\\' || ch == '@') return false;
     return true;
@@ -86,7 +88,7 @@ Command parse(std::string_view text) {
         if (w.size() >= 3) {
             if (!validName(w[2])) {
                 c.verb = Verb::Bad;
-                c.error = "名字不行：1~16 个字，不能有空格和 @，也不能叫 all";
+                c.error = "名字不行：1~16 个字，不能有空格和 @，也不能叫 all、list 这些指令里的词";
                 return c;
             }
             c.name = std::string(w[2]);
@@ -99,7 +101,7 @@ Command parse(std::string_view text) {
     }
     if (w.size() < 3) {
         c.verb = Verb::Bad;
-        c.error = "用法：/bot 名字 动作（输 /bot 看全部动作）";
+        c.error = "用法：/bot 名字 动作（/bot help 看全部动作）";
         return c;
     }
     c.target = std::string(w[1]);
@@ -150,7 +152,7 @@ Command parse(std::string_view text) {
         }
     } else {
         c.verb = Verb::Bad;
-        c.error = "不认识的动作：" + std::string(v) + "（输 /bot 看全部动作）";
+        c.error = "不认识的动作：" + std::string(v) + "（/bot help 看全部动作）";
     }
     return c;
 }

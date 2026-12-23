@@ -39,7 +39,7 @@ struct Command {
     std::string error;
 };
 
-// 名字：1~16 个字，不能有空格，不能叫 all
+// 名字：1~16 个字，不能有空格，不能叫 all、list 这些指令里的词
 bool validName(std::string_view name);
 
 Command parse(std::string_view text);

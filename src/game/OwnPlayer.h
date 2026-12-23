@@ -16,10 +16,16 @@ public:
 
   /**
    * Player p ticks, away blocks from where this device's player stands (negative: that is not known now). True when p
-   * is the one: the first to tick in a world is, until it is gone for two seconds and another stands where this
+   * is the one. hosts: the game has it marked as the one who opened this world, which settles it. Should no player ever
+   * be marked: the first to tick in a world is, until it is gone for two seconds and another stands where this
    * device's player does, or another has been clearly nearer to there for a while.
    */
-  bool tick(const void *p, float away, Clock::time_point now) {
+  bool tick(const void *p, float away, Clock::time_point now, bool hosts = false) {
+    if (hosts) {
+      mMarked = true;
+      return take(p, away, now);
+    }
+    if (mMarked) return false;
     if (p == mPlayer) {
       mLast = now;
       mAway = away;
@@ -55,6 +61,7 @@ private:
     return true;
   }
 
+  bool mMarked = false; // the game marks the one who hosts
   const void *mPlayer = nullptr;
   float mAway = -1;
   Clock::time_point mLast{};

@@ -61,6 +61,7 @@ int testVersions() {
   CHECK(std::string_view(gameDataOrNearest().name) == "1.26.66");
   std::set<std::string_view> seen;
   std::set<std::uintptr_t> ticks, upfcs, regions;
+  std::map<std::string_view, std::size_t> hosting;
   for (const auto *g : packagedGames()) {
     CHECK(names.count(g->name) == 1);
     seen.insert(g->name);
@@ -97,6 +98,8 @@ int testVersions() {
     CHECK(o.gameModeSlots[2] == o.survivalSlots[2] && o.gameModeSlots[5] == o.survivalSlots[5]);
     upfcs.insert(o.upfc);
     CHECK(g->hovertextSlot == 54 || g->hovertextSlot == 55);
+    CHECK(g->hostingFlag > 0xb00 && g->hostingFlag < 0xc80);
+    hosting[g->name] = g->hostingFlag;
     // 没有 RTTI 的版本才有虚表表；表里不能有重复的名字或地址
     std::set<std::string_view> classes;
     std::set<std::uintptr_t> vas;
@@ -124,6 +127,7 @@ int testVersions() {
                           b->attack, b->useItemInSlot, b->interact, b->disconnect, b->lookAt, b->playerDtor})
       CHECK(code(va));
     CHECK(data(b->simVt) && b->rot == b->pos + 0x10 && b->teleportSlot == 22);
+    CHECK(b->hosting == hosting[b->version]); // 和本体用的是同一个字节
     CHECK(b->in ? !b->localMove && !b->respawn : b->localMove && b->stopMoving && b->respawn);
     handles.insert(b->handle);
   }

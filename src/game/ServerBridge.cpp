@@ -2733,7 +2733,9 @@ float fromOwnPlace(void *self) {
 void serverTick(void *self) {
   const auto now = Clock::now();
   if (gCode.botVt && rd(reinterpret_cast<std::uintptr_t>(self)) == gCode.botVt) return;
-  if (!S.own.tick(self, fromOwnPlace(self), now)) return; // a friend in this world
+  const auto *game = gameData();
+  const bool hosts = game && game->hostingFlag && static_cast<const std::uint8_t *>(self)[game->hostingFlag] == 1;
+  if (!S.own.tick(self, fromOwnPlace(self), now, hosts)) return; // a friend in this world
   countTick(now);
   if (self != S.player) {
     S.player = self;

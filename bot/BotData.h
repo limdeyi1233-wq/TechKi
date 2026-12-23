@@ -30,7 +30,9 @@ struct Build {
     std::uintptr_t handle, getServerPlayer, onTick, create, simDtor, simVt, setSelectedSlot, getDim;
     std::uintptr_t jump, localMove, stopMoving, attack, useItemInSlot, interact, stopDestroying, stopInteracting,
         stopUsingItem, dropSelected, disconnect, respawn, lookAt, playerDtor;
-    std::size_t snhLevel, levelGetNec, necOff, subOff, cmdOff, pos, rot, teleportSlot;
+    std::size_t snhLevel, levelGetNec, necOff, subOff, cmdOff, pos, rot;
+    std::size_t hosting;  // Player 里的一个字节：是不是开这个世界的人（在这台设备上玩的那个）
+    std::size_t teleportSlot;
     const Inlined *in;  // 非空：stopMoving 等为 0 的那些按它自己做；getDim 返回 DimensionType 的地址
 };
 

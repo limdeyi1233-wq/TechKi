@@ -53,7 +53,7 @@ namespace {
 using techki::bot::Build;
 using techki::bot::Inlined;
 
-constexpr const char *kVersion = "1.4.1";
+constexpr const char *kVersion = "1.5.0";
 constexpr const char *kModuleId = "techki.bot";
 
 constexpr float kEyeHeight = 1.62f;

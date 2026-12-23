@@ -3587,6 +3587,8 @@ private:
           switch (n->why) {
           case schematic::easy::Why::WrongItem:
             t += "这一格要" + schematic::displayName(n->item, s.chineseNames);
+            if (s.easyPick && !game::server::carries(n->item).value_or(true))
+              t += game::server::creativeMode() ? "，这个版本的游戏里没有它" : "，背包里没有";
             break;
           case schematic::easy::Why::NoSupport: t += "这一格旁边没有能贴着放的方块"; break;
           case schematic::easy::Why::NoFloor: t += "这一格下面要先有方块（铁轨、红石线这类放不到空中）"; break;
@@ -3610,11 +3612,16 @@ private:
             t += "床头朝人面朝的方向放，面朝" + (dir.empty() ? std::string("床头那边") : dir) + "再点（不然床头会进别的格子）";
             break;
           }
+          case schematic::easy::Why::Stand:
+            t += "现在这样放方向会错，" + n->item + "再放";
+            break;
           case schematic::easy::Why::WantsAir: t += "投影里这一格是空的"; break;
           case schematic::easy::Why::WantsLiquid:
             t += "投影里这一格是" + std::string(n->item.find("lava") != std::string::npos ? "岩浆" : "水");
             break;
           case schematic::easy::Why::Turned: t = "轻松放置：" + where + "旁边没有合适的面，方向可能和投影不一样"; break;
+          case schematic::easy::Why::Sneak: t += "要贴着点了会打开的方块（箱子、漏斗……）放，蹲下再放"; break;
+          case schematic::easy::Why::NoFace: t += "现在放方向会错，它的" + n->item + "先要有方块"; break;
           case schematic::easy::Why::InBody: t = "轻松放置：" + where + "你站在这一格里，走开一点就能放"; break;
           case schematic::easy::Why::Refused: t = "轻松放置：" + where + "游戏不让放（有生物挡着，或者够不着）"; break;
           case schematic::easy::Why::Full: t += "这一格已经放够了，再点就多了"; break;

@@ -258,6 +258,218 @@ void reasons() {
   CHECK(at(0, 0, 1) && !at(0, 0, -1) && !at(0, -1, 0));
 }
 
+/** 人站在 (x, z)、脚在 feet 高、面朝 yaw。 */
+Stance standAt(float x, float feet, float z, float yaw) {
+  Stance s;
+  s.known = true;
+  s.yaw = yaw;
+  const float box[6] = {x - 0.3f, feet, z - 0.3f, x + 0.3f, feet + 1.8f, z + 0.3f};
+  std::copy(box, box + 6, s.box);
+  return s;
+}
+
+/** 方向看人怎么站的方块（数字是 1.26.66 自己算出来的）：该面朝哪边、站在上面还是下面。 */
+void stances() {
+  // 面朝南、西、北、东时哪几个放得对（离得远，不算上面下面）
+  const auto sides = [](const BlockSpec &b) {
+    std::string out;
+    for (int q = 0; q < 4; q++)
+      if (looksRight(lookFor(b), standAt(5, 0, 0.5f, float(q * 90)), {0, 0, 0})) out += "SWNE"[q];
+    return out;
+  };
+  using St = StateMap;
+  const auto card = [](const char *side) { return St{{"minecraft:cardinal_direction", std::string(side)}}; };
+  CHECK(sides(block("stone")) == "SWNE" && sides(block("oak_log", {{"pillar_axis", "x"s}})) == "SWNE");
+  CHECK(sides(block("chest", card("north"))) == "S" && sides(block("furnace", card("east"))) == "W");
+  CHECK(sides(block("campfire", card("north"))) == "N" && sides(block("calibrated_sculk_sensor", card("east"))) == "E");
+  CHECK(sides(block("anvil", card("east"))) == "S" && sides(block("damaged_anvil", card("north"))) == "E");
+  CHECK(sides(block("oak_door", card("west"))) == "S" && sides(block("wooden_door", card("south"))) == "E");
+  CHECK(sides(block("oak_fence_gate", card("west"))) == "E" && sides(block("unpowered_repeater", card("south"))) == "N");
+  CHECK(sides(block("oak_stairs", {{"weirdo_direction", 2}, {"upside_down_bit", 0}})) == "S");
+  CHECK(sides(block("oak_stairs", {{"weirdo_direction", 0}, {"upside_down_bit", 1}})) == "E");
+  CHECK(sides(block("oak_trapdoor", {{"direction", 3}, {"upside_down_bit", 0}})) == "S");
+  CHECK(sides(block("beehive", {{"direction", 2}})) == "S" && sides(block("lab_table", {{"direction", 1}})) == "W");
+  CHECK(sides(block("grindstone", {{"attachment", "standing"s}, {"direction", 2}})) == "S");
+  CHECK(sides(block("grindstone", {{"attachment", "side"s}, {"direction", 2}})) == "SWNE"); // 看点的是哪面墙
+  CHECK(sides(block("cocoa", {{"direction", 2}})) == "SWNE" && sides(block("tripwire_hook", {{"direction", 2}})) == "SWNE");
+  CHECK(sides(block("barrel", {{"facing_direction", 2}})) == "S" && sides(block("piston", {{"facing_direction", 2}})) == "N");
+  CHECK(sides(block("observer", {{"minecraft:facing_direction", "south"s}})) == "S");
+  CHECK(sides(block("hopper", {{"facing_direction", 2}})) == "SWNE" && sides(block("ladder", {{"facing_direction", 2}})) == "SWNE");
+  CHECK(sides(block("red_glazed_terracotta", {{"facing_direction", 3}})) == "N");
+  CHECK(sides(block("crafter", {{"orientation", "north_up"s}})) == "S" && sides(block("crafter", {{"orientation", "up_north"s}})) == "");
+  CHECK(sides(block("lever", {{"lever_direction", "up_north_south"s}})) == "SN" &&
+        sides(block("lever", {{"lever_direction", "down_east_west"s}})) == "WE" && sides(block("lever", {{"lever_direction", "north"s}})) == "SWNE");
+  CHECK(sides(block("standing_sign", {{"ground_sign_direction", 8}})) == "S" && sides(block("standing_sign", {{"ground_sign_direction", 9}})) == "");
+  CHECK(sides(block("oak_hanging_sign", {{"hanging", 1}, {"attached_bit", 0}, {"facing_direction", 2}})) == "S" &&
+        sides(block("oak_hanging_sign", {{"hanging", 0}, {"attached_bit", 0}, {"facing_direction", 3}})) == "SWNE");
+  CHECK(sides(block("oak_hanging_sign", {{"hanging", 1}, {"attached_bit", 1}, {"ground_sign_direction", 4}, {"facing_direction", 2}})) == "E");
+
+  // 四十五度那条线：两边各留两度
+  const auto south = lookFor(block("chest", card("north")));
+  CHECK(looksRight(south, standAt(5, 0, 5, 42), {0, 0, 0}) && !looksRight(south, standAt(5, 0, 5, 44), {0, 0, 0}) &&
+        !looksRight(south, standAt(5, 0, 5, 46), {0, 0, 0}) && looksRight(south, standAt(5, 0, 5, -42), {0, 0, 0}) &&
+        looksRight(south, standAt(5, 0, 5, 360), {0, 0, 0}) && looksRight(south, standAt(5, 0, 5, -722), {0, 0, 0}));
+  CHECK(looksRight(south, Stance{}, {0, 0, 0})); // 不知道怎么站的：不拦
+
+  // 朝上、朝下的：站在它上面、下面（离它一格半以内）；朝旁边的反过来，不能站在上面、下面
+  const auto up = lookFor(block("piston", {{"facing_direction", 1}})), down = lookFor(block("barrel", {{"facing_direction", 0}}));
+  const auto side = lookFor(block("dropper", {{"facing_direction", 2}}));
+  const Vec3i t{0, 0, 0};
+  CHECK(looksRight(up, standAt(1.9f, 0.5f, 0.5f, 77), t) && !looksRight(up, standAt(2.1f, 0.5f, 0.5f, 77), t) &&
+        !looksRight(up, standAt(1.0f, 0.0f, 0.5f, 77), t));
+  CHECK(looksRight(down, standAt(0.5f, -2, 0.5f, 0), t) && !looksRight(down, standAt(0.5f, -1.8f, 0.5f, 0), t) &&
+        !looksRight(down, standAt(0.5f, 1, 0.5f, 0), t));
+  CHECK(looksRight(side, standAt(0.5f, 0, -1, 0), t) && !looksRight(side, standAt(0.5f, 1, -0.5f, 0), t) &&
+        looksRight(side, standAt(0.5f, 1, -1.2f, 0), t) && !looksRight(side, standAt(0.5f, 0, -1, 90), t));
+  CHECK((looksRight(lookFor(block("observer", {{"minecraft:facing_direction", "down"s}})), standAt(0.5f, 1, 0.5f, 0), t)));
+  CHECK((looksRight(lookFor(block("observer", {{"minecraft:facing_direction", "up"s}})), standAt(0.5f, -3, 0.5f, 0), t)));
+  CHECK((looksRight(lookFor(block("crafter", {{"orientation", "up_north"s}})), standAt(0.5f, 1, 0.5f, 0), t)));
+
+  CHECK((sideHint(block("oak_stairs", {{"weirdo_direction", 2}, {"upside_down_bit", 1}})) == "上面或旁边"));
+  CHECK((sideHint(block("torch", {{"torch_facing_direction", "west"s}})) == "西边"));
+  CHECK((sideHint(block("stone_button", {{"facing_direction", 1}})) == "下面" && sideHint(block("stone_button", {{"facing_direction", 4}})) == "东边"));
+  CHECK((sideHint(block("oak_log", {{"pillar_axis", "y"s}})) == "上面或下面"));
+
+  // 该怎么站的话
+  CHECK(standHint(south, standAt(5, 0, 5, 90), t) == "面朝南");
+  CHECK(standHint(up, standAt(5, 0, 5, 90), t) == "站到它上面（离它一格以内）" && standHint(down, standAt(5, 0, 5, 90), t).starts_with("从它下面"));
+  CHECK(standHint(side, standAt(0.5f, 1, 0.5f, 90), t) == "面朝南，离它两格远（太近会朝上、朝下）");
+  CHECK((standHint(lookFor(block("lever", {{"lever_direction", "up_north_south"s}})), standAt(5, 0, 5, 90), t) == "面朝南或北"));
+  CHECK((standHint(lookFor(block("standing_sign", {{"ground_sign_direction", 9}})), standAt(5, 0, 5, 90), t) == "面朝南偏西"));
+
+  // 放的时候：服务器上（改不了方向）站得不对就先不放，说该怎么站；单人会替人改，照放；「防止放错」关着也照放
+  static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal = {block("chest", card("north")), block("oak_log", {{"pillar_axis", "x"s}}), block("stone")};
+  Query q;
+  q.held = "minecraft:chest";
+  q.ray = {{0, 0, 0}};
+  int what = 0;
+  const ExpectedFn expected = [&](int x, int y, int z) { return x || y || z ? -1 : what; };
+  const WorldFn world = [&](int, int y, int) -> WorldBlock { return {y == -1 ? &kStone : &kAirName, &kNoStates}; };
+  q.stance = standAt(0.5f, 0, 3, 180); // 面朝北
+  q.canFix = false;
+  auto d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Block && d.why == Why::Stand && d.hint == "面朝南");
+  q.canFix = true;
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect);
+  q.canFix = false, q.protect = false;
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect);
+  q.protect = true, q.redirectOnly = true; // 对着空中点的：不拦，只是不替人放
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Vanilla && d.why == Why::Stand);
+  q.stance.yaw = 5;
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect);
+  // 横着的原木，旁边没有能贴的：不放一个竖着的，说哪边要先有方块；关着「防止放错」时自己点的照放，看着就放的还是不放
+  what = 1, q.held = "minecraft:oak_log", q.redirectOnly = false;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Block && d.why == Why::NoFace && d.hint == "东边或西边");
+  q.protect = false;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && !d.click.exact);
+  q.untapped = q.redirectOnly = true;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Vanilla && d.why == Why::NoFace);
+  q.canFix = true;
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect);
+}
+
+/** 漏斗朝着箱子：站着点箱子会打开它，要蹲下；服务器上站着时不放一个朝下的。 */
+void crouching() {
+  static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone", kChest = "minecraft:chest";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal = {block("hopper", {{"facing_direction", 5}}), block("stone_button", {{"facing_direction", 4}}), block("air")};
+  int what = 0;
+  const ExpectedFn expected = [&](int x, int y, int z) { return x || y || z ? -1 : what; };
+  const WorldFn world = [&](int x, int y, int z) -> WorldBlock {
+    return {y == -1 ? &kStone : x == 1 && !y && !z ? &kChest : &kAirName, &kNoStates}; // 东边是箱子
+  };
+  Query q;
+  q.held = "minecraft:hopper";
+  q.ray = {{0, 0, 0}};
+  q.canFix = false;
+  auto d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Block && d.why == Why::Sneak);
+  q.sneaking = true;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.exact && d.click.support.x == 1 && d.click.face == 4);
+  q.sneaking = false, q.sneakClicks = true; // 「站立不互动」：当作蹲着
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.exact && d.click.support.x == 1);
+  q.held.clear(); // 空手：先换成漏斗，不说「旁边没有能贴着放的」
+  q.airPlace = false;
+  CHECK(decide(q, pal, expected, world).wantsItem());
+  q.sneakClicks = false, q.canFix = true, q.held = "minecraft:hopper"; // 单人放好了能改：站着也放
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && !d.click.exact);
+  q.canFix = false, q.protect = false; // 不拦放错的：照放
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect);
+  // 蹲着正对箱子点、那格投影里是空的：会放进去，拦下；站着点是开箱子，不拦
+  what = 2;
+  q.protect = true, q.held = "minecraft:stone", q.hitBlock = true, q.hit = {1, 0, 0}, q.hitFace = 4;
+  CHECK(decide(q, pal, expected, world).action == Action::Vanilla);
+  q.sneaking = true;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Block && d.why == Why::WantsAir);
+}
+
+/** 手上不对的时候：放不下的说原因，不说要换物品；拿对了就能放的才说。 */
+void otherItem() {
+  static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal = {block("rail"), block("stone")};
+  int what = 0;
+  const ExpectedFn expected = [&](int x, int y, int z) { return x || y || z ? -1 : what; };
+  const WorldFn none = [&](int, int, int) -> WorldBlock { return {&kAirName, &kNoStates}; };
+  const WorldFn floor = [&](int, int y, int) -> WorldBlock { return {y == -1 ? &kStone : &kAirName, &kNoStates}; };
+  Query q;
+  q.ray = {{0, 0, 0}};
+  q.held = "minecraft:dirt";
+  auto d = decide(q, pal, expected, none);
+  CHECK(d.action == Action::Block && d.why == Why::NoFloor && !d.wantsItem() && d.item == "minecraft:rail");
+  d = decide(q, pal, expected, floor);
+  CHECK(d.action == Action::Block && d.why == Why::WrongItem && d.wantsItem());
+  q.held.clear(); // 空手：照原样（推门、开箱子），只说要什么
+  CHECK(decide(q, pal, expected, none).action == Action::Vanilla && !decide(q, pal, expected, none).wantsItem());
+  d = decide(q, pal, expected, floor);
+  CHECK(d.action == Action::Vanilla && d.wantsItem() && d.item == "minecraft:rail");
+  // 锄头、打火石这些是去用那个方块的；方块、种子、装着东西的桶不是
+  for (const char *n : {"iron_hoe", "golden_axe", "flint_and_steel", "bone_meal", "shears", "red_dye", "bucket", "honeycomb"})
+    CHECK(usedOnBlocks("minecraft:"s + n));
+  for (const char *n : {"stone", "water_bucket", "wheat_seeds", "redstone", "oak_door", "element_1", "painting", ""})
+    CHECK(!usedOnBlocks("minecraft:"s + n));
+}
+
+/** 一排横着的原木接在石头上：都还没放时从贴着石头的那格放起，不互相等。 */
+void chains() {
+  static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal = {block("oak_log", {{"pillar_axis", "x"s}})};
+  bool anchor = true;
+  const ExpectedFn expected = [&](int x, int y, int z) { return y || z || x < 1 || x > 3 ? -1 : 0; };
+  const WorldFn world = [&](int x, int y, int) -> WorldBlock {
+    return {y == -1 || (x == 0 && y == 0 && anchor) ? &kStone : &kAirName, &kNoStates};
+  };
+  Query q;
+  q.held = "minecraft:oak_log";
+  q.airPlace = q.canFix = false;
+  for (int x = 3; x >= 1; x--) {
+    q.ray = {{x, 0, 0}};
+    const auto d = decide(q, pal, expected, world);
+    if (x == 1) CHECK(d.action == Action::Redirect && d.click.exact && d.click.support.x == 0);
+    else CHECK(d.why == Why::WaitSupport && d.hasFirst && d.first == Vec3i{1, 0, 0});
+  }
+  anchor = false; // 哪里都没有能贴的：不等来等去，说哪边要先有方块；不拦放错的就先放一格出来，后面的跟着它
+  for (int x = 3; x >= 1; x--) {
+    q.ray = {{x, 0, 0}};
+    CHECK(decide(q, pal, expected, world).why == Why::NoFace);
+  }
+  q.protect = false;
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect || decide(q, pal, expected, world).hasFirst);
+  q.protect = q.canFix = true; // 单人：直接放，放好了改
+  CHECK(decide(q, pal, expected, world).action == Action::Redirect);
+}
+
 } // namespace
 
 int testPlaceRules() {
@@ -265,5 +477,9 @@ int testPlaceRules() {
   beside();
   reacting();
   reasons();
+  stances();
+  crouching();
+  otherItem();
+  chains();
   return failures;
 }

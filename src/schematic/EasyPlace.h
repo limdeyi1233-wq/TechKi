@@ -146,7 +146,34 @@ enum class Why : std::uint8_t {
   Refused,     // 游戏不让放：有生物挡着、够不着……
   Full,        // 这格已经放够了（两根蜡烛的已经有两根）：再点会多出来
   NoCeiling,   // 要吊在方块下的（吊着的灯笼、孢子花……），上面还没有方块
+  Stand,       // 方向看人怎么站的（楼梯、箱子、活塞……），现在这么站着放会放错，放好了也改不了（服务器上）
+  NoFace,      // 旁边没有能让方向放对的面，放好了也改不了（服务器上）：先在它哪一边放好方块
+  Sneak,       // 能放对的那面是箱子、漏斗这类点了会打开的方块：要蹲下才贴得上
 };
+
+/** 人站在哪、面朝哪边。 */
+struct Stance {
+  bool known = false;
+  float yaw = 0;   // 0 南、90 西、180 北、270 东
+  float box[6]{};  // 碰撞箱：x0 y0 z0 x1 y1 z1
+};
+
+/** 人怎么站，放下去的方向才和投影一样（游戏自己按人算方向的那些方块）。 */
+struct Look {
+  static constexpr std::uint32_t kAnyYaw = 0xffffffff;
+  static constexpr int kAnyLevel = 2;
+  std::uint32_t yaws = kAnyYaw; // 面朝哪边行：从正南开始顺时针，一位 11.25°
+  int level = kAnyLevel;        // 1：在它上面（脚比它的底高）；-1：在它下面（头比它的底低）；0：都不是，或者离它一格半以外
+};
+Look lookFor(const BlockSpec &want);
+/** 锄头、打火石、骨粉、剪刀这些：拿着点方块是去用那个方块，不是往旁边那格放东西。 */
+bool usedOnBlocks(std::string_view item);
+/** 现在这么站着，把要 l 的方块放在 t 对不对（不知道怎么站的：当作对）。 */
+bool looksRight(const Look &l, const Stance &s, const Vec3i &t);
+/** 哪几边有方块可以贴，方向才放得对：「东边或西边」「上面」……。 */
+std::string sideHint(const BlockSpec &want);
+/** 该怎么站：「面朝北」「站到它上面」……，现在就对的那部分不说。 */
+std::string standHint(const Look &l, const Stance &s, const Vec3i &t);
 
 struct Decision {
   Action action = Action::Vanilla;
@@ -157,6 +184,9 @@ struct Decision {
   std::string item;   // 这格要的物品
   bool onRay = false; // 目标格是准星射线直接穿过的（不是点中那面外面的格子），或「点歪了」找的旁边那格
   bool near = false;  // 射线没穿过要放的格子，放的是射线旁边最近的那格（tolerance）
+  /** 只差物品：手上换成 item 就能放。 */
+  [[nodiscard]] bool wantsItem() const { return palette >= 0 && why == Why::WrongItem; }
+  std::string hint;   // Stand：该怎么站（「面朝北」）；NoFace：哪一边要先有方块
   // WaitSupport：先放这一格（它要贴着的、投影里还空着的那格），放好后这格就能一次放对
   bool hasFirst = false;
   Vec3i first;
@@ -177,6 +207,7 @@ struct Query {
   float from[3]{}, dir[3]{};
   // 单人「站立不互动」开着、手上是方块：箱子、漏斗这类（sneakClickable）点了当作潜行，也能拿来贴着放
   bool sneakClicks = false;
+  bool sneaking = false; // 人真的蹲着：手上拿着东西点什么都不会打开，都能贴着放
   // 不要点的方块（这些格子点过了、游戏说放了却没留下）；里面有目标格本身时也不对着空气放
   std::vector<Vec3i> avoid;
   // 火把、按钮这些（attaches）后放：它该贴着的那格投影里有方块、还没放时先不放它（不随便贴一面）
@@ -185,6 +216,9 @@ struct Query {
   bool canFix = true;
   // 自动放的（扫放）：方向放不对、先放旁边一格就放得对的格子这次不放（单人也是，省得放了再改）
   bool patient = false;
+  // 没有人点（扫放）：放下去方向一定错、又改不了的不放（Why::NoFace），关着「防止放错」也是
+  bool untapped = false;
+  Stance stance; // 人怎么站的：改不了方向时（canFix = false），站得不对的先不放
   // 人面朝的水平方向（面号 2 北、3 南、4 西、5 东），-1 不知道：床头朝这边
   int facing = -1;
   // 这次先不放的格子：找射线上的目标时跳过（还算投影里要放的，贴着它的火把照样等它）

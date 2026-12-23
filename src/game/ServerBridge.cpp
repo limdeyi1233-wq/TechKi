@@ -240,7 +240,7 @@ bool gReselect = false; // requestSelect: once, even with auto select off or the
 std::vector<std::string> gStock; // setHotbarStock
 std::shared_ptr<const std::unordered_set<std::string>> gStockBuilding;
 std::atomic<std::uint64_t> gStocked{0};
-// The server's hotbar as runStock last read it, and when each slot was last changed here (gMutex)
+// The server's hotbar as runStock last read it, and when each slot was last changed here, its new item in the names (gMutex)
 std::array<std::string, 9> gHotbarNames;
 Clock::time_point gHotbarNamesAt{};
 std::array<Clock::time_point, 9> gSlotChanged{};
@@ -287,6 +287,9 @@ struct PasteStatus {
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
 std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
+std::unordered_set<std::string> gCarried;  // the items in the 36 slots themselves
+std::unordered_set<std::string> gNoSuchItem; // creative: asked for, this game has none
+bool gCarriedRead = false;
 std::string gPrintMissing, gSelectNote;
 std::optional<Restocked> gRestocked;
 // Tools: switch to the best one when a block is started; move a nearly broken one out of the hand.
@@ -1422,11 +1425,12 @@ int fetchSlot(const std::vector<InvSlot> &inv, int selected) {
   return best < 0 ? selected : best;
 }
 
-/** A hotbar slot's contents changed here: the client's view of it is behind for a while. */
-void slotChanged(int slot) {
+/** A hotbar slot's contents changed here (item: what it holds now): the client's view of it is behind for a while. */
+void slotChanged(int slot, const std::string &item) {
   if (slot < 0 || slot >= kHotbarSlots) return;
   std::lock_guard lock(gMutex);
   gSlotChanged[std::size_t(slot)] = Clock::now();
+  gHotbarNames[std::size_t(slot)] = item;
 }
 
 void selectSlot(int slot, int selected) {
@@ -1479,7 +1483,7 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
     }
     S.slotUsed[std::size_t(target)] = S.ticks; // not taken away again at once
     gStocked.fetch_add(1, std::memory_order_relaxed);
-    slotChanged(target);
+    slotChanged(target, item);
     changed = true;
   }
   {
@@ -1510,7 +1514,7 @@ void runSelect(const std::string &wanted, std::string &note) {
   for (int i = kHotbarSlots; i < kInventorySlots; i++)
     if (inv[std::size_t(i)].item == wanted && gCode.sendInventory) {
       if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(target)])) return;
-      slotChanged(target);
+      slotChanged(target, wanted);
       selectSlot(target, selected);
       note = "从背包换到第 " + std::to_string(target + 1) + " 格";
       return;
@@ -1520,7 +1524,7 @@ void runSelect(const std::string &wanted, std::string &note) {
       note = "这个版本的游戏里没有这个物品";
       return;
     }
-    slotChanged(target);
+    slotChanged(target, wanted);
     selectSlot(target, selected);
     note = "创造模式：拿到第 " + std::to_string(target + 1) + " 格";
     return;
@@ -1544,6 +1548,7 @@ void runRestock(std::optional<Restocked> &note) {
     for (int i = 0; i < kHotbarSlots && from < 0; i++)
       if (i != sel && inv[std::size_t(i)].item == S.handItem) from = i;
     if (from >= 0 && swapStacks(inv[std::size_t(from)], inv[std::size_t(sel)])) {
+      for (const int i : {from, sel}) slotChanged(i, inv[std::size_t(i)].item);
       virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
       note = Restocked{S.handItem, hand.count, from};
       S.handSlot = sel;
@@ -1824,6 +1829,7 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
     for (int i = kHotbarSlots; i < kInventorySlots; i++)
       if (!inv[std::size_t(i)].taken) { // into the backpack: the hand is left empty
         if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(sel)])) break;
+        slotChanged(sel, inv[std::size_t(sel)].item);
         virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
         note = "工具快坏了（剩 " + std::to_string(left) + "），放回背包";
         break;
@@ -2887,10 +2893,15 @@ void serverTick(void *self) {
   if (restock && S.inventory && gCode.sendInventory && !creative()) runRestock(restocked);
   else S.handSlot = -1;
   std::shared_ptr<InventoryCounts> carried;
-  if (S.inventory && S.ticks % 10 == 0) { // for the materials list: what is collected already
-    carried = std::make_shared<InventoryCounts>();
-    for (const auto &slot : readInventory()) {
+  std::optional<std::unordered_set<std::string>> loose;
+  if (S.inventory && S.ticks % 5 == 0) { // for the materials list: what is collected already
+    const auto inv = readInventory();
+    if (S.ticks % 10 == 0) carried = std::make_shared<InventoryCounts>();
+    if (!inv.empty()) loose.emplace();
+    for (const auto &slot : inv) {
       if (slot.item.empty()) continue;
+      loose->insert(slot.item);
+      if (!carried) continue;
       (*carried)[slot.item] += slot.count;
       // A shulker box counts with what is inside: its user data (right after the item) lists the items.
       // ItemStackBase: item, user data, block, aux (short), count, valid: the layout found checks out.
@@ -2918,6 +2929,9 @@ void serverTick(void *self) {
   gPrinted += printed;
   gCreative = creative();
   if (carried) gInventory = std::move(carried);
+  if (S.ticks % 5 == 0) gCarriedRead = loose.has_value();
+  if (loose) gCarried = std::move(*loose);
+  if (gNoSuchItem.size() != S.noSuchItem.size()) gNoSuchItem = S.noSuchItem;
   if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
   if (!note.empty()) gSelectNote = note + "：" + wanted;
   if (restocked) gRestocked = restocked;
@@ -3514,10 +3528,11 @@ std::uint64_t hotbarStocked() { return gStocked.load(std::memory_order_relaxed);
 bool hotbarSlotAgrees(int slot, const std::string &item) {
   if (slot < 0 || slot >= kHotbarSlots) return false;
   std::lock_guard lock(gMutex);
-  const auto now = Clock::now();
-  if (now - gSlotChanged[std::size_t(slot)] < std::chrono::milliseconds(500)) return false;
-  // Not read while the server went on ticking: nothing to compare with. A server that is behind still counts.
-  return gLastTick - gHotbarNamesAt > std::chrono::milliseconds(500) || gHotbarNames[std::size_t(slot)] == item;
+  if (gHotbarNames[std::size_t(slot)] == item) return true;
+  // Another item, as just put there or read. Not read while the server went on ticking: nothing to compare with.
+  // A server that is behind still counts.
+  const auto seen = std::max(gHotbarNamesAt, gSlotChanged[std::size_t(slot)]);
+  return gLastTick - seen > std::chrono::milliseconds(500);
 }
 
 void requestSelect(const std::string &item) {
@@ -3536,6 +3551,12 @@ bool inLocalWorld() {
 std::shared_ptr<const InventoryCounts> inventoryCounts() {
   std::lock_guard lock(gMutex);
   return Clock::now() - gLastTick < std::chrono::seconds(3) ? gInventory : nullptr;
+}
+
+std::optional<bool> carries(const std::string &item) {
+  std::lock_guard lock(gMutex);
+  if (!gCarriedRead || Clock::now() - gLastTick > std::chrono::seconds(2)) return std::nullopt;
+  return gCreative ? !gNoSuchItem.count(item) : gCarried.count(item) > 0;
 }
 
 bool creativeMode() {

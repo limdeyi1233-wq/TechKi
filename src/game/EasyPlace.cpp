@@ -366,12 +366,17 @@ const void *worldBlock(const Ctx &c, int x, int y, int z) {
 }
 
 /**
- * 拿着 item 点箱子、漏斗这类会不会当作潜行（useItemOnDetour 那样：单人「站立不互动」开着、是方块物品）：
- * 是的话它们也能拿来贴着放（漏斗朝着漏斗、箱子放，方向一次就对）。
+ * 拿着方块点箱子、漏斗这类会不会当作潜行（useItemOnDetour 那样：单人「站立不互动」开着）：是的话它们也能拿来贴着放
+ * （漏斗朝着漏斗、箱子放，方向一次就对）。
  */
-bool sneakClicksFor(const std::string &item) {
-  return gNoInteract.load(std::memory_order_relaxed) && gUseItemOnOrig && !item.empty() &&
-         item.find("bucket") == std::string::npos && schematic::isBlockItem(item) && server::inLocalWorld();
+bool sneakClicks() {
+  return gNoInteract.load(std::memory_order_relaxed) && gUseItemOnOrig && server::inLocalWorld();
+}
+
+/** 这个玩家（客户端的，在它的线程）是不是蹲着：按的是潜行键，游戏放方块时看的就是它。 */
+bool sneaking(void *player) {
+  const auto *input = soulcam::moveInputOfPlayer(player);
+  return input && (input[0] & 1);
 }
 
 /** 世界里这格的方块（名字、状态）；读不出来是空的。拿着 gReadMutex。 */
@@ -403,7 +408,8 @@ std::optional<se::Click> clickFor(const Ctx &c, const Plan &plan, const schemati
   q.held = item;
   q.creative = server::creativeMode();
   if (se::needAt(want, blockAt(c, cell.x, cell.y, cell.z), item, q.creative).item != item) return std::nullopt;
-  q.sneakClicks = sneakClicksFor(item);
+  q.sneakClicks = sneakClicks();
+  q.sneaking = sneaking(c.player);
   q.airPlace = gAir.load(std::memory_order_relaxed);
   return se::clickInto(q, want, cell, [&](int x, int y, int z) { return blockAt(c, x, y, z); });
 }
@@ -494,7 +500,7 @@ void note(const se::Decision &d, se::Why why, bool tapped = true) {
   const auto now = Clock::now();
   if (now - gNoteAt < std::chrono::milliseconds(400)) return;
   gNoteAt = now;
-  gNote = Note{why, d.item, d.target};
+  gNote = Note{why, why == se::Why::Stand || why == se::Why::NoFace ? d.hint : d.item, d.target};
 }
 
 /**
@@ -694,13 +700,21 @@ std::shared_ptr<const Plan> currentPlan() {
 }
 
 int lookFacing();
+se::Stance stanceOf(void *player);
+
+/** 放下后能不能替玩家把方向改成投影的（单人，改方向开着）。 */
+bool canFixFor(const Plan &plan) {
+  return gFix.load(std::memory_order_relaxed) && !plan.handles.empty() && server::inLocalWorld();
+}
 
 /** exactRay：不找射线旁边的（扫放）；skip(x,y,z)：射线上这些格子先不放（扫放刚放不下的）。 */
 se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactRay = false,
                        const std::function<bool(int, int, int)> &skip = {}) {
-  q.sneakClicks = sneakClicksFor(q.held);
-  q.canFix = gFix.load(std::memory_order_relaxed) && !plan.handles.empty() && server::inLocalWorld();
+  q.sneakClicks = sneakClicks();
+  q.sneaking = sneaking(c.player);
+  q.canFix = canFixFor(plan);
   q.facing = lookFacing();
+  q.stance = stanceOf(c.player);
   q.attachLast = gAttachLast.load(std::memory_order_relaxed);
   q.creative = server::creativeMode();
   std::lock_guard lock(gReadMutex);
@@ -730,8 +744,8 @@ bool firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
   first.avoid.clear();
   auto fd = decideFor(c, plan, first, true, skip);
   if (fd.palette < 0 || fd.item.empty()) return false;
-  if (!(fd.action == se::Action::Redirect || fd.why == se::Why::WrongItem || fd.item != q.held)) return false;
-  if (instantOnly && fd.action != se::Action::Redirect && fd.item != q.held) {
+  if (fd.action != se::Action::Redirect && !fd.wantsItem()) return false;
+  if (instantOnly && fd.action != se::Action::Redirect) {
     if (!gPick.load(std::memory_order_relaxed)) return false;
     std::lock_guard lock(gReadMutex);
     ensureMap();
@@ -785,10 +799,11 @@ struct SweepCells {
 std::shared_ptr<const SweepCells> gSweepCells; // gMutex
 std::int64_t gSweepNext = 0; // 客户端线程：这之前不看准星
 // 扫放按了没放成的原因（状态行看的）
-enum class Miss : std::uint8_t { Body, Refused, Lost, NoReact, NoSupport, NoFloor, NoCeiling, Wait, Item, Bed, Gone };
+enum class Miss : std::uint8_t { Body, Refused, Lost, NoReact, NoSupport, NoFloor, NoCeiling, Wait, Item, Bed, Gone, Turned, Stand, Sneak };
 constexpr const char *kMissText[] = {"人站在那格里",   "游戏不让放",       "放了没留下",   "按了没反应",       "旁边没有能贴着放的",
                                      "下面还没有方块", "上面还没有方块",   "先等旁边那格放好", "没有要的物品",
-                                     "床要换个方向站着放", "那格对不着"};
+                                     "床要换个方向站着放", "那格对不着",      "放下去方向会错",   "现在站的地方、面朝的方向放不对",
+                                     "要蹲下才贴得上"};
 std::array<std::uint64_t, std::size(kMissText)> gMisses{}; // gMutex
 std::string gMissNote;                                     // gMutex：最近一次
 struct SweepSkip {
@@ -804,6 +819,10 @@ float gBodyBox[6]{}; // 客户端线程：人的身体占的范围，相对相�
 bool gBodyKnown = false;
 schematic::Vec3i gSweepAim{};                            // 客户端线程：sweepWants 看中的格子
 bool gSweepAimSet = false;
+bool gSweepPaused = false; // 客户端线程：关着（菜单、背包开着的时候也算）
+std::optional<schematic::Vec3i> gStandAim; // 客户端线程：准星停在这格上，换个方向站着才放得对
+std::int64_t gStandSince = 0;
+bool gStandTold = false;
 struct SweepStuck {          // 客户端线程：按了没放下：相机不动就不再按
   bool on = false;
   float pos[3]{}, dir[3]{};
@@ -857,6 +876,12 @@ void countMiss(const schematic::Vec3i &c, Miss why) {
               kMissText[std::size_t(why)];
 }
 
+/** dir 是多少度（0 南、90 西……），正对着上下看不出时 nullopt。 */
+std::optional<float> yawOf(const float dir[3]) {
+  if (std::fabs(dir[0]) < 0.01f && std::fabs(dir[2]) < 0.01f) return std::nullopt;
+  return std::atan2(-dir[0], dir[2]) * 57.29578f;
+}
+
 /** 范围和格子有没有重叠（只碰着边不算）。 */
 bool overlaps(const float box[6], const schematic::Vec3i &c) {
   const int cell[3] = {c.x, c.y, c.z};
@@ -865,15 +890,18 @@ bool overlaps(const float box[6], const schematic::Vec3i &c) {
   return true;
 }
 
-/** 游戏不让放进 cell：是不是人站在里面。读这个人的碰撞箱，不像样时按位置（眼睛高度）估；记下来给 sweepSkipped 用。 */
-bool standingIn(void *player, const schematic::Vec3i &cell) {
-  const auto field = [&](std::size_t off) {
-    const auto p = *reinterpret_cast<const std::uintptr_t *>(reinterpret_cast<std::uintptr_t>(player) + off);
-    return untag(p) >= 0x10000 && (p & 3) == 0 ? reinterpret_cast<const float *>(p) : nullptr;
-  };
-  const float *pos = field(gB->pos), *aabb = field(gB->pos + 8);
+/** 客户端玩家身上指着位置（off 0）、碰撞箱（8）、朝向（0x10：俯仰、水平）的指针；不像样时 null。 */
+const float *playerFloats(void *player, std::size_t off) {
+  const auto p = *reinterpret_cast<const std::uintptr_t *>(reinterpret_cast<std::uintptr_t>(player) + gB->pos + off);
+  return untag(p) >= 0x10000 && (p & 3) == 0 ? reinterpret_cast<const float *>(p) : nullptr;
+}
+
+/** 人的碰撞箱，不像样时按位置（眼睛高度）估；记下来给 sweepSkipped 这些没有玩家的地方用。 */
+bool bodyBox(void *player, float box[6]) {
+  const float *pos = playerFloats(player, 0), *aabb = playerFloats(player, 8);
   if (!pos || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return false;
-  float box[6] = {pos[0] - 0.3f, pos[1] - 1.62f, pos[2] - 0.3f, pos[0] + 0.3f, pos[1] + 0.18f, pos[2] + 0.3f};
+  const float guess[6] = {pos[0] - 0.3f, pos[1] - 1.62f, pos[2] - 0.3f, pos[0] + 0.3f, pos[1] + 0.18f, pos[2] + 0.3f};
+  std::copy(guess, guess + 6, box);
   bool ok = aabb != nullptr;
   for (int k = 0; ok && k < 3; k++) {
     const float size = aabb[k + 3] - aabb[k];
@@ -884,7 +912,49 @@ bool standingIn(void *player, const schematic::Vec3i &cell) {
   float cam[3], dir[3];
   gBodyKnown = sweepCamera(cam, dir);
   for (int k = 0; gBodyKnown && k < 6; k++) gBodyBox[k] = box[k] - cam[k % 3];
-  return overlaps(box, cell);
+  return true;
+}
+
+/** 游戏不让放进 cell：是不是人站在里面。 */
+bool standingIn(void *player, const schematic::Vec3i &cell) {
+  float box[6];
+  return bodyBox(player, box) && overlaps(box, cell);
+}
+
+/** 人怎么站的：碰撞箱和人自己的朝向（服务器按这个算方块朝哪边）；朝向读不出时用相机的。 */
+se::Stance stanceOf(void *player) {
+  se::Stance s;
+  if (!bodyBox(player, s.box)) return s;
+  const float *turn = playerFloats(player, 0x10);
+  if (turn && std::isfinite(turn[0]) && std::isfinite(turn[1]) && std::fabs(turn[0]) < 91 && std::fabs(turn[1]) < 1e5f) {
+    s.yaw = turn[1];
+    s.known = true;
+    return s;
+  }
+  float cam[3], dir[3];
+  if (!sweepCamera(cam, dir)) return s;
+  const auto yaw = yawOf(dir);
+  s.known = yaw.has_value();
+  s.yaw = yaw.value_or(0);
+  return s;
+}
+
+/** 扫放还没按下去时（没有玩家）：按相机估，身体的范围用上次量的。 */
+se::Stance stanceAt(const float cam[3], const float dir[3]) {
+  se::Stance s;
+  const auto yaw = yawOf(dir);
+  s.known = yaw.has_value();
+  s.yaw = yaw.value_or(0);
+  constexpr float kBody[6] = {-0.3f, -1.62f, -0.3f, 0.3f, 0.18f, 0.3f};
+  for (int k = 0; k < 6; k++) s.box[k] = cam[k % 3] + (gBodyKnown ? gBodyBox[k] : kBody[k]);
+  return s;
+}
+
+/** 改不了方向时（服务器上）：现在这么站着，这格放下去方向是错的。 */
+bool standsWrong(const Plan &plan, const schematic::Vec3i &c, const se::Stance &s) {
+  if (!gProtect.load(std::memory_order_relaxed) || canFixFor(plan)) return false;
+  const int i = expectedAt(plan, c.x, c.y, c.z);
+  return i >= 0 && !se::looksRight(se::lookFor(plan.expected[std::size_t(i)]), s, c);
 }
 
 /** 这格刚才没放成，还不到再试的时候。人走开了（站在里面放不下的）、挪了大半格（别的）马上可以再试。 */
@@ -915,7 +985,7 @@ void sweepSkip(const schematic::Vec3i &c, Miss why, std::int64_t now) {
   std::int64_t ms = 700;
   if (s.body) ms = 8000;
   else if (why != Miss::Gone) {
-    s.fails = std::min(s.fails + 1, 4);
+    s.fails = std::min(s.fails + 1, why == Miss::Item ? 1 : 4); // 物品：换到快捷栏里就有了，每秒看一次
     ms = 500 << s.fails;
   }
   s.until = now + ms * 1000000;
@@ -943,10 +1013,11 @@ std::string candleFor(const schematic::BlockSpec &want) {
   return schematic::nextItemFor(want, "minecraft:cake", {}).first;
 }
 
-/** 这格要的物品刚才没拿到（背包里没有）。 */
+/** 这格要的物品背包里没有（或者刚才叫过、没拿到）。 */
 bool lacksItem(const Plan &plan, const schematic::Vec3i &c, std::int64_t now) {
-  if (gNoItem.empty()) return false;
   const auto lacks = [&](const std::string &item) {
+    if (item.empty()) return false;
+    if (!server::carries(item).value_or(true)) return true;
     const auto it = gNoItem.find(item);
     return it != gNoItem.end() && now < it->second;
   };
@@ -1069,10 +1140,9 @@ enum class Pick : std::uint8_t { None, Switched, Waiting };
 /** d 要的物品不在手上、能替玩家换时换上：Switched 已经在手上了，Waiting 等服务器那边拿过来。 */
 Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::string &held, std::int64_t now) {
   if (!gPick.load(std::memory_order_relaxed) || d.palette < 0 || d.item.empty() || d.item == held) return Pick::None;
-  const bool wrongItem = d.action == se::Action::Block && d.why == se::Why::WrongItem;
   // 创造里耕地、土径是单独的物品：手上的泥土也放得进去，能换成它就换
   const bool better = d.action == se::Action::Redirect && server::creativeMode() && server::inLocalWorld();
-  if (!wrongItem && !better && !(d.action == se::Action::Vanilla && d.onRay)) return Pick::None;
+  if (!d.wantsItem() && !better) return Pick::None;
   if (schematic::isEntityItem(d.item) || d.item.find("bucket") != std::string::npos) return Pick::None;
   if (!buildingItem(plan, held)) return Pick::None;
   if (!server::inLocalWorld()) { // 联机：只能切快捷栏里的
@@ -1084,12 +1154,16 @@ Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::s
     pickProblem("还没读到背包（等一会儿，或打开「自动拿方块」试试）");
     return Pick::None;
   }
-  if (gPendingSet && gPending.item == d.item && now - gPending.at > 1000000000) {
-    pendingMissed(now); // 叫拿了一秒还没到手：照以前的拦下提示
+  if (!server::carries(d.item).value_or(true)) { // 背包里没有：不用等，马上提示
+    pickProblem("背包里没有 " + d.item);
     return Pick::None;
   }
   if (bringToHand(c, d.item, now)) return Pick::Switched;
   if (gPendingSet && gPending.item == d.item) {
+    if (now - gPending.at > 1000000000) {
+      pendingMissed(now); // 叫拿了一秒还没到手：照以前的拦下提示
+      return Pick::None;
+    }
     gPending.target = d.target, gPending.palette = d.palette; // 还在等同一种：只换要放的格子
     return Pick::Waiting;
   }
@@ -1104,6 +1178,9 @@ Miss missed(const Ctx &c, const se::Decision &d, std::int64_t now) {
   if (d.action == se::Action::Redirect) why = standingIn(c.player, d.target) ? Miss::Body : Miss::Refused;
   else if (d.why == se::Why::WaitSupport) why = Miss::Wait;
   else if (d.why == se::Why::FaceBed) why = Miss::Bed;
+  else if (d.why == se::Why::NoFace) why = Miss::Turned;
+  else if (d.why == se::Why::Stand) why = Miss::Stand;
+  else if (d.why == se::Why::Sneak) why = Miss::Sneak;
   else if (d.why == se::Why::NoFloor) why = Miss::NoFloor;
   else if (d.why == se::Why::NoCeiling) why = Miss::NoCeiling;
   else if (d.why == se::Why::NoSupport) why = Miss::NoSupport;
@@ -1111,6 +1188,9 @@ Miss missed(const Ctx &c, const se::Decision &d, std::int64_t now) {
   sweepSkip(d.target, why, now);
   if (why == Miss::Body) note(d, se::Why::InBody, false);
   else if (why == Miss::Refused) note(d, se::Why::Refused, false);
+  else if ((why == Miss::Turned || why == Miss::Sneak) &&
+           gSweepSkip[cellKey(d.target.x, d.target.y, d.target.z)].fails == 1)
+    note(d, d.why, false); // 每格说一次
   return why;
 }
 
@@ -1178,6 +1258,7 @@ bool sweepQuery(const Ctx &c, se::Query &q, std::uint8_t hand) {
   q.hitBlock = false;
   q.redirectOnly = true; // 只放投影里缺的，别的一律不做
   q.patient = true;      // 方向放不对、先放旁边一格就对的，先放旁边的
+  q.untapped = true;     // 方向一定会错的不替玩家放
   q.held = heldName(c.player, hand);
   return !schematic::isEntityItem(q.held);
 }
@@ -1191,8 +1272,9 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
   se::Query q;
   if (!sweepQuery(c, q, hand)) return {};
   std::vector<schematic::Vec3i> passed; // 这一下先不放的（要等旁边那格）：射线接着往后找
+  const auto stance = stanceOf(c.player);
   const auto skip = [&](int x, int y, int z) {
-    return sweepSkipped(x, y, z, now) || lacksItem(plan, {x, y, z}, now) ||
+    return sweepSkipped(x, y, z, now) || lacksItem(plan, {x, y, z}, now) || standsWrong(plan, {x, y, z}, stance) ||
            std::find(passed.begin(), passed.end(), schematic::Vec3i{x, y, z}) != passed.end();
   };
   // 点过却没留下的格子：这次别点上次点的那些方块
@@ -1205,21 +1287,23 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
     avoidFor(d);
     if (!q.avoid.empty()) d = decideFor(c, plan, q, true, skip);
   }
-  // 要等旁边那格的：旁边那格马上能放（物品在手上或快捷栏里）就先放它；不然这一下不白按，放射线后面的
-  std::optional<std::pair<se::Query, se::Decision>> waits; // 射线上第一个要等的
-  for (int i = 0; i < 4 && d.why == se::Why::WaitSupport; i++) {
-    if (firstInstead(c, plan, q, d, skip, true)) break;
+  // 现在放不下的（方向一定会错的也是）：要等旁边那格的，旁边那格马上能放（物品在手上或快捷栏里）就先放它；不然这一下
+  // 不白按，放射线后面的
+  const auto ready = [](const se::Decision &x) { return x.action == se::Action::Redirect || x.wantsItem(); };
+  std::optional<std::pair<se::Query, se::Decision>> waits; // 射线上第一个放不下的
+  for (int i = 0; i < 6 && d.palette >= 0 && !ready(d); i++) {
+    if (d.why == se::Why::WaitSupport && firstInstead(c, plan, q, d, skip, true)) break;
     if (!waits) waits.emplace(q, d);
     passed.push_back(d.target);
     q.avoid.clear();
     d = decideFor(c, plan, q, true, skip);
   }
-  if (waits && !(d.palette >= 0 && (d.action == se::Action::Redirect || d.item != q.held))) {
+  if (waits && !(d.palette >= 0 && ready(d))) {
     // 后面没有别的能放：不干等。旁边那格要的从背包拿来放；它也放不了的，单人就先放下，方向放好了再改
     passed.clear();
     q = std::move(waits->first);
     d = std::move(waits->second);
-    if (!firstInstead(c, plan, q, d, skip)) {
+    if (d.why == se::Why::WaitSupport && !firstInstead(c, plan, q, d, skip)) {
       q.patient = false;
       d = decideFor(c, plan, q, true, skip);
     }
@@ -1363,6 +1447,7 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     case Pick::Switched: // 快捷栏里的已经切到手上：照新拿的再看一遍，这一下就放
       q.held = d.item;
       d = decideFor(c, *plan, q, exact);
+      if (d.action == se::Action::Vanilla && !d.onRay) return false; // 为它换的那格又不放了：不照原版放到别处
       break;
     default: break;
     }
@@ -1379,6 +1464,8 @@ bool buildDetour(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t 
     if (!hold) noteRefused(c, d);
     return false;
   case se::Action::Block:
+    // 锄头耕地、打火石点火、剪刀剪南瓜……不是往格子里放：照原样用，用不上才说这格要什么
+    if (se::usedOnBlocks(q.held) && due(false, hold, now) && orig(gm, pos, face, hand, sim)) return true;
     if (!hold) note(d, d.why); // 按住时每帧都会来一次：只算按下去那一下
     return false;
   default: break;
@@ -1452,11 +1539,12 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
   }
   q.redirectOnly = true; // 吃东西、扔东西照旧
   auto d = decideFor(c, *plan, q);
+  const bool exact = d.why == se::Why::WaitSupport && firstInstead(c, *plan, q, d); // 换成旁边那格了：射线只有它
   switch (pickFor(c, *plan, d, q.held, nowNs())) {
   case Pick::Waiting: return false;
   case Pick::Switched:
     q.held = d.item;
-    d = decideFor(c, *plan, q);
+    d = decideFor(c, *plan, q, exact);
     break;
   default: break;
   }
@@ -1475,9 +1563,7 @@ bool useItemDetour(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) 
     if (gHoldMs.load(std::memory_order_relaxed) > 0) input::letUseThrough();
     return r;
   }
-  if (d.why == se::Why::WaitSupport || d.why == se::Why::FaceBed || d.why == se::Why::NoFloor ||
-      d.why == se::Why::NoCeiling || d.why == se::Why::NoSupport)
-    note(d, d.why);
+  if (d.palette >= 0 && d.why != se::Why::None && d.why != se::Why::WrongItem && buildingItem(*plan, q.held)) note(d, d.why);
   return orig(gm, stack, a2, a3);
 }
 
@@ -1569,11 +1655,16 @@ enum class HandStep : std::uint8_t { Placed, Failed, Waiting, Nothing };
 /** 放一个：手上的能放的先放；没有就把第一个放得下的那种换上（快捷栏的马上切；背包的叫服务器拿，Waiting）。 */
 HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool sim, std::int64_t now,
                  const std::vector<HandOp> &ops, const std::set<std::size_t> &done,
-                 const std::unordered_set<std::uint64_t> &gaveUp, std::string &held, std::string &note) {
+                 const std::unordered_set<std::uint64_t> &gaveUp, std::string &held, std::string &note,
+                 std::string &lacking) {
   const HandOp *pick = nullptr, *next = nullptr; // 手上的能放的；第一个放得下但手上不是它的
   se::Click pickClick, nextClick;
   for (const auto &op : ops) {
     if (gHandSkip.count(op.item) || (op.palette < 0 && done.count(op.entity))) continue;
+    if (op.item != held && !server::carries(op.item).value_or(true)) { // 背包里没有：不为它等
+      if (lacking.empty()) lacking = op.item;
+      continue;
+    }
     se::Click click;
     {
       std::lock_guard lock(gReadMutex);
@@ -1665,12 +1756,12 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
   }
   std::erase_if(gHandTried, [&](const auto &p) { return now - p.second > 1500000000; });
   std::erase_if(gHandSkip, [&](const auto &p) { return p.second < now; });
-  std::string held, note;
+  std::string held, note, lacking;
   bool any = false;
   HandStep last = HandStep::Nothing;
   for (int n = std::max(1, int(gHandBudget)); n > 0; n--) {
     held = heldName(c.player, hand); // 放完一组手上可能空了
-    last = handOne(gm, c, plan, hand, sim, now, *ops, done, gaveUp, held, note);
+    last = handOne(gm, c, plan, hand, sim, now, *ops, done, gaveUp, held, note, lacking);
     if (last != HandStep::Placed && last != HandStep::Failed) break;
     gHandBudget = std::max(0.0, gHandBudget - 1);
     any |= last == HandStep::Placed;
@@ -1678,11 +1769,28 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
   if (last == HandStep::Waiting) gHandIdleUntil = now + 150000000; // 服务器那边拿过来要一两刻
   else if (last == HandStep::Nothing && !any) {
     gHandIdleUntil = now + 1000000000; // 附近一个都放不了：歇一秒，不白按
-    note = "附近现在没有能放的";
+    note = lacking.empty() ? "附近现在没有能放的" : "背包里没有 " + lacking;
   }
   std::lock_guard lock(gMutex);
   gHandNote = std::move(note);
   return any;
+}
+
+/** 看着就放：准星停在 cell 上，只是现在这么站着放下去方向会错（服务器上）：停了半秒，说一次该怎么站。 */
+void standNote(const Plan &plan, const std::optional<schematic::Vec3i> &cell, const se::Stance &s, std::int64_t now) {
+  if (!cell || !gStandAim || *gStandAim != *cell) {
+    gStandAim = cell;
+    gStandSince = now;
+    gStandTold = false;
+  }
+  if (!cell || gStandTold || now - gStandSince < 600000000) return;
+  gStandTold = true;
+  se::Decision d;
+  d.target = *cell;
+  d.palette = expectedAt(plan, cell->x, cell->y, cell->z);
+  if (d.palette < 0) return;
+  d.hint = se::standHint(se::lookFor(plan.expected[std::size_t(d.palette)]), s, *cell);
+  note(d, se::Why::Stand, false);
 }
 
 /**
@@ -1690,8 +1798,12 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
  * 射线放。刚放下的格子不算（worker 还没读到）。
  */
 bool sweepWants(std::int64_t now) {
-  if (!gSweep.load(std::memory_order_relaxed) || !gOn.load(std::memory_order_relaxed) || now < gSweepNext)
+  if (!gSweep.load(std::memory_order_relaxed) || !gOn.load(std::memory_order_relaxed)) {
+    gSweepPaused = true;
     return false;
+  }
+  if (std::exchange(gSweepPaused, false)) gSweepSkip.clear(), gNoItem.clear(); // 刚从背包、菜单回来：东西可能换过了
+  if (now < gSweepNext) return false;
   const int ms = gHoldMs.load(std::memory_order_relaxed);
   if (now - gHoldLast < std::int64_t(ms > 0 ? ms : kGameHoldMs) * 1000000 - 8000000) return false; // 照设的速度
   gSweepNext = now + 30000000; // 最多每 30 毫秒看一次
@@ -1716,6 +1828,8 @@ bool sweepWants(std::int64_t now) {
   }
   if (!cells || cells->missing.empty() || !plan || !plan->structure) return false;
   const auto ray = render::rayCells({pos[0], pos[1], pos[2]}, {dir[0], dir[1], dir[2]}, lookReach(), 64);
+  const auto stance = stanceAt(pos, dir);
+  std::optional<schematic::Vec3i> turn; // 换个方向站着才放得对的第一格
   for (std::size_t i = 1; i < ray.size(); i++) { // 眼睛那格不算
     const schematic::Vec3i cell{ray[i].x, ray[i].y, ray[i].z};
     const auto key = cellKey(cell.x, cell.y, cell.z);
@@ -1728,12 +1842,16 @@ bool sweepWants(std::int64_t now) {
     }
     // 只放了一部分的（一块半砖）又缺又有方块：先看缺不缺
     if (cells->missing.count(key) && !sweepSkipped(cell.x, cell.y, cell.z, now) && !lacksItem(*plan, cell, now)) {
-      gSweepAim = cell;
-      gSweepAimSet = true;
-      return true;
+      if (!standsWrong(*plan, cell, stance)) {
+        gSweepAim = cell;
+        gSweepAimSet = true;
+        return true;
+      }
+      if (!turn) turn = cell;
     }
     if (const auto it = cells->solid.find(key); it != cells->solid.end() && se::stopsSight(it->second, cell, pos, dir)) break;
   }
+  standNote(*plan, turn, stance, now);
   return false;
 }
 

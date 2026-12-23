@@ -188,6 +188,11 @@ std::optional<Restocked> takeRestocked();
 /** Item name -> how many the player carries (the 36 slots), read every half second; null until read. */
 using InventoryCounts = std::unordered_map<std::string, int>;
 std::shared_ptr<const InventoryCounts> inventoryCounts();
+/**
+ * Whether the item can come to the hand: survival, one is in the 36 slots (not inside a box), read four times a second;
+ * creative, this game has it at all. nullopt: not read lately (on a server).
+ */
+std::optional<bool> carries(const std::string &item);
 
 /** Whether the player is in creative mode (as of the last server tick). */
 bool creativeMode();

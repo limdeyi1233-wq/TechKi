@@ -242,6 +242,9 @@ using WorldFn = std::function<WorldBlock(int, int, int)>;
 int findTarget(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected, const WorldFn &world,
                Vec3i &out);
 
+/** 拿着 q.held 点 hit 的 q.hitFace 这一面，会打开它、改它的状态（箱子、活板门、拉杆……），不是往旁边放。用 q 的 sneaking、sneakClicks。 */
+bool opens(const Query &q, const WorldBlock &hit);
+
 /**
  * 往定好的 target 这格放投影要的 want，点哪里：空着的贴着邻居放（chooseClick），有了一部分的叠上去。这格放好了、被别的
  * 方块占着、没有能点的地方：nullopt。用 q 的 sneakClicks、airPlace、avoid、held、creative。

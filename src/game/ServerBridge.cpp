@@ -33,6 +33,7 @@
 #include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/Entities.h"
+#include "schematic/JavaBlocks.h"
 #include "schematic/Neighbours.h"
 #include "schematic/Verify.h"
 
@@ -244,6 +245,8 @@ std::atomic<std::uint64_t> gStocked{0};
 std::array<std::string, 9> gHotbarNames;
 Clock::time_point gHotbarNamesAt{};
 std::array<Clock::time_point, 9> gSlotChanged{};
+std::atomic<std::uint64_t> gTicksNow{0};                  // S.ticks, for the client
+std::array<std::atomic<std::uint64_t>, 9> gSlotClicked{}; // hotbarSlotUsed: the tick of the last click; 0: none
 std::optional<HotbarLayout> gLayout; // gMutex
 std::atomic<void *> gServerPlayer{nullptr};
 struct FixRequest {
@@ -1412,17 +1415,26 @@ bool makeStack(std::vector<InvSlot> &inv, int target, const std::string &item) {
   return true;
 }
 
+/** The client clicked with this hotbar slot a moment ago: the click may not be here yet. */
+bool clickUnderWay(int slot) {
+  const auto at = gSlotClicked[std::size_t(slot)].load(std::memory_order_relaxed);
+  return at && S.ticks < at + 8;
+}
+
 /**
  * The hotbar slot a fetched item goes to: an empty one, else the one out of the hand longest (not the hand's), so
- * the hotbar keeps the last nine kinds used and the client switches between them at once.
+ * the hotbar keeps the last nine kinds used and the client switches between them at once. -1: all of them were
+ * clicked with just now.
  */
 int fetchSlot(const std::vector<InvSlot> &inv, int selected) {
   for (int i = 0; i < kHotbarSlots; i++)
     if (!inv[std::size_t(i)].taken) return i;
   int best = -1;
   for (int i = 0; i < kHotbarSlots; i++)
-    if (i != selected && (best < 0 || S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(best)])) best = i;
-  return best < 0 ? selected : best;
+    if (i != selected && !clickUnderWay(i) &&
+        (best < 0 || S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(best)]))
+      best = i;
+  return best;
 }
 
 /** A hotbar slot's contents changed here (item: what it holds now): the client's view of it is behind for a while. */
@@ -1437,6 +1449,7 @@ void selectSlot(int slot, int selected) {
   const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
   *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
   S.slotUsed[std::size_t(slot)] = S.ticks;
+  hotbarSlotUsed(slot); // the client is about to click with it
   virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
   if (slot != selected) virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
 }
@@ -1466,10 +1479,10 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
       if (i == selected) continue;
       const auto &have = inv[std::size_t(i)];
       if (const int r = have.taken ? rank(have.item) : -1; r >= 0) {
-        if (r > fartherRank) farther = i, fartherRank = r;
+        if (r > fartherRank && !clickUnderWay(i)) farther = i, fartherRank = r;
         continue;
       }
-      if (have.taken && !building.count(have.item)) continue; // the player's own
+      if (have.taken && (!building.count(have.item) || clickUnderWay(i))) continue; // the player's own; in use
       if (target < 0 || (!have.taken && inv[std::size_t(target)].taken) ||
           (have.taken == inv[std::size_t(target)].taken && S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(target)]))
         target = i;
@@ -1494,42 +1507,46 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
   if (changed) virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
 }
 
-void runSelect(const std::string &wanted, std::string &note) {
-  if (wanted == S.lastWanted) return;
+/** False: no slot to put it in just now, to be tried again in the next tick. */
+bool runSelect(const std::string &wanted, std::string &note) {
+  if (wanted == S.lastWanted) return true;
   S.lastWanted = wanted;
-  if (wanted.empty() || !gCode.select) return;
+  if (wanted.empty() || !gCode.select) return true;
   auto inv = readInventory();
   const int selected = selectedSlot();
-  if (inv.empty() || selected < 0) return;
-  if (inv[std::size_t(selected)].item == wanted) return;
+  if (inv.empty() || selected < 0) return true;
+  if (inv[std::size_t(selected)].item == wanted) return true;
   for (int i = 0; i < kHotbarSlots; i++)
     if (inv[std::size_t(i)].item == wanted) {
       const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
       *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = i;
+      hotbarSlotUsed(i);
       virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
       note = "切到第 " + std::to_string(i + 1) + " 格";
-      return;
+      return true;
     }
   const int target = fetchSlot(inv, selected); // what was there goes to the backpack
+  if (target < 0) return false;
   for (int i = kHotbarSlots; i < kInventorySlots; i++)
     if (inv[std::size_t(i)].item == wanted && gCode.sendInventory) {
-      if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(target)])) return;
+      if (!swapStacks(inv[std::size_t(i)], inv[std::size_t(target)])) return true;
       slotChanged(target, wanted);
       selectSlot(target, selected);
       note = "从背包换到第 " + std::to_string(target + 1) + " 格";
-      return;
+      return true;
     }
   if (creative() && gCode.reinit && gCode.sendInventory) {
     if (!makeStack(inv, target, wanted)) {
       note = "这个版本的游戏里没有这个物品";
-      return;
+      return true;
     }
     slotChanged(target, wanted);
     selectSlot(target, selected);
     note = "创造模式：拿到第 " + std::to_string(target + 1) + " 格";
-    return;
+    return true;
   }
   note = "背包里没有";
+  return true;
 }
 
 /** When the stack in the hand runs out (used up, or a tool broke), moves another stack of it into the hand. */
@@ -1546,7 +1563,7 @@ void runRestock(std::optional<Restocked> &note) {
     for (int i = kHotbarSlots; i < kInventorySlots && from < 0; i++) // the backpack first
       if (inv[std::size_t(i)].item == S.handItem) from = i;
     for (int i = 0; i < kHotbarSlots && from < 0; i++)
-      if (i != sel && inv[std::size_t(i)].item == S.handItem) from = i;
+      if (i != sel && inv[std::size_t(i)].item == S.handItem && !clickUnderWay(i)) from = i;
     if (from >= 0 && swapStacks(inv[std::size_t(from)], inv[std::size_t(sel)])) {
       for (const int i : {from, sel}) slotChanged(i, inv[std::size_t(i)].item);
       virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
@@ -2734,6 +2751,7 @@ void serverTick(void *self) {
   }
   S.lastTick = now;
   S.ticks++;
+  gTicksNow.store(S.ticks, std::memory_order_relaxed);
   S.map.takeNewer(); // read on the worker thread: here it would hold up the tick
   const bool perhapsNew = S.worldAsked == now;
   {
@@ -2887,8 +2905,15 @@ void serverTick(void *self) {
     if (const int sel = selectedSlot(); sel >= 0 && sel < kHotbarSlots) S.slotUsed[std::size_t(sel)] = S.ticks;
   if (!stock.empty() && stockBuilding && S.inventory && gCode.sendInventory) runStock(stock, *stockBuilding);
   if (reselect) S.lastWanted = "\n"; // not an item: runSelect looks again
-  if ((autoSelect || reselect) && S.inventory) runSelect(wanted, note);
-  else S.lastWanted.clear();
+  if ((autoSelect || reselect) && S.inventory) {
+    if (!runSelect(wanted, note)) {
+      S.lastWanted.clear();
+      std::lock_guard lock(gMutex);
+      if (reselect) gReselect = true;
+    }
+  } else {
+    S.lastWanted.clear();
+  }
   std::optional<Restocked> restocked;
   if (restock && S.inventory && gCode.sendInventory && !creative()) runRestock(restocked);
   else S.handSlot = -1;
@@ -3309,6 +3334,7 @@ void workerUpdate() {
   for (auto block : *blocks)
     if (tags.read(map, block, info)) index->add(std::move(info.name), std::move(info.states), block);
   if (tags.tagOffset() != SIZE_MAX) gBlockTagOff = tags.tagOffset();
+  if (index->size()) schematic::learnBlockItems(index->allNames());
   auto rep = index->replaceable();
   auto replaceable = std::make_shared<std::unordered_set<std::uintptr_t>>(rep.begin(), rep.end());
   auto railList = index->handlesWhere(&schematic::isRail);
@@ -3514,6 +3540,7 @@ bool setServerSelected(int slot) {
   if (!heapPtr(inv) || rd(inv) != layout->invVt) return false;
   if (*reinterpret_cast<const std::uint8_t *>(inv + layout->container) != 0) return false; // not the inventory
   *reinterpret_cast<std::int32_t *>(inv + layout->selected) = slot;
+  hotbarSlotUsed(slot);
   return true;
 }
 
@@ -3533,6 +3560,12 @@ bool hotbarSlotAgrees(int slot, const std::string &item) {
   // A server that is behind still counts.
   const auto seen = std::max(gHotbarNamesAt, gSlotChanged[std::size_t(slot)]);
   return gLastTick - seen > std::chrono::milliseconds(500);
+}
+
+void hotbarSlotUsed(int slot) {
+  if (slot < 0 || slot >= kHotbarSlots) return;
+  gSlotClicked[std::size_t(slot)].store(std::max<std::uint64_t>(gTicksNow.load(std::memory_order_relaxed), 1),
+                                        std::memory_order_relaxed);
 }
 
 void requestSelect(const std::string &item) {

@@ -1,6 +1,7 @@
 #include "schematic/JavaBlocks.h"
 
 #include <climits>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <unordered_map>
@@ -118,19 +119,39 @@ bool alwaysWet(std::string_view n) {
   return n == "kelp" || n == "kelp_plant" || n == "seagrass" || n == "tall_seagrass";
 }
 
+using Items = std::unordered_set<std::string>;
+std::mutex gLearnedMutex;
+std::shared_ptr<const Items> gLearned; // learnBlockItems
+
+void addItemOf(Items &items, std::string block) {
+  BlockSpec b;
+  b.name = std::move(block);
+  if (auto held = heldItemFor(b).first; !held.empty() && !keptItem(held)) items.insert(std::move(held));
+}
+
 } // namespace
 
 bool isBlockItem(std::string_view item) {
-  static std::unordered_set<std::string> items;
+  static Items items;
   static std::once_flag once;
   std::call_once(once, [] {
-    for (const auto &block : table().targets) {
-      BlockSpec b;
-      b.name = block.name;
-      if (auto held = heldItemFor(b).first; !held.empty() && !keptItem(held)) items.insert(std::move(held));
-    }
+    for (const auto &block : table().targets) addItemOf(items, std::string(block.name));
   });
-  return items.count(std::string(item)) > 0;
+  const std::string name(item);
+  if (items.count(name)) return true;
+  std::shared_ptr<const Items> learned;
+  {
+    std::lock_guard lock(gLearnedMutex);
+    learned = gLearned;
+  }
+  return learned && learned->count(name) > 0;
+}
+
+void learnBlockItems(const std::vector<std::string> &blocks) {
+  auto items = std::make_shared<Items>();
+  for (const auto &block : blocks) addItemOf(*items, block);
+  std::lock_guard lock(gLearnedMutex);
+  gLearned = std::move(items);
 }
 
 JavaBlock parseJavaState(std::string_view text) {

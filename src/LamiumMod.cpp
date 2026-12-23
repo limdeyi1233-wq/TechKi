@@ -752,6 +752,7 @@ private:
   bool mStocking = false;
   std::string mStockKey; // mExpectedKey the building items are for
   std::shared_ptr<const std::unordered_set<std::string>> mStockBuilding;
+  std::vector<std::string> mHandItems; // what the printer that taps like a hand puts down next, at most 8 kinds
   bool mPlanned = false;
   // 轻松放置：交给钩子的投影是按什么做的；worker thread only.
   std::string mEasyKey;
@@ -7132,10 +7133,27 @@ private:
         bool liquid; // poured last, once the blocks that hold it are in
         int palette = -1;
         bool hand = false; // tapped in by the hand printer (not set directly)
+        int later = 0;     // not now: 1 the player has to turn for it, 2 its item is not carried
       };
       std::vector<Cand> cands;
       const double r2 = double(s.reach) * s.reach;
       const auto handGaveUp = hand ? game::easy::handGaveUp() : std::set<std::array<int, 3>>{};
+      // Where nothing can be turned afterwards (a server), what comes out right the way the player stands goes first.
+      schematic::easy::Stance stance;
+      const bool turnsLater = s.easyFix && handles && game::server::inLocalWorld();
+      if (const float fx = cam.forward[0], fz = cam.forward[2]; hand && s.easyProtect && !turnsLater && fx * fx + fz * fz > 1e-4f) {
+        const float box[6] = {float(ex) - 0.3f, float(cam.feet), float(ez) - 0.3f, float(ex) + 0.3f, float(cam.feet) + 1.8f, float(ez) + 0.3f};
+        std::copy(box, box + 6, stance.box);
+        stance.yaw = std::atan2(-fx, fz) * 57.29578f + (s.flipForward ? 180.0f : 0.0f);
+        stance.known = true;
+      }
+      std::unordered_map<int, schematic::easy::Look> looks; // by palette index
+      std::unordered_map<std::string, bool> carried;
+      const auto isCarried = [&](const std::string &item) {
+        const auto [it, fresh] = carried.try_emplace(item, true);
+        if (fresh) it->second = game::server::carries(item).value_or(true);
+        return it->second;
+      };
       for (const auto &c : mChecks) {
         const auto &want = mExpected[std::size_t(c.palette)];
         // A rail the game turned toward its neighbours when it or a later rail went in: set it again.
@@ -7197,16 +7215,29 @@ private:
           pair(c.x + 1, c.y, c.z, "head_piece_bit") || pair(c.x - 1, c.y, c.z, "head_piece_bit") ||
               pair(c.x, c.y, c.z + 1, "head_piece_bit") || pair(c.x, c.y, c.z - 1, "head_piece_bit");
         if (!handles && !cand.hand) continue; // 联机：直接放的（水、床……）做不了
+        if (!isCarried(cand.op.item)) {
+          cand.later = 2;
+        } else if (stance.known && cand.hand) {
+          const auto [it, fresh] = looks.try_emplace(c.palette);
+          if (fresh) it->second = schematic::easy::lookFor(want);
+          cand.later = !schematic::easy::looksRight(it->second, stance, {c.x, c.y, c.z});
+        }
         cands.push_back(std::move(cand));
       }
       std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
         if (a.op.fix != b.op.fix) return b.op.fix; // turn rails back once the blocks around them are in
         if (a.liquid != b.liquid) return b.liquid;
+        if (a.later != b.later) return a.later < b.later; // those that cannot go in now do not crowd out the others
         return a.y != b.y ? a.y < b.y : a.d2 < b.d2;
       });
       // At most 64 blocks and 32 liquids: the water is not crowded out by blocks still missing elsewhere.
       std::size_t blocks = 0, liquids = 0;
       std::erase_if(cands, [&](const Cand &c) { return c.liquid ? ++liquids > 32 : ++blocks > 64; });
+      mHandItems.clear();
+      for (const auto &c : cands)
+        if (c.hand && !c.later && mHandItems.size() < 8 &&
+            std::find(mHandItems.begin(), mHandItems.end(), c.op.item) == mHandItems.end())
+          mHandItems.push_back(c.op.item);
       std::vector<game::server::PrintOp> plan;
       std::vector<game::easy::HandOp> handOps;
       plan.reserve(cands.size());
@@ -7393,6 +7424,7 @@ private:
     if (now < mNextStock) return;
     mNextStock = now + std::chrono::milliseconds(250);
     if (mExpected.empty()) return;
+    const bool printing = handPrinting(s) && !mHandItems.empty();
     if (!mStockBuilding || mStockKey != mExpectedKey) {
       auto building = std::make_shared<std::unordered_set<std::string>>();
       for (const auto &spec : mExpected)
@@ -7400,6 +7432,11 @@ private:
           for (auto &[item, n] : schematic::itemsFor(spec, creative)) building->insert(std::move(item));
       mStockBuilding = std::move(building);
       mStockKey = mExpectedKey;
+    }
+    if (printing) { // what the printer that taps like a hand puts down next
+      game::server::setHotbarStock(mHandItems, mStockBuilding);
+      mStocking = true;
+      return;
     }
     const double flip = s.flipForward ? -1.0 : 1.0;
     const double fx = cam.forward[0] * flip, fy = cam.forward[1] * flip, fz = cam.forward[2] * flip;

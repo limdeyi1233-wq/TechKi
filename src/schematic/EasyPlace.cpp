@@ -672,6 +672,10 @@ bool sneaksOn(const Query &q, std::string_view item, std::string_view block) {
 
 } // namespace
 
+bool opens(const Query &q, const WorldBlock &hit) {
+  return hit && reactsTo(hit, q.hitFace) && !sneaksOn(q, q.held, *hit);
+}
+
 std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3i &target, const WorldFn &world,
                                int preferFace) {
   const auto there = world(target.x, target.y, target.z);

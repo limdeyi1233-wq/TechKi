@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "schematic/McStructure.h"
 
@@ -32,8 +33,13 @@ struct Converted {
  */
 std::optional<Converted> javaToBedrock(const JavaBlock &java);
 
-/** The item puts a block down ("minecraft:stone", "minecraft:redstone", "minecraft:repeater"…), by the table. */
+/**
+ * The item puts a block down ("minecraft:stone", "minecraft:redstone", "minecraft:repeater"…): by the table, and by the
+ * blocks the game itself has once learnBlockItems was told of them (those Java does not have, those of newer versions).
+ */
 bool isBlockItem(std::string_view item);
+/** The names of all blocks of the game that runs. */
+void learnBlockItems(const std::vector<std::string> &blocks);
 
 namespace detail {
 extern const unsigned char kJavaBlocksDeflated[];

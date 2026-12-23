@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "schematic/EasyPlace.h"
+#include "schematic/JavaBlocks.h"
 
 namespace {
 
@@ -413,6 +414,31 @@ void crouching() {
   CHECK(d.action == Action::Block && d.why == Why::WantsAir);
 }
 
+/** 按着扫过去会点开的：箱子、活板门、拉杆；蹲着、「站立不互动」、不是朝着打开的那一面，就只是往旁边放。 */
+void openings() {
+  static const std::string kChest = "minecraft:chest", kStone = "minecraft:stone", kTrap = "minecraft:cherry_trapdoor";
+  static const StateMap kNoStates;
+  Query q;
+  q.held = "minecraft:pink_wool_stairs", q.hitFace = 1;
+  const WorldBlock chest{&kChest, &kNoStates}, trap{&kTrap, &kNoStates}, stone{&kStone, &kNoStates};
+  CHECK((opens(q, chest) && opens(q, trap) && !opens(q, stone) && !opens(q, {})));
+  q.sneaking = true;
+  CHECK((!opens(q, chest) && !opens(q, trap)));
+  q.held.clear(); // 蹲着空手：照样打开
+  CHECK(opens(q, chest));
+  // 「站立不互动」：手上是方块才当作蹲着。Java 里没有的方块（化学的、羊毛楼梯、白杨木）要从游戏自己的表里认
+  q.sneaking = false, q.sneakClicks = true, q.held = "minecraft:pink_wool_stairs";
+  CHECK(opens(q, chest));
+  lamium::schematic::learnBlockItems({"minecraft:pink_wool_stairs", "minecraft:poplar_door", "minecraft:chalkboard"});
+  CHECK((!opens(q, chest) && lamium::schematic::isBlockItem("minecraft:poplar_door") &&
+         lamium::schematic::isBlockItem("minecraft:stone") && !lamium::schematic::isBlockItem("minecraft:bread")));
+  q.held = "minecraft:bread";
+  CHECK(opens(q, chest));
+  q.held = "minecraft:water_bucket";
+  CHECK(opens(q, chest));
+  lamium::schematic::learnBlockItems({});
+}
+
 /** 手上不对的时候：放不下的说原因，不说要换物品；拿对了就能放的才说。 */
 void otherItem() {
   static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone";
@@ -479,6 +505,7 @@ int testPlaceRules() {
   reasons();
   stances();
   crouching();
+  openings();
   otherItem();
   chains();
   return failures;

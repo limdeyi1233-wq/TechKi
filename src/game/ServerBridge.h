@@ -156,6 +156,12 @@ std::uint64_t hotbarStocked();
  * there, so the click would put down the server's item, not the one the client sees.
  */
 bool hotbarSlotAgrees(int slot, const std::string &item);
+/**
+ * The client just clicked with what is in this hotbar slot, or is about to. Single player: for a few ticks, until the
+ * server has had the click, nothing else is put into the slot, or the server would find another item there and refuse
+ * it.
+ */
+void hotbarSlotUsed(int slot);
 
 /** Where a Player keeps its hotbar: found on the server player, and the client player is the same class. */
 struct HotbarLayout {

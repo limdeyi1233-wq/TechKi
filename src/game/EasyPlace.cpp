@@ -32,8 +32,10 @@
 #include "game/SoulFreecam.h"
 #include "render/Projection.h"
 #include "schematic/Entities.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
+#include "schematic/Names.h"
 #include "schematic/Neighbours.h"
 #include "schematic/Verify.h"
 
@@ -66,7 +68,7 @@ constexpr std::uint32_t kUseItemOnCode[] = {0xA9BA7BFD, 0xA9016FFC, 0xA90267FA, 
 constexpr std::uint32_t kSneakInputCode[] = {0xF9400409, 0x528310EA, 0x72A0316A, 0xB9404128, 0xF9401D2B, 0x4B0B0108};
 constexpr std::size_t kLastBuildTimeOff = 0x88;
 // ItemStackBase：+8 是 Item 的 WeakPtr（ItemStackBase::getItem 就是读它）。
-constexpr std::size_t kStackItemPtr = 8;
+constexpr std::size_t kStackItemPtr = 8, kStackNumber = 0x20; // 物品；是哪一种（床的颜色……，short）。服务器那边核对过
 // HitResult：起点、射线、类型（0 方块）、面、方块坐标、命中点。
 constexpr std::size_t kHrStart = 0x00, kHrDir = 0x0c, kHrType = 0x18, kHrFace = 0x1c, kHrBlock = 0x20, kHrPos = 0x2c;
 constexpr std::size_t kHrPatched = 0x38;
@@ -402,7 +404,8 @@ std::string itemName(const void *stack) {
   if (!item) return {};
   auto name = gItems.get(gMap, item);
   if (name.empty()) gWantMap = true;
-  return name;
+  if (!schematic::hasKinds(name)) return name;
+  return schematic::withKind(name, *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(stack) + kStackNumber));
 }
 
 /** 世界里的一格在结构里是哪格；投影外面、没显示的层没有。 */
@@ -1183,7 +1186,7 @@ void sweepUnskip(const schematic::Vec3i &c) {
 std::string itemAt(const Plan &plan, const schematic::Vec3i &c) {
   const int i = expectedAt(plan, c.x, c.y, c.z);
   return i < 0 ? std::string()
-               : schematic::heldItemFor(plan.expected[std::size_t(i)], server::creativeMode()).first;
+               : schematic::itemAtHandFor(plan.expected[std::size_t(i)], server::creativeMode(), {}).first;
 }
 
 /** 插着蜡烛的蛋糕，蛋糕放好以后要的蜡烛（别的方块 ""）。 */
@@ -1211,9 +1214,9 @@ bool buildingItem(const Plan &plan, const std::string &held) {
     gPlanItems.clear();
     for (const auto &spec : plan.expected)
       for (auto item : {schematic::heldItemFor(spec, true).first, schematic::heldItemFor(spec, false).first, candleFor(spec)})
-        if (!item.empty()) gPlanItems.insert(std::move(item));
+        if (!item.empty()) gPlanItems.emplace(schematic::idOf(item));
   }
-  return gPlanItems.count(held) > 0;
+  return gPlanItems.count(std::string(schematic::idOf(held))) > 0;
 }
 
 // 换物品的统计（状态行看的）：快捷栏直接切、叫服务器拿、拿来后放下、没拿到；最近一次不顺的原因
@@ -1233,7 +1236,7 @@ void pendingMissed(std::int64_t now) {
   gPickMissed++;
   if (gNoItem.size() > 64) std::erase_if(gNoItem, [&](const auto &kv) { return kv.second < now; });
   gNoItem[gPending.item] = now + 4000000000;
-  pickProblem("没拿到 " + gPending.item + "（背包里没有？）");
+  pickProblem("没拿到" + schematic::displayName(gPending.item, true) + "（背包里没有？）");
 }
 
 bool objectPtr(std::uintptr_t p) { return untag(p) >= 0x10000 && (p & 7) == 0; }
@@ -1346,7 +1349,7 @@ Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::s
   if (!buildingItem(plan, held)) return Pick::None;
   if (!server::inLocalWorld()) { // 联机：只能切快捷栏里的
     if (bringToHand(c, d.item, now)) return Pick::Switched;
-    pickProblem("快捷栏里没有 " + d.item + "（联机时只能用快捷栏里的）");
+    pickProblem("快捷栏里没有" + schematic::displayName(d.item, true) + "（联机时只能用快捷栏里的）");
     return Pick::None;
   }
   if (!server::hotbarLayout()) { // 服务器那边还没读到背包：换不了，照以前的拦下提示
@@ -1354,7 +1357,7 @@ Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::s
     return Pick::None;
   }
   if (!server::carries(d.item).value_or(true)) { // 背包里没有：不用等，马上提示
-    pickProblem("背包里没有 " + d.item);
+    pickProblem("背包里没有" + schematic::displayName(d.item, true));
     return Pick::None;
   }
   if (bringToHand(c, d.item, now)) return Pick::Switched;
@@ -1561,7 +1564,7 @@ bool sweepPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, boo
       }
       static constexpr const char *kFace[] = {"底面", "顶面", "北面", "南面", "西面", "东面"};
       std::lock_guard lock(gMutex);
-      gSweepLostNote = d.item + " " + std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," +
+      gSweepLostNote = schematic::displayName(d.item, true) + " " + std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," +
                        std::to_string(d.target.z) + "：点的是" +
                        (d.click.air ? std::string("这格本身（空中放）")
                                     : what + " 的" + kFace[std::clamp(d.click.face, 0, 5)]);
@@ -1974,7 +1977,7 @@ HandStep handOne(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bo
   for (const auto &op : ops) {
     if (gHandSkip.count(op.item) || (op.palette < 0 && done.count(op.entity))) continue;
     if (op.item != held && !server::carries(op.item).value_or(true)) { // 背包里没有：不为它等
-      if (lacking.empty()) lacking = op.item;
+      if (lacking.empty()) lacking = schematic::displayName(op.item, true);
       continue;
     }
     se::Click click;
@@ -2094,7 +2097,7 @@ bool handPlace(void *gm, const Ctx &c, const Plan &plan, std::uint8_t hand, bool
     gHandIdleUntil = now + (turn.empty() ? 1000000000 : 250000000); // 附近一个都放不了：歇一秒，不白按；要转身的早点再看
     note = !turn.empty()    ? "剩下的要" + turn + "才放得对"
            : lacking.empty() ? "附近现在没有能放的"
-                             : "背包里没有 " + lacking;
+                             : "背包里没有" + lacking;
   }
   std::lock_guard lock(gMutex);
   gHandNote = std::move(note);

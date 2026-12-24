@@ -1,6 +1,7 @@
 #include "schematic/Materials.h"
 
 #include "schematic/Entities.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/Verify.h"
 
 #include <algorithm>
@@ -168,14 +169,14 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b, bool creative) {
       {"wall_sign", "oak_sign"},
       {"darkoak_standing_sign", "dark_oak_sign"},
       {"darkoak_wall_sign", "dark_oak_sign"},
-      {"standing_banner", "banner"},
-      {"wall_banner", "banner"},
       {"lava_cauldron", "cauldron"},
       {"powder_snow", "powder_snow_bucket"},
   };
   const int count = piecesOf(n, b.states);
   auto named = [&](std::string item) { return std::pair{std::string(kNs) + std::move(item), count}; };
   if (auto it = kItems.find(n); it != kItems.end()) return named(std::string(it->second));
+  if (n == "standing_banner" || n == "wall_banner") return {withKind("minecraft:banner", bannerNumber(b.color)), count};
+  if (n == "bed") return {shownAs(b), count};
   if (!creative && (n == "farmland" || n == "grass_path")) return named("dirt");
   std::string id(n);
   if (const auto at = doubleAt(n); at != std::string_view::npos) return named(id.erase(at, kDouble));
@@ -188,7 +189,21 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b, bool creative) {
   return named(std::move(id));
 }
 
-std::string blockForItem(const std::string &item, std::string_view from, const std::vector<std::string> &blocks) {
+std::string shownAs(const BlockSpec &b) {
+  if (b.color < 0) return b.name;
+  if (b.name == "minecraft:bed") return withKind(b.name, bedNumber(b.color));
+  if (b.name == "minecraft:standing_banner" || b.name == "minecraft:wall_banner")
+    return withKind("minecraft:banner", bannerNumber(b.color));
+  return b.name;
+}
+
+std::pair<std::string, int> itemAtHandFor(const BlockSpec &b, bool creative, std::string_view held) {
+  auto [item, n] = heldItemFor(b, creative);
+  return {atHand(std::move(item), held), n};
+}
+
+std::string blockForItem(std::string_view item, std::string_view from, const std::vector<std::string> &blocks) {
+  item = idOf(item);
   if (item.empty()) return {};
   const auto form = [](std::string_view n) -> std::string_view {
     for (const std::string_view f : {"double_slab", "wall_sign", "standing_sign", "wall_banner", "standing_banner", "wall_fan"})
@@ -292,7 +307,7 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
 bool keptItem(std::string_view item) { return shortName(item) == "flint_and_steel"; }
 
 int stackSize(std::string_view item) {
-  const auto n = shortName(item);
+  const auto n = shortName(idOf(item));
   // 照 1.26.66 的 Item::getMaxStackSize 和 minecraft-data 的物品表核对过：基岩版的蛋糕、盔甲架是 64，草床、坐垫是 16
   static const std::unordered_set<std::string_view> kSixteen = {
       "banner",      "bucket",       "snowball",     "egg",       "blue_egg", "brown_egg",

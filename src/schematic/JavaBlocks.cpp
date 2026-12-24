@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "assets/Image.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/Materials.h"
 #include "schematic/Neighbours.h"
 
@@ -138,7 +139,7 @@ bool isBlockItem(std::string_view item) {
   std::call_once(once, [] {
     for (const auto &block : table().targets) addItemOf(items, std::string(block.name));
   });
-  const std::string name(item);
+  const std::string name(idOf(item));
   if (items.count(name)) return true;
   std::shared_ptr<const Items> learned;
   {

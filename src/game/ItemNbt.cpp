@@ -4,6 +4,8 @@
 #include <optional>
 #include <vector>
 
+#include "schematic/ItemKinds.h"
+
 namespace lamium::game {
 
 namespace {
@@ -75,9 +77,10 @@ std::vector<ContainedItem> containedItems(const ReadableMap &map, std::uintptr_t
     item.name = id->find(':') == std::string::npos ? "minecraft:" + *id : *id;
     item.count = *n;
     item.slot = place;
+    if (everything || schematic::hasKinds(item.name))
+      if (const auto damage = typed("Damage", "8ShortTag")) item.damage = map.read<std::int16_t>(damage).value_or(0);
     if (everything) {
       if (const auto slot = typed("Slot", "7ByteTag")) item.slot = map.read<std::uint8_t>(slot).value_or(std::uint8_t(place));
-      if (const auto damage = typed("Damage", "8ShortTag")) item.damage = map.read<std::int16_t>(damage).value_or(0);
       if (const auto data = find(map, entry, "tag"); data && typeNameOf(map, data) == "11CompoundTag") {
         if (const auto ench = find(map, data, "ench")) item.enchanted = !compounds(map, ench).empty();
         item.wear = intTag(map, data, "Damage").value_or(0);
@@ -92,7 +95,7 @@ std::vector<ContainedItem> containedItems(const ReadableMap &map, std::uintptr_t
 
 int addContainedItems(const ReadableMap &map, std::uintptr_t compoundTag, std::unordered_map<std::string, int> &out) {
   const auto items = containedItems(map, compoundTag, false);
-  for (const auto &item : items) out[item.name] += item.count;
+  for (const auto &item : items) out[schematic::withKind(item.name, item.damage)] += item.count;
   return int(items.size());
 }
 

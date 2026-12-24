@@ -17,6 +17,7 @@
 #include "game/Hooks.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/Materials.h"
 #include "schematic/Names.h"
 
@@ -176,7 +177,7 @@ void rewrite(void *out, const void *tag, std::uintptr_t frame) {
   if (items.empty()) return; // empty, or not readable: the game's own text stays
   std::unordered_map<std::string, int> merged;
   int total = 0;
-  for (const auto &item : items) merged[item.name] += item.count, total += item.count;
+  for (const auto &item : items) merged[schematic::withKind(item.name, item.damage)] += item.count, total += item.count;
   assign(out, tapped ? numbersText(merged.size(), total) : listText(merged));
   gWritten.fetch_add(1, std::memory_order_relaxed);
   if (!tapped) return;

@@ -75,6 +75,7 @@
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/SgpkWriter.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/ItemPictures.h"
 #include "schematic/Materials.h"
 #include "schematic/Names.h"
@@ -6947,6 +6948,14 @@ private:
     mPaletteFor = lf.structure.get();
     mExpected = mPalette;
     for (auto &b : mExpected) b = schematic::transformBlock(std::move(b), t);
+    for (const std::string_view id : {"minecraft:bed", "minecraft:banner"}) { // the colours it asks for
+      std::uint32_t wanted = 0;
+      for (const auto &b : mExpected) {
+        const auto item = schematic::shownAs(b);
+        if (const auto [of, number] = schematic::splitKind(item); of == id && number >= 0) wanted |= 1u << number;
+      }
+      schematic::setWanted(id, wanted);
+    }
   }
 
   /**
@@ -7600,6 +7609,7 @@ private:
           continue;
         auto [item, n] = itemsLeft(c);
         if (item.empty()) continue; // upper halves come with their lower half
+        item = schematic::atHand(std::move(item), {}); // no bed of its colour carried: another one
         Cand cand{{{c.x, c.y, c.z, handleOf(c.palette)}, item, n, false, {}, fix, false, {}}, c.y, d2,
                   schematic::isLiquidSource(want)};
         cand.op.keep = schematic::keptItem(item);
@@ -7688,8 +7698,11 @@ private:
       const bool withData = !st.blockExtras.empty() && game::server::canLoadBlockData();
       for (auto &c : cands) {
         if (!c.hand) {
-          if (withData && !c.liquid && !c.op.fix) // creative: the chest goes down with its contents
+          if (withData && !c.liquid && !c.op.fix) { // creative: the chest goes down with its contents
             c.op.data = game::server::blockDataAt(st, s.placement, c.op.place.x, c.op.place.y, c.op.place.z, true);
+            if (const auto &other = c.op.companion; c.op.hasCompanion)
+              c.op.companionData = game::server::blockDataAt(st, s.placement, other.x, other.y, other.z, true);
+          }
           plan.push_back(std::move(c.op));
           continue;
         }
@@ -7872,7 +7885,7 @@ private:
       auto building = std::make_shared<std::unordered_set<std::string>>();
       for (const auto &spec : mExpected)
         for (const bool creative : {true, false})
-          for (auto &[item, n] : schematic::itemsFor(spec, creative)) building->insert(std::move(item));
+          for (const auto &[item, n] : schematic::itemsFor(spec, creative)) building->emplace(schematic::idOf(item));
       mStockBuilding = std::move(building);
       mStockKey = mExpectedKey;
     }
@@ -7894,7 +7907,7 @@ private:
       const double vx = c.x + 0.5 - ex, vy = c.y + 0.5 - ey, vz = c.z + 0.5 - ez;
       const double d2 = vx * vx + vy * vy + vz * vz;
       if (d2 > reach2) continue;
-      auto item = itemsLeft(c).first;
+      auto item = schematic::atHand(itemsLeft(c).first, {});
       if (item.empty()) continue;
       const double t = vx * fx + vy * fy + vz * fz;
       const double score = t <= 0 ? d2 + 100 : d2 - t * t + 0.05 * t * t; // off the line of sight, then distance
@@ -8131,7 +8144,7 @@ private:
 
     const bool wantBlock = want && !want->isAir() && !want->isVoid();
     if (wantBlock)
-      if (auto id = iconFor(want->name); !id.empty()) image(out, x0 + 12, y0 + 12, 64, id);
+      if (auto id = iconFor(schematic::shownAs(*want), want->name); !id.empty()) image(out, x0 + 12, y0 + 12, 64, id);
     using schematic::CellStatus;
     const auto status = !have  ? CellStatus::Missing
                         : want ? schematic::compareBlock(*want, have->name, have->states)
@@ -8148,7 +8161,7 @@ private:
         text(out, tx, y, parts[i], color, size);
       }
     };
-    lines((mEasyPreview ? "轻松放置会放：" : "应放：") + (wantBlock ? shortName(want->name) : std::string("空气")),
+    lines((mEasyPreview ? "轻松放置会放：" : "应放：") + (wantBlock ? shortName(schematic::shownAs(*want)) : std::string("空气")),
           mEasyPreview ? kGreen : kWhite, 22, 26, 2);
     std::vector<std::string> states; // lines of them, none broken in two when it fits in one
     const auto add = [&](const std::string &state) {
@@ -8278,6 +8291,11 @@ private:
     const auto carried = creative ? nullptr : game::server::inventoryCounts();
     auto haveOf = [&](const schematic::MaterialLine &m) -> std::int64_t {
       if (!carried) return 0;
+      if (schematic::anyKind(m.name)) { // the file does not tell its colour: any will do
+        std::int64_t n = 0;
+        for (const auto &[item, count] : *carried) n += schematic::idOf(item) == m.name ? count : 0;
+        return n;
+      }
       const auto it = carried->find(m.name);
       return it == carried->end() ? 0 : it->second;
     };

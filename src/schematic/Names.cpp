@@ -8,6 +8,8 @@
 #include <shared_mutex>
 #include <utility>
 
+#include "schematic/ItemKinds.h"
+
 namespace lamium::schematic {
 
 namespace {
@@ -52,7 +54,7 @@ std::pair<std::string, int> idOfKey(std::string_view key) {
 } // namespace
 
 std::string_view zhName(std::string_view id) {
-  id = shortId(id);
+  id = shortId(idOf(id));
   if (const auto name = inTable(id); !name.empty() || id.empty()) return name;
   std::shared_lock lock(gMoreMutex);
   if (const auto it = gMore.find(id); it != gMore.end()) return it->second;
@@ -87,9 +89,10 @@ std::size_t addNames(std::string_view lang) {
 }
 
 std::string displayName(std::string_view id, bool chinese) {
+  if (auto kind = kindName(id, chinese); !kind.empty()) return kind;
   if (chinese)
     if (auto zh = zhName(id); !zh.empty()) return std::string(zh);
-  return std::string(shortId(id));
+  return std::string(shortId(idOf(id)));
 }
 
 } // namespace lamium::schematic

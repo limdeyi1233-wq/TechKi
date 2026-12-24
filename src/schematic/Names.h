@@ -17,7 +17,8 @@ std::size_t addNames(std::string_view lang);
 /** Whether a name was asked for since the last call that is not known. */
 bool nameMissed();
 
-/** What to show for an id: the Chinese name when chinese is set and one is known, else the short id. */
+/** What to show for an id: the Chinese name when chinese is set and one is known, else the short id. With the number of a
+ *  kind ("minecraft:bed#11", see ItemKinds.h): that kind's name. */
 std::string displayName(std::string_view id, bool chinese = true);
 
 } // namespace lamium::schematic

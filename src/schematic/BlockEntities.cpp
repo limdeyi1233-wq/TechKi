@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "schematic/BlockUpgrade.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
 
@@ -53,11 +54,27 @@ std::int64_t intAt(const Compound &c, std::string_view name, std::int64_t fallba
   return t ? t->asInt(fallback) : fallback;
 }
 
-void addItem(BlockExtra &out, std::string id, std::int64_t damage, std::int64_t count, bool java) {
-  if (id.empty() || count <= 0) return;
-  if (java && id.find(':') == std::string::npos) id = "minecraft:" + id;
-  if (id == "minecraft:air") return;
-  id = java ? javaItemToBedrock(id) : upgradeBedrockItem(std::move(id), damage);
+int javaItemNumber(const Compound &item);
+
+/** A stack's Bedrock id, from its own ("Name") or Java's ("id"), with the number of its kind (ItemKinds.h); "" for none. */
+std::string stackId(const Compound &item, bool java) {
+  std::string id = stringAt(item, "Name");
+  if (id.empty()) id = stringAt(item, "id");
+  if (id.empty()) return id;
+  int number = 0;
+  if (java) {
+    id = javaItemToBedrock(id, &number);
+    if (!number) number = javaItemNumber(item);
+  } else {
+    const auto damage = intAt(item, "Damage", 0);
+    id = upgradeBedrockItem(std::move(id), damage);
+    number = int(std::clamp<std::int64_t>(damage, -1, 1 << 16));
+  }
+  return withKind(id, number);
+}
+
+void addItem(BlockExtra &out, std::string id, std::int64_t count) {
+  if (id.empty() || id == "minecraft:air" || count <= 0) return;
   for (auto &[name, n] : out.items)
     if (name == id) {
       n += count;
@@ -71,10 +88,8 @@ void readItems(BlockExtra &out, const List *items, int depth, bool java);
 /** One item stack: Bedrock {Name, Count, tag{Items}}, Java {id, Count / count, tag{BlockEntityTag{Items}} or
  *  components{"minecraft:container": [{slot, item}]}}. Boxes' contents are counted too. */
 void readItem(BlockExtra &out, const Compound &item, int depth, bool java) {
-  std::string id = stringAt(item, "Name");
-  if (id.empty()) id = stringAt(item, "id");
   const auto count = item.find("Count") ? intAt(item, "Count", 1) : intAt(item, "count", 1);
-  addItem(out, id, intAt(item, "Damage", 0), count, java);
+  addItem(out, stackId(item, java), count);
   if (depth >= 2) return;
   for (int k = 0; k < count && k < 64; k++) { // every box in the stack (boxes do not stack, but be safe)
     if (const Compound *tag = compoundAt(item, "tag")) {
@@ -338,21 +353,6 @@ void writeJavaContents(nbt::Writer &w, const Compound &item, int depth) {
   w.endList();
 }
 
-/** The game's number for a potion, from its Java id; 0 is water, and what Bedrock has not (luck). */
-int potionNumber(std::string_view javaId) {
-  static constexpr std::array<std::string_view, 47> kIds = {
-      "water", "mundane", "long_mundane", "thick", "awkward", "night_vision", "long_night_vision", "invisibility",
-      "long_invisibility", "leaping", "long_leaping", "strong_leaping", "fire_resistance", "long_fire_resistance",
-      "swiftness", "long_swiftness", "strong_swiftness", "slowness", "long_slowness", "water_breathing",
-      "long_water_breathing", "healing", "strong_healing", "harming", "strong_harming", "poison", "long_poison",
-      "strong_poison", "regeneration", "long_regeneration", "strong_regeneration", "strength", "long_strength",
-      "strong_strength", "weakness", "long_weakness", "wither", "turtle_master", "long_turtle_master",
-      "strong_turtle_master", "slow_falling", "long_slow_falling", "strong_slowness", "wind_charged", "weaving",
-      "oozing", "infested"};
-  const auto it = std::find(kIds.begin(), kIds.end(), shortOf(javaId));
-  return it == kIds.end() ? 0 : int(it - kIds.begin());
-}
-
 /** What Java keeps in the item's data and Bedrock in its number: which potion, which goat horn. */
 int javaItemNumber(const Compound &item) {
   const auto id = stringAt(item, "id");
@@ -504,12 +504,8 @@ BlockExtra readShown(const Compound &c, bool java) {
     for (const auto &t : items->items)
       if (const Compound *item = t->asCompound()) {
         ItemSlot slot;
-        slot.id = stringAt(*item, "Name");
-        if (slot.id.empty()) slot.id = stringAt(*item, "id");
-        if (slot.id.empty()) continue;
-        if (java && slot.id.find(':') == std::string::npos) slot.id = "minecraft:" + slot.id;
-        slot.id = java ? javaItemToBedrock(slot.id) : upgradeBedrockItem(std::move(slot.id), intAt(*item, "Damage", 0));
-        if (slot.id == "minecraft:air") continue;
+        slot.id = stackId(*item, java);
+        if (slot.id.empty() || slot.id == "minecraft:air") continue;
         slot.count = int(item->find("Count") ? intAt(*item, "Count", 1) : intAt(*item, "count", 1));
         slot.slot = int(intAt(*item, "Slot", std::int64_t(out.slots.size())));
         slot.name = itemName(*item);
@@ -518,9 +514,9 @@ BlockExtra readShown(const Compound &c, bool java) {
   for (int i = 0; i < 4; i++) // Bedrock's campfires
     if (const Compound *item = compoundAt(c, "Item" + std::to_string(i + 1))) {
       ItemSlot slot;
-      slot.id = upgradeBedrockItem(stringAt(*item, "Name"), intAt(*item, "Damage", 0));
+      slot.id = stackId(*item, false);
       slot.count = int(intAt(*item, "Count", 1));
-      if (stringAt(*item, "Name").empty() || slot.count <= 0) continue;
+      if (slot.id.empty() || slot.count <= 0) continue;
       readItem(out, *item, 0, false);
       slot.slot = i;
       slot.name = itemName(*item);
@@ -549,7 +545,7 @@ BlockExtra readShown(const Compound &c, bool java) {
 /** A plant that stands in a pot, as the one item it is. */
 void addPlant(BlockExtra &out, BlockSpec plant) {
   upgradeBedrockBlock(plant);
-  if (const auto item = heldItemFor(plant).first; !item.empty()) addItem(out, item, 0, 1, false);
+  addItem(out, heldItemFor(plant).first, 1);
   out.plant = std::move(plant.name);
 }
 

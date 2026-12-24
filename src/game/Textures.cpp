@@ -30,6 +30,7 @@
 #include "render/BlockIcon.h"
 #include "render/TextureVariant.h"
 #include "schematic/BlockEntities.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/ItemPictures.h"
 
 namespace lamium::game {
@@ -951,9 +952,10 @@ std::string blockIcon(const std::string &blockName) {
 std::string itemIcon(const std::string &itemName, int damage) {
   std::lock_guard lock(gMutex);
   ensureLoaded();
-  const std::string shortName = withoutNamespace(itemName);
-  // Only these look different by their damage value; for tools it is wear.
-  if (shortName != "banner" && shortName != "bed" && shortName != "arrow" && !shortName.ends_with("potion")) damage = 0;
+  const auto [itsId, number] = schematic::splitKind(itemName);
+  if (number >= 0) damage = number;
+  const std::string shortName = withoutNamespace(std::string(itsId));
+  if (!schematic::hasKinds("minecraft:" + shortName)) damage = 0; // for tools it is wear
   const std::string key = shortName + "#" + std::to_string(damage);
   if (auto it = gLib.itemIcons.find(key); it != gLib.itemIcons.end()) return it->second;
   std::string id = "lamium.item." + key;

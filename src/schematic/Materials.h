@@ -29,17 +29,24 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
 /**
  * Item the player holds to place a block, by game id ("minecraft:redstone" for redstone_wire), and how many it takes.
  * {"", 0} for air, upper halves, bed heads and blocks no item places (flowing liquids, portals, piston heads). Still
- * water and lava: their buckets. Fire and soul fire: flint and steel (on the block under them).
+ * water and lava: their buckets. Fire and soul fire: flint and steel (on the block under them). Beds and banners are told
+ * apart by colour ("minecraft:bed#11", see ItemKinds.h), without it when the structure does not say.
  * creative: farmland and dirt paths are items of their own; in survival they are made of dirt, with a hoe or a shovel.
  */
 std::pair<std::string, int> heldItemFor(const BlockSpec &block, bool creative = true);
+
+/** What a block is called and pictured as: a bed or banner whose colour is known as that item, others by their own name. */
+std::string shownAs(const BlockSpec &block);
+
+/** heldItemFor, but where a bed or banner of that colour is not there one of another colour (atHand): what to place now. */
+std::pair<std::string, int> itemAtHandFor(const BlockSpec &block, bool creative, std::string_view held);
 
 /**
  * The block (one of `blocks`, all the game has) that an item puts down, "" when it is none's. Where several are placed
  * with it: the kind like `from`, the block it is to stand in for (a double slab for a double slab, a wall sign for a
  * wall sign), and not one that only comes of it later (a powered repeater, flowing water).
  */
-std::string blockForItem(const std::string &item, std::string_view from, const std::vector<std::string> &blocks);
+std::string blockForItem(std::string_view item, std::string_view from, const std::vector<std::string> &blocks);
 
 /** Item to gather for a block and how many: heldItemFor, and the block's own name for barriers and light blocks. */
 std::pair<std::string, int> itemFor(const BlockSpec &block, bool creative = true);

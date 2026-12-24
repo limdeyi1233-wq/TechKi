@@ -8,6 +8,7 @@
 #include <string_view>
 #include <variant>
 
+#include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
 #include "schematic/Verify.h"
@@ -18,7 +19,7 @@ namespace {
 
 constexpr std::string_view kNs = "minecraft:";
 
-std::string_view shortOf(std::string_view n) { return n.starts_with(kNs) ? n.substr(kNs.size()) : n; }
+std::string_view shortOf(std::string_view n) { return idOf(n.starts_with(kNs) ? n.substr(kNs.size()) : n); }
 
 /** 门（不是活板门）：wooden_door、iron_door、spruce_door、copper_door…… */
 bool isDoorName(std::string_view n) { return n.ends_with("door") && !n.ends_with("trapdoor"); }
@@ -638,7 +639,7 @@ Need needAt(const BlockSpec &want, const WorldBlock &there, std::string_view hel
     if (auto [item, left] = nextItemFor(want, *there, there.states ? *there.states : kNone, creative); left)
       return mind(item) ? Need{std::move(item), left, true} : Need{};
   if (h == w || !isReplaceable(*there, there.states)) return {};
-  auto [item, n] = heldItemFor(want, creative);
+  auto [item, n] = itemAtHandFor(want, creative, held);
   if (!mind(item)) return {};
   if (w.ends_with("candle_cake")) n++; // 放好蛋糕还要插蜡烛
   return {std::move(item), n, false};
@@ -1085,7 +1086,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.target = cell;
     d.palette = i;
     if (w.isAir()) return block(Why::WantsAir);
-    d.item = heldItemFor(w, q.creative).first;
+    d.item = itemAtHandFor(w, q.creative, q.held).first;
     return block(shortOf(*there) == shortOf(w.name) || d.item == q.held ? Why::Full : Why::WrongItem);
   };
   if (const auto hit = world(q.hit.x, q.hit.y, q.hit.z)) {
@@ -1104,7 +1105,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.item = "minecraft:" + std::string(family) + "_bucket";
     return q.held == d.item ? d : block(Why::WantsLiquid);
   }
-  d.item = heldItemFor(pw, q.creative).first;
+  d.item = itemAtHandFor(pw, q.creative, q.held).first;
   if (pw.isAir() || (isWild(pw.name) && d.item != q.held)) { // 空的，或者只是长着草
     d.item.clear();
     return block(Why::WantsAir);

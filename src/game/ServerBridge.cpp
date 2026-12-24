@@ -35,7 +35,9 @@
 #include "nbt/Nbt.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/Entities.h"
+#include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
+#include "schematic/Names.h"
 #include "schematic/Neighbours.h"
 #include "schematic/Verify.h"
 
@@ -194,6 +196,7 @@ struct Code {
   std::size_t containerOff = 0;  // PlayerInventory::mSelectedContainerId
   std::size_t stackItemOff = 0;  // ItemStack -> WeakPtr<Item> (counter whose first field is the Item*)
   std::size_t stackValidOff = 0; // ItemStack::mValid; mCount is the byte before
+  bool stackData = false; // what lies between the two is where kStackUser says
   std::size_t minHeightOff = 0, maxHeightOff = 0; // shorts in BlockSource (0 = unknown)
   std::size_t dimensionOff = 0; // BlockSource -> Dimension* (0 = unknown)
   std::uintptr_t survivalVt = 0; // SurvivalMode: the player's GameMode in survival; other modes use plain GameMode
@@ -462,6 +465,16 @@ bool endsWith(const std::string &s, std::string_view suffix) {
   return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// ItemStackBase from its item on: the item (8 bytes), the stack's own data (CompoundTag *), the block, the aux value (a
+// short), the count (a byte), mValid.
+constexpr std::size_t kStackUser = 8, kStackNumber = 24, kStackValid = 27;
+
+/** The stack's own data (damage, enchantments, a name, what a box holds): a CompoundTag; 0 when it has none. */
+std::uintptr_t userDataOf(std::uintptr_t stack) {
+  const auto user = gCode.stackData ? rd(stack + gCode.stackItemOff + kStackUser) : 0;
+  return heapPtr(user) ? user : 0;
+}
+
 struct InvSlot {
   std::uintptr_t stack = 0;
   std::string item;   // "": nothing in it, or a name that could not be read
@@ -484,7 +497,7 @@ struct Server {
   Clock::time_point worldAsked{}; // perhaps another world since then: wait for gWorldGen to be read again
   std::uint64_t ticks = 0, nextDiscover = 0;
   ReadableMap map;
-  std::uint64_t mapReload = 0; // tick from which the map is read again (shulker box contents)
+  std::uint64_t mapNext = 0; // tick from which a newer map may be asked for (mapIfMissed)
   bool found = false;
   // paths from the player
   std::vector<std::size_t> sourcePath; // fields followed to the BlockSource
@@ -555,7 +568,6 @@ struct Server {
   int handCount = 0;
   // tools
   std::uint64_t nextGuard = 0;
-  std::uint64_t mapFail = 0; // tick a user data read last failed (the map is read again)
   // container preview: the block actor last seen and its container subobject
   std::uintptr_t viewActor = 0, viewType = 0, viewContainer = 0; // viewType: its vtable
   std::uint64_t viewMap = 0; // the map viewContainer was looked up with
@@ -921,7 +933,7 @@ std::vector<InvSlot> readInventory() {
   return out;
 }
 
-/** The item name and count of an ItemStack (empty name: nothing in it). */
+/** The item name and count of an ItemStack (empty name: nothing in it); of a bed, a potion… with its number (ItemKinds.h). */
 bool readStack(std::uintptr_t stack, InvSlot &slot) {
   slot.stack = stack;
   {
@@ -934,9 +946,13 @@ bool readStack(std::uintptr_t stack, InvSlot &slot) {
     slot.taken = true;
     slot.item = S.itemNames.get(S.map, item);
     if (slot.item.empty()) requestMap(); // allocated after the map was read
+    if (gCode.stackData && schematic::hasKinds(slot.item)) {
+      std::int16_t number = 0;
+      std::memcpy(&number, bytes + gCode.stackItemOff + kStackNumber, sizeof(number));
+      slot.item = schematic::withKind(slot.item, number);
+    }
     slot.count = bytes[gCode.stackValidOff - 1];
-    if (gCode.stackValidOff == gCode.stackItemOff + 19) // the layout found checks out: item, user data, …
-      if (const auto user = rd(slot.stack + gCode.stackItemOff + 8); heapPtr(user)) slot.plain = !rd(user + 24); // entries
+    if (const auto user = userDataOf(slot.stack)) slot.plain = !rd(user + 24); // how many entries
   }
   return !slot.item.empty();
 }
@@ -960,11 +976,15 @@ void consume(InvSlot &slot, int n) {
   clearStack(slot);
 }
 
+/** PlayerInventory::mSelected: the client's thread changes it too (setServerSelected). */
+std::int32_t loadSelected(std::uintptr_t at) { return __atomic_load_n(reinterpret_cast<const std::int32_t *>(at), __ATOMIC_RELAXED); }
+void storeSelected(std::uintptr_t at, int slot) { __atomic_store_n(reinterpret_cast<std::int32_t *>(at), std::int32_t(slot), __ATOMIC_RELAXED); }
+
 int selectedSlot() {
   const auto inv = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
   if (!heapPtr(inv) || rd(inv) != gCode.invVt) return -1;
   if (*reinterpret_cast<const std::uint8_t *>(inv + gCode.containerOff) != 0) return -1; // not the inventory
-  const int s = *reinterpret_cast<const std::int32_t *>(inv + gCode.selectedOff);
+  const int s = loadSelected(inv + gCode.selectedOff);
   return s >= 0 && s < kHotbarSlots ? s : -1;
 }
 
@@ -973,6 +993,17 @@ bool creative() {
   if (!S.gameModeOff) return false;
   const auto g = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.gameModeOff);
   return heapPtr(g) && rd(g) != gCode.survivalVt;
+}
+
+/** Which colours of beds and banners there are to place (schematic::atHand); patterned banners only when nothing else is. */
+void tellAtHand(const std::vector<InvSlot> &inv) {
+  for (const std::string_view id : {"minecraft:bed", "minecraft:banner"}) {
+    std::uint32_t plain = creative() ? 0xFFFF : 0, others = 0;
+    for (const auto &slot : inv)
+      if (const auto [of, number] = schematic::splitKind(slot.item); of == id && number >= 0)
+        (slot.plain ? plain : others) |= 1u << number;
+    schematic::setAtHand(id, plain ? plain : others);
+  }
 }
 
 /** The level the player is in: the whole ServerLevel (ILevel is its first base), or null. */
@@ -1302,6 +1333,17 @@ std::vector<int> findItems(const std::vector<InvSlot> &inv, const std::string &i
   return from;
 }
 
+/** What a bed or banner made of this item holds: its colour (ItemKinds.h); null for other items. */
+std::shared_ptr<const std::string> colorData(std::string_view item) {
+  const auto [id, number] = schematic::splitKind(item);
+  if (number < 0) return nullptr;
+  nbt::Writer w;
+  if (id == "minecraft:bed") w.byteTag("color", std::int8_t(number));
+  else if (id == "minecraft:banner") w.intTag("Base", number);
+  else return nullptr;
+  return std::make_shared<const std::string>(w.bytes());
+}
+
 void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &plan, int rate,
                 const std::shared_ptr<const std::unordered_set<std::uintptr_t>> &replaceable,
                 const std::unordered_set<std::uintptr_t> *rails, std::string &missing, std::uint64_t &printed) {
@@ -1347,7 +1389,8 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     const auto from = free ? std::vector<int>{} : findItems(inv, op.item, op.count, selected);
     if (!free && from.empty()) {
       if (missing.empty())
-        missing = op.item + (findItem(inv, op.item, op.count, selected) >= 0 ? "（装着东西的、改过名的不用）" : "");
+        missing = schematic::displayName(op.item, true) +
+                  (findItem(inv, op.item, op.count, selected) >= 0 ? "（装着东西的、改过名的不用）" : "");
       continue;
     }
     if (op.leans && !schematic::easy::isHeld(op.leans, {op.place.x, op.place.y, op.place.z}, [&](const schematic::Vec3i &p) {
@@ -1384,17 +1427,21 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     }
     printed++;
     S.printBudget -= 1;
-    if (op.data && !op.place.extra) {
-      BlockData data = op.data;
-      if (!free && !data.onlyTurns()) { // survival: the new, empty box is only turned
+    BlockData data = op.data, companionData = op.companionData;
+    if (!free) { // survival: the new, empty box is only turned; beds and banners have the colour of the item
+      if (!data.onlyTurns()) {
         data = {};
         data.facing = op.data.facing;
       }
-      if (data) loadBlockData(src, op.place.x, op.place.y, op.place.z, data);
+      companionData = {};
+      if (const auto color = colorData(op.item)) data.nbt = companionData.nbt = color;
     }
+    if (data && !op.place.extra) loadBlockData(src, op.place.x, op.place.y, op.place.z, data);
     if (op.hasCompanion) {
       const auto *there = getBlock(src, op.companion);
-      if (blockExists(op.companion) && replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
+      if (blockExists(op.companion) && replaceable->count(reinterpret_cast<std::uintptr_t>(there)) &&
+          setBlock(src, op.companion, kFlagsPrint) && companionData)
+        loadBlockData(src, op.companion.x, op.companion.y, op.companion.z, companionData);
     }
   }
   if (changed) virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, false);
@@ -1442,7 +1489,7 @@ void runEntityPrinter(void *src, const std::shared_ptr<const std::vector<EntityP
     }
     const int slot = findItem(inv, op.item, 1, selected);
     if (slot < 0) {
-      if (missing.empty()) missing = op.item;
+      if (missing.empty()) missing = schematic::displayName(op.item, true);
       continue;
     }
     auto &used = inv[std::size_t(slot)];
@@ -1501,7 +1548,8 @@ bool makeStack(std::vector<InvSlot> &inv, int target, const std::string &item) {
     if (!inv[std::size_t(i)].taken) spare = &inv[std::size_t(i)];
   const bool moved = slot.taken && spare && swapStacks(slot, *spare);
   auto *stack = reinterpret_cast<void *>(slot.stack);
-  virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, item.data(), item.size(), 1, 0);
+  const auto [id, number] = schematic::splitKind(item);
+  virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, id.data(), id.size(), 1, std::max(number, 0));
   InvSlot now;
   readStack(slot.stack, now);
   if (!now.taken) {
@@ -1547,7 +1595,7 @@ void slotChanged(int slot, const std::string &item) {
 
 void selectSlot(int slot, int selected) {
   const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
-  *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
+  storeSelected(inv0 + gCode.selectedOff, slot);
   S.slotUsed[std::size_t(slot)] = S.ticks;
   hotbarSlotUsed(slot); // the client is about to click with it
   virtualFn<SendInventoryFn>(S.player, gSlots.sendInventory)(S.player, true);
@@ -1582,7 +1630,8 @@ void runStock(const std::vector<std::string> &stock, const std::unordered_set<st
         if (r > fartherRank && !clickUnderWay(i)) farther = i, fartherRank = r;
         continue;
       }
-      if (have.taken && (!building.count(have.item) || clickUnderWay(i))) continue; // the player's own; in use
+      if (have.taken && (!building.count(std::string(schematic::idOf(have.item))) || clickUnderWay(i)))
+        continue; // the player's own; in use
       if (target < 0 || (!have.taken && inv[std::size_t(target)].taken) ||
           (have.taken == inv[std::size_t(target)].taken && S.slotUsed[std::size_t(i)] < S.slotUsed[std::size_t(target)]))
         target = i;
@@ -1619,7 +1668,7 @@ bool runSelect(const std::string &wanted, std::string &note) {
   for (int i = 0; i < kHotbarSlots; i++)
     if (inv[std::size_t(i)].item == wanted) {
       const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
-      *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = i;
+      storeSelected(inv0 + gCode.selectedOff, i);
       hotbarSlotUsed(i);
       virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
       note = "切到第 " + std::to_string(i + 1) + " 格";
@@ -1819,6 +1868,13 @@ const void *itemOf(std::uintptr_t stack) {
   return heapPtr(item) ? reinterpret_cast<const void *>(item) : nullptr;
 }
 
+/** What was just read of a stack's data was not all in the map: memory the game took after it was read. A newer one. */
+void mapIfMissed() {
+  if (!S.map.missed() || S.ticks < S.mapNext) return;
+  requestMap();
+  S.mapNext = S.ticks + 40;
+}
+
 /** Durability left of the stack's item: -1 when it has none (not a tool), else max damage minus its Damage. */
 int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
   const auto *item = itemOf(stack);
@@ -1827,16 +1883,10 @@ int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
   if (maxOut) *maxOut = max;
   if (max <= 0) return -1;
   int damage = 0;
-  if (gCode.stackValidOff == gCode.stackItemOff + 19) { // item, user data, ...: the layout found checks out
-    const auto user = rd(stack + gCode.stackItemOff + 8);
-    if (user) {
-      auto d = intTag(S.map, user, "Damage");
-      if (!d && S.ticks >= S.mapFail + 40) { // no damage yet, or allocated after the map was read: a newer one (not too often)
-        S.mapFail = S.ticks;
-        requestMap();
-      }
-      damage = d.value_or(0);
-    }
+  if (const auto user = userDataOf(stack)) {
+    (void)S.map.missed();
+    damage = intTag(S.map, user, "Damage").value_or(0); // none: not used yet
+    mapIfMissed();
   }
   return std::max(0, max - damage);
 }
@@ -1860,7 +1910,7 @@ ToolEval evalTool(const InvSlot &slot, const void *block) {
 
 void selectHotbar(int slot) {
   const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
-  *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
+  storeSelected(inv0 + gCode.selectedOff, slot);
   virtualFn<SendSelectedFn>(S.player, gSlots.sendSelected)(S.player);
 }
 
@@ -1901,7 +1951,7 @@ void chooseTool(const BlockPos &pos) {
   if (!(b.speed > h.speed * 1.01f || (b.special && !h.special)) && !protectedTool(h.left, guard, guardLeft)) return;
   selectHotbar(best);
   std::lock_guard lock(gMutex);
-  gToolNote = "换成第 " + std::to_string(best + 1) + " 格：" + inv[std::size_t(best)].item;
+  gToolNote = "换成第 " + std::to_string(best + 1) + " 格：" + schematic::displayName(inv[std::size_t(best)].item, true);
   gToolNoteAt = S.ticks;
 }
 
@@ -3060,20 +3110,16 @@ void serverTick(void *self) {
     const auto inv = readInventory();
     if (S.ticks % 10 == 0) carried = std::make_shared<InventoryCounts>();
     if (!inv.empty()) loose.emplace();
+    tellAtHand(inv);
     for (const auto &slot : inv) {
       if (slot.item.empty()) continue;
       loose->insert(slot.item);
       if (!carried) continue;
       (*carried)[slot.item] += slot.count;
-      // A shulker box counts with what is inside: its user data (right after the item) lists the items.
-      // ItemStackBase: item, user data, block, aux (short), count, valid: the layout found checks out.
-      if (endsWith(slot.item, "shulker_box") && gCode.stackValidOff == gCode.stackItemOff + 19) {
-        if (S.ticks >= S.mapReload) {
-          requestMap();
-          S.mapReload = S.ticks + 40;
-        }
-        const auto user = S.map.read<std::uintptr_t>(slot.stack + gCode.stackItemOff + 8);
-        if (user && *user) addContainedItems(S.map, *user, *carried);
+      if (const auto user = endsWith(slot.item, "shulker_box") ? userDataOf(slot.stack) : 0) { // with what is inside
+        (void)S.map.missed();
+        addContainedItems(S.map, user, *carried);
+        mapIfMissed();
       }
     }
   }
@@ -3095,7 +3141,7 @@ void serverTick(void *self) {
   if (loose) gCarried = std::move(*loose);
   if (gNoSuchItem.size() != S.noSuchItem.size()) gNoSuchItem = S.noSuchItem;
   if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
-  if (!note.empty()) gSelectNote = note + "：" + wanted;
+  if (!note.empty()) gSelectNote = note + "：" + schematic::displayName(wanted, true);
   if (restocked) gRestocked = restocked;
   if (view) gView = std::move(*view);
   if (!preview) gView = {};
@@ -3244,6 +3290,7 @@ bool install(std::string &status) {
       if (valid && item && *valid > 16 && *valid < 0x60) {
         c.stackValidOff = *valid;
         c.stackItemOff = *item;
+        c.stackData = *valid == *item + kStackValid;
         c.stacks = true;
         const auto reinitFn = slotOf(c.stackVt, kSlotReinitName);
         c.reinit = mod->isCode(reinitFn) && hasWord(*mod, reinitFn, 10, kMovX5Zero);
@@ -3441,9 +3488,9 @@ bool install(std::string &status) {
   char buf[640];
   std::snprintf(buf, sizeof(buf),
                 "server: extra=%d sendArmor=%d save=%d removeItem=%d blockData=%d chunks=%d useItemOn=%d equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
-                "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx dimension=0x%zx\n",
+                "container=0x%zx stackItem=0x%zx stackValid=0x%zx stackData=%d height=0x%zx/0x%zx dimension=0x%zx\n",
                 c.extra, c.sendArmor, c.save, c.removeItem != 0, c.blockData, c.chunks, c.useItemOn != 0, c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
-                c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff, c.dimensionOff);
+                c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.stackData, c.minHeightOff, c.maxHeightOff, c.dimensionOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
   status = gInstallStatus + (c.place ? "" : "（放方块的函数不一致，粘贴/打印不可用）");
@@ -3470,6 +3517,8 @@ void workerUpdate() {
   std::shared_ptr<const std::vector<std::uintptr_t>> blocks;
   {
     std::lock_guard lock(gMutex);
+    if (Clock::now() - gLastTick > std::chrono::seconds(3)) // left: what was carried there is not at hand on a server
+      for (const std::string_view id : {"minecraft:bed", "minecraft:banner"}) schematic::setAtHand(id, 0);
     if (!gPaletteBlocks || gPaletteBlocks == gBuiltFrom) return;
     blocks = gPaletteBlocks;
   }
@@ -3691,7 +3740,7 @@ bool setServerSelected(int slot) {
   const auto inv = rd(reinterpret_cast<std::uintptr_t>(player) + layout->supplies);
   if (!heapPtr(inv) || rd(inv) != layout->invVt) return false;
   if (*reinterpret_cast<const std::uint8_t *>(inv + layout->container) != 0) return false; // not the inventory
-  *reinterpret_cast<std::int32_t *>(inv + layout->selected) = slot;
+  storeSelected(inv + layout->selected, slot);
   hotbarSlotUsed(slot);
   return true;
 }
@@ -4039,7 +4088,7 @@ std::string toolStatus() {
                      : "";
   if (gToolGuard) {
     out += "  手上";
-    out += gHand.valid ? (gHand.item.empty() ? "空" : gHand.item) : "?";
+    out += gHand.valid ? (gHand.item.empty() ? "空" : schematic::displayName(gHand.item, true)) : "?";
     if (gHand.valid && gHand.left >= 0) out += " 耐久 " + std::to_string(gHand.left) + "/" + std::to_string(gHand.max);
   }
   if (!gToolNote.empty()) out += "  " + gToolNote;

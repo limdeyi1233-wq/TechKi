@@ -59,13 +59,14 @@ bool canLoadBlockData();
 
 struct PrintOp {
   PlaceOp place;
-  std::string item; // "minecraft:stone": taken from the inventory
+  std::string item; // "minecraft:stone": taken from the inventory; with the number of its kind (ItemKinds.h)
   int count = 1;    // a double slab takes two
   bool hasCompanion = false;
   PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
   bool fix = false;  // a rail turned the wrong way: set it again, no item taken
   bool keep = false; // the item is needed but not used up (flint and steel for fire)
   BlockData data;    // creative: loaded into the block once it is down
+  BlockData companionData{}; // and into the companion: a bed is drawn in the colour of its head
   std::uintptr_t from = 0; // the block there now, a part of this one: it may be replaced (`count` more make it whole)
   schematic::easy::Leans leans{}; // what must be beside it, or it drops off again: it waits for that
   bool waits = false;             // that was not there yet when the plan was made (for the status line)
@@ -150,7 +151,7 @@ void requestSelect(const std::string &item);
 /**
  * Single player: keeps these items (most wanted first) in the hotbar so the client can switch to them at once: each
  * missing one comes from the backpack (creative: is given) into an empty slot, or one holding something of `building`
- * (the structure's items) that is not wanted now, out of the hand longest, or else wanted clearly less than it. Tools
+ * (the structure's items, by id) that is not wanted now, out of the hand longest, or else wanted clearly less than it. Tools
  * and the hand's slot stay. Empty: off.
  */
 void setHotbarStock(std::vector<std::string> items, std::shared_ptr<const std::unordered_set<std::string>> building);

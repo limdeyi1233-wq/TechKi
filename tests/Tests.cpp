@@ -3935,6 +3935,7 @@ int testVersions(); // tests/VersionsTest.cpp: failures
 int testTurning(int part, int parts); // tests/TurnTest.cpp: failures
 int testBlockStates(); // tests/StatesTest.cpp: failures
 int testPieces(); // tests/PiecesTest.cpp: failures
+int testKinds();  // tests/KindsTest.cpp: failures
 int testPlaceRules(); // tests/PlaceRulesTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testOldJava();   // tests/OldJavaTest.cpp: failures
@@ -4014,6 +4015,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testVersions());
   TEST(gFailures += testBlockStates());
   TEST(gFailures += testPieces());
+  TEST(gFailures += testKinds());
   TEST(gFailures += testPlaceRules());
   TEST(gFailures += testBlockData());
   TEST(gFailures += testOldJava());

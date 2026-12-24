@@ -3726,10 +3726,20 @@ static void testVillage() {
   const auto z = golemZone(c);
   CHECK(z.x1 - z.x0 + 1 == 17 && z.y1 - z.y0 + 1 == 13 && z.z1 - z.z0 + 1 == 17);
   CHECK(z.x0 == -16 && z.y0 == 64 && z.z0 == 34);
-  CHECK(golemConditions(10, 20).find("能刷铁傀儡") != std::string::npos);
-  CHECK(golemConditions(10, 20).find("还不能") == std::string::npos);
-  CHECK(golemConditions(9, 30).find("还不能") != std::string::npos);
-  CHECK(golemConditions(20, 19).find("床 19/20") != std::string::npos);
+  const auto needs = [](int residents, int beds, int golems, int worked) {
+    VillageData d;
+    d.residents = residents, d.beds = beds, d.golems = golems, d.worked = worked;
+    return golemNeeds(d);
+  };
+  CHECK(needs(10, 20, 0, 8).ok && needs(10, 20, 0, 8).verdict == "能刷铁傀儡");
+  CHECK(needs(10, 20, 0, 8).counts == "村民 10/10  床 20/20  上过班 8/8");
+  CHECK(!needs(10, 20, 0, 7).ok && needs(10, 20, 0, 7).verdict == "不刷铁傀儡：还差 1 个村民去上班");
+  CHECK(needs(10, 20, 0, -1).ok && needs(10, 20, 0, -1).counts == "村民 10/10  床 20/20"); // 没读到上班的：不说
+  CHECK(!needs(10, 20, 1, 10).ok && needs(10, 20, 1, 10).verdict.starts_with("铁傀儡够了"));
+  CHECK(needs(20, 20, 1, 20).ok && !needs(19, 20, 1, 19).ok);
+  CHECK(!needs(9, 30, 0, 9).ok && needs(9, 30, 0, 9).verdict == "不刷铁傀儡：还差 1 个村民");
+  CHECK(!needs(25, 24, 0, 25).ok && needs(25, 24, 0, 25).counts.find("床 24/25") != std::string::npos); // 床不能比村民少
+  CHECK(needs(0, 0, 0, 0).verdict == "不刷铁傀儡：还差 10 个村民、还差 20 张床");
   CHECK(std::string(poiName(0)) == "床" && std::string(poiName(1)) == "钟" && std::string(poiName(2)) == "工作方块");
 }
 
@@ -3761,7 +3771,7 @@ struct FakeBlock {
 static void testVillageRead(std::size_t poiOff) {
   namespace v = lamium::game::village;
   FakeVillageMem mem;
-  FakeBlock village(0x180, mem), buckets(0x40, mem), poiNode(0x60, mem), dwNode(0x40, mem), bed(0xe0, mem),
+  FakeBlock village(0x280, mem), work(0x40, mem), buckets(0x40, mem), poiNode(0x60, mem), dwNode(0x40, mem), bed(0xe0, mem),
       bell(0xe0, mem), bed2(0xe0, mem), ctrlBed(0x20, mem), ctrlBell(0x20, mem), ctrlBed2(0x20, mem), vec(0x40, mem);
   const float b[6] = {-40.0f, 50.0f, 10.0f, 25.0f, 90.0f, 75.0f};
   for (int i = 0; i < 6; i++) village.putf(0x128 + 4 * std::size_t(i), b[i]);
@@ -3803,13 +3813,22 @@ static void testVillageRead(std::size_t poiOff) {
   village.put64(0x28, vec.addr() + 32);
   vec.put64(0, bed2.addr());
   vec.put64(8, ctrlBed2.addr());
+  // 上过班的 +0x1f0：两个，一个是昨天的；现在的刻 +0x160
+  village.put64(0x160, 100000);
+  village.put64(0x1f0, work.addr());
+  village.put64(0x1f8, work.addr() + 32);
+  village.put64(0x200, work.addr() + 64);
+  work.put64(0, 42);
+  work.put64(8, 76001);
+  work.put64(16, 43);
+  work.put64(24, 76000);
 
   {
     v::Reader<FakeVillageMem> r(mem);
     const auto d = v::readVillage(r, village.addr(), poiOff);
     CHECK(!r.failed());
     CHECK(d.villagers.size() == 1 && d.villagers[0].id == 42 && d.villagers[0].hasPos && d.villagers[0].x == 3);
-    CHECK(d.pois.size() == 3 && d.beds == 2 && d.golems == 0 && d.cats == 0);
+    CHECK(d.pois.size() == 3 && d.beds == 2 && d.golems == 0 && d.cats == 0 && d.residents == 1 && d.worked == 1);
     const auto &got = d.villagers[0].poi;
     CHECK(got[0] >= 0 && d.pois[std::size_t(got[0])].type == 0 && d.pois[std::size_t(got[0])].claimed &&
           d.pois[std::size_t(got[0])].x == 1);
@@ -3817,6 +3836,13 @@ static void testVillageRead(std::size_t poiOff) {
     CHECK(got[2] == -1);
     CHECK(std::count_if(d.pois.begin(), d.pois.end(), [](const v::VillagePoi &p) { return !p.claimed; }) == 1);
     CHECK(d.pois[0].owners == 1 && d.pois[0].capacity == 2);
+  }
+  { // 上过班的那段不像：别的照样
+    village.put64(0x1f8, work.addr() + 7);
+    v::Reader<FakeVillageMem> r(mem);
+    const auto d = v::readVillage(r, village.addr(), poiOff);
+    CHECK(!r.failed() && d.worked == -1 && d.beds == 2);
+    village.put64(0x1f8, work.addr() + 32);
   }
   { // POI 的位置用错了版本的偏移：不像
     v::Reader<FakeVillageMem> r(mem);

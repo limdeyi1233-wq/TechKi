@@ -8,7 +8,7 @@
 // 地址不在内存表里就不读），偏移不对也不会崩，只会读不出来。
 //
 // 基岩版：村庄中心是村庄范围（包住所有 POI 的盒子）的中心；铁傀儡在中心周围 17×13×17 的格子里生成
-// （水平 ±8，上下 ±6），要求村庄至少 10 个村民、20 张床（已认领的和这个村庄还没人认领的床都算）。
+// （水平 ±8，上下 ±6）。生成条件见 golemNeeds，是从游戏自己的代码里读出来的（docs/开发.md「村庄」）。
 
 #include <algorithm>
 #include <array>
@@ -37,9 +37,11 @@ struct VillageDweller {
 struct VillageData {
   float bounds[6]{}; // X0 Y0 Z0 X1 Y1 Z1
   std::vector<VillagePoi> pois;
-  std::vector<VillageDweller> villagers;
-  int beds = 0; // 已认领的加上这个村庄没人认领的
+  std::vector<VillageDweller> villagers; // 住户表里的，加上认领了东西、不在表里的
+  int residents = 0; // 住户表里的村民：游戏算铁傀儡条件时数的是它
+  int beds = 0;      // 已认领的加上这个村庄没人认领的
   int golems = 0, cats = 0, raiders = 0;
+  int worked = -1; // 最近一天（24000 刻）里上过班的村民；-1 没读到
 };
 struct VillageScan {
   std::string error;      // 空 = 读到了
@@ -97,8 +99,8 @@ template <class Mem> struct Reader {
     return out;
   }
 
-  /** vector<weak_ptr<…>>（开头、结尾、容量）：每个元素（16 字节）的地址。 */
-  std::vector<std::uintptr_t> weakVector(std::uintptr_t v, std::size_t limit) {
+  /** vector（开头、结尾、容量），一个元素 16 字节（weak_ptr，或者 {村民 ID, 时间}）：每个元素的地址。 */
+  std::vector<std::uintptr_t> vector16(std::uintptr_t v, std::size_t limit) {
     const auto b = ptr(v), e = ptr(v + 8), cap = ptr(v + 0x10);
     if (failed() || (b == 0 && e == 0 && cap == 0)) return {};
     check(heapObject(b) && b <= e && e <= cap && (e - b) % 16 == 0 && (cap - b) % 16 == 0 && (e - b) / 16 <= limit);
@@ -124,7 +126,7 @@ template <class Mem> struct Reader {
  *   Village +0x18/+0x30/+0x48 三种 POI 没人认领的 vector<weak_ptr<POIInstance>>（按类型：床、聚集点、工作方块）；
  *           +0x60 认领表 unordered_map<ActorUniqueID, array<weak_ptr<POIInstance>, 3>>，节点 +0x10 村民 ID，+0x18 起三格；
  *           +0x88 四个住户表（村民、铁傀儡、袭击者、猫，各 0x28），节点 +0x10 ID，+0x20 三个 int 位置；
- *           +0x128 六个 float 村庄范围。
+ *           +0x128 六个 float 村庄范围；+0x160 现在的刻；+0x1f0 vector<{村民 ID, 他最近一次上班的刻}>。
  *   POIInstance +poiOff 三个 int 位置，往后 +0x10 认领数，+0x18 容量，+0x2c 类型（poiOff：1.26.66 及更早 0x80，1.26.71 0x98）。
  */
 template <class Mem> VillageData readVillage(Reader<Mem> &r, std::uintptr_t v, std::size_t poiOff) {
@@ -165,6 +167,7 @@ template <class Mem> VillageData readVillage(Reader<Mem> &r, std::uintptr_t v, s
   for (int role = 0; role < 4; role++) {
     const auto list = r.nodes(v + 0x88 + std::uintptr_t(role) * 0x28, kMax);
     if (r.failed()) return d;
+    if (role == 0) d.residents = int(list.size());
     if (role == 1) d.golems = int(list.size());
     if (role == 2) d.raiders = int(list.size());
     if (role == 3) d.cats = int(list.size());
@@ -202,12 +205,19 @@ template <class Mem> VillageData readVillage(Reader<Mem> &r, std::uintptr_t v, s
 
   // 这个村庄没人认领的 POI
   for (int t = 0; t < 3; t++)
-    for (const auto e : r.weakVector(v + 0x18 + std::uintptr_t(t) * 0x18, kMax)) {
+    for (const auto e : r.vector16(v + 0x18 + std::uintptr_t(t) * 0x18, kMax)) {
       if (const auto poi = r.live(e)) addPoi(poi, t, false);
       if (r.failed()) return d;
     }
   if (r.failed()) return d;
   d.beds = int(std::count_if(d.pois.begin(), d.pois.end(), [](const VillagePoi &p) { return p.type == 0; }));
+
+  // 最近一天里上过班的，只给刷铁傀儡的条件用：读不到不影响别的
+  Reader<Mem> w(r.mem);
+  const auto now = static_cast<std::int64_t>(w.ptr(v + 0x160));
+  int worked = 0;
+  for (const auto e : w.vector16(v + 0x1f0, kMax)) worked += static_cast<std::int64_t>(w.ptr(e + 8)) > now - 24000;
+  if (!w.failed()) d.worked = worked;
   return d;
 }
 
@@ -226,14 +236,34 @@ inline CellBox golemZone(const std::array<int, 3> &c) {
   return {c[0] - 8, c[1] - 6, c[2] - 8, c[0] + 8, c[1] + 6, c[2] + 8};
 }
 
-constexpr int kGolemVillagers = 10, kGolemBeds = 20;
+/** 刷铁傀儡的条件，两行：现在有多少、要多少；够不够。 */
+struct GolemNeeds {
+  bool ok = false;
+  std::string counts, verdict;
+};
 
-/** 生成条件的一行说明：够不够，差多少。 */
-inline std::string golemConditions(int villagers, int beds) {
-  std::string s = "村民 " + std::to_string(villagers) + "/" + std::to_string(kGolemVillagers) + "  床 " +
-                  std::to_string(beds) + "/" + std::to_string(kGolemBeds);
-  if (villagers >= kGolemVillagers && beds >= kGolemBeds) return s + "  能刷铁傀儡";
-  return s + "  还不能刷铁傀儡";
+/**
+ * 游戏（1.26.66 的 0xf997e…，七个版本一样）：床不少于 20 张、也不少于村民数；最近一天里上过班的不少于村民数的四分之三；
+ * 铁傀儡少于村民数的十分之一（所以至少要 10 个村民）。都够了，每刻有 1/700 的机会试一次。
+ */
+inline GolemNeeds golemNeeds(const VillageData &d) {
+  constexpr int kPerGolem = 10, kBeds = 20;
+  const int n = d.residents, beds = std::max(kBeds, n), work = (n * 3 + 3) / 4;
+  const auto of = [](const char *what, int have, int need) {
+    return std::string(what) + " " + std::to_string(have) + "/" + std::to_string(need);
+  };
+  GolemNeeds r;
+  r.counts = of("村民", n, kPerGolem) + "  " + of("床", d.beds, beds);
+  if (d.worked >= 0 && n > 0) r.counts += "  " + of("上过班", d.worked, work);
+  std::string lack;
+  const auto lacks = [&](const std::string &s) { lack += (lack.empty() ? "" : "、") + s; };
+  if (n < kPerGolem) lacks("还差 " + std::to_string(kPerGolem - n) + " 个村民");
+  if (d.beds < beds) lacks("还差 " + std::to_string(beds - d.beds) + " 张床");
+  if (d.worked >= 0 && d.worked < work) lacks("还差 " + std::to_string(work - d.worked) + " 个村民去上班");
+  if (!lack.empty()) r.verdict = "不刷铁傀儡：" + lack;
+  else if (d.golems >= n / kPerGolem) r.verdict = "铁傀儡够了，不再刷（10 个村民一个）";
+  else r.ok = true, r.verdict = "能刷铁傀儡";
+  return r;
 }
 
 /** POI 类型（游戏的 POIType）的中文名。 */

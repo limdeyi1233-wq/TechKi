@@ -121,7 +121,9 @@ void items() {
           std::vector<Item>{item("cauldron"), item((std::string(in) + "_bucket").c_str())});
   CHECK(itemsFor(block("oak_double_slab")) == std::vector<Item>{item("oak_slab", 2)} && itemsFor(block("air")).empty());
 
-  CHECK(stackSize("minecraft:bucket") == 16 && stackSize("minecraft:lava_bucket") == 1 && stackSize("minecraft:cake") == 1);
+  CHECK(stackSize("minecraft:bucket") == 16 && stackSize("minecraft:lava_bucket") == 1 && stackSize("minecraft:cake") == 64);
+  CHECK(stackSize("minecraft:armor_stand") == 64 && stackSize("minecraft:straw_bed") == 16 && stackSize("minecraft:bed") == 1);
+  CHECK(stackSize("minecraft:red_cushion") == 16 && stackSize("minecraft:glow_stick") == 1);
   CHECK(stackSize("minecraft:red_shulker_box") == 1 && stackSize("minecraft:diamond_pickaxe") == 1);
   CHECK(stackSize("minecraft:red_banner") == 16 && stackSize("minecraft:bedrock") == 64 && stackSize("minecraft:shovel_x") == 64);
   CHECK(stackSize("minecraft:oak_chest_boat") == 1 && stackSize("minecraft:bamboo_raft") == 1 && stackSize("minecraft:egg") == 16);

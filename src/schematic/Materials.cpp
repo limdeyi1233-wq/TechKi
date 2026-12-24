@@ -293,19 +293,22 @@ bool keptItem(std::string_view item) { return shortName(item) == "flint_and_stee
 
 int stackSize(std::string_view item) {
   const auto n = shortName(item);
+  // 照 1.26.66 的 Item::getMaxStackSize 和 minecraft-data 的物品表核对过：基岩版的蛋糕、盔甲架是 64，草床、坐垫是 16
+  static const std::unordered_set<std::string_view> kSixteen = {
+      "banner",      "bucket",       "snowball",     "egg",       "blue_egg", "brown_egg",
+      "ender_pearl", "honey_bottle", "written_book", "straw_bed", "board",    "ice_bomb"};
+  if (n.ends_with("_sign") || n.ends_with("_banner") || n.ends_with("_cushion") || kSixteen.contains(n)) return 16;
   static constexpr std::string_view kOne[] = {
-      "_bucket",    "bed",      "cake",       "minecart",     "shulker_box", "potion",   "_boat",       "_raft",
+      "_bucket",    "bed",      "glow_stick", "minecart",     "shulker_box", "potion",   "_boat",       "_raft",
       "_sword",     "_pickaxe", "_axe",       "_shovel",      "_hoe",        "_spear",   "_helmet",     "_chestplate",
       "_leggings",  "_boots",   "_horse_armor", "_nautilus_armor", "elytra", "bow",      "trident",     "mace",
       "shield",     "shears",   "fishing_rod", "flint_and_steel", "brush",   "_on_a_stick", "spyglass", "totem_of_undying",
       "saddle",     "_harness", "writable_book", "enchanted_book", "_banner_pattern", "mushroom_stew", "beetroot_soup",
-      "rabbit_stew", "suspicious_stew", "bundle", "goat_horn", "wolf_armor"};
+      "rabbit_stew", "suspicious_stew", "bundle", "goat_horn", "wolf_armor", "sparkler", "medicine", "photo_item", "portfolio"};
   for (const auto end : kOne)
     if (n.ends_with(end)) return 1;
   if (n.starts_with("music_disc_")) return 1;
-  static const std::unordered_set<std::string_view> kSixteen = {"armor_stand", "banner", "bucket",       "snowball",    "egg",
-                                                                "blue_egg",    "brown_egg", "ender_pearl", "honey_bottle", "written_book"};
-  return n.ends_with("_sign") || n.ends_with("_banner") || kSixteen.contains(n) ? 16 : 64;
+  return 64;
 }
 
 std::string stacksText(std::int64_t count, int stack) {

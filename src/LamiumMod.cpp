@@ -1539,7 +1539,7 @@ private:
          "村民的位置是村庄记下的位置，村民走动时隔一会儿才更新"},
         {"assist", "村庄", "villageGolem", "刷铁机生成区", ConfigType::Toggle, b(s.villageGolem), "", "",
          "黄框是铁傀儡能生成的范围：村庄中心水平各 8 格、上下各 6 格（17×13×17）。"
-         "基岩版要村庄至少 10 个村民、20 张床才会生成，右边写着够不够"},
+         "要至少 10 个村民、20 张床（床也不能比村民少），四分之三的村民最近一天上过班，每 10 个村民刷一个。右边写着够不够、差什么"},
         {"assist", "红石", "redstonePower", "显示红石能量", ConfigType::Toggle, b(s.redstonePower), "", "",
          "和「红区亮显」材质包一样：附近每根红石线上画一个白色小数字，就是它的能量等级（0–15），下面两条线中间是二进制（四格，左边是最高位）。数字朝北方向正着读。"
          "中继器上画它的档位（1–4）；比较器上画它输出的信号（只在单人或本机开的世界读得到），相减模式时数字左边多一个减号。"
@@ -6690,7 +6690,7 @@ private:
     else if (!scan->error.empty()) lines.emplace_back("村庄：" + scan->error, kGrey);
     else if (scan->villages.empty()) lines.emplace_back("村庄：这个维度没有村庄（已加载的区块里）", kGrey);
     if (scan && scan->error.empty() && cam.valid) {
-      const float each = (s.villageGolem ? 4 : 3) * 25.0f; // as many as there is room for, three at most
+      const float each = (s.villageGolem ? 5 : 3) * 25.0f; // as many as there is room for, three at most
       const auto list = nearVillages(*scan, cam, std::size_t(std::clamp(int((H - 8 - top - 14 - 25) / each), 1, 3)));
       char buf[200];
       std::snprintf(buf, sizeof(buf), "村庄 %zu 个%s%s", scan->villages.size(),
@@ -6716,8 +6716,9 @@ private:
                       total[2], unclaimed[2]);
         lines.emplace_back(buf, kWhite);
         if (s.villageGolem) {
-          const bool ok = int(d.villagers.size()) >= game::village::kGolemVillagers && d.beds >= game::village::kGolemBeds;
-          lines.emplace_back("   " + game::village::golemConditions(int(d.villagers.size()), d.beds), ok ? kGreen : kYellow);
+          const auto needs = game::village::golemNeeds(d);
+          lines.emplace_back("   " + needs.counts, needs.ok ? kGreen : kYellow);
+          lines.emplace_back("   " + needs.verdict, needs.ok ? kGreen : kYellow);
         }
       }
     }

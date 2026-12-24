@@ -1,9 +1,11 @@
 // 大箱子：一排箱子不管从哪一个开始放、按什么顺序放，连出来的都和投影里一样；另一半在哪跟着投影转、翻。
+#include <algorithm>
 #include <cstdio>
 #include <deque>
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "schematic/Chests.h"
@@ -179,6 +181,52 @@ void halves() {
   CHECK((!otherHalf(s, p, {1, 0, 1})));
 }
 
+/** 打开看到的：两半合成 54 格，领头那半的在前；从哪一半看都一样。 */
+void contents() {
+  using Slots = std::vector<std::pair<int, std::string>>;
+  const auto seen = [](const Opened &o) {
+    Slots out;
+    for (const auto &i : o.slots) out.emplace_back(i.slot, i.id);
+    return out;
+  };
+  auto s = pairOfChests();
+  const auto west = s.index(1, 0, 1), east = s.index(2, 0, 1);
+  s.blockExtras[west].slots = {{0, "dirt", 3, ""}, {26, "stone", 1, ""}};
+  s.blockExtras[east].slots = {{0, "sand", 5, ""}};
+  s.blockExtras[east].pairLead = true;
+  const Slots eastFirst{{0, "sand"}, {27, "dirt"}, {53, "stone"}}, westFirst{{0, "dirt"}, {26, "stone"}, {27, "sand"}};
+  for (const auto cell : {west, east}) CHECK(openedAt(s, cell).both && seen(openedAt(s, cell)) == eastFirst);
+  std::swap(s.blockExtras[west].pairLead, s.blockExtras[east].pairLead);
+  for (const auto cell : {west, east}) CHECK(seen(openedAt(s, cell)) == westFirst);
+  s.blockExtras[west].pairLead = false; // 都没说：坐标小的在前
+  for (const auto cell : {west, east}) CHECK(seen(openedAt(s, cell)) == westFirst);
+
+  std::vector<std::pair<std::string, int>> world(54);
+  const auto file = openedAt(s, west);
+  CHECK(!sameContents(world, file)); // 空的
+  world[0] = {"dirt", 3}, world[26] = {"stone", 1}, world[27] = {"sand", 5};
+  CHECK(sameContents(world, file));
+  world[27].second = 4;
+  CHECK(!sameContents(world, file));
+  world[27].second = 5, world[1] = {"dirt", 1}; // 多了一格
+  CHECK(!sameContents(world, file));
+  world[1] = {};
+  std::rotate(world.begin(), world.begin() + 27, world.end()); // 世界里是另一半先放下的
+  CHECK(sameContents(world, file));
+  world.resize(27); // 还没连上
+  CHECK(!sameContents(world, file));
+
+  s.blockExtras[west].pairDx = s.blockExtras[east].pairDx = 0; // 单个的
+  const auto one = openedAt(s, west);
+  CHECK(!one.both && (seen(one) == Slots{{0, "dirt"}, {26, "stone"}}));
+  std::vector<std::pair<std::string, int>> small(27);
+  small[0] = {"dirt", 3}, small[26] = {"stone", 1};
+  CHECK(sameContents(small, one));
+  small.resize(5);
+  CHECK(!sameContents(small, one)); // 结构里有的格子世界里没有
+  CHECK(openedAt(s, s.index(0, 0, 0)).slots.empty());
+}
+
 /** 轻松放置：(0 1)(2 3)(4 5) 三个大箱子一排，朝南，站着的格子写在 stands 里；点 at，手上拿着箱子。 */
 easy::Decision tapAt(int at, const std::set<int> &stands, const std::function<void(easy::Query &)> &change = {}) {
   static const std::string kAir = "minecraft:air", kStone = "minecraft:stone", kChest = "minecraft:chest";
@@ -231,6 +279,7 @@ int testChests() {
   rows();
   kinds();
   halves();
+  contents();
   taps();
   return failures;
 }

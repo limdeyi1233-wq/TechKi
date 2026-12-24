@@ -68,6 +68,7 @@ struct BlockExtra {
    */
   std::shared_ptr<const std::string> nbt;
   std::int8_t pairDx = 0, pairDz = 0; // double chest: where the other half is, in the structure's own frame
+  bool pairLead = false;              // and this half's 27 slots are the first ones when it is open
 
   [[nodiscard]] bool empty() const {
     return items.empty() && text.empty() && color < 0 && slots.empty() && note < 0 && facing < 0 && !yaw && !nbt;

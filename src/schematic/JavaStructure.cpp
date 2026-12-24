@@ -132,7 +132,8 @@ public:
           if (kRound[std::size_t(f)] == facing->second) {
             const bool left = type->second == "left";
             const int d = (f + (left ? 1 : 3)) % 4;
-            mChestPair[index] = {kDx[d], kDz[d], left};
+            // Whose 27 slots come first when it is open: the right half's; up to 1.12 the western or northern one's.
+            mChestPair[index] = {kDx[d], kDz[d], mFit ? kDx[d] + kDz[d] > 0 : !left};
           }
       }
     }

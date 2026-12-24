@@ -6,7 +6,10 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
@@ -47,7 +50,23 @@ struct PlannedRow {
   std::uint8_t asked = 0; // 投影要，世界里空没空着到时候再看
 };
 
-/** 投影里 cell（世界坐标）这半个大箱子，另一半在哪；单个的、文件没写的、另一半不在文件里的：空。 */
+/** 结构的 cell 这半个大箱子，另一半是结构的哪一格；单个的、文件没写的、另一半不在文件里的：空。 */
+std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell);
+/** 一样，说的是投影里的：cell 和回答的都是世界坐标。 */
 std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const Vec3i &cell);
+
+/** 结构里 cell 那个容器打开看到的。大箱子是两半一起：先是 pairLead 那半的 27 格，再是另一半的，和游戏里的次序一样。 */
+struct Opened {
+  std::vector<ItemSlot> slots;
+  bool both = false; // 大箱子，一共 54 格
+};
+Opened openedAt(const McStructure &st, std::size_t cell);
+inline constexpr std::size_t kChestSlots = 27; // 半个大箱子的格数
+
+/**
+ * 世界里打开的容器（每格的物品和个数，空的是 ""）装得和结构里一样不一样。大箱子哪半个在前看谁先放下，手放的可能和
+ * 结构里反着：两半各自装得对就算一样。
+ */
+bool sameContents(const std::vector<std::pair<std::string, int>> &world, const Opened &file);
 
 } // namespace lamium::schematic

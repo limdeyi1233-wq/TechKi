@@ -597,6 +597,7 @@ BlockExtra readBlockEntity(const Compound &c) {
     if (std::abs(dx) + std::abs(dz) == 1) {
       out.pairDx = std::int8_t(dx);
       out.pairDz = std::int8_t(dz);
+      out.pairLead = intAt(c, "pairlead", 0) != 0;
     }
   }
   return out;
@@ -836,6 +837,7 @@ BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pa
   if (std::abs(pairDx) + std::abs(pairDz) == 1 && b.ends_with("chest") && b != "ender_chest") {
     out.pairDx = std::int8_t(pairDx);
     out.pairDz = std::int8_t(pairDz);
+    out.pairLead = lead;
     w.byteTag("pairlead", lead ? 1 : 0);
   }
   // As the block says: without it the game takes a skeleton's.

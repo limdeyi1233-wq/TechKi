@@ -8350,23 +8350,26 @@ private:
     const float bottom = y + 12;
     out[box].h = bottom - y0;
     if (cell)
-      if (auto it = st.blockExtras.find(*cell); it != st.blockExtras.end() && !it->second.slots.empty())
-        drawStructureContents(out, s, it->second, wantBlock ? want->name : std::string(), at, x0, bottom + 8, W);
+      if (const auto held = schematic::openedAt(st, *cell); !held.slots.empty())
+        drawStructureContents(out, s, held, wantBlock ? want->name : std::string(), at, x0, bottom + 8, W);
     return bottom;
   }
 
   /**
    * What the structure's container at a cell holds, slot by slot (furnaces, hoppers…) or by item, with the names
-   * items were given; whether the world's container there holds the same, when the container preview read it.
+   * items were given (a double chest: both halves, as one sees it open); whether the world's container there holds the
+   * same, when the container preview read it.
    */
-  void drawStructureContents(std::vector<DrawCommand> &out, const Settings &s, const schematic::BlockExtra &extra,
+  void drawStructureContents(std::vector<DrawCommand> &out, const Settings &s, const schematic::Opened &extra,
                              const std::string &block, const render::Cell &at, float x, float y, float W) {
     const auto name = [&](const schematic::ItemSlot &sl) {
       return schematic::displayName(sl.id, s.chineseNames) + " ×" + std::to_string(sl.count) +
              (sl.name.empty() ? std::string() : "「" + clip(sl.name, 24) + "」");
     };
     std::vector<HudLine> lines;
-    lines.push_back({"结构里装着（" + std::to_string(extra.slots.size()) + " 格有东西）", kYellow});
+    lines.push_back({std::string(extra.both ? "结构里这个大箱子装着（" : "结构里装着（") + std::to_string(extra.slots.size()) +
+                         " 格有东西）",
+                     kYellow});
     if (extra.slots.size() <= 5) {
       for (const auto &sl : extra.slots) lines.push_back({slotLabel(block, sl.slot) + "：" + name(sl), kWhite});
     } else {
@@ -8380,13 +8383,11 @@ private:
       if (v.size() > shown) lines.push_back({"还有 " + std::to_string(v.size() - shown) + " 种…", kGrey});
     }
     if (const auto view = game::server::containerView(); view.valid && view.x == at.x && view.y == at.y && view.z == at.z) {
-      std::vector<std::pair<std::string, int>> wantSlots(view.slots.size());
-      bool same = true;
-      for (const auto &sl : extra.slots)
-        if (sl.slot >= 0 && std::size_t(sl.slot) < wantSlots.size()) wantSlots[std::size_t(sl.slot)] = {sl.id, sl.count};
-        else same = false;
-      for (std::size_t i = 0; i < view.slots.size() && same; i++) same = view.slots[i] == wantSlots[i];
-      lines.push_back(same ? HudLine{"✓ 世界里这个容器和结构里一样", kGreen} : HudLine{"✗ 世界里这个容器装的和结构里不一样", kWrong});
+      const bool both = view.slots.size() == 2 * schematic::kChestSlots; // the world's is a double chest
+      if (schematic::chestKind(block) && both != extra.both)
+        lines.push_back({both ? "✗ 世界里它和旁边的箱子连成了大箱子，结构里是单个的" : "✗ 世界里它还没和另一半连成大箱子", kWrong});
+      else if (schematic::sameContents(view.slots, extra)) lines.push_back({"✓ 世界里这个容器和结构里一样", kGreen});
+      else lines.push_back({"✗ 世界里这个容器装的和结构里不一样", kWrong});
     }
     drawLinesBox(out, lines, x, y, 17, false, W);
   }

@@ -225,8 +225,12 @@ void around() {
     const auto s = numbered({4, 1, 1}, {{0, 0, 0, 54, 2}, {1, 0, 0, 54, 2}, {3, 0, 0, 146, 2}});
     const auto &a = s.blockExtras.at(s.index(0, 0, 0)), &b = s.blockExtras.at(s.index(1, 0, 0));
     CHECK(a.pairDx == 1 && a.pairDz == 0 && b.pairDx == -1 && b.pairDz == 0);
-    CHECK(num(in(loaded(s, 0)), "pairlead") + num(in(loaded(s, 1)), "pairlead") == 1);
+    CHECK(num(in(loaded(s, 0)), "pairlead") == 1 && num(in(loaded(s, 1)), "pairlead") == 0);
     CHECK(!s.blockExtras.count(s.index(3, 0, 0)));
+    for (const int data : {4, 5}) { // whichever way they face, the northern one's slots come first
+      const auto row = numbered({1, 1, 2}, {{0, 0, 0, 54, data}, {0, 0, 1, 54, data}});
+      CHECK(num(in(loaded(row, 0, 0, 0)), "pairlead") == 1 && num(in(loaded(row, 0, 0, 1)), "pairlead") == 0);
+    }
     const auto side = numbered({2, 1, 1}, {{0, 0, 0, 54, 5}, {1, 0, 0, 54, 5}}); // one behind the other
     CHECK(side.blockExtras.empty());
   }

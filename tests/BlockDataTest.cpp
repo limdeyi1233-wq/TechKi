@@ -163,8 +163,9 @@ void javaStates() {
         is(loaded(s, 9, k), "Progress", TagType::Float) && !loaded(s, 9, k).find("isMovable"));
   CHECK(extra(10).empty());
   // A double chest saved without its block entities still joins.
-  CHECK(extra(11).pairDx == 1 && extra(12).pairDx == -1 && num(loaded(s, 11, k), "pairlead") == 1 &&
-        num(loaded(s, 12, k), "pairlead") == 0);
+  // Open, the right half's slots come first.
+  CHECK(extra(11).pairDx == 1 && extra(12).pairDx == -1 && num(loaded(s, 11, k), "pairlead") == 0 &&
+        num(loaded(s, 12, k), "pairlead") == 1 && !extra(11).pairLead && extra(12).pairLead);
   CHECK(blockAt(s, 14).name == "minecraft:waxed_copper_chest" && extra(14).pairDx == 1 && extra(15).pairDx == -1);
   CHECK(blockAt(s, 13).color == 14 && num(loaded(s, 13, k), "color") == 14);
   // The sapling and the azalea are needed too.

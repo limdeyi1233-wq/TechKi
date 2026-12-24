@@ -7,21 +7,21 @@ Minecraft 基岩版（安卓）的结构投影和技术辅助模组，用 [LeviL
 1. 装好 LeviLauncher，用它装基岩版（需要 Google Play 正版）。
 2. 按**你的游戏版本**下载，在 LeviLauncher 里导入到那个版本：
 
-| 你的游戏版本 | TechKi 0.92.0 | 假人 1.5.1（可选） | 平躺掉落物 1.4.2（可选） |
+| 你的游戏版本 | TechKi 0.92.1 | 假人 1.5.1（可选） | 平躺掉落物 1.4.2（可选） |
 | --- | --- | --- | --- |
-| **1.26.71** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.26.71.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.71.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.71.levipack) |
-| **1.26.66** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.26.66.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.66.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.66.levipack) |
-| **1.26.52** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.26.52.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.52.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.52.levipack) |
-| **1.26.45** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.26.45.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.45.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.45.levipack) |
-| **1.26.33** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.26.33.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.33.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.33.levipack) |
-| **1.26.21** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.26.21.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.21.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.21.levipack) |
-| **1.21.130** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.0-mc1.21.130.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.21.130.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.21.130.levipack) |
+| **1.26.71** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.26.71.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.71.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.71.levipack) |
+| **1.26.66** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.26.66.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.66.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.66.levipack) |
+| **1.26.52** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.26.52.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.52.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.52.levipack) |
+| **1.26.45** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.26.45.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.45.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.45.levipack) |
+| **1.26.33** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.26.33.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.33.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.33.levipack) |
+| **1.26.21** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.26.21.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.26.21.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.26.21.levipack) |
+| **1.21.130** | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.92.1-mc1.21.130.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.5.1-mc1.21.130.levipack) | [下载](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-itemflat-1.4.2-mc1.21.130.levipack) |
 
 3. 进游戏，点屏幕左边的草方块悬浮球打开菜单。
 
 下错了版本，屏幕左上角会写着该下哪个，功能不启用。换了游戏版本，要换成那个版本的安装包。
 
-## 功能（0.92.0）
+## 功能（0.92.1）
 
 菜单共 7 页：
 

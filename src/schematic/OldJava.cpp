@@ -251,7 +251,7 @@ template <class T> void put(Compound &c, const char *name, TagType type, T value
 /** The number of an item as old files name it: by number (before 1.8) or by name. */
 int itemNumber(const Tag &id) {
   const auto *name = id.asString();
-  if (!name) return int(id.asInt(-1));
+  if (!name) return int(std::clamp<std::int64_t>(id.asInt(-1), -1, 0x7FFF)); // a damaged file may have any number
   const auto &items = table().items;
   const auto it = items.find(shortOf(*name));
   return it == items.end() ? -1 : it->second.first;

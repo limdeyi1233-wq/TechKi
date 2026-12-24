@@ -101,6 +101,8 @@ void setSweep(bool on, bool flipForward);
  */
 void setSweepCells(const std::vector<schematic::Vec3i> &missing,
                    const std::vector<std::pair<schematic::Vec3i, float>> &solid);
+/** 准星放得到多远（格，从眼睛算）：白框、扫放都按这个。联机时点过一下才知道是不是创造。 */
+double lookReach();
 bool noInteractReady();
 std::string noInteractStatus();
 /** 点了几次没放成、先不点的方块格子（种子要耕地、有生物挡着这类）：打印机改成直接放；过一阵再点。换了结构或摆放就清掉。 */

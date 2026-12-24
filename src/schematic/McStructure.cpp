@@ -194,8 +194,9 @@ McStructure parseMcStructure(std::span<const std::uint8_t> data) {
     if (const Tag *v = c->find("version")) b.version = static_cast<std::int32_t>(v->asInt());
     s.palette.push_back(std::move(b));
   }
-  for (auto &i : s.blocks)
-    if (i >= std::int32_t(s.palette.size())) i = McStructure::kVoid;
+  for (auto *layer : {&s.blocks, &s.waterLayer})
+    for (auto &i : *layer)
+      if (i < 0 || std::size_t(i) >= s.palette.size()) i = McStructure::kVoid;
   // Block entities: {"<cell index>": {block_entity_data: {...}}}.
   if (const Tag *t = def.find("block_position_data"); t && t->asCompound())
     for (const auto &[key, tag] : t->asCompound()->entries) {

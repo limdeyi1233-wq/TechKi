@@ -171,6 +171,7 @@ enum class Why : std::uint8_t {
   Stand,       // 方向看人怎么站的（楼梯、箱子、活塞……），现在这么站着放会放错，放好了也改不了（服务器上）
   NoFace,      // 旁边没有能让方向放对的面，放好了也改不了（服务器上）：先在它哪一边放好方块
   Sneak,       // 能放对的那面是箱子、漏斗这类点了会打开的方块：要蹲下才贴得上
+  TooFar,      // 能点的方块离人太远，服务器不收：走近一点
 };
 
 /** 人站在哪、面朝哪边。 */
@@ -246,6 +247,9 @@ struct Query {
   // 这次先不放的格子：找射线上的目标时跳过（还算投影里要放的，贴着它的火把照样等它）
   std::function<bool(int, int, int)> skip;
   bool creative = true; // 创造模式：耕地、土径有物品；生存里放泥土
+  // 服务器只收离人不远的点击：人的位置（眼睛那么高）到点的那块最小的角超过 range 格就退回，放了又没了。0 不管
+  float body[3]{};
+  float range = 0;
   // 单人：放下后方向马上会被改对的方块，改完的样子（没有就空的）。点到的时候可能已经改过了，两种样子都点不开的面才点
   std::function<WorldBlock(int, int, int)> turned;
 };
@@ -265,6 +269,9 @@ using WorldFn = std::function<WorldBlock(int, int, int)>;
  */
 int findTarget(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected, const WorldFn &world,
                Vec3i &out);
+
+/** 点 c 这块，服务器会嫌远退回来（q 的 body、range）。 */
+bool tooFar(const Query &q, const Vec3i &c);
 
 /** 拿着 q.held 点 hit 的 q.hitFace 这一面，会打开它、改它的状态（箱子、活板门、拉杆……），不是往旁边放。用 q 的 sneaking、sneakClicks。 */
 bool opens(const Query &q, const WorldBlock &hit);

@@ -90,6 +90,7 @@ using BoolFn = bool (*)(void *);
 using CarriedFn = void *(*)(void *, std::uint32_t);
 using GetBlockFn = const void *(*)(const void *, const BlockPos *);
 
+std::uintptr_t gSurvivalVt = 0; // SurvivalMode：生存的玩家用它，别的模式用 GameMode。0 没找到
 std::uintptr_t gBase = 0;
 const EasyPlaceAt *gB = nullptr;
 std::uintptr_t gBuildBlock = 0, gUseItem = 0, gContinueBuild = 0, gUseItemOn = 0; // 运行地址
@@ -260,6 +261,7 @@ std::uintptr_t vslot(const void *obj, std::size_t slot) {
 }
 
 bool clientSide(void *player);
+const float *playerFloats(void *player, std::size_t off);
 void slotClicked(void *player);
 
 /** 原来的 buildBlock / continueBuildBlock（没有 hand 参数的版本不传它）。 */
@@ -316,6 +318,7 @@ bool checkVersion(std::string &why) {
       return false;
     }
   gBase = mod->base();
+  gSurvivalVt = mod->findVtable("SurvivalMode");
   const auto first = [](std::uintptr_t fn) { return *reinterpret_cast<const std::uint32_t *>(fn); };
   if ((first(gBuildBlock) & kSubSpMask) != kSubSp || (first(gUseItem) & kStpFpLrMask) != kStpFpLr) {
     why = "放方块的函数对不上";
@@ -379,6 +382,7 @@ struct Ctx {
   const void *region = nullptr;
 };
 
+std::atomic<int> gCreativeSeen{-1}; // 联机不知道是不是创造：点过一下就知道（1、0）；-1 还没点过
 const std::uint8_t *gHitSeen = nullptr; // 客户端线程：这个世界的 HitResult（钩子里看到的），开着界面、离开世界时清掉
 
 bool context(void *gm, Ctx &c) {
@@ -386,6 +390,7 @@ bool context(void *gm, Ctx &c) {
   c.player = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8);
   if (!c.player) return false;
   if (!clientSide(c.player)) return false; // 服务器那边的 GameMode：不管
+  if (gSurvivalVt) gCreativeSeen.store(*reinterpret_cast<const std::uintptr_t *>(gm) != gSurvivalVt, std::memory_order_relaxed);
   void *level = *reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(c.player) + gB->levelOff);
   if (!level) return false;
   const auto vt = *reinterpret_cast<const std::uintptr_t *>(level);
@@ -408,6 +413,22 @@ const void *worldBlock(const Ctx &c, int x, int y, int z) {
  */
 bool sneakClicks() {
   return gNoInteract.load(std::memory_order_relaxed) && gUseItemOnOrig && server::inLocalWorld();
+}
+
+/** 够得着多远看这个：自己的世界里问服务器那边，联机看点过的那一下。 */
+bool longArms() {
+  return server::inLocalWorld() ? server::creativeMode() : gCreativeSeen.load(std::memory_order_relaxed) == 1;
+}
+
+/**
+ * 点太远的方块服务器不收，放了又被退回来：它量的是人的位置（眼睛那么高）到那块最小的角，生存 6.7、创造 12 格再加 0.5
+ * （ItemUseInventoryTransaction::handle，七个版本一样）。留一点余地：走着的时候它那边的人晚一两刻。
+ */
+void limitReach(se::Query &q, void *player) {
+  const float *pos = playerFloats(player, 0);
+  if (!pos || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2])) return;
+  std::copy(pos, pos + 3, q.body);
+  q.range = (longArms() ? 12.5f : 7.2f) - 0.2f;
 }
 
 /** 这个玩家（客户端的，在它的线程）是不是蹲着：按的是潜行键，游戏放方块时看的就是它。 */
@@ -461,6 +482,7 @@ std::optional<se::Click> clickFor(const Ctx &c, const Plan &plan, const schemati
   if (se::needAt(want, blockAt(c, cell.x, cell.y, cell.z), item, q.creative).item != item) return std::nullopt;
   q.sneakClicks = sneakClicks();
   q.sneaking = sneaking(c.player);
+  limitReach(q, c.player);
   q.airPlace = gAir.load(std::memory_order_relaxed);
   if (canFixFor(plan)) q.turned = [&](int x, int y, int z) { return turnedAt(c, plan, x, y, z); };
   return se::clickInto(q, want, cell, [&](int x, int y, int z) { return blockAt(c, x, y, z); });
@@ -468,8 +490,6 @@ std::optional<se::Click> clickFor(const Ctx &c, const Plan &plan, const schemati
 
 bool sweepCamera(float pos[3], float dir[3]);
 
-/** 准星放得到多远：和白框一样。 */
-double lookReach() { return server::creativeMode() ? 12.0 : 6.0; }
 
 /**
  * 点击的射线。「照视线放」开着时：相机的位置和朝向（屏幕中间，和白框一样），手指点在哪里都一样。
@@ -759,6 +779,7 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactR
                        const std::function<bool(int, int, int)> &skip = {}) {
   q.sneakClicks = sneakClicks();
   q.sneaking = sneaking(c.player);
+  limitReach(q, c.player);
   q.canFix = canFixFor(plan);
   q.facing = lookFacing();
   q.stance = stanceOf(c.player);
@@ -851,11 +872,11 @@ struct SweepCells {
 std::shared_ptr<const SweepCells> gSweepCells; // gMutex
 std::int64_t gSweepNext = 0; // 客户端线程：这之前不看准星
 // 扫放按了没放成的原因（状态行看的）
-enum class Miss : std::uint8_t { Body, Refused, Lost, NoReact, NoSupport, NoFloor, NoCeiling, Wait, Item, Bed, Gone, Turned, Stand, Sneak };
+enum class Miss : std::uint8_t { Body, Refused, Lost, NoReact, NoSupport, NoFloor, NoCeiling, Wait, Item, Bed, Gone, Turned, Stand, Sneak, Far };
 constexpr const char *kMissText[] = {"人站在那格里",   "游戏不让放",       "放了没留下",   "按了没反应",       "旁边没有能贴着放的",
                                      "下面还没有方块", "上面还没有方块",   "先等旁边那格放好", "没有要的物品",
                                      "床要换个方向站着放", "那格对不着",      "放下去方向会错",   "现在站的地方、面朝的方向放不对",
-                                     "要蹲下才贴得上"};
+                                     "要蹲下才贴得上", "离得太远"};
 std::array<std::uint64_t, std::size(kMissText)> gMisses{}; // gMutex
 std::string gMissNote;                                     // gMutex：最近一次
 struct SweepSkip {
@@ -1039,7 +1060,7 @@ void sweepSkip(const schematic::Vec3i &c, Miss why, std::int64_t now) {
   std::int64_t ms = 700;
   if (s.body) ms = 8000;
   else if (why != Miss::Gone) {
-    s.fails = std::min(s.fails + 1, why == Miss::Item ? 1 : 4); // 物品：换到快捷栏里就有了，每秒看一次
+    s.fails = std::min(s.fails + 1, why == Miss::Item || why == Miss::Far ? 1 : 4); // 物品：换到快捷栏里就有了，每秒看一次
     ms = 500 << s.fails;
   }
   s.until = now + ms * 1000000;
@@ -1256,6 +1277,7 @@ Miss missed(const Ctx &c, const se::Decision &d, std::int64_t now) {
   else if (d.why == se::Why::NoFace) why = Miss::Turned;
   else if (d.why == se::Why::Stand) why = Miss::Stand;
   else if (d.why == se::Why::Sneak) why = Miss::Sneak;
+  else if (d.why == se::Why::TooFar) why = Miss::Far;
   else if (d.why == se::Why::NoFloor) why = Miss::NoFloor;
   else if (d.why == se::Why::NoCeiling) why = Miss::NoCeiling;
   else if (d.why == se::Why::NoSupport) why = Miss::NoSupport;
@@ -2061,6 +2083,7 @@ bool onEntity() {
 bool tapPoll(bool live) {
   const auto world = live ? input::world() : input::World::Unknown;
   if (world != input::World::Playing) gHitSeen = nullptr; // 键不归世界时玩家可能已经没了
+  if (world == input::World::Unknown) gCreativeSeen = -1;
   if (!live || !gHooked) return false;
   if (world == input::World::Screen) { // 开着界面：按了也不是放方块
     gPendingSet = false;
@@ -2159,6 +2182,7 @@ void setSweepCells(const std::vector<schematic::Vec3i> &missing,
   gSweepCells = std::move(p);
 }
 
+double lookReach() { return longArms() ? 12.0 : 6.0; }
 bool noInteractReady() { return gHooked && gUseItemOnOrig; }
 
 std::string noInteractStatus() {

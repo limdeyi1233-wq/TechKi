@@ -141,6 +141,8 @@ struct Settings {
   int placeRestrict = 0;     // 放置限制：0 关、1 同一平面、2 直线、3 同一列、4 同一面
   // 保存选区: two corners (both inside the box), drawn as a box; the file name it is saved as
   int selX1 = 0, selY1 = 0, selZ1 = 0, selX2 = 0, selY2 = 0, selZ2 = 0;
+  std::string selWorld;  // the world they are in, as Placement::world; "": not known
+  int selDimension = -1; // -1: not known
   bool selShow = false; // turned on when a corner is set
   std::string saveName = "选区";
   int saveFormat = 0; // 0 .sgpk (one file, any size), 1 .mcstructure (a folder of files past 256x256x256)

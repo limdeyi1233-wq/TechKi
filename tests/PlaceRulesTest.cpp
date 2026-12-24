@@ -415,6 +415,40 @@ void crouching() {
   CHECK(d.action == Action::Block && d.why == Why::WantsAir);
 }
 
+/** 服务器不收离人太远的点击：挑近的那块点，都太远就说走近一点；要放在哪面的（楼梯、按钮）只有远的那面对时也是。 */
+void farAway() {
+  static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal = {block("planks"), block("stone_button", {{"facing_direction", 5}}), block("air")};
+  int what = 0;
+  const ExpectedFn expected = [&](int x, int y, int z) { return x || y || z ? -1 : what; };
+  bool floor = true;
+  const WorldFn world = [&](int x, int y, int) -> WorldBlock {
+    return {(floor && y == -1) || x == -1 ? &kStone : &kAirName, &kNoStates}; // 西边是墙
+  };
+  Query q;
+  q.held = "minecraft:planks";
+  q.ray = {{0, 0, 0}};
+  q.hitBlock = true, q.hit = {-1, 0, 0}, q.hitFace = 5; // 对着墙
+  q.body[0] = 6.5f, q.body[1] = 0.6f, q.body[2] = 0.5f; // 人在东边，往西看
+  auto d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0}); // 不管远近
+  q.range = 7;
+  CHECK(tooFar(q, {-1, 0, 0}) && !tooFar(q, {0, -1, 0}));
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{0, -1, 0}); // 墙太远：点地上那块
+  floor = false;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Block && d.why == Why::TooFar);
+  q.body[0] = 5.5f;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0});
+  // 按钮贴着墙才对：墙太远时不改贴地上（放下后改不了方向的）
+  floor = true, what = 1, q.held = "minecraft:stone_button", q.canFix = false, q.body[0] = 6.5f;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Block && d.why == Why::TooFar);
+}
+
 /** 按着扫过去会点开的：箱子、活板门、拉杆；蹲着、「站立不互动」、不是朝着打开的那一面，就只是往旁边放。 */
 void openings() {
   static const std::string kChest = "minecraft:chest", kStone = "minecraft:stone", kTrap = "minecraft:cherry_trapdoor";
@@ -543,6 +577,7 @@ int testPlaceRules() {
   reasons();
   stances();
   crouching();
+  farAway();
   openings();
   turnedShelf();
   otherItem();

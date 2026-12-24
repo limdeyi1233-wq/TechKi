@@ -24,7 +24,7 @@ bool has(std::string_view s, std::string_view part) { return s.find(part) != std
 int intState(const BlockSpec &b, std::string_view key, int def = 0) {
   auto it = b.states.find(key);
   if (it == b.states.end() || !std::holds_alternative<std::int32_t>(it->second)) return def;
-  return std::get<std::int32_t>(it->second);
+  return std::clamp(std::get<std::int32_t>(it->second), -1000, 1000); // a damaged file may have any number
 }
 
 std::string strState(const BlockSpec &b, std::string_view key) {

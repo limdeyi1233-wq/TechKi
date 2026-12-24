@@ -266,6 +266,8 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.selX2 = coordinate(j, "selX2", s.selX2);
   s.selY2 = coordinate(j, "selY2", s.selY2);
   s.selZ2 = coordinate(j, "selZ2", s.selZ2);
+  s.selWorld = get(j, "selWorld", s.selWorld);
+  s.selDimension = get(j, "selDimension", s.selDimension);
   s.selShow = get(j, "selShow", s.selShow);
   s.saveName = get(j, "saveName", s.saveName);
   s.saveFormat = std::clamp(get(j, "saveFormat", s.saveFormat), 0, 1);
@@ -425,6 +427,8 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"selX2", s.selX2},
       {"selY2", s.selY2},
       {"selZ2", s.selZ2},
+      {"selWorld", s.selWorld},
+      {"selDimension", s.selDimension},
       {"selShow", s.selShow},
       {"saveName", s.saveName},
       {"saveFormat", s.saveFormat},

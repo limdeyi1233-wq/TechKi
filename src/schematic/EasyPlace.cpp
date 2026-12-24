@@ -31,7 +31,7 @@ const std::string *strState(const BlockSpec &b, std::string_view key) {
 std::optional<int> numState(const BlockSpec &b, std::string_view key) {
   auto it = b.states.find(key);
   if (it == b.states.end()) return std::nullopt;
-  if (const auto *v = std::get_if<std::int32_t>(&it->second)) return *v;
+  if (const auto *v = std::get_if<std::int32_t>(&it->second)) return std::clamp(*v, -1000, 1000); // a damaged file may have any number
   return std::nullopt;
 }
 
@@ -745,12 +745,17 @@ bool opens(const Query &q, const WorldBlock &hit) {
   return hit && reactsTo(hit, q.hitFace) && !sneaksOn(q, q.held, *hit);
 }
 
+bool tooFar(const Query &q, const Vec3i &c) {
+  const double dx = double(c.x) - q.body[0], dy = double(c.y) - q.body[1], dz = double(c.z) - q.body[2];
+  return q.range > 0 && dx * dx + dy * dy + dz * dz > double(q.range) * q.range;
+}
+
 std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3i &target, const WorldFn &world,
                                int preferFace) {
   const auto there = world(target.x, target.y, target.z);
   const auto need = needAt(want, there, q.held, q.creative);
   if (need.item.empty()) return std::nullopt;
-  auto avoided = [&](const Vec3i &c) { return std::find(q.avoid.begin(), q.avoid.end(), c) != q.avoid.end(); };
+  auto avoided = [&](const Vec3i &c) { return tooFar(q, c) || std::find(q.avoid.begin(), q.avoid.end(), c) != q.avoid.end(); };
   // 单层半砖空着的那一面，拿着同样的半砖点会把它变成双层，放不到外面那格（上下半马上会被改过来的，改完的样子也算）
   auto merges = [&](int x, int y, int z, int face) {
     const auto open = [&](const WorldBlock &b) { return b && *b == need.item && openFace(shortOf(*b), b.states) == face; };
@@ -896,6 +901,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       for (int f = 0; f < 6; f++)
         if (beyond(q.hit, f) == d.target) prefer = f;
     const auto c = clickInto(q, w, d.target, world, prefer);
+    if (q.range > 0 && (!c || (!c->exact && !fixable(w)))) { // 走近一点就有能点的
+      auto near = q;
+      near.range = 0;
+      if (const auto n = clickInto(near, w, d.target, world, prefer); n && (n->exact || !c)) return refuse(Why::TooFar);
+    }
     if (!c || !c->exact) {
       auto first = c && (q.patient || !fixable(w)) ? exactSoon(w, d.target) : std::nullopt;
       if (!first) first = supportPending(w, d.target);

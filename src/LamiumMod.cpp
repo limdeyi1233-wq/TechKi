@@ -904,6 +904,7 @@ private:
   int mDimension = -1;
   int mServerSeen = 0;        // seconds a world was drawn while none of this device's was open, at most 3
   std::string mElsewhereWhy;  // whyElsewhere() in this round (worker thread)
+  bool mSelectionHere = true; // selectionHere() in this round (worker thread)
   std::string mElsewhereTold; // the last projection that was said to be elsewhere, and where that was said
   bool mObserversQuiet = false; // 放置时侦测器不触发: on for the projection now (worker thread)
   std::atomic_bool mElsewhere{false}; // the projection was put down in another world or dimension than the player is in
@@ -1264,10 +1265,11 @@ private:
     std::vector<std::string> files;
     std::vector<std::size_t> extras;
     int extraSel = 0, dimension = -1;
-    bool elsewhere = false;
+    bool elsewhere = false, selHere = true;
     {
       std::lock_guard lock(mMutex);
       s = mSettings;
+      selHere = selectionHere();
       files = mFiles;
       extras = extrasListed();
       extraSel = mExtraSel;
@@ -1407,7 +1409,8 @@ private:
         {"tools", "选区", "selY2", "角 2 Y", ConfigType::Text, std::to_string(s.selY2), "", "", ""},
         {"tools", "选区", "selZ2", "角 2 Z", ConfigType::Text, std::to_string(s.selZ2), "", "", ""},
         {"tools", "选区", "selShow", "显示选区", ConfigType::Toggle, b(s.selShow), "", "",
-         "黄框画出选区，角 1 绿、角 2 红。现在：" + selSize},
+         "黄框画出选区，角 1 绿、角 2 红。现在：" + selSize +
+             (selHere ? "" : "。两个角是在别的世界或维度里设的，这里不画、不保存：关掉再打开，就按同样的坐标拿到这里")},
         {"tools", "保存", "saveName", "文件名", ConfigType::Text, s.saveName, "", "", "同名文件已有时自动加编号，不会覆盖"},
         {"tools", "保存", "saveFormat", "存成", ConfigType::Radio, std::to_string(s.saveFormat),
          ".sgpk（一个文件）,.mcstructure（结构方块也能读）", "",
@@ -2270,6 +2273,7 @@ private:
       int *f = key == "selX1" ? &mSettings.selX1 : key == "selY1" ? &mSettings.selY1 : key == "selZ1" ? &mSettings.selZ1
              : key == "selX2" ? &mSettings.selX2 : key == "selY2" ? &mSettings.selY2 : &mSettings.selZ2;
       *f = std::clamp(*v, -30000000, 30000000);
+      takeSelection();
       mMenuDirty = true; // the size in the descriptions
     } else if (key == "extrasShown") {
       mSettings.extrasShown = parseBool(value);
@@ -2336,6 +2340,7 @@ private:
       }
     } else if (key == "selShow") {
       mSettings.selShow = parseBool(value);
+      if (mSettings.selShow && !selectionHere()) takeSelection(), mMenuDirty = true;
     } else if (key == "saveName") {
       std::size_t n = std::min<std::size_t>(value.size(), 120);
       while (n > 0 && n < value.size() && (static_cast<unsigned char>(value[n]) & 0xC0) == 0x80) n--; // no half character
@@ -3381,6 +3386,26 @@ private:
   }
 
   /** Why the projection is not shown here: "投影在下界，你在别的维度". Empty when it is. mMutex held. */
+  /** Whether the selection (保存选区) is in this world and dimension. mMutex held. */
+  bool selectionHere() const {
+    return inThisWorld(mSettings.selWorld) && sameDimension(mSettings.selDimension, mDimension);
+  }
+  /** The selection is of this world and dimension from now on. mMutex held. */
+  void takeSelection() {
+    if (worldHere().empty() && mDimension < 0) return; // the title screen
+    mSettings.selWorld = worldHere();
+    mSettings.selDimension = mDimension;
+  }
+  /** A corner of the selection set here, both of them when the box was in another world. mMutex held. */
+  void setCorner(int corner, int x, int y, int z) {
+    auto &m = mSettings;
+    const bool both = !selectionHere();
+    if (corner == 1 || both) m.selX1 = x, m.selY1 = y, m.selZ1 = z;
+    if (corner == 2 || both) m.selX2 = x, m.selY2 = y, m.selZ2 = z;
+    takeSelection();
+    m.selShow = true;
+    saveSettings(settingsFile(), m);
+  }
   std::string whyElsewhere() const {
     const auto &p = mSettings.placement;
     if (!inThisWorld(p.world)) {
@@ -3741,6 +3766,10 @@ private:
             mMenuDirty = true; // the button that brings it here
           }
           mElsewhere = !mElsewhereWhy.empty();
+          if (const bool selected = selectionHere(); selected != mSelectionHere) {
+            mSelectionHere = selected;
+            mMenuDirty = true;
+          }
         }
         auto lf = ensureLoaded(s.placement.file);
         if (mElsewhere && inWorld && lf->structure && projectionsOn()) { // said once, not on every way through a portal
@@ -3820,6 +3849,7 @@ private:
             break;
           case schematic::easy::Why::Turned: t = "轻松放置：" + where + "旁边没有合适的面，方向可能和投影不一样"; break;
           case schematic::easy::Why::Sneak: t += "要贴着点了会打开的方块（箱子、漏斗……）放，蹲下再放"; break;
+          case schematic::easy::Why::TooFar: t += "离得太远，走近一点再放"; break;
           case schematic::easy::Why::NoFace: t += "现在放方向会错，它的" + n->item + "先要有方块"; break;
           case schematic::easy::Why::InBody: t = "轻松放置：" + where + "你站在这一格里，走开一点就能放"; break;
           case schematic::easy::Why::Refused: t = "轻松放置：" + where + "游戏不让放（有生物挡着，或者够不着）"; break;
@@ -4249,7 +4279,7 @@ private:
       }
       if (checked == 0) {
         const bool far = mCells.empty() && game::blockSnapshot(); // it reads, there is only nothing of it near
-        if (far && outside.empty() && away <= kSeenWithin) // farther away it says so above
+        if (far && outside.empty() && away <= kSeenWithin && projectionsOn()) // farther away it says so above
           text(out, x, y, "附近 " + std::to_string(s.radius) + " 格内没有要核对的方块，走近投影才核对", kYellow, 18);
         else if (far) y -= 26;
         if (!far || s.debugText) {
@@ -5181,7 +5211,7 @@ private:
       auto f = feetBlock(cam);
       box({double(f.x), double(f.y), double(f.z)}, {f.x + 1.0, f.y + 1.0, f.z + 1.0}, kYellow, lw + 1);
     }
-    if (s.selShow) { // 保存选区: the box, corner 1 green, corner 2 red
+    if (s.selShow && mSelectionHere) { // 保存选区: the box, corner 1 green, corner 2 red
       box({std::min(s.selX1, s.selX2) - 0.02, std::min(s.selY1, s.selY2) - 0.02, std::min(s.selZ1, s.selZ2) - 0.02},
           {std::max(s.selX1, s.selX2) + 1.02, std::max(s.selY1, s.selY2) + 1.02, std::max(s.selZ1, s.selZ2) + 1.02},
           kYellow, lw + 1);
@@ -6294,11 +6324,7 @@ private:
       }
       {
         std::lock_guard lock(mMutex);
-        auto &m = mSettings;
-        if (r.id == kLookCorner1) m.selX1 = r.x, m.selY1 = r.y, m.selZ1 = r.z;
-        else m.selX2 = r.x, m.selY2 = r.y, m.selZ2 = r.z;
-        m.selShow = true;
-        saveSettings(settingsFile(), mSettings);
+        setCorner(r.id == kLookCorner1 ? 1 : 2, r.x, r.y, r.z);
       }
       mMenuDirty = true;
       notice(std::string("选区角 ") + (r.id == kLookCorner1 ? "1" : "2") + "：" + where + "（" + name + "）");
@@ -6376,12 +6402,7 @@ private:
     const auto f = feetBlock(cam);
     {
       std::lock_guard lock(mMutex);
-      auto &s = mSettings;
-      (corner == 1 ? s.selX1 : s.selX2) = f.x;
-      (corner == 1 ? s.selY1 : s.selY2) = f.y + 1; // the feet's block
-      (corner == 1 ? s.selZ1 : s.selZ2) = f.z;
-      s.selShow = true;
-      saveSettings(settingsFile(), s);
+      setCorner(corner, f.x, f.y + 1, f.z); // the feet's block
     }
     mMenuDirty = true;
     notice("角 " + std::to_string(corner) + " 设为 " + std::to_string(f.x) + ", " + std::to_string(f.y + 1) + ", " +
@@ -6402,7 +6423,9 @@ private:
       std::lock_guard lock(mMutex);
       mSettings.selX1 = s.selX1, mSettings.selY1 = s.selY1, mSettings.selZ1 = s.selZ1;
       mSettings.selX2 = s.selX2, mSettings.selY2 = s.selY2, mSettings.selZ2 = s.selZ2;
+      mSettings.selWorld = s.placement.world, mSettings.selDimension = s.placement.dimension;
       mSettings.selShow = true;
+      mSelectionHere = selectionHere();
       saveSettings(settingsFile(), mSettings);
     }
     mMenuDirty = true;
@@ -6426,6 +6449,10 @@ private:
     }
     if (!game::server::canSave()) {
       notice("保存选区：这个游戏版本的存档函数没对上，用不了");
+      return;
+    }
+    if (!mSelectionHere) {
+      notice("保存选区：两个角是在别的世界或维度里设的，先在这里重新设（坐标不变的话，把「显示选区」关掉再打开）");
       return;
     }
     mSaveFileName = safeFileName(s.saveName);
@@ -7727,7 +7754,7 @@ private:
                                                              const game::CameraState &cam) {
     if (mExpected.size() != st.palette.size()) return std::nullopt;
     const double flip = s.flipForward ? -1.0 : 1.0;
-    const double reach = game::server::creativeMode() ? 12.0 : 6.0;
+    const double reach = game::easy::lookReach();
     const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},
                                         {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip}, reach, 64);
     std::vector<schematic::Vec3i> ray;
@@ -7778,7 +7805,7 @@ private:
     const auto now = std::chrono::steady_clock::now();
     if (now < mNextSweep) return;
     mNextSweep = now + std::chrono::milliseconds(150);
-    const double reach = (game::server::creativeMode() ? 12.0 : 6.0) + 1.5, r2 = reach * reach; // 和白框一样远
+    const double reach = game::easy::lookReach() + 1.5, r2 = reach * reach; // 和白框一样远
     auto nearCam = [&](const Check &c) {
       const double vx = c.x + 0.5 - cam.position[0], vy = c.y + 0.5 - cam.position[1], vz = c.z + 0.5 - cam.position[2];
       return vx * vx + vy * vy + vz * vz <= r2;

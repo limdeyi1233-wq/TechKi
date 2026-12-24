@@ -21,7 +21,7 @@ std::string_view strState(const BlockSpec &b, std::string_view key) {
 int intState(const BlockSpec &b, std::string_view key, int none = 0) {
   const auto it = b.states.find(key);
   const auto *v = it == b.states.end() ? nullptr : std::get_if<std::int32_t>(&it->second);
-  return v ? *v : none;
+  return v ? std::clamp(*v, -1000, 1000) : none; // a damaged file may have any number
 }
 
 // Sides as facing_direction numbers them; the opposite one is side ^ 1.

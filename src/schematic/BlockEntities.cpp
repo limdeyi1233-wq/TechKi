@@ -540,7 +540,8 @@ BlockExtra readShown(const Compound &c, bool java) {
   if (!back.empty()) out.text += (front.empty() ? "" : "\n") + std::string("--\n") + back;
   // Bedrock: beds keep the Java order in "color"; banners' "Base" counts from black (15 = white).
   if (const Tag *t = c.find("color")) out.color = int(t->asInt(-1));
-  else if (const Tag *t2 = c.find("Base")) out.color = 15 - int(t2->asInt(0));
+  else if (const Tag *t2 = c.find("Base"))
+    if (const auto base = t2->asInt(0); base >= 0 && base <= 15) out.color = 15 - int(base);
   if (out.color < 0 || out.color > 15) out.color = -1;
   return out;
 }

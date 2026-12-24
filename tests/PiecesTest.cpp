@@ -235,7 +235,11 @@ void grown() {
   put(0, 1, -3, "chorus_flower");
   CHECK(grew("chorus_plant", 0, 5, -3) && grew("chorus_flower", 3, 9, 0) && !grew("chorus_plant", -3, 0, 3) && !grew("chorus_plant", 0, 30, -3));
   CHECK(compareBlock(block("chorus_flower"), "minecraft:chorus_plant", {}) == CellStatus::Correct);
-  CHECK(growsOn("minecraft:reeds") && growsOn("minecraft:cave_vines_body_with_berries") && !growsOn("minecraft:oak_log") && !growsOn("minecraft:melon_stem"));
+  const std::vector<BlockSpec> garden{block("dirt"), block("reeds"), block("cactus"), block("cave_vines"), block("melon_stem")};
+  for (const char *there : {"reeds", "cactus", "cactus_flower", "cave_vines_body_with_berries", "melon_block"})
+    CHECK(canHaveGrown("minecraft:"s + there, garden));
+  for (const char *not_there : {"dirt", "bamboo", "pumpkin", "melon_stem", "chorus_plant", "small_amethyst_bud", "oak_log"})
+    CHECK(!canHaveGrown("minecraft:"s + not_there, garden));
 }
 
 /** A small world: air unless put there. */

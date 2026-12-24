@@ -1,6 +1,8 @@
 #include "schematic/Verify.h"
 
+#include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <unordered_set>
 #include <utility>
 
@@ -299,9 +301,25 @@ Growth growthOf(std::string_view n) {
   return amethystStage(n) ? Growth::OnBudding : Growth::None;
 }
 
+/** Whether a plant whose running name is n grows out of this block of the projection. */
+bool growsOutOf(std::string_view n, const BlockSpec &b) {
+  const auto from = runningName(b.name);
+  switch (growthOf(n)) {
+  case Growth::None: return false;
+  case Growth::OffStem: return from == (n == "pumpkin" ? "pumpkin_stem" : "melon_stem");
+  case Growth::OnBudding: return from == "budding_amethyst";
+  case Growth::Branches: return from == "chorus_flower" || from == "chorus_plant";
+  default: return from == n || (n == "cactus_flower" && from == "cactus");
+  }
+}
+
 } // namespace
 
-bool growsOn(std::string_view name) { return growthOf(runningName(name)) != Growth::None; }
+bool canHaveGrown(std::string_view actual, const std::vector<BlockSpec> &palette) {
+  const auto n = runningName(actual);
+  return growthOf(n) != Growth::None &&
+         std::any_of(palette.begin(), palette.end(), [&](const BlockSpec &b) { return growsOutOf(n, b); });
+}
 
 bool grewThere(std::string_view actual, const std::function<const BlockSpec *(int, int, int)> &at) {
   const auto n = runningName(actual);
@@ -310,36 +328,30 @@ bool grewThere(std::string_view actual, const std::function<const BlockSpec *(in
     for (int i = 1; i <= 32; i++) { // kelp and vines get 26 long, bamboo 16
       const auto *b = at(0, i * step, 0);
       if (!b) return false;
-      const auto have = runningName(b->name);
-      if (have == n || (n == "cactus_flower" && have == "cactus")) return true;
+      if (growsOutOf(n, *b)) return true;
       if (!b->isAir() && !b->isVoid() && liquidFamily(b->name) != "water") return false;
     }
     return false;
   };
-  const auto beside = [&](int dx, int dy, int dz, std::string_view want) {
+  const auto from = [&](int dx, int dy, int dz) {
     const auto *b = at(dx, dy, dz);
-    return b && shortName(b->name) == want;
+    return b && growsOutOf(n, *b);
   };
+  const auto beside = [&] { return from(1, 0, 0) || from(-1, 0, 0) || from(0, 0, 1) || from(0, 0, -1); };
   switch (growthOf(n)) {
   case Growth::None: return false;
   case Growth::Up: return along(-1);
   case Growth::Down: return along(1);
   case Growth::UpOrDown: return along(1) || along(-1);
-  case Growth::OffStem: {
-    const auto stem = n == "pumpkin" ? "pumpkin_stem" : "melon_stem";
-    return beside(1, 0, 0, stem) || beside(-1, 0, 0, stem) || beside(0, 0, 1, stem) || beside(0, 0, -1, stem);
-  }
-  case Growth::OnBudding:
-    for (const auto &[dx, dy, dz] : {std::array{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}})
-      if (beside(dx, dy, dz, "budding_amethyst")) return true;
-    return false;
+  case Growth::OffStem: return beside();
+  case Growth::OnBudding: return beside() || from(0, 1, 0) || from(0, -1, 0);
   case Growth::Branches: // up to four to the side of where it was planted, some 20 up
     for (int r = 0; r <= 4; r++)
       for (int dx = -r; dx <= r; dx++)
         for (int dz = -r; dz <= r; dz++)
           if (std::max(std::abs(dx), std::abs(dz)) == r)
             for (int dy = 0; dy >= -24; dy--)
-              if (beside(dx, dy, dz, "chorus_flower") || beside(dx, dy, dz, "chorus_plant")) return true;
+              if (from(dx, dy, dz)) return true;
     return false;
   }
   return false;

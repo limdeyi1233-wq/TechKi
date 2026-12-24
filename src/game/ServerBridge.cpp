@@ -625,7 +625,7 @@ struct Server {
   bool errorFirstDone = false;
   std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
   std::unordered_map<std::uintptr_t, bool> errorCovers;          // Block -> a full one: nothing grows under it
-  std::unordered_map<std::uintptr_t, bool> errorGrows;           // Block -> schematic::growsOn
+  std::unordered_map<std::uintptr_t, bool> errorGrows;           // Block -> schematic::canHaveGrown
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
@@ -2290,7 +2290,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     const auto [it, fresh] = S.errorGrows.try_emplace(have, false);
     if (!fresh && !it->second) return false;
     const auto spec = pal->specOf(have);
-    if (!spec || !(it->second = schematic::growsOn(spec->name))) return false;
+    if (!spec || !(it->second = schematic::canHaveGrown(spec->name, expected))) return false;
     return schematic::grewThere(spec->name, [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
       const int i = schematic::paletteAt(p, st, pos.x + dx, pos.y + dy, pos.z + dz, true);
       return i >= 0 ? &expected[std::size_t(i)] : nullptr;

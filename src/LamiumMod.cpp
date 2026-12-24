@@ -8036,8 +8036,8 @@ private:
   }
 
   /** Whether the block may be a plant that grew into a place the projection has empty or under water: grewIn() tells. */
-  static bool mayHaveGrown(const schematic::BlockSpec &want, const game::BlockInfo &have) {
-    return (want.isAir() || schematic::isLiquidSource(want)) && schematic::growsOn(have.name);
+  [[nodiscard]] bool mayHaveGrown(const schematic::BlockSpec &want, const game::BlockInfo &have) const {
+    return (want.isAir() || schematic::isLiquidSource(want)) && schematic::canHaveGrown(have.name, mExpected);
   }
 
   /** Whether a plant the projection has near this place of the world grew there by itself. */

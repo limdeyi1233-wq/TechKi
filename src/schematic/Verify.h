@@ -99,8 +99,8 @@ bool becameByItself(std::string_view expected, std::string_view actual);
  * far from the place, nullptr outside of it.
  */
 bool grewThere(std::string_view actual, const std::function<const BlockSpec *(int dx, int dy, int dz)> &at);
-/** Whether grewThere() can be true of this block at all. */
-bool growsOn(std::string_view name);
+/** Whether grewThere() can be true of this block at all in a projection of these: one of them is what it grows out of. */
+bool canHaveGrown(std::string_view actual, const std::vector<BlockSpec> &palette);
 
 /** What the world's block still needs to be the expected one, when that is not another block. */
 enum class Step { None, Hoe, Shovel, Grass, Oxidise }; // dirt for farmland, for a path; grass or mycelium not there yet; fresher copper

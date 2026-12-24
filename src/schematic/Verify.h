@@ -44,6 +44,10 @@ bool comesByItself(std::string_view name);
 /** "water" for water, flowing_water and bubble_column, "lava" for lava and flowing_lava, else empty. */
 std::string_view liquidFamily(std::string_view name);
 
+/** A block that can hold water (kelp and the like, always in water, aside): a water bucket used on it pours into the block
+ * itself, whichever side is clicked. */
+bool holdsWater(std::string_view name);
+
 /** A still liquid block (liquid_depth 0): what a bucket places. */
 bool isLiquidSource(const BlockSpec &b);
 

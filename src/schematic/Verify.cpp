@@ -1,6 +1,7 @@
 #include "schematic/Verify.h"
 
 #include <array>
+#include <unordered_set>
 #include <utility>
 
 #include "schematic/Materials.h"
@@ -51,6 +52,29 @@ bool isReplaceable(std::string_view name, const StateMap *states) {
   for (auto k : kNames)
     if (n == k) return true;
   return n.starts_with("light_block");
+}
+
+bool holdsWater(std::string_view name) {
+  // Asked of the game's own bucket (1.26.66), block by block: what the last word of the name says is enough for most.
+  static const std::unordered_set<std::string_view> kLast = {
+      "anvil",      "azalea",    "banner",   "barrier",   "bars",       "beacon",      "bed",       "bell",     "box",
+      "bud",        "button",    "cactus",   "cake",      "camera",     "campfire",    "candle",    "carpet",   "chain",
+      "chalkboard", "chest",     "clump",    "cluster",   "cocoa",      "collision",   "comparator", "composter", "conduit",
+      "coral",      "core",      "crystal",  "deadbush",  "detector",   "door",        "dripleaf",  "dripstone", "fan",
+      "fence",      "flowered",  "frame",    "gate",      "ghast",      "grate",       "grindstone", "head",    "hook",
+      "hopper",     "icicle",    "inverted", "jigsaw",    "ladder",     "leaves",      "lectern",   "lever",    "lichen",
+      "litter",     "pane",      "petals",   "pickle",    "piston",     "plate",       "pot",       "propagule", "rail",
+      "repeater",   "rod",       "scaffolding", "sensor", "shelf",      "shrieker",    "sign",      "skull",    "spawn",
+      "spawner",    "spike",     "stairs",   "stand",     "statue",     "trapdoor",    "vein",      "vine",     "wall",
+      "web",        "wildflowers"};
+  static const std::unordered_set<std::string_view> kNames = {
+      "stonecutter_block", "border_block",     "moving_block", "small_dripleaf_block", "hanging_roots", "mangrove_roots",
+      "underwater_torch",  "enchanting_table", "dragon_egg",   "turtle_egg",           "trip_wire"};
+  const auto n = shortName(name);
+  const auto last = n.substr(n.rfind('_') + 1);
+  if (last == "slab") return n.find("double") == std::string_view::npos;
+  if (last == "lantern") return n != "sea_lantern";
+  return kLast.contains(last) || kNames.contains(n) || n.starts_with("light_block");
 }
 
 bool comesByItself(std::string_view name) {

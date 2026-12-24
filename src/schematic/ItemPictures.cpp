@@ -119,7 +119,8 @@ int itemDurability(std::string_view item) {
   static constexpr std::pair<std::string_view, int> kOthers[] = {
       {"bow", 384},          {"crossbow", 464}, {"trident", 250}, {"mace", 500},          {"shield", 336},
       {"elytra", 432},       {"shears", 238},   {"fishing_rod", 384}, {"flint_and_steel", 64}, {"brush", 64},
-      {"turtle_helmet", 275}, {"wolf_armor", 64}, {"carrot_on_a_stick", 25}, {"warped_fungus_on_a_stick", 100}};
+      {"turtle_helmet", 275}, {"wolf_armor", 64}, {"carrot_on_a_stick", 26}, {"warped_fungus_on_a_stick", 100},
+      {"sparkler", 100},     {"glow_stick", 100}};
   for (const auto &[n, uses] : kOthers)
     if (item == n) return uses;
   return 0;

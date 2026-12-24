@@ -896,16 +896,22 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     return i >= 0 && std::size_t(i) < palette.size() && !palette[std::size_t(i)].isVoid() ? i : -1;
   };
   auto beyond = [](const Vec3i &c, int f) { return Vec3i{c.x + kFaceDir[f][0], c.y + kFaceDir[f][1], c.z + kFaceDir[f][2]}; };
-  // 水桶点着投影里要带水的那块（台阶、栅栏……）：水灌进它里面，不进别的格子
-  if (q.hitBlock && q.wet && shortOf(q.held) == "water_bucket" && q.wet(q.hit)) {
-    const auto b = world(q.hit.x, q.hit.y, q.hit.z);
-    if (b && !isReplaceable(*b, b.states)) return d;
-  }
   auto block = [&](Why why) {
     d.action = Action::Block;
     d.why = why;
     return d;
   };
+  // 水桶点在装得下水的方块上（台阶、栅栏……）：不管点哪一面、蹲不蹲，水都灌进它自己里面
+  if (q.hitBlock && q.wet && shortOf(q.held) == "water_bucket") {
+    const auto b = world(q.hit.x, q.hit.y, q.hit.z);
+    if (b && !isReplaceable(*b, b.states) && (q.wet(q.hit) || holdsWater(*b))) {
+      const int i = at(q.hit);
+      if (i < 0 || q.wet(q.hit) || !q.protect || q.redirectOnly || liquidFamily(palette[std::size_t(i)].name) == "water") return d;
+      d.target = q.hit;
+      d.palette = i;
+      return block(Why::Soaks);
+    }
+  }
   // 放不下时为什么：要站在方块上、吊在方块下的，下面、上面还没有方块；不然就是旁边没有能贴着放的
   auto noPlace = [&](const BlockSpec &w, const Vec3i &t) {
     if (tooDry(w, t, world)) {

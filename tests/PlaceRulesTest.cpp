@@ -10,6 +10,7 @@
 #include "schematic/EasyPlace.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
+#include "schematic/Verify.h"
 
 namespace {
 
@@ -711,6 +712,32 @@ void waterlogging() {
   CHECK((decide(q, pal, expected, world).action == Action::Block));
   q.held = "minecraft:water_bucket", there = false;
   CHECK((decide(q, pal, expected, world).action != Action::Redirect)); // 台阶还没放
+  // 干的台阶旁边是水池：点台阶朝水池的那一面，水灌进台阶里，不进水池，拦下；点石头的那一面就倒进水池
+  BlockSpec water = block("water");
+  water.states["liquid_depth"] = 0;
+  const std::vector<BlockSpec> pool = {block("oak_slab"), water, block("stone")};
+  const ExpectedFn row = [](int x, int y, int z) { return y || z || x < 0 || x > 2 ? -1 : x; };
+  const std::string kStone = "minecraft:stone";
+  const WorldFn built = [&](int x, int y, int z) -> WorldBlock {
+    return {y || z || x < 0 || x > 2 || x == 1 ? &kAirName : x ? &kStone : &kSlab, &kNoStates};
+  };
+  q.wet = [](const Vec3i &) { return false; };
+  q.hit = {0, 0, 0}, q.hitFace = 5;
+  auto d = decide(q, pool, row, built);
+  CHECK((d.action == Action::Block && d.why == Why::Soaks && d.target == Vec3i{0, 0, 0}));
+  q.hit = {2, 0, 0}, q.hitFace = 4;
+  CHECK((decide(q, pool, row, built).action == Action::Vanilla));
+  q.ray = {{1, 0, 0}, {2, 0, 0}};
+  CHECK((decide(q, pool, row, built).action == Action::Vanilla));
+  q.ray.clear();
+  q.hit = {0, 0, 0}, q.hitFace = 5, q.protect = false; // 不拦下放错的：照原样
+  CHECK((decide(q, pool, row, built).action == Action::Vanilla));
+  for (const char *n : {"oak_slab", "cut_copper_slab", "oak_fence_gate", "chest", "red_shulker_box", "oak_leaves", "lantern", "glass_pane",
+                        "light_block_7", "azalea_leaves_flowered", "daylight_detector_inverted", "sticky_piston", "bed", "end_portal_frame"})
+    CHECK((holdsWater(std::string("minecraft:") + n)));
+  for (const char *n : {"stone", "oak_double_slab", "waxed_double_cut_copper_slab", "sea_lantern", "glass", "bookshelf", "furnace", "torch",
+                        "redstone_wire", "water", "mud", "grass_block", "observer", "beehive", "crafting_table", "farmland"})
+    CHECK((!holdsWater(std::string("minecraft:") + n)));
 }
 
 } // namespace

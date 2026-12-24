@@ -3851,6 +3851,7 @@ private:
           case schematic::easy::Why::Sneak: t += "要贴着点了会打开的方块（箱子、漏斗……）放，蹲下再放"; break;
           case schematic::easy::Why::TooFar: t += "离得太远，走近一点再放"; break;
           case schematic::easy::Why::Dry: t += n->item + "要先有静止的水"; break;
+          case schematic::easy::Why::Soaks: t += "水会灌进点的这一块里（投影里它不带水），点石头、泥土这类装不下水的方块倒"; break;
           case schematic::easy::Why::NoFace: t += "现在放方向会错，它的" + n->item + "先要有方块"; break;
           case schematic::easy::Why::InBody: t = "轻松放置：" + where + "你站在这一格里，走开一点就能放"; break;
           case schematic::easy::Why::Refused: t = "轻松放置：" + where + "游戏不让放（有生物挡着，或者够不着）"; break;

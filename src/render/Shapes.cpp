@@ -512,11 +512,19 @@ IVec facingOf(const BlockSpec &b) {
   return {0, 0, 0};
 }
 
+/** Quarters clockwise a picture on a face (faceQuad's order) is turned to have its top to `up`. */
+std::uint8_t pictureTurn(int face, const IVec &up) {
+  return up == kTexUp[face] ? 0 : up == kTexRight[face] ? 1 : up == neg(kTexUp[face]) ? 2 : 3;
+}
+
+/** How far the pictures of a model's faces (faceQuad's order) are turned on it already, in quarters clockwise. */
+using Turned = std::array<int, 6>;
+
 /**
  * Gives every axis-aligned quad the texture of the model face it shows once the model is turned by r, and turns
  * the texture with it. faceTex: model face (faceQuad's order) -> texture.
  */
-template <class F> void orient(Shape &s, const Mat &r, F faceTex) {
+template <class F> void orient(Shape &s, const Mat &r, F faceTex, const Turned &turned = {}) {
   for (auto &q : s.quads) {
     const IVec n{int(std::lround(q.n.x)), int(std::lround(q.n.y)), int(std::lround(q.n.z))};
     const int world = faceOf(n);
@@ -524,8 +532,7 @@ template <class F> void orient(Shape &s, const Mat &r, F faceTex) {
     const int model = faceOf(mulT(r, n));
     if (model < 0) continue;
     q.tex = faceTex(model);
-    const IVec up = mul(r, kTexUp[model]);
-    q.texRot = up == kTexUp[world] ? 0 : up == kTexRight[world] ? 1 : up == neg(kTexUp[world]) ? 2 : 3;
+    q.texRot = std::uint8_t((pictureTurn(world, mul(r, kTexUp[model])) + turned[std::size_t(model)]) & 3);
   }
 }
 
@@ -568,8 +575,9 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
     return;
   }
   if (n == "barrel") { // the lid: blocks.json has it on the north, the bottom south
-    orient(s, pointing(kUp, facingDir(intState(b, "facing_direction", 1))),
-           [](int m) { return m == 0 ? TexFace::North : m == 1 ? TexFace::South : TexFace::East; });
+    const int f = intState(b, "facing_direction", 1);
+    orient(s, pointing(kUp, facingDir(f)), [](int m) { return m == 0 ? TexFace::North : m == 1 ? TexFace::South : TexFace::East; },
+           {0, f > 1 ? 2 : 0});
     return;
   }
   if (n.ends_with("command_block")) { // the arrows on its sides point to the front; up has a conditional one's sides
@@ -580,17 +588,26 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
       });
     return;
   }
-  if (n == "crafter" || n == "jigsaw") {
-    const auto way = strState(b, "orientation"); // "up_east": the front up, its top to the east
+  if (n == "crafter") {
+    const auto way = strState(b, "orientation"); // "north_up": the front to the north, its top up
     const auto cut = way.find('_');
-    IVec front = namedDir(way.substr(0, cut)), top = cut == std::string::npos ? IVec{0, 0, 0} : namedDir(way.substr(cut + 1));
-    const bool lock = n == "crafter" || facingOf(b)[1] == 0; // which side of an upright jigsaw has it is not told here
-    if (n == "jigsaw") front = facingOf(b), top = lock ? kUp : IVec{0, 0, -1};
-    if (front != IVec{0, 0, 0} && top != IVec{0, 0, 0})
-      orient(s, standing(front, top), [&](int m) { return m < 2 && !lock ? TexFace::East : namedFace(m); });
+    if (cut == std::string::npos) return;
+    const IVec front = namedDir(way.substr(0, cut));
+    IVec top = namedDir(way.substr(cut + 1));
+    if (front == kUp) top = neg(top); // the game draws "up_east" with the top to the west
+    if (front != IVec{0, 0, 0} && top != IVec{0, 0, 0}) orient(s, standing(front, top), namedFace, {2});
     return;
   }
-  if (n == "crafting_table" || n == "cartography_table" || n == "fletching_table" || n == "smithing_table" ||
+  if (n == "jigsaw") { // its lock is up, or north, turned clockwise as one sees the front; the arrows on its sides point to the front
+    const IVec front = facingOf(b);
+    if (front == IVec{0, 0, 0}) return;
+    IVec top = front[1] == 0 ? kUp : IVec{0, 0, -1};
+    for (int i = 0; i < (intState(b, "rotation") & 3); i++)
+      top = {top[1] * front[2] - top[2] * front[1], top[2] * front[0] - top[0] * front[2], top[0] * front[1] - top[1] * front[0]};
+    orient(s, standing(front, top), namedFace, {0, 2, 0, 0, 3, 1});
+    return;
+  }
+  if (n == "crafting_table" || n == "cartography_table" || n == "fletching_table" || n == "smithing_table" || n == "dried_kelp_block" ||
       n.ends_with("mushroom_block") || n == "mushroom_stem") { // the sides differ, and never turn
     orient(s, turnX(0), namedFace);
     return;
@@ -598,16 +615,23 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
   if (isFrontBlock(n)) {
     const IVec front = facingOf(b);
     if (front == IVec{0, 0, 0}) return;
+    const auto upright = [&s] { // the game names their pictures by where they face, and turns none
+      for (auto &q : s.quads) q.texRot = 0;
+    };
     if ((n == "dispenser" || n == "dropper") && front[1] != 0) { // up or down: the round front, stone around
       orient(s, pointing(kUp, front), [](int m) { return m == 0 ? TexFace::East : TexFace::Up; });
+      return upright();
+    }
+    if (n == "observer") { // front on the model's north; the arrows on its top and bottom point to its back
+      orient(s, standing(front, front[1] ? IVec{0, 0, -1} : kUp), [](int m) {
+        return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == 2 ? TexFace::Front : m == 3 ? TexFace::Back : TexFace::Beside;
+      }, {2, 0, front[1] < 0 ? 2 : 0, front[1] > 0 ? 2 : 0, 0, 2});
       return;
     }
-    // Front on the model's south; the observer's on the north, so the arrow on its top points to its face.
-    const bool north = n == "observer";
-    orient(s, pointing(north ? IVec{0, 0, -1} : kSouth, front), [north](int m) {
-      return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == (north ? 2 : 3) ? TexFace::Front
-                                                         : m == (north ? 3 : 2) ? TexFace::Back : TexFace::Beside;
-    });
+    orient(s, pointing(kSouth, front), [](int m) { // front on the model's south
+      return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == 3 ? TexFace::Front : m == 2 ? TexFace::Back : TexFace::Beside;
+    }, {n == "vault" ? 2 : 0, 2});
+    if (n.ends_with("furnace") || n.ends_with("smoker") || n.ends_with("pumpkin") || n == "dispenser" || n == "dropper") upright();
     return;
   }
   if (const auto axis = strState(b, "pillar_axis"); axis == "x" || axis == "z")
@@ -862,12 +886,18 @@ Shape repeater(const BlockSpec &b, std::string_view n) {
   return s;
 }
 
-/** The same picture on every side, turned another way on each; made for facing south. */
+/** The same picture on every side: upright beside its front, above and below with its top to the back. */
 Shape glazedTerracotta(const BlockSpec &b) {
   Shape s = cube();
-  for (auto &q : s.quads) q.texRot = q.n.z < 0 ? 1 : q.n.z > 0 ? 3 : q.n.x > 0 ? 2 : 0;
   const IVec front = facingOf(b);
-  transformShape(s, false, false, front[0] < 0 ? 1 : front[2] < 0 ? 2 : front[0] > 0 ? 3 : 0);
+  for (auto &q : s.quads) {
+    const int face = faceOf({int(std::lround(q.n.x)), int(std::lround(q.n.y)), int(std::lround(q.n.z))});
+    IVec up = kTexUp[face];
+    if (front[1] == 0 && face < 2 && front != IVec{0, 0, 0}) up = neg(front);
+    else if (front[1] != 0 && face >= 4) up = {0, 0, front[1] < 0 ? -1 : 1}; // facing down or up, as only commands place it
+    else if (front[1] > 0 && face >= 2) up = {0, -1, 0};
+    q.texRot = pictureTurn(face, up);
+  }
   return s;
 }
 
@@ -881,6 +911,7 @@ Shape chiseledBookshelf(const BlockSpec &b) {
   });
   for (auto &q : s.quads)
     if (q.n.y == 0) q.tex = TexFace::East;
+    else q.texRot = pictureTurn(q.n.y > 0 ? 0 : 1, neg(kFaceDir[front])); // above and below with the top to the back
   constexpr int kColumns[4] = {0, 6, 11, 16};
   const bool fromHigh = front == 2 || front == 5; // where the left of the picture is
   for (int i = 0; i < 6; i++) {
@@ -1714,8 +1745,11 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
   }
   if (n.ends_with("pressure_plate")) return boxes({{1, 0, 1, 15, 1, 15}});
   if (n.ends_with("chest")) return boxes({{1, 0, 1, 15, 14, 15}});
-  if (n == "cake" || n.ends_with("_cake")) { // eaten from the west
-    Shape s = boxes({{1 + 2 * std::clamp(intState(b, "bite_counter"), 0, 6), 0, 1, 15, 8, 15}});
+  if (n == "cake" || n.ends_with("_cake")) { // eaten from the west, where one sees inside then
+    const int eaten = std::clamp(intState(b, "bite_counter"), 0, 6);
+    Shape s = boxes({{1 + 2 * eaten, 0, 1, 15, 8, 15}});
+    for (auto &q : s.quads)
+      if (eaten && q.n.x < 0) q.tex = TexFace::West;
     if (n != "cake") addPatched(s, {7, 8, 7, 9, 14, 9}, {7, 8, 9, 14}, {7, 7, 9, 9});
     return s;
   }

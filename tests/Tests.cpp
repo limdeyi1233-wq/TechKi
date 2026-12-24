@@ -1987,12 +1987,12 @@ void testShapes() {
   CHECK(texToward(observerUp, 0, 1, 0)->tex == TexFace::Front && texToward(observerUp, 0, -1, 0)->tex == TexFace::Back);
   CHECK(texToward(observerUp, 1, 0, 0)->tex == TexFace::Beside && texToward(observerUp, 1, 0, 0)->texRot % 2 == 1);
   CHECK(texToward(observerUp, 0, 0, 1)->tex == TexFace::Up || texToward(observerUp, 0, 0, 1)->tex == TexFace::Down);
-  { // the arrow on an observer's top (the top of its texture) points to its face
+  { // the arrow on an observer's top (the top of its texture) points to its back, where the signal comes out
     const auto obs = render::blockShape({"minecraft:observer", {{"minecraft:facing_direction", std::string("north")}}});
-    CHECK(texToward(obs, 0, 1, 0)->texRot == 0 && texToward(obs, 0, 0, -1)->tex == TexFace::Front);
+    CHECK(texToward(obs, 0, 1, 0)->texRot == 2 && texToward(obs, 0, 0, -1)->tex == TexFace::Front);
     const auto obsEast = render::blockShape({"minecraft:observer", {{"minecraft:facing_direction", std::string("east")}}});
-    CHECK(texToward(obsEast, 0, 1, 0)->texRot == 1); // texture top drawn on the east (right) edge
-    CHECK(texToward(observerUp, 0, 0, 1)->texRot == 0 || texToward(observerUp, 0, 0, -1)->texRot == 0);
+    CHECK(texToward(obsEast, 0, 1, 0)->texRot == 3); // texture top drawn on the west (left) edge
+    CHECK(texToward(observerUp, 0, 0, 1)->texRot == 2 && texToward(observerUp, 0, 0, -1)->texRot == 2);
   }
   // Piston facing_direction 3 is a head toward the north (Java north); its sides' texture tops point there.
   const auto piston = render::blockShape({"minecraft:piston", StateMap{{"facing_direction", 3}}});

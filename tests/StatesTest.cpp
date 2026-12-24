@@ -9,6 +9,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "assets/Image.h"
@@ -584,6 +585,63 @@ void testDust() {
 }
 
 /** 存的时候正按着的按钮、有人躺的床：放下去要是平常的样子，不然没有东西让它们松开。 */
+/** For each side (down up north south west east) which way the top of its picture points, and the picture's name. */
+std::pair<std::string, std::string> picturesOf(const BlockSpec &b) {
+  std::string tops(6, '-'), names(6, '-');
+  constexpr const char *kUp = "snuuuu", *kRight = "eewesn", *kDown = "nsdddd", *kLeft = "wwewns";
+  for (const auto &q : render::blockShape(b).quads) {
+    const std::size_t f = q.n.y < -0.9 ? 0 : q.n.y > 0.9 ? 1 : q.n.z < -0.9 ? 2 : q.n.z > 0.9 ? 3 : q.n.x < -0.9 ? 4 : 5;
+    tops[f] = (q.texRot == 0 ? kUp : q.texRot == 1 ? kRight : q.texRot == 2 ? kDown : kLeft)[f];
+    using render::TexFace;
+    names[f] = q.tex == TexFace::Up ? 'u' : q.tex == TexFace::Down ? 'd' : q.tex == TexFace::North ? 'n' : q.tex == TexFace::South ? 's' :
+               q.tex == TexFace::West ? 'w' : q.tex == TexFace::East ? 'e' : '?';
+  }
+  return {tops, names};
+}
+
+void testPictures() { // against the game's own functions, which name the picture of each side and turn it
+  using P = std::pair<std::string, std::string>;
+  const std::tuple<const char *, const char *, const char *> kCrafter[] = {
+      {"down_east", "eeeeuu", "nswedu"}, {"down_north", "nnuunn", "nsudwe"}, {"down_south", "ssuuss", "nsduew"}, {"down_west", "wwwwuu", "nsewud"},
+      {"up_east", "wwwwdd", "snweud"},   {"up_north", "ssddss", "snduwe"},   {"up_south", "nnddnn", "snudew"},   {"up_west", "eeeedd", "snewdu"},
+      {"west_up", "eeuuuu", "duewns"},   {"east_up", "wwuuuu", "duwesn"},    {"north_up", "ssuuuu", "dunswe"},   {"south_up", "nnuuuu", "dusnew"}};
+  for (const auto &[way, tops, names] : kCrafter)
+    CHECK(picturesOf({"minecraft:crafter", {{"orientation", std::string(way)}}}) == P(tops, names));
+  constexpr const char *kJigsaw[4][6][2] = {
+      {{"nndddd", "nsudwe"}, {"nnuuuu", "snudew"}, {"nnuunn", "dunswe"}, {"ssuuss", "dusnew"}, {"wwwwuu", "duewns"}, {"eeeeuu", "duwesn"}},
+      {{"wwdddd", "nsewud"}, {"eeuuuu", "snewdu"}, {"nnwwnn", "wensud"}, {"sseess", "wesndu"}, {"wwwwss", "weduns"}, {"eeeenn", "weudsn"}},
+      {{"ssdddd", "nsduew"}, {"ssuuuu", "snduwe"}, {"nnddnn", "udnsew"}, {"ssddss", "udsnwe"}, {"wwwwdd", "udwens"}, {"eeeedd", "udewsn"}},
+      {{"eedddd", "nswedu"}, {"wwuuuu", "snweud"}, {"nneenn", "ewnsdu"}, {"sswwss", "ewsnud"}, {"wwwwnn", "ewudns"}, {"eeeess", "ewdusn"}}};
+  for (int turn = 0; turn < 4; turn++)
+    for (int facing = 0; facing < 6; facing++)
+      CHECK(picturesOf({"minecraft:jigsaw", StateMap{{"facing_direction", facing}, {"rotation", turn}}}) ==
+            P(kJigsaw[turn][facing][0], kJigsaw[turn][facing][1]));
+  constexpr const char *kDirs[6] = {"down", "up", "north", "south", "west", "east"};
+  constexpr const char *kObserver[6] = {"snuuns", "snddsn", "ssuuud", "nnuudu", "eeduuu", "wwuduu"};
+  constexpr const char *kBarrel[6] = {"sndddd", "snuuuu", "nnuunn", "ssuuss", "wwwwuu", "eeeeuu"};
+  constexpr const char *kGlazed[6] = {"snuunn", "snddss", "ssuuuu", "nnuuuu", "eeuuuu", "wwuuuu"};
+  constexpr const char *kDropper[6] = {"euuuuu", "ueuuuu"}; // the round front is the picture of the east
+  for (int f = 0; f < 6; f++) {
+    CHECK(picturesOf({"minecraft:observer", {{"minecraft:facing_direction", std::string(kDirs[f])}}}).first == kObserver[f]);
+    CHECK(picturesOf({"minecraft:barrel", StateMap{{"facing_direction", f}}}).first == kBarrel[f]);
+    CHECK(picturesOf({"minecraft:white_glazed_terracotta", StateMap{{"facing_direction", f}}}).first == kGlazed[f]);
+    CHECK(picturesOf({"minecraft:dropper", StateMap{{"facing_direction", f}}}).first == "snuuuu");
+    if (f < 2) CHECK(picturesOf({"minecraft:dropper", StateMap{{"facing_direction", f}}}).second == kDropper[f]);
+    if (f < 2) continue;
+    constexpr const char *kVault[6] = {"", "", "snuuuu", "nsuuuu", "ewuuuu", "weuuuu"};
+    CHECK(picturesOf({"minecraft:vault", {{"minecraft:cardinal_direction", std::string(kDirs[f])}}}).first == kVault[f]);
+    CHECK(picturesOf({"minecraft:furnace", {{"minecraft:cardinal_direction", std::string(kDirs[f])}}}).first == "snuuuu");
+  }
+  for (int d = 0; d < 4; d++) {
+    constexpr const char *kTurned[4] = {"nnuuuu", "eeuuuu", "ssuuuu", "wwuuuu"};
+    for (const char *name : {"minecraft:beehive", "minecraft:loom", "minecraft:chiseled_bookshelf"})
+      CHECK(picturesOf({name, StateMap{{"direction", d}}}).first == kTurned[d]);
+  }
+  // Dried kelp has two pictures for its sides; a cake shows its inside where it is eaten.
+  CHECK(picturesOf({"minecraft:dried_kelp_block", {}}).second == "dunswe");
+  CHECK(picturesOf({"minecraft:cake", StateMap{{"bite_counter", 0}}}).second[4] == '?' && picturesOf({"minecraft:cake", StateMap{{"bite_counter", 2}}}).second[4] == 'w');
+}
+
 void testAtRest() {
   using schematic::atRest;
   const auto one = [](std::string name, std::string key, schematic::StateValue was, schematic::StateValue is) {
@@ -734,6 +792,7 @@ int testBlockStates() {
   testCornerShapes();
   testJoins();
   testDust();
+  testPictures();
   return gFailed;
 }
 

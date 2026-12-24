@@ -91,6 +91,7 @@ int textureVariant(const BlockSpec &b, TexFace face) {
   if (n == "daylight_detector_inverted" || n.ends_with("_with_berries") || n == "lit_pumpkin") return 1;
   if (n == "pumpkin") return 2; // no face
   if (n == "chiseled_bookshelf") return face == TexFace::Front; // a place with a book in it
+  if (n == "cake") return face == TexFace::West; // where it is eaten from
   if (n == "pointed_dripstone" || n == "sulfur_spike" || n == "icicle") return !intState(b, "hanging", 1);
   if (n == "turtle_egg" || n == "sniffer_egg") {
     static constexpr std::string_view kCracks[] = {"no_cracks", "cracked", "max_cracked"};

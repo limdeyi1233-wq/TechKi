@@ -15,6 +15,7 @@
 #include "assets/Image.h"
 #include "game/BlockReader.h"
 #include "render/Shapes.h"
+#include "render/TextureVariant.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Neighbours.h"
 #include "schematic/PaletteIndex.h"
@@ -312,7 +313,8 @@ std::multiset<std::array<int, 10>> faces(const render::Shape &s) {
 /** 游戏里就没有方向的方块：转了还是原来的样子。 */
 bool hasNoDirection(const BlockSpec &b) {
   const std::string_view n = b.name;
-  for (const char *one : {"candle", ":sea_pickle", ":turtle_egg", ":sniffer_egg", ":brewing_stand", ":cake", "lantern"})
+  for (const char *one : {"candle", ":sea_pickle", ":turtle_egg", ":sniffer_egg", ":brewing_stand", ":cake", "lantern", ":bamboo", ":fire",
+                          ":soul_fire", "_coral_fan", ":seagrass", ":sunflower"})
     if (n.ends_with(one)) return true;
   if (!n.ends_with("_button") && !n.ends_with(":observer")) return false; // 朝上、朝下的只有一种摆法
   for (const auto &[key, value] : b.states)
@@ -322,7 +324,7 @@ bool hasNoDirection(const BlockSpec &b) {
   return false;
 }
 
-/** 状态写不全方向的：地上、天花板上的拉杆只分南北和东西；花瓣左右翻时只换朝向，空着的那角对不上（游戏自己也一样）。 */
+/** 状态写不全方向的：地上、天花板上的拉杆只分南北和东西；花瓣、小垂滴叶左右翻时只换朝向，位置对不上（游戏自己也一样）。 */
 bool turnsOnlyRoughly(const BlockSpec &b, int k) {
   const std::string_view n = b.name;
   if (n.ends_with(":lever")) {
@@ -330,7 +332,8 @@ bool turnsOnlyRoughly(const BlockSpec &b, int k) {
     return it != b.states.end() && (it->second == schematic::StateValue("up_north_south"s) || it->second == schematic::StateValue("up_east_west"s) ||
                                     it->second == schematic::StateValue("down_north_south"s) || it->second == schematic::StateValue("down_east_west"s));
   }
-  return ((k >> 2) ^ (k >> 3)) & 1 && (n.ends_with(":pink_petals") || n.ends_with(":wildflowers") || n.ends_with(":leaf_litter"));
+  return ((k >> 2) ^ (k >> 3)) & 1 && (n.ends_with(":pink_petals") || n.ends_with(":wildflowers") || n.ends_with(":leaf_litter") ||
+                                        n.ends_with(":small_dripleaf_block"));
 }
 
 /** 状态转了再画，和画好再转，应当是同一个样子。分成 parts 份，这是第 part 份。 */
@@ -619,12 +622,14 @@ void testPictures() { // against the game's own functions, which name the pictur
   constexpr const char *kDirs[6] = {"down", "up", "north", "south", "west", "east"};
   constexpr const char *kObserver[6] = {"snuuns", "snddsn", "ssuuud", "nnuudu", "eeduuu", "wwuduu"};
   constexpr const char *kBarrel[6] = {"sndddd", "snuuuu", "nnuunn", "ssuuss", "wwwwuu", "eeeeuu"};
-  constexpr const char *kGlazed[6] = {"snuunn", "snddss", "ssuuuu", "nnuuuu", "eeuuuu", "wwuuuu"};
+  constexpr const char *kGlazed[6] = {"snuuuu", "snuuuu", "nseedu", "snwwud", "eeudnn", "wwduss"};
+  constexpr const char *kCommand[6] = {"sndddd", "weuuuu", "nnuunn", "ssuuss", "wwwwuu", "eeeeuu"};
   constexpr const char *kDropper[6] = {"euuuuu", "ueuuuu"}; // the round front is the picture of the east
   for (int f = 0; f < 6; f++) {
     CHECK(picturesOf({"minecraft:observer", {{"minecraft:facing_direction", std::string(kDirs[f])}}}).first == kObserver[f]);
     CHECK(picturesOf({"minecraft:barrel", StateMap{{"facing_direction", f}}}).first == kBarrel[f]);
     CHECK(picturesOf({"minecraft:white_glazed_terracotta", StateMap{{"facing_direction", f}}}).first == kGlazed[f]);
+    CHECK(picturesOf({"minecraft:command_block", StateMap{{"facing_direction", f}}}).first == kCommand[f]);
     CHECK(picturesOf({"minecraft:dropper", StateMap{{"facing_direction", f}}}).first == "snuuuu");
     if (f < 2) CHECK(picturesOf({"minecraft:dropper", StateMap{{"facing_direction", f}}}).second == kDropper[f]);
     if (f < 2) continue;
@@ -637,9 +642,88 @@ void testPictures() { // against the game's own functions, which name the pictur
     for (const char *name : {"minecraft:beehive", "minecraft:loom", "minecraft:chiseled_bookshelf"})
       CHECK(picturesOf({name, StateMap{{"direction", d}}}).first == kTurned[d]);
   }
+  for (const auto &[name, axis, tops] : std::vector<std::tuple<const char *, const char *, const char *>>{
+           {"oak_log", "x", "weeeuu"}, {"oak_log", "y", "snuuuu"}, {"oak_log", "z", "nsuuss"}, {"bamboo_block", "x", "eeweuu"}, {"bamboo_block", "z", "snuusn"}})
+    CHECK(picturesOf({std::string("minecraft:") + name, {{"pillar_axis", std::string(axis)}}}).first == tops);
+  for (int d = 0; d < 4; d++) {
+    constexpr const char *kTops[4][4] = {{"wwdddd", "wwuuuu", "wwwwdd", "wwwwuu"}, {"eedddd", "eeuuuu", "eeeedd", "eeeeuu"},
+                                         {"sndddd", "snuuuu", "nnddnn", "nnuunn"}, {"nsdddd", "nsuuuu", "ssddss", "ssuuss"}};
+    for (int over = 0; over < 2; over++)
+      for (int open = 0; open < 2; open++)
+        CHECK(picturesOf({"minecraft:trapdoor", {{"direction", d}, {"upside_down_bit", over}, {"open_bit", open}}}).first == kTops[d][open * 2 + over]);
+    CHECK(picturesOf({"minecraft:oak_stairs", {{"weirdo_direction", d}, {"upside_down_bit", d & 1}}}).first == "snuuuu"); // laid by their place
+  }
   // Dried kelp has two pictures for its sides; a cake shows its inside where it is eaten.
   CHECK(picturesOf({"minecraft:dried_kelp_block", {}}).second == "dunswe");
   CHECK(picturesOf({"minecraft:cake", StateMap{{"bite_counter", 0}}}).second[4] == '?' && picturesOf({"minecraft:cake", StateMap{{"bite_counter", 2}}}).second[4] == 'w');
+}
+
+/** 方块由哪几块拼成：每个朝上的面的范围，十六分之一格。 */
+std::set<std::array<int, 5>> topsOf(const render::Shape &s) {
+  std::set<std::array<int, 5>> out;
+  for (const auto &q : s.quads)
+    if (q.n.y > 0.9)
+      out.insert({int(std::lround(16 * std::min(q.o.x, q.o.x + q.u.x + q.v.x))), int(std::lround(16 * q.o.y)),
+                  int(std::lround(16 * std::min(q.o.z, q.o.z + q.u.z + q.v.z))), int(std::lround(16 * std::max(q.o.x, q.o.x + q.u.x + q.v.x))),
+                  int(std::lround(16 * std::max(q.o.z, q.o.z + q.u.z + q.v.z)))});
+  return out;
+}
+
+/** 用的是哪几张图。 */
+std::set<render::TexFace> picturesIn(const render::Shape &s) {
+  std::set<render::TexFace> out;
+  for (const auto &q : s.quads) out.insert(q.tex);
+  return out;
+}
+
+void testShapesAsTheGame() { // 从游戏自己的画法里读出来的
+  using render::TexFace;
+  const auto wall = [](const char *n, const char *s, const char *w, const char *e, int post) {
+    return topsOf(render::blockShape({"minecraft:cobblestone_wall",
+                                      {{"wall_connection_type_north", std::string(n)}, {"wall_connection_type_south", std::string(s)},
+                                       {"wall_connection_type_west", std::string(w)}, {"wall_connection_type_east", std::string(e)}, {"wall_post_bit", post}}}));
+  };
+  using Tops = std::set<std::array<int, 5>>;
+  CHECK((wall("short", "short", "none", "none", 0) == Tops{{5, 13, 0, 11, 16}})); // 只有直的一段没有柱子
+  CHECK((wall("none", "none", "tall", "tall", 0) == Tops{{0, 16, 5, 16, 11}}));
+  CHECK((wall("short", "none", "none", "none", 0) == Tops{{4, 16, 4, 12, 12}, {5, 13, 0, 11, 4}}));
+  CHECK((wall("none", "none", "none", "none", 0) == Tops{{4, 16, 4, 12, 12}}));
+  CHECK((wall("none", "tall", "none", "short", 1) == Tops{{4, 16, 4, 12, 12}, {5, 16, 12, 11, 16}, {12, 13, 5, 16, 11}}));
+
+  // 比较器后面两支火把亮不亮看方块名，前面那支看减法模式；output_lit_bit 不画出来
+  const auto comparator = [](const char *name, int lit, int subtracts) {
+    return picturesIn(render::blockShape({std::string("minecraft:") + name, {{"output_lit_bit", lit}, {"output_subtract_bit", subtracts}}}));
+  };
+  CHECK(!comparator("unpowered_comparator", 1, 0).contains(TexFace::Back) && comparator("unpowered_comparator", 0, 1).contains(TexFace::Back));
+  CHECK(comparator("powered_comparator", 0, 0).contains(TexFace::Back) && !comparator("powered_comparator", 0, 1).contains(TexFace::Front));
+
+  // 海带、垂泪藤只有一头是尖
+  const BlockSpec kelp{"minecraft:kelp", {{"kelp_age", 3}}}, vine{"minecraft:weeping_vines", {}}, berries{"minecraft:cave_vines_body_with_berries", {}},
+      cave{"minecraft:cave_vines", {}}, stone{"minecraft:stone", {}};
+  CHECK(render::growsTo(kelp) == 1 && render::growsTo(vine) == -1 && render::growsTo(cave) == -1 && render::growsTo(stone) == 0);
+  CHECK((picturesIn(render::grownShape(kelp, nullptr)) == std::set{TexFace::East, TexFace::West}));
+  CHECK((picturesIn(render::grownShape(kelp, &stone)) == std::set{TexFace::East, TexFace::West}));
+  CHECK((picturesIn(render::grownShape(kelp, &kelp)) == std::set{TexFace::Down}));
+  CHECK((picturesIn(render::grownShape(cave, &berries)) == std::set{TexFace::Up}) && (picturesIn(render::grownShape(cave, &vine)) == std::set{TexFace::Down}));
+
+  // 瓜梗长到多高画多高；连着瓜的只有半格，另有一片弯向瓜
+  const auto top = [](const render::Shape &s) {
+    double y = 0;
+    for (const auto &q : s.quads) y = std::max(y, q.o.y);
+    return int(std::lround(16 * y));
+  };
+  for (int growth = 0; growth < 8; growth++)
+    CHECK(top(render::blockShape({"minecraft:melon_stem", {{"growth", growth}, {"facing_direction", 0}}})) == 2 * growth + 1);
+  const auto bent = render::blockShape({"minecraft:pumpkin_stem", {{"growth", 7}, {"facing_direction", 4}}});
+  CHECK(bent.quads.size() == 3 && bent.quads.back().tex == TexFace::Back && render::textureVariant({"minecraft:pumpkin_stem", {}}, TexFace::Back) == 1);
+
+  // 铁栏杆是中间的一片；花从背后看贴图也是正的
+  const auto bars = render::blockShape({"minecraft:iron_bars", {}}, [](int dx, int) { return dx != 0; });
+  int sheets = 0;
+  for (const auto &q : bars.quads) sheets += q.n.y == 0;
+  CHECK(sheets == 1 && std::all_of(bars.quads.begin(), bars.quads.end(), [](const auto &q) { return q.twoSided && !q.alike; }));
+  const auto poppy = render::blockShape({"minecraft:poppy", {}});
+  CHECK(poppy.quads.size() == 2 && poppy.quads[0].twoSided && poppy.quads[0].alike);
 }
 
 void testAtRest() {
@@ -793,6 +877,7 @@ int testBlockStates() {
   testJoins();
   testDust();
   testPictures();
+  testShapesAsTheGame();
   return gFailed;
 }
 

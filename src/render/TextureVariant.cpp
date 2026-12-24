@@ -71,7 +71,9 @@ int textureVariant(const BlockSpec &b, TexFace face) {
     const int growth = std::clamp(intState(b, "growth"), 0, 7);
     return growth == 7 ? 3 : std::min(growth, 5) / 2;
   }
-  if (n == "melon_stem" || n == "pumpkin_stem") return intState(b, "facing_direction") >= 2; // it holds a fruit
+  if (n == "melon_stem" || n == "pumpkin_stem") return face == TexFace::Back; // the part bent to the fruit
+  if (n == "sunflower") return face == TexFace::Back; // the back of the flower
+  if (n == "sculk_shrieker") return (face == TexFace::Up || face == TexFace::Back) && intState(b, "can_summon");
   if (n == "farmland") return intState(b, "moisturized_amount", 7) == 0;                      // dry
   if (n == "torchflower_crop") return intState(b, "growth") >= 1;
   if (n == "pitcher_crop") { // the flower's lower half from its second growth on, the upper from the fourth
@@ -85,7 +87,7 @@ int textureVariant(const BlockSpec &b, TexFace face) {
   if (n.ends_with("lightning_rod")) return intState(b, "powered_bit") != 0;
   if (n == "crafter") return intState(b, "crafting") ? 2 : intState(b, "triggered_bit") != 0;
   if (n.ends_with("repeater") || n.ends_with("comparator"))
-    return n.starts_with("powered") || (n.ends_with("comparator") && intState(b, "output_lit_bit"));
+    return n.starts_with("powered");
   if (n == "composter") return face != TexFace::Front ? 0 : intState(b, "composter_fill_level") >= 8 ? 2 : 1; // what is in it
   if (n == "pale_moss_carpet") return face == TexFace::Back; // the tips
   if (n == "daylight_detector_inverted" || n.ends_with("_with_berries") || n == "lit_pumpkin") return 1;

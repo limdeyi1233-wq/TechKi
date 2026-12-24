@@ -114,7 +114,7 @@ assets::Image blockPicture(const Shape &shape, const FaceImageFn &image, int siz
         const float near = float(o.near + a * u.near + b * v.near);
         auto &d = samples[std::size_t(y) * std::size_t(side) + std::size_t(x)];
         if (near <= d.near) continue;
-        float s = q.t0u + float(a) * (q.t1u - q.t0u), t = q.t0v + float(b) * (q.t1v - q.t0v);
+        float s = q.t0u + float(q.alike && facing.near < 0 ? 1 - a : a) * (q.t1u - q.t0u), t = q.t0v + float(b) * (q.t1v - q.t0v);
         turnTexture(s, t, q.texRot);
         const int tx = std::clamp(int(s * float(img->width)), 0, img->width - 1);
         const int ty = std::clamp(int(t * float(img->height)), 0, img->height - 1);

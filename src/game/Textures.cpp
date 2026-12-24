@@ -399,7 +399,7 @@ const json *blockEntry(const Library &lib, const std::string &shortName) {
  */
 bool wearsCarried(std::string_view n) {
   return n.ends_with("leaves") || n == "leaves2" || n == "grass" || n == "grass_block" || n == "short_grass" || n == "tallgrass" ||
-         n == "fern" || n == "vine" || n == "waterlily" || n == "lily_pad" || n == "seagrass" || n == "piston" || n == "sticky_piston";
+         n == "fern" || n == "vine" || n == "waterlily" || n == "lily_pad" || n == "piston" || n == "sticky_piston";
 }
 
 /** The colour of blocks whose only world textures are grey: what grows, and dry leaves, in the plains. */
@@ -559,6 +559,9 @@ std::optional<std::string> namedFaceKey(const Library &lib, const std::string &s
     if (face == BlockFace::Front) return std::string("redstone_torch_off");
     if (face == BlockFace::Back) return std::string("redstone_torch_on");
   }
+  // The candle on a cake: the picture of that candle.
+  if (shortName.ends_with("candle_cake") && face == BlockFace::Back)
+    return textureKey(lib, shortName.substr(0, shortName.size() - 5), kSideFaces);
   // Pictures that belong to a block without being one of its sides.
   struct Extra {
     std::string_view block;
@@ -572,6 +575,17 @@ std::optional<std::string> namedFaceKey(const Library &lib, const std::string &s
                                       {"composter", BlockFace::Front, "composter_top"},
                                       {"end_portal_frame", BlockFace::Front, "endframe_eye"},
                                       {"calibrated_sculk_sensor", BlockFace::Front, "calibrated_sculk_sensor_amethyst"},
+                                      {"calibrated_sculk_sensor", BlockFace::Back, "sculk_sensor_tendril_inactive"},
+                                      {"calibrated_sculk_sensor", BlockFace::Beside, "sculk_sensor_tendril_active"},
+                                      {"sculk_sensor", BlockFace::Back, "sculk_sensor_tendril_inactive"},
+                                      {"sculk_sensor", BlockFace::Beside, "sculk_sensor_tendril_active"},
+                                      {"lever", BlockFace::Back, "cobblestone"},
+                                      {"frame", BlockFace::Back, "birch_planks"},
+                                      {"glow_frame", BlockFace::Back, "birch_planks"},
+                                      {"sculk_shrieker", BlockFace::Back, "sculk_shrieker_inner_top"},
+                                      {"sunflower", BlockFace::Back, "sunflower_additional"},
+                                      {"melon_stem", BlockFace::Back, "melon_stem"},
+                                      {"pumpkin_stem", BlockFace::Back, "pumpkin_stem"},
                                       {"pale_moss_carpet", BlockFace::Front, "pale_moss_carpet_side"},
                                       {"pale_moss_carpet", BlockFace::Back, "pale_moss_carpet_side"}};
   for (const auto &x : kExtras)

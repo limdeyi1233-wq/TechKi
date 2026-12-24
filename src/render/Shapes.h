@@ -39,6 +39,7 @@ struct Quad {
   std::uint8_t texRot = 0; // the texture turned this many quarters clockwise (pistons, logs lying down…)
   float shade = 1.0f;
   bool twoSided = false; // plants, rails: seen from both sides
+  bool alike = false;    // …and from behind the picture is the right way round too, not mirrored: plants
   bool onSide = false;   // lies on the cell's side toward n: hidden by a full block there
 };
 
@@ -92,6 +93,11 @@ bool reachesFromNeighbours(const schematic::BlockSpec &b);
 /** Those of redstone dust, worked out as the game does. around(dx, dy, dz): the block that far away, or null. */
 Reaches dustReaches(const std::function<const schematic::BlockSpec *(int dx, int dy, int dz)> &around);
 Shape dustShape(const Reaches &reaches);
+
+/** Kelp and the vines that grow in columns have a tip at one end: 1 up, -1 down (0: other blocks). */
+int growsTo(const schematic::BlockSpec &b);
+/** Such a plant's shape, with the next one that way: without a tip where it goes on. */
+Shape grownShape(const schematic::BlockSpec &b, const schematic::BlockSpec *next);
 
 /** The block's shape in its own (structure) frame. */
 Shape blockShape(const schematic::BlockSpec &b, const ConnectFn &connects = {});

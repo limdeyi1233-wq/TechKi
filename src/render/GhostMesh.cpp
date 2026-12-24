@@ -157,12 +157,14 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
       const float lv = float(std::sqrt(q.v.x * q.v.x + q.v.y * q.v.y + q.v.z * q.v.z));
       const bool outline = !q.twoSided; // plants and rails: the quad's edge is not the block's
       const auto base = std::uint32_t(mesh->vertices.size());
-      auto vert = [&](float a, float b, float light) {
+      const double facing = (q.u.y * q.v.z - q.u.z * q.v.y) * q.n.x + (q.u.z * q.v.x - q.u.x * q.v.z) * q.n.y +
+                            (q.u.x * q.v.y - q.u.y * q.v.x) * q.n.z;
+      auto vert = [&](float a, float b, float light, bool behind = false) {
         game::ghostgl::Vertex v{};
         v.pos[0] = bx + float(q.u.x) * a + float(q.v.x) * b;
         v.pos[1] = by + float(q.u.y) * a + float(q.v.y) * b;
         v.pos[2] = bz + float(q.u.z) * a + float(q.v.z) * b;
-        v.local[0] = q.t0u + (q.t1u - q.t0u) * a;
+        v.local[0] = q.t0u + (q.t1u - q.t0u) * (behind ? 1 - a : a);
         v.local[1] = q.t0v + (q.t1v - q.t0v) * b;
         turnTexture(v.local[0], v.local[1], q.texRot);
         v.tile[0] = tu, v.tile[1] = tv;
@@ -177,13 +179,14 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
       static constexpr std::uint32_t kSplit[2][2][6] = {{{0, 1, 2, 0, 2, 3}, {0, 1, 3, 1, 2, 3}},
                                                        {{0, 2, 1, 0, 3, 2}, {0, 3, 1, 1, 3, 2}}};
       const bool other = std::abs(ao[0] - ao[2]) > std::abs(ao[1] - ao[3]) + 1e-4f;
-      const double facing = (q.u.y * q.v.z - q.u.z * q.v.y) * q.n.x + (q.u.z * q.v.x - q.u.x * q.v.z) * q.n.y +
-                            (q.u.x * q.v.y - q.u.y * q.v.x) * q.n.z;
-      for (int turn = 0; turn < 2; turn++)
-        if ((turn == 0) == (facing >= 0) || q.twoSided)
-          for (std::uint32_t k : kSplit[turn][other]) mesh->indices.push_back(base + k);
+      const int front = facing >= 0 ? 0 : 1;
+      for (std::uint32_t k : kSplit[front][other]) mesh->indices.push_back(base + k);
+      if (q.twoSided) { // from behind the same corners, with the picture the right way round for plants
+        if (q.alike) vert(0, 0, ao[0], true), vert(1, 0, ao[1], true), vert(1, 1, ao[2], true), vert(0, 1, ao[3], true);
+        for (std::uint32_t k : kSplit[1 - front][other]) mesh->indices.push_back(base + k + (q.alike ? 4 : 0));
+      }
       if (!q.twoSided && hasClear(tile)) // plants and rails: their clear parts are not the block's
-        for (std::uint32_t k : kSplit[facing >= 0 ? 0 : 1][other]) clear.push_back(base + k);
+        for (std::uint32_t k : kSplit[front][other]) clear.push_back(base + k);
     }
   }
   mesh->clearIndexCount = std::uint32_t(clear.size());

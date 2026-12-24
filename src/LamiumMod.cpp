@@ -941,7 +941,7 @@ private:
   std::shared_ptr<const game::BlockSnapshot> mAlertSnap; // the pass mLastStatus is from
   std::string mAlertKey;                                 // the projection and place mLastStatus is about
   std::vector<Alert> mAlerts;               // packPos of the blocks still without their water
-  std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
+  std::unordered_map<std::string, std::string> mIcons;        // item or block -> image id ("" = none)
   std::chrono::steady_clock::time_point mIconMissesAt{};      // when the "" entries were made
   int mIconBudget = 0;                                        // new textures loaded per frame
   bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
@@ -3010,6 +3010,7 @@ private:
   void useLauncherUi(const std::string &why) {
     if (mUi == Ui::Launcher) return;
     mUi = Ui::Launcher;
+    mIcons.clear(); // the items' are only in the own drawing
     setUiMarker(false);
     ui::setCharMeasure(nullptr);
     game::overlay::submit(game::overlay::kLayerHud, {});
@@ -5398,7 +5399,8 @@ private:
     const auto &spec = palette[std::size_t(index)];
     const auto fam = render::connectFamily(spec.name);
     const bool dust = render::reachesFromNeighbours(spec);
-    if (fam == render::Family::None && !dust) return false;
+    const int grows = render::growsTo(spec); // kelp, hanging vines: a tip only at the end of the column
+    if (fam == render::Family::None && !dust && !grows) return false;
     const auto &t = p.transform;
     const auto around = [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
@@ -5407,6 +5409,7 @@ private:
       return j >= 0 && std::size_t(j) < palette.size() ? &palette[std::size_t(j)] : nullptr;
     };
     if (dust) out = render::dustShape(render::dustReaches(around));
+    else if (grows) out = render::grownShape(spec, around(0, grows, 0));
     else
       out = render::blockShape(spec, [&](int dx, int dz) {
         const auto *next = around(dx, 0, dz);
@@ -5964,6 +5967,9 @@ private:
     };
     render::Shape joined; // fences and panes: arms toward the cells around
     std::vector<std::pair<double, const render::Quad *>> order;
+    const auto facingEye = [&eye](const render::Quad &q, double mx, double my, double mz) {
+      return (eye.x - mx) * q.n.x + (eye.y - my) * q.n.y + (eye.z - mz) * q.n.z;
+    };
     auto emit = [&](const CellT &cell, int d, std::vector<DrawCommand> &tris) {
       tris.clear();
       if (!validPalette(cell.palette)) return;
@@ -5979,7 +5985,7 @@ private:
         }
         const double mx = cell.x + q.o.x + 0.5 * (q.u.x + q.v.x), my = cell.y + q.o.y + 0.5 * (q.u.y + q.v.y),
                      mz = cell.z + q.o.z + 0.5 * (q.u.z + q.v.z);
-        if (!q.twoSided && (eye.x - mx) * q.n.x + (eye.y - my) * q.n.y + (eye.z - mz) * q.n.z <= 0) continue;
+        if (!q.twoSided && facingEye(q, mx, my, mz) <= 0) continue;
         order.emplace_back((eye.x - mx) * (eye.x - mx) + (eye.y - my) * (eye.y - my) + (eye.z - mz) * (eye.z - mz), &q);
       }
       // Far to near inside the block too (stairs, fences).
@@ -5990,8 +5996,10 @@ private:
         // As many pieces as texture pixels at this detail the quad shows (a carpet's edge: one row).
         const int nu = std::max(1, int(std::lround(d * std::abs(q.t1u - q.t0u))));
         const int nv = std::max(1, int(std::lround(d * std::abs(q.t1v - q.t0v))));
+        const bool behind = q.alike && facingEye(q, cell.x + q.o.x, cell.y + q.o.y, cell.z + q.o.z) < 0;
         auto texel = [&](int i, int j) {
-          float tu = float(q.t0u + (i + 0.5) / nu * (q.t1u - q.t0u)), tv = float(q.t0v + (j + 0.5) / nv * (q.t1v - q.t0v));
+          const double along = (i + 0.5) / nu;
+          float tu = float(q.t0u + (behind ? 1 - along : along) * (q.t1u - q.t0u)), tv = float(q.t0v + (j + 0.5) / nv * (q.t1v - q.t0v));
           render::turnTexture(tu, tv, q.texRot);
           const int tx = std::clamp(int(tu * d), 0, d - 1), ty = std::clamp(int(tv * d), 0, d - 1);
           return colors[std::size_t(ty * d + tx)];
@@ -7948,17 +7956,26 @@ private:
     mEasyPlanned = true;
   }
 
-  /** Overlay image for a block's texture; loads a few new ones per frame so the first frames stay smooth. */
-  std::string iconFor(const std::string &blockName) {
+  /**
+   * Overlay image of an item or a block as the inventory shows it, or the side of the block it is for; loads a few new
+   * ones per frame so the first frames stay smooth.
+   */
+  std::string iconFor(const std::string &name, const std::string &block = {}) {
     const auto now = std::chrono::steady_clock::now();
     if (now - mIconMissesAt > std::chrono::seconds(30)) { // forget misses: the textures may have loaded since
       std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
       mIconMissesAt = now;
     }
-    if (auto it = mIcons.find(blockName); it != mIcons.end()) return it->second;
+    if (auto it = mIcons.find(name); it != mIcons.end()) return it->second;
     if (mIconBudget <= 0) return {};
     mIconBudget--;
-    return mIcons[blockName] = game::blockIcon(blockName);
+    std::string id;
+    if (mUi == Ui::Own) { // the launcher's drawing only knows the blocks' sides
+      id = game::itemIcon(name);
+      if (id.empty() && !block.empty()) id = game::itemIcon(block);
+    }
+    if (id.empty()) id = game::blockIcon(block.empty() ? name : block);
+    return mIcons[name] = id;
   }
 
   static void image(std::vector<DrawCommand> &out, float x, float y, float size, const std::string &id) {
@@ -8317,7 +8334,7 @@ private:
     for (std::size_t i = 0; i < list.size(); i++) {
       const auto &l = list[i];
       const float lx = i < std::size_t(rows) ? x : x + colW[0] + 20, ly = top + 36 + lineH * float(int(i) % rows + 1) - 4;
-      if (auto id = iconFor(l.m->block.empty() ? l.m->name : l.m->block); !id.empty()) image(out, lx, ly - 15, 18, id);
+      if (auto id = iconFor(l.m->name, l.m->block); !id.empty()) image(out, lx, ly - 15, 18, id);
       text(out, lx + 22, ly, l.text, l.color, 17);
     }
     if (more) text(out, x, top + 36 + lineH * float(usedRows + 1) - 4, rest, kGrey, 16);

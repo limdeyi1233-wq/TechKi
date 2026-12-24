@@ -594,12 +594,12 @@ bool sweepCamera(float pos[3], float dir[3]);
  * 关着时：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
  * 否则用 HitResult 里的射线（不像样就用相机朝向）。
  */
-bool rayLine(const Ctx &c, double fallbackReach, float start[3], float dir[3], double &reach) {
+bool rayLine(const Ctx &c, float start[3], float dir[3], double &reach) {
+  reach = lookReach();
   if (gLook.load(std::memory_order_relaxed) && sweepCamera(start, dir)) {
     const double l = std::sqrt(double(dir[0]) * dir[0] + double(dir[1]) * dir[1] + double(dir[2]) * dir[2]);
     if (l > 0.5 && l < 2.0) {
       for (int k = 0; k < 3; k++) dir[k] = float(dir[k] / l);
-      reach = std::max(fallbackReach, lookReach());
       return true;
     }
   }
@@ -621,7 +621,6 @@ bool rayLine(const Ctx &c, double fallbackReach, float start[3], float dir[3], d
     if (!cam.valid) return false;
     for (int k = 0; k < 3; k++) start[k] = cam.position[k];
   }
-  reach = fallbackReach;
   bool dirOk = false;
   if (type == 0 && finite3(hit)) {
     const float d[3] = {hit[0] - start[0], hit[1] - start[1], hit[2] - start[2]};
@@ -647,10 +646,10 @@ bool rayLine(const Ctx &c, double fallbackReach, float start[3], float dir[3], d
   return true;
 }
 
-std::vector<schematic::Vec3i> rayOf(const Ctx &c, double fallbackReach, float *from = nullptr, float *towards = nullptr) {
+std::vector<schematic::Vec3i> rayOf(const Ctx &c, float *from = nullptr, float *towards = nullptr) {
   float start[3], dir[3];
   double reach = 0;
-  if (!rayLine(c, fallbackReach, start, dir, reach)) return {};
+  if (!rayLine(c, start, dir, reach)) return {};
   if (from) std::copy(start, start + 3, from);
   if (towards) std::copy(dir, dir + 3, towards);
   const auto cells = render::rayCells({start[0], start[1], start[2]}, {dir[0], dir[1], dir[2]}, reach, 64);
@@ -808,7 +807,7 @@ std::optional<EntityTarget> findEntityTarget(const Ctx &c, const std::shared_ptr
   if (!targets) return std::nullopt;
   float start[3], dir[3];
   double reach = 0;
-  if (!rayLine(c, 6.0, start, dir, reach)) return std::nullopt;
+  if (!rayLine(c, start, dir, reach)) return std::nullopt;
   std::set<std::size_t> done;
   {
     std::lock_guard lock(gMutex);
@@ -1664,7 +1663,7 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
   gCallAt = now;
   pressSeen(now, hold ? Press::Held : Press::Down);
   se::Query q;
-  q.ray = rayOf(c, 6.0, q.from, q.dir);
+  q.ray = rayOf(c, q.from, q.dir);
   q.hitBlock = true;
   q.hit = {pos->x, pos->y, pos->z};
   q.hitFace = face;
@@ -1804,7 +1803,7 @@ bool useInAir(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
   gCallAt = nowNs();
   const bool held = pressSeen(gCallAt, Press::Air);
   se::Query q;
-  q.ray = rayOf(c, 6.0, q.from, q.dir);
+  q.ray = rayOf(c, q.from, q.dir);
   q.hitBlock = false;
   q.held = stackName(stack);
   if (schematic::isEntityItem(q.held)) {
@@ -2318,7 +2317,7 @@ void setSweepCells(const std::vector<schematic::Vec3i> &missing,
   gSweepCells = std::move(p);
 }
 
-double lookReach() { return longArms() ? 12.0 : 6.0; }
+double lookReach() { return longArms() ? 12.0 : 6.7; } // 触屏时游戏自己准星够得着的（GameMode::getPickRange，1.21.130 和 1.26.71 一样）
 bool noInteractReady() { return gHooked && gUseItemOnOrig; }
 
 std::string noInteractStatus() {

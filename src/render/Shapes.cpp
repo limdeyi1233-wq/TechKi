@@ -437,7 +437,8 @@ void bambooGatePictures(Shape &s, bool open, int low) {
       const double u = dark ? 11 : 8;
       showPart(q, level ? Patch{11, 1, 13, 3} : Patch{u, 18 - y1, u + 2, 18 - y0});
     } else if (level) { // a rail's upper and lower side: the picture's top in the south, or east
-      const double y = q.o.y, lx = std::min(q.o.x, end.x), lz = std::min(q.o.z, end.z), hx = std::max(q.o.x, end.x), hz = std::max(q.o.z, end.z);
+      const double y = q.o.y, lx = std::min(q.o.x, end.x), lz = std::min(q.o.z, end.z), hx = std::max(q.o.x, end.x),
+                   hz = std::max(q.o.z, end.z);
       if (open) q.o = {hx, y, hz}, q.u = {0, 0, lz - hz}, q.v = {lx - hx, 0, 0};
       else q.o = {lx, y, hz}, q.u = {hx - lx, 0, 0}, q.v = {0, 0, lz - hz};
       showPart(q, {3, 1, 7, 3});
@@ -668,7 +669,9 @@ void orientTextures(Shape &s, const BlockSpec &b, std::string_view n) {
     IVec back = facingOf(b);
     for (int &v : back) v = -v;
     if (back == IVec{0, 0, 0}) back = kSouth;
-    orient(s, pointing(kSouth, back), [](int m) { return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == 3 ? TexFace::South : TexFace::East; });
+    orient(s, pointing(kSouth, back), [](int m) {
+      return m == 0 ? TexFace::Up : m == 1 ? TexFace::Down : m == 3 ? TexFace::South : TexFace::East;
+    });
     return;
   }
   if (n == "barrel") { // the lid: blocks.json has it on the north, the bottom south
@@ -1509,7 +1512,10 @@ Shape campfire(const BlockSpec &b) {
       const bool end = alongX ? q.n.x != 0 : q.n.z != 0;
       const bool inner = alongX ? q.n.z != 0 || q.n.y < 0 : q.n.x != 0 && (q.n.x > 0) == (box.x0 < 8);
       q.tex = burns && inner ? TexFace::Side : TexFace::Down;
-      showPart(q, end ? Patch{0, 4, 4, 8} : alongX && q.n.y < 0 ? Patch{0, 4, 16, 8} : inner && !alongX ? Patch{0, 1, 16, 5} : Patch{0, 0, 16, 4});
+      showPart(q, end                      ? Patch{0, 4, 4, 8}
+                  : alongX && q.n.y < 0    ? Patch{0, 4, 16, 8}
+                  : inner && !alongX       ? Patch{0, 1, 16, 5}
+                                           : Patch{0, 0, 16, 4});
       if (!alongX && q.n.y != 0) std::swap(q.u, q.v); // the bark runs along it
       s.quads.push_back(q);
     }
@@ -1604,7 +1610,8 @@ Shape brewingStand(const BlockSpec &b) {
   constexpr const char *kBottle[3] = {"brewing_stand_slot_a_bit", "brewing_stand_slot_b_bit", "brewing_stand_slot_c_bit"};
   for (int i = 0; i < 3; i++) {
     const auto [x, z] = std::pair(kOut[i][0], kOut[i][1]);
-    addSheet(s, {x, 16, z}, {8 - x, 0, 8 - z}, {0, -16, 0}, TexFace::Up, intState(b, kBottle[i]) ? Patch{0, 0, 8, 16} : Patch{16, 0, 8, 16});
+    addSheet(s, {x, 16, z}, {8 - x, 0, 8 - z}, {0, -16, 0}, TexFace::Up,
+             intState(b, kBottle[i]) ? Patch{0, 0, 8, 16} : Patch{16, 0, 8, 16});
   }
   return s;
 }
@@ -1684,7 +1691,8 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
     Shape s = tub(true);
     const auto in = strState(b, "cauldron_liquid");
     if (const int level = std::clamp(intState(b, "fill_level"), 0, 6))
-      fillTub(s, 6 + 1.5 * level, in == "lava" || n == "lava_cauldron" ? TexFace::Back : in == "powder_snow" ? TexFace::Beside : TexFace::Front);
+      fillTub(s, 6 + 1.5 * level,
+              in == "lava" || n == "lava_cauldron" ? TexFace::Back : in == "powder_snow" ? TexFace::Beside : TexFace::Front);
     return s;
   }
   if (n == "composter") {
@@ -2143,7 +2151,8 @@ std::optional<Standing::Part> ownPart(const BlockSpec &b, std::string_view n) {
   if (n == "chorus_plant") {
     const auto reaches = [&](const char *side) { return intState(b, side) != 0; };
     return Part{std::uint8_t(reaches("minecraft:connection_west") ? 0 : 2), std::uint8_t(reaches("minecraft:connection_north") ? 0 : 2),
-                std::uint8_t(reaches("minecraft:connection_east") ? 16 : 14), std::uint8_t(reaches("minecraft:connection_south") ? 16 : 14)};
+                std::uint8_t(reaches("minecraft:connection_east") ? 16 : 14),
+                std::uint8_t(reaches("minecraft:connection_south") ? 16 : 14)};
   }
   if (n.ends_with("amethyst_bud") || n == "amethyst_cluster" || n == "ice_crystal") {
     const auto face = strState(b, "minecraft:block_face");
@@ -2332,7 +2341,10 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     const auto face = strState(b, "minecraft:block_face"); // where it points
     Shape s = cross();
     if (face == "down") tilt(s, 0, 8, 8, 8, 180);
-    else if (!face.empty() && face != "up") tilt(s, 0, 8, 8, 8, -90), s = facing(s, face == "north" ? 2 : face == "south" ? 3 : face == "west" ? 4 : 5);
+    else if (!face.empty() && face != "up") {
+      tilt(s, 0, 8, 8, 8, -90);
+      s = facing(s, face == "north" ? 2 : face == "south" ? 3 : face == "west" ? 4 : 5);
+    }
     return s;
   }
   if (n == "wheat" || n == "carrots" || n == "potatoes" || n == "beetroot" || n == "nether_wart") return sheaf();

@@ -1334,13 +1334,35 @@ bool joins(Family f, const BlockSpec &neighbour, int dx, int dz) {
     const bool alongX = c.empty() ? (intState(neighbour, "direction") & 1) == 0 : c == "north" || c == "south";
     return fence && alongX == (dx != 0);
   }
-  if (!fence && n.ends_with("_wall")) return true;
+  if (n.ends_with("_wall") || n == "border_block") return !fence;
   if (n.ends_with("_stairs")) { // its high side, when that is toward this block
     constexpr int kDx[4] = {1, -1, 0, 0}, kDz[4] = {0, 0, 1, -1}; // weirdo_direction: east, west, south, north
     const int d = intState(neighbour, "weirdo_direction") & 3;
     return kDx[d] == -dx && kDz[d] == -dz;
   }
-  if (n.ends_with("leaves") || n == "melon_block" || n.ends_with("pumpkin")) return false; // full, but not held on to
+  // Those with one flat side: an open trapdoor's panel, a shelf's back, the plate of a pushed out piston.
+  const auto toward = [&](int x, int z) { return x == dx && z == dz; };
+  if (n.ends_with("trapdoor")) {
+    constexpr int kDx[4] = {1, -1, 0, 0}, kDz[4] = {0, 0, 1, -1}; // direction: the panel is on the west, east, north, south
+    const int d = intState(neighbour, "direction") & 3;
+    return intState(neighbour, "open_bit") && toward(kDx[d], kDz[d]);
+  }
+  if (n.ends_with("_shelf")) {
+    const auto c = strState(neighbour, "minecraft:cardinal_direction");
+    return c == "west" ? toward(-1, 0) : c == "east" ? toward(1, 0) : c == "north" ? toward(0, -1) : c == "south" && toward(0, 1);
+  }
+  if (n.ends_with("piston_arm_collision")) {
+    const int d = intState(neighbour, "facing_direction");
+    return d == 2 ? toward(0, -1) : d == 3 ? toward(0, 1) : d == 4 ? toward(-1, 0) : d == 5 && toward(1, 0);
+  }
+  if (n == "composter") return true;
+  // Full as they look, but not held on to.
+  for (const std::string_view k : {"melon_block", "powder_snow", "barrier", "chorus_flower", "chalkboard", "bubble_column", "jigsaw",
+                                   "structure_block", "end_gateway", "camera", "moving_block"})
+    if (n == k) return false;
+  if (has(n, "leaves") || n.ends_with("pumpkin") || n.ends_with("shulker_box") || n.ends_with("water") || n.ends_with("lava") ||
+      n.starts_with("light_block"))
+    return false;
   return isFullCube(neighbour);
 }
 

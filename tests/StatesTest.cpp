@@ -526,6 +526,17 @@ void testJoins() {
   CHECK(joins(Family::Pane, stairs, -1, 0) && !joins(Family::Pane, stairs, 1, 0) && !joins(Family::Pane, stairs, 0, 1));
   CHECK(joins(Family::Pane, block("cobblestone_wall", {}), 1, 0) && !joins(Family::Fence, block("cobblestone_wall", {}), 1, 0));
   CHECK(!joins(Family::Fence, block("oak_leaves", {}), 1, 0) && !joins(Family::Fence, block("pumpkin", {}), 1, 0));
+  // 只有一面是平的：打开的活板门、展示架的背面、伸出去的活塞头；看着是整块却不连的
+  const auto trapdoor = [](int direction, int open) { return block("oak_trapdoor", {{"direction", direction}, {"open_bit", open}, {"upside_down_bit", 0}}); };
+  CHECK(joins(Family::Fence, trapdoor(1, 1), -1, 0) && !joins(Family::Fence, trapdoor(1, 1), 1, 0) && !joins(Family::Fence, trapdoor(1, 0), -1, 0));
+  CHECK(joins(Family::Pane, trapdoor(3, 1), 0, -1) && !joins(Family::Pane, trapdoor(2, 1), 0, -1));
+  const auto shelf = block("oak_shelf", {{"minecraft:cardinal_direction", "west"s}});
+  CHECK(joins(Family::Fence, shelf, -1, 0) && !joins(Family::Fence, shelf, 1, 0) && !joins(Family::Pane, shelf, 0, 1));
+  CHECK(joins(Family::Pane, block("piston_arm_collision", {{"facing_direction", 2}}), 0, -1) &&
+        !joins(Family::Pane, block("piston_arm_collision", {{"facing_direction", 2}}), 0, 1));
+  CHECK(joins(Family::Fence, block("composter", {}), 1, 0) && joins(Family::Fence, block("glass", {}), 1, 0));
+  for (const char *n : {"white_shulker_box", "undyed_shulker_box", "barrier", "powder_snow", "water", "light_block_15", "structure_block", "chorus_flower"})
+    CHECK(!joins(Family::Fence, block(n, {}), 1, 0) && !joins(Family::Pane, block(n, {}), 1, 0));
 }
 
 /** 存的时候正按着的按钮、有人躺的床：放下去要是平常的样子，不然没有东西让它们松开。 */

@@ -8,6 +8,7 @@
 #include <string_view>
 #include <variant>
 
+#include "schematic/Chests.h"
 #include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
@@ -902,6 +903,33 @@ bool leansThere(const BlockSpec &want, const Vec3i &t, const WorldFn &world) {
   return false;
 }
 
+static std::string cellText(const Vec3i &c) {
+  return "（" + std::to_string(c.x) + ", " + std::to_string(c.y) + ", " + std::to_string(c.z) + "）";
+}
+
+std::optional<Vec3i> halfFirst(const Query &q, const BlockSpec &want, const Vec3i &t, const std::vector<BlockSpec> &palette,
+                               const ExpectedFn &expected, const WorldFn &world) {
+  const Chest chest = chestOf(want);
+  if (!chest || !q.half) return std::nullopt;
+  const Vec3i d = chestRow(chest.front);
+  const auto cell = [&](int k) { return Vec3i{t.x + d.x * k, t.y, t.z + d.z * k}; };
+  const int first = chestFirst([&](int k) {
+    const Vec3i c = cell(k);
+    ChestSpot s;
+    const auto there = world(c.x, c.y, c.z);
+    const auto soon = q.turned ? q.turned(c.x, c.y, c.z) : WorldBlock{}; // 刚放下、方向马上会改对的
+    const auto &now = soon ? soon : there;
+    s.stands = now && now.states && chestOf(*now, *now.states) == chest;
+    const int i = expected(c.x, c.y, c.z);
+    if (i < 0 || std::size_t(i) >= palette.size() || chestOf(palette[std::size_t(i)]) != chest) return s;
+    if (const auto h = q.half(c)) s.half = (h->x - c.x) * d.x + (h->z - c.z) * d.z;
+    s.asked = !s.stands && there && neededAt(q, palette, expected, c, there) >= 0;
+    return s;
+  });
+  if (!first) return std::nullopt;
+  return cell(first);
+}
+
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world) {
   Decision d;
@@ -994,6 +1022,10 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     d.hint = standHint(look, q.stance, t);
     return true;
   };
+  // 箱子会连错的：先放哪一格。玩家自己点、又关着「防止放错」的不管
+  const auto otherFirst = [&](const BlockSpec &w, const Vec3i &t) {
+    return q.protect || q.untapped ? halfFirst(q, w, t, palette, expected, world) : std::nullopt;
+  };
 
   if (const int ti = findTarget(q, palette, expected, world, d.target); ti >= 0) {
     const auto &w = palette[std::size_t(ti)];
@@ -1039,6 +1071,12 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       }
     }
     if (wrongStance(w, d.target)) return refuse(Why::Stand);
+    if (const auto first = otherFirst(w, d.target)) {
+      d.hasFirst = true;
+      d.first = *first;
+      d.hint = cellText(*first);
+      return refuse(Why::WrongHalf);
+    }
     if (!right) return refuse(Why::WrongItem);
     d.action = Action::Redirect;
     d.click = *c;
@@ -1055,7 +1093,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       // 拿对了也放不下、放不对的跳过：不为它换物品（换完又不放，就照原版放到别处去了）
       const auto c = clickInto(q, w, cell, world);
       if (!c || (!c->exact && ((q.protect && !fixable(w)) || exactSoon(w, cell) || supportPending(w, cell)))) continue;
-      if (wrongFacing(w) || wrongStance(w, cell)) continue;
+      if (wrongFacing(w) || wrongStance(w, cell) || otherFirst(w, cell)) continue;
       Decision n;
       n.target = cell;
       n.palette = i;
@@ -1123,6 +1161,10 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       return block(exactSoon(pw, p) ? Why::WaitSupport : Why::NoFace);
     }
     if (wrongStance(pw, p)) return block(Why::Stand);
+    if (const auto first = otherFirst(pw, p)) {
+      d.hint = cellText(*first);
+      return block(Why::WrongHalf);
+    }
     d.action = Action::Redirect;
     d.click = *c;
   } else if (const Why why = noPlace(pw, p); why != Why::NoSupport) {

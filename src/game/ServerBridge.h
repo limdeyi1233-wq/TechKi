@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "game/VillageLogic.h"
+#include "schematic/Chests.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/McStructure.h"
 #include "schematic/PaletteIndex.h"
@@ -70,6 +71,7 @@ struct PrintOp {
   std::uintptr_t from = 0; // the block there now, a part of this one: it may be replaced (`count` more make it whole)
   schematic::easy::Leans leans{}; // what must be beside it, or it drops off again: it waits for that
   bool waits = false;             // that was not there yet when the plan was made (for the status line)
+  std::optional<schematic::PlannedRow> chests{}; // a chest: the row it is in, so that it joins the half it should
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */

@@ -1370,6 +1370,31 @@ std::shared_ptr<const std::string> colorData(std::string_view item) {
   return std::make_shared<const std::string>(w.bytes());
 }
 
+/** The game joins a chest with one beside it as it goes in: whether that would be the wrong one now (schematic/Chests.h). */
+bool joinsWrongChest(void *src, const PrintOp &op, const std::unordered_set<std::uintptr_t> &replaceable) {
+  if (!op.chests || !S.palette) return false;
+  const auto chestOf = [&](std::uintptr_t block) {
+    if (!schematic::chestKind(S.palette->nameOf(block))) return schematic::Chest{};
+    const auto spec = S.palette->specOf(block);
+    return spec ? schematic::chestOf(*spec) : schematic::Chest{};
+  };
+  const auto chest = chestOf(op.place.block);
+  if (!chest) return false;
+  const auto row = schematic::chestRow(chest.front);
+  return schematic::chestWaits([&](int k) {
+    schematic::ChestSpot s;
+    const int i = k + schematic::kChestSees;
+    if (i < 0 || i > 2 * schematic::kChestSees) return s;
+    PlaceOp at = op.place;
+    at.x += row.x * k, at.z += row.z * k;
+    const auto there = reinterpret_cast<std::uintptr_t>(getBlock(src, at));
+    s.stands = chestOf(there) == chest;
+    s.half = op.chests->half[i];
+    s.asked = !s.stands && (op.chests->asked >> i & 1) && replaceable.count(there);
+    return s;
+  });
+}
+
 void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &plan, int rate,
                 const std::shared_ptr<const std::unordered_set<std::uintptr_t>> &replaceable,
                 const std::unordered_set<std::uintptr_t> *rails, std::string &missing, std::uint64_t &printed) {
@@ -1425,6 +1450,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
           return !replaceable->count(reinterpret_cast<std::uintptr_t>(getBlock(src, at)));
         }))
       continue;
+    if (joinsWrongChest(src, op, *replaceable)) continue; // the one beside it gets its own half first
     if (S.placedAt.size() > 4096) std::erase_if(S.placedAt, [](const auto &kv) { return kv.second.over(S.ticks); });
     const bool placed = setBlock(src, op.place, kFlagsPrint);
     if (placed || op.place.extra) S.placedAt[cell].again(S.ticks); // water the game refuses: try again later

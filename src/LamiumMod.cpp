@@ -72,6 +72,7 @@
 #include "game/Observers.h"
 #include "game/SoulFreecam.h"
 #include "schematic/BlockEntities.h"
+#include "schematic/Chests.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/SgpkWriter.h"
@@ -3837,6 +3838,7 @@ private:
           case schematic::easy::Why::WaitSupport:
             t += "现在放方向会错（服务器上改不了方向），先放它要贴着的旁边那格";
             break;
+          case schematic::easy::Why::WrongHalf: t += "现在放会和旁边的箱子连错成大箱子，先放" + n->item + "那一格"; break;
           case schematic::easy::Why::FaceBed: {
             std::string dir;
             if (const auto *want = wanted())
@@ -7418,6 +7420,19 @@ private:
     const auto &p = s.placement;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     std::vector<game::server::PlaceOp> ops, waterOps;
+    // Single chests with others beside them, once those are in: the game joins a chest with a single one beside it as it
+    // goes in, and row by row a double chest's first half would take the single one before it.
+    std::vector<game::server::PlaceOp> chestOps;
+    std::vector<schematic::Chest> chests; // by palette index
+    for (const auto &b : mExpected) chests.push_back(schematic::chestOf(b));
+    const auto singleInRow = [&](std::int32_t palette, const schematic::Vec3i &at) {
+      const auto &chest = chests[std::size_t(palette)];
+      if (!chest || schematic::otherHalf(st, p, at)) return false;
+      const auto dir = schematic::chestRow(chest.front);
+      for (const int k : {1, -1})
+        if (const int i = expectedAt(s, st, at.x + dir.x * k, at.y, at.z + dir.z * k); i >= 0 && chests[std::size_t(i)] == chest) return true;
+      return false;
+    };
     std::vector<game::server::BlockData> data; // chests' contents, sign text…: loaded right after their block
     const bool withData = game::server::canLoadBlockData() && !st.blockExtras.empty();
     std::size_t unknown = 0;
@@ -7457,25 +7472,27 @@ private:
             if (mWaterHandle) waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mWaterHandle, false, true});
             continue;
           }
-          ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
+          auto &into = singleInRow(idx, {p.origin.x + x, p.origin.y + y, p.origin.z + z}) ? chestOps : ops;
+          into.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
           if (withData && !want.isAir()) {
             const auto arm = schematic::pistonArm(st, local->x, local->y, local->z); // for a piston that is out: goes in, too
             const bool alone = !arm || !inWorld(y + arm->y - local->y);
             if (auto d = game::server::blockDataAt(st, p, p.origin.x + x, p.origin.y + y, p.origin.z + z, alone)) {
               data.push_back(std::move(d));
-              ops.back().data = std::uint32_t(data.size());
+              into.back().data = std::uint32_t(data.size());
             }
           }
           // The second layer as the file has it: water in a stair, the flower under the snow.
           if (const auto e = st.extraAt(local->x, local->y, local->z);
               e >= 0 && std::size_t(e) < mExpected.size() && !want.isAir() && schematic::liquidFamily(want.name).empty() &&
               !mExpected[std::size_t(e)].isVoid() && !mExpected[std::size_t(e)].isAir()) {
-            ops.back().wet = true;
+            into.back().wet = true;
             if (mHandles[std::size_t(e)])
               waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(e)], true});
           }
         }
     }
+    ops.insert(ops.end(), chestOps.begin(), chestOps.end());
     const auto outside = outsideWorld(p, lf);
     if (ops.empty() && waterOps.empty()) { // not started: the last paste can still be undone
       notice(unknown            ? "没有能粘贴的：投影里的方块这个游戏里都没有（" + std::to_string(unknown) + " 个，附加包的方块？）"
@@ -7701,6 +7718,36 @@ private:
           const auto [it, fresh] = looks.try_emplace(c.palette);
           if (fresh) it->second = schematic::easy::lookFor(want);
           cand.later = !schematic::easy::looksRight(it->second, stance, {c.x, c.y, c.z});
+        }
+        // A chest that would join the wrong one beside it lets that one's own half go first.
+        if (const auto chest = schematic::chestOf(want)) {
+          const auto dir = schematic::chestRow(chest.front);
+          schematic::PlannedRow row;
+          std::array<schematic::ChestSpot, 2 * schematic::kChestSees + 1> spots;
+          for (int i = 0; i <= 2 * schematic::kChestSees; i++) {
+            const int k = i - schematic::kChestSees;
+            const schematic::Vec3i at{c.x + dir.x * k, c.y, c.z + dir.z * k};
+            const auto *there = thereAt(snap.get(), at);
+            auto &spot = spots[std::size_t(i)];
+            spot.stands = there && schematic::chestOf(there->name, there->states) == chest;
+            const int j = expectedAt(s, st, at.x, at.y, at.z);
+            if (j < 0 || schematic::chestOf(mExpected[std::size_t(j)]) != chest) continue;
+            if (const auto h = schematic::otherHalf(st, s.placement, at)) spot.half = (h->x - at.x) * dir.x + (h->z - at.z) * dir.z;
+            spot.asked = !spot.stands && (!there || schematic::isReplaceable(there->name, &there->states));
+            row.asked |= std::uint8_t(1 << i);
+            row.half[i] = std::int8_t(spot.half);
+          }
+          // One half goes in only where the other can follow: left alone it would hold up the rest of the row.
+          if (const int h = row.half[schematic::kChestSees]; h && spots[std::size_t(schematic::kChestSees + h)].asked) {
+            const double hx = dx + dir.x * h, hz = dz + dir.z * h;
+            if (hx * hx + dy * dy + hz * hz > r2) continue;
+          }
+          if (!cand.later && schematic::chestWaits([&](int k) {
+                const auto i = std::size_t(k + schematic::kChestSees);
+                return i < spots.size() ? spots[i] : schematic::ChestSpot{};
+              }))
+            cand.later = 3;
+          if (!cand.hand) cand.op.chests = row;
         }
         cands.push_back(std::move(cand));
       }

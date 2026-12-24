@@ -31,6 +31,7 @@
 #include "game/ServerBridge.h"
 #include "game/SoulFreecam.h"
 #include "render/Projection.h"
+#include "schematic/Chests.h"
 #include "schematic/Entities.h"
 #include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
@@ -689,7 +690,8 @@ void note(const se::Decision &d, se::Why why, bool tapped = true) {
   const auto now = Clock::now();
   if (now - gNoteAt < std::chrono::milliseconds(400)) return;
   gNoteAt = now;
-  gNote = Note{why, why == se::Why::Stand || why == se::Why::NoFace || why == se::Why::Dry ? d.hint : d.item, d.target};
+  const bool hint = why == se::Why::Stand || why == se::Why::NoFace || why == se::Why::Dry || why == se::Why::WrongHalf;
+  gNote = Note{why, hint ? d.hint : d.item, d.target};
 }
 
 /**
@@ -916,21 +918,22 @@ se::Decision decideFor(const Ctx &c, const Plan &plan, se::Query &q, bool exactR
     const auto local = localCell(plan, at.x, at.y, at.z);
     return local && schematic::waterIn(*plan.structure, local->x, local->y, local->z) >= 0;
   };
+  q.half = [&](const schematic::Vec3i &at) { return schematic::otherHalf(*plan.structure, plan.placement, at); };
   return se::decide(
       q, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
       [&](int x, int y, int z) { return blockAt(c, x, y, z); });
 }
 
 /**
- * 这格要等旁边那格放好才放得对（楼梯、半砖、活板门、漏斗、火把……）：不干等着、不跳过，改成先放旁边那格
- * （它放得下、或只是手上不是它要的时）。q、d 换成那格的。
+ * 这格要等旁边那格放好才放得对（楼梯、半砖、活板门、漏斗、火把、会连错的箱子……）：不干等着、不跳过，改成先放旁边
+ * 那格（它放得下、或只是手上不是它要的时）。q、d 换成那格的。
  */
 int clientHotbarSlot(void *player, const std::string &item);
 
 /** instantOnly（扫放）：那格要的物品得在手上或快捷栏里（马上就能放），要从背包拿的不绕这个弯。true：换成那格了。 */
 bool firstInstead(const Ctx &c, const Plan &plan, se::Query &q, se::Decision &d,
                   const std::function<bool(int, int, int)> &skip = {}, bool instantOnly = false) {
-  if (d.why != se::Why::WaitSupport || !d.hasFirst || (skip && skip(d.first.x, d.first.y, d.first.z))) return false;
+  if (!d.hasFirst || (skip && skip(d.first.x, d.first.y, d.first.z))) return false;
   se::Query first = q;
   first.ray = {d.first};
   first.hitBlock = false;
@@ -1395,7 +1398,7 @@ Pick pickFor(const Ctx &c, const Plan &plan, const se::Decision &d, const std::s
 Miss missed(const Ctx &c, const se::Decision &d, std::int64_t now) {
   Miss why = Miss::Item;
   if (d.action == se::Action::Redirect) why = standingIn(c.player, d.target) ? Miss::Body : Miss::Refused;
-  else if (d.why == se::Why::WaitSupport) why = Miss::Wait;
+  else if (d.why == se::Why::WaitSupport || d.why == se::Why::WrongHalf) why = Miss::Wait;
   else if (d.why == se::Why::FaceBed) why = Miss::Bed;
   else if (d.why == se::Why::NoFace) why = Miss::Turned;
   else if (d.why == se::Why::Stand) why = Miss::Stand;
@@ -1524,7 +1527,7 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
   };
   std::optional<std::pair<se::Query, se::Decision>> waits; // 射线上第一个放不下的
   for (int i = 0; i < 6 && d.palette >= 0 && !ready(d); i++) {
-    if (d.why == se::Why::WaitSupport && firstInstead(c, plan, q, d, skip, true)) break;
+    if (firstInstead(c, plan, q, d, skip, true)) break;
     if (!waits) waits.emplace(q, d);
     passed.push_back(d.target);
     q.avoid.clear();
@@ -1535,7 +1538,7 @@ se::Decision sweepDecision(const Ctx &c, const Plan &plan, std::uint8_t hand, st
     passed.clear();
     q = std::move(waits->first);
     d = std::move(waits->second);
-    if (d.why == se::Why::WaitSupport && !firstInstead(c, plan, q, d, skip)) {
+    if (!firstInstead(c, plan, q, d, skip) && d.why == se::Why::WaitSupport) {
       q.patient = false;
       d = decideFor(c, plan, q, true, skip);
     }
@@ -1706,11 +1709,7 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
     d = decideFor(c, *plan, q);
   }
   if (d.onRay || d.palette >= 0) gPressPlanned = true;
-  bool exact = false;
-  if (d.why == se::Why::WaitSupport && d.hasFirst) {
-    firstInstead(c, *plan, q, d);
-    exact = d.why != se::Why::WaitSupport; // 换成旁边那格了：再看时也照那格（射线只有它）
-  }
+  const bool exact = firstInstead(c, *plan, q, d); // 换成旁边那格了：再看时也照那格（射线只有它）
   if (restrictedTarget(*plan, q, d, face, hold)) return false;
   if (hand == 0) switch (pickFor(c, *plan, d, q.held, now)) {
     case Pick::Waiting: return false; // 到手后按一下使用键放
@@ -1842,7 +1841,7 @@ bool useInAir(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
     d = decideFor(c, *plan, q);
   }
   if (d.onRay || d.palette >= 0) gPressPlanned = true;
-  const bool exact = d.why == se::Why::WaitSupport && firstInstead(c, *plan, q, d); // 换成旁边那格了：射线只有它
+  const bool exact = firstInstead(c, *plan, q, d); // 换成旁边那格了：射线只有它
   if (restrictedTarget(*plan, q, d, sideSeen(q, d.target, d.click.face), held)) return false;
   switch (pickFor(c, *plan, d, q.held, nowNs())) {
   case Pick::Waiting: return false;
@@ -1966,6 +1965,17 @@ bool handPossible(const Ctx &c, const Plan &plan, const HandOp &op, se::Click &c
       !(server::inLocalWorld() &&
         se::leansThere(want, op.cell, [&](int x, int y, int z) { return blockAt(c, x, y, z); })))
     return false;
+  // 箱子会和旁边的连错大箱子：先放旁边那格（它也在 ops 里）
+  if (schematic::chestKind(want.name)) {
+    se::Query q;
+    q.held = op.item;
+    q.creative = server::creativeMode();
+    if (canFixFor(plan)) q.turned = [&](int x, int y, int z) { return turnedAt(c, plan, x, y, z); };
+    q.half = [&](const schematic::Vec3i &at) { return schematic::otherHalf(*plan.structure, plan.placement, at); };
+    if (se::halfFirst(q, want, op.cell, plan.expected, [&](int x, int y, int z) { return expectedAt(plan, x, y, z); },
+                      [&](int x, int y, int z) { return blockAt(c, x, y, z); }))
+      return false;
+  }
   if (gProtect.load(std::memory_order_relaxed) && !canFixFor(plan)) { // 放好了改不了：方向会错的不放
     if (!choice->exact) return false;
     if (const auto look = se::lookFor(want); !se::looksRight(look, stance, op.cell)) {

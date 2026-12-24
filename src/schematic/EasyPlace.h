@@ -167,6 +167,7 @@ enum class Why : std::uint8_t {
   NoFloor,     // 要站在方块上的（铁轨、红石线……），下面还没有方块
   Follows,     // 投影里这格是活塞头、门的上半这类：自己会出来，不用放东西进去
   WaitSupport, // 方向放不对：它要贴着的那格投影里有方块、还没放（那格现在就放得对），先放那格
+  WrongHalf,   // 箱子现在放下会和旁边的箱子连错成大箱子（schematic/Chests.h）：先放旁边哪一格（hint）
   FaceBed,     // 床头朝人面朝的方向：人朝向和投影里的床不一样，放下去床头会进别的格子
   InBody,      // 游戏不让放：人站在这一格里
   Refused,     // 游戏不让放：有生物挡着、够不着……
@@ -215,8 +216,8 @@ struct Decision {
   bool near = false;  // 射线没穿过要放的格子，放的是射线旁边最近的那格（tolerance）
   /** 只差物品：手上换成 item 就能放。 */
   [[nodiscard]] bool wantsItem() const { return palette >= 0 && why == Why::WrongItem; }
-  std::string hint;   // Stand：该怎么站（「面朝北」）；NoFace：哪一边要先有方块；Dry：哪一格要有水
-  // WaitSupport：先放这一格（它要贴着的、投影里还空着的那格），放好后这格就能一次放对
+  std::string hint;   // Stand：该怎么站（「面朝北」）；NoFace：哪一边要先有方块；Dry：哪一格要有水；WrongHalf：先放哪格
+  // WaitSupport、WrongHalf：先放这一格（投影里还空着的），放好后这格就能一次放对
   bool hasFirst = false;
   Vec3i first;
 };
@@ -263,6 +264,8 @@ struct Query {
   std::function<bool(const Vec3i &)> early;
   // 投影里这格的方块要带水：水桶点在它上面，水是灌进它里面的（不是点的那一面外面），照原样倒
   std::function<bool(const Vec3i &)> wet;
+  // 投影里这格的箱子和哪一格连成大箱子（otherHalf）；单个的、不是箱子的空
+  std::function<std::optional<Vec3i>(const Vec3i &)> half;
 };
 
 /** 床脚（投影里的）要人面朝的方向（面号 2..5），不是床脚 -1。 */
@@ -296,6 +299,13 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
 
 Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected,
                 const WorldFn &world);
+
+/**
+ * 投影要的 want 是箱子，现在放在 t 会和旁边的箱子连错：先放哪一格（投影里要的、现在空着的）；不是箱子、不用等的空。
+ * 用 q 的 half、turned、held、creative。
+ */
+std::optional<Vec3i> halfFirst(const Query &q, const BlockSpec &want, const Vec3i &t, const std::vector<BlockSpec> &palette,
+                               const ExpectedFn &expected, const WorldFn &world);
 
 /** 贴着别的方块的 want 放在 t 时该贴的那一面，后面世界里已经有方块了（点不了它的话，先贴别处、放好再改方向也站得住）。 */
 bool leansThere(const BlockSpec &want, const Vec3i &t, const WorldFn &world);

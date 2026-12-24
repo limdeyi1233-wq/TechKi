@@ -318,9 +318,23 @@ bool gToolSwitch = false, gToolGuard = false;
 int gToolGuardLeft = 3;
 std::string gToolNote;            // the last switch, for the overlay
 std::uint64_t gToolNoteAt = 0;    // tick of it
-std::atomic<std::uint64_t> gDestroyCalls{0};
+std::atomic<std::uint64_t> gDestroyCalls{0}, gBlocksDug{0};
 void *gStartDestroyOriginal = nullptr;
 std::atomic<std::thread::id> gServerThread{};
+// The block this device's player is breaking, as the client last said. With a finger held the game calls nothing but the
+// client's continueDestroyBlock (which begins the next block too); the server takes the breaking from the packets, in code of
+// its own. So the client says where, and the server's next tick picks the tool when it is another block than before.
+struct Digging {
+  BlockPos pos;
+  Clock::time_point at;
+};
+std::optional<Digging> gDigging;
+/** pos: a BlockPos. Called on the world's own thread it is the server's side of the breaking, or the bot's. */
+void tellDigging(const void *pos) {
+  if (!pos || std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed)) return;
+  std::lock_guard lock(gMutex);
+  if (gToolSwitch) gDigging = Digging{*static_cast<const BlockPos *>(pos), Clock::now()};
+}
 // Break cooldown: GameMode::mNoDestroyUntil (steady clock, ns) is set to now + the delay (ms) after each block.
 constexpr std::size_t kNoDestroyUntilOff = 0x90, kDestroyDelayOff = 0xa0;
 std::atomic_bool gNoCooldown{false};
@@ -363,6 +377,7 @@ bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, c
   const bool server = std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed);
   (server ? gContinueServer : gContinueClient).fetch_add(1, std::memory_order_relaxed);
   applyCooldown(gameMode);
+  tellDigging(pos);
   return reinterpret_cast<ContinueDestroyFn>(original(gContinueOriginal))(gameMode, pos, face, playerPos, destroyed);
 }
 // Auto elytra
@@ -505,6 +520,11 @@ struct Server {
   std::size_t gameModeOff = 0; // ServerPlayer -> GameMode*
   std::size_t invFieldOff = 0, vecOff = 0, stride = 0; // PlayerInventory -> Inventory -> std::vector<ItemStack>
   bool inventory = false;
+  struct {
+    BlockPos pos{};
+    const void *block = nullptr;
+    std::uint64_t tick = 0;
+  } digging; // chooseTool's last block
   ItemNames itemNames;
   std::unordered_set<std::string> noSuchItem; // asked for in creative: this game has none
   // paste
@@ -1916,7 +1936,10 @@ void selectHotbar(int slot) {
 
 bool protectedTool(int left, bool guard, int guardLeft) { return guard && left >= 0 && left <= guardLeft; }
 
-/** Server thread, as the player starts breaking the block at pos: the hotbar's fastest right tool into the hand. */
+/**
+ * Server thread, while the player breaks the block at pos: at the start of each block, the hotbar's fastest right tool into the
+ * hand. What the player takes in the hand after that stays there till the next one.
+ */
 void chooseTool(const BlockPos &pos) {
   bool guard;
   int guardLeft;
@@ -1929,6 +1952,11 @@ void chooseTool(const BlockPos &pos) {
   void *src = currentSource();
   if (!src) return;
   const void *block = virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos);
+  auto &d = S.digging;
+  const bool same = d.block == block && S.ticks - d.tick < 10 && d.pos.x == pos.x && d.pos.y == pos.y && d.pos.z == pos.z;
+  d = {pos, block, S.ticks};
+  if (same) return;
+  gBlocksDug.fetch_add(1, std::memory_order_relaxed);
   const int sel = selectedSlot();
   auto inv = readInventory();
   if (!block || sel < 0 || inv.empty()) return;
@@ -1958,15 +1986,7 @@ void chooseTool(const BlockPos &pos) {
 bool startDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed) {
   gDestroyCalls.fetch_add(1, std::memory_order_relaxed);
   applyCooldown(gameMode); // every GameMode (this client's too)
-  if (gameMode && pos && std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed) &&
-      reinterpret_cast<void *>(rd(reinterpret_cast<std::uintptr_t>(gameMode) + 8)) == S.player) {
-    bool on;
-    {
-      std::lock_guard lock(gMutex);
-      on = gToolSwitch;
-    }
-    if (on) guarded("自动换工具", [&] { chooseTool(*static_cast<const BlockPos *>(pos)); });
-  }
+  tellDigging(pos);
   return reinterpret_cast<StartDestroyFn>(original(gStartDestroyOriginal))(gameMode, pos, face, destroyed);
 }
 
@@ -2780,6 +2800,7 @@ void forgetWorld() {
   S.comparatorsShown = false;
   S.noSuchItem.clear(); // this world may have other add-ons
   S.viewActor = S.viewContainer = S.viewBlock = 0;
+  S.digging = {};
   S.errorScan = nullptr; // begun again
   if (S.save.active) endSave("换了世界，没保存");
   std::lock_guard lock(gMutex);
@@ -3000,6 +3021,7 @@ void serverTick(void *self) {
   std::string wanted;
   std::vector<std::string> stock;
   std::shared_ptr<const std::unordered_set<std::string>> stockBuilding;
+  std::optional<BlockPos> digging;
   {
     std::lock_guard lock(gMutex);
     if (S.ticks % 4 == 0 && !gStock.empty()) {
@@ -3025,6 +3047,8 @@ void serverTick(void *self) {
     fitted = gFitted;
     toolGuard = gToolGuard;
     guardLeft = gToolGuardLeft;
+    if (gDigging && gToolSwitch && now - gDigging->at < std::chrono::milliseconds(300)) digging = gDigging->pos;
+    gDigging.reset();
     preview = gPreview;
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
@@ -3057,6 +3081,7 @@ void serverTick(void *self) {
       runAutoElytra(elytraLeft);
     }
   }
+  if (digging) chooseTool(*digging);
   HandInfo hand;
   if (toolGuard && S.inventory && gCode.items && gCode.select && !creative()) runToolGuard(guardLeft, hand);
   std::optional<ContainerView> view;
@@ -3905,7 +3930,7 @@ std::vector<std::string> problems(bool tools, bool cooldown, bool elytra) {
     out.push_back(gInstallStatus);
     return out;
   }
-  if (tools && gToolSwitch && !gCode.startDestroy) out.push_back("自动切换工具不能用：没找到挖方块的函数（" + gHookNote + "）");
+  if (tools && gToolSwitch && !gCode.continueDestroy) out.push_back("自动切换工具不能用：没找到挖方块的函数（" + gHookNote + "）");
   if (tools && !gCode.items) out.emplace_back("工具：物品函数和预期不一致，不能用");
   if (cooldown && !gCode.startDestroy && !gCode.continueDestroy) out.push_back("去掉挖掘冷却不能用：没找到挖方块的函数（" + gHookNote + "）");
   if (elytra && (!gCode.equipment || !gCode.items)) out.emplace_back("鞘翅自动切换不能用：读装备的函数和预期不一致");
@@ -4083,8 +4108,8 @@ std::string toolStatus() {
     return "工具：只能在单人世界或本机开的世界里用";
   std::string out = "工具：";
   out += gCode.items ? "" : "物品函数不一致，不可用 ";
-  out += gToolSwitch ? (gCode.startDestroy ? "自动换工具（开始挖 " + std::to_string(gDestroyCalls.load()) + " 次）"
-                                           : "自动换工具：没找到挖方块的函数（" + gHookNote + "）")
+  out += gToolSwitch ? (gCode.continueDestroy ? "自动换工具（挖了 " + std::to_string(gBlocksDug.load()) + " 个方块）"
+                                              : "自动换工具：没找到挖方块的函数（" + gHookNote + "）")
                      : "";
   if (gToolGuard) {
     out += "  手上";

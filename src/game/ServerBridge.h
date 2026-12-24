@@ -296,7 +296,7 @@ std::shared_ptr<const std::vector<ComparatorReading>> comparatorReadings();
 struct HandInfo {
   bool valid = false;
   std::string item;
-  int left = -1, max = 0; // durability left (-1: none)
+  int left = -1, max = 0; // durability left (below 0: none, or not known yet)
 };
 
 /**

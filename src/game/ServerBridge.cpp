@@ -83,10 +83,12 @@ constexpr std::size_t kSlotContinueDestroy = 4;
 // stacks (hands first, then armor) as std::vector<ItemStack const*>.
 // Mob::sendArmor(std::bitset<5>): tells everyone (this player's client too) the armor in those slots changed.
 using SendArmorFn = void (*)(void *mob, std::uint64_t slots);
-// ItemStack(ItemStack const&) and ~ItemStack(): found as the calls setArmor makes in pairs (it copies the old and
-// the new item for its event, and destroys both copies at the end).
+// ItemStack(ItemStack const&) and ~ItemStackBase(): found as the calls setArmor makes in pairs (it copies the old and
+// the new item for its event, and destroys both copies at the end). Up to 1.26.33 the first one copies the ItemStackBase
+// only, setArmor itself the rest: see copyStack.
 using StackCopyFn = void (*)(void *dst, const void *src);
 using StackDtorFn = void (*)(void *stack);
+constexpr std::size_t kStackBaseSize = 0x80; // then ItemStack's own: which net id it has, plain numbers
 // Their first instructions, for when the SurvivalMode vtable does not lead to them (another mod replaced the slot).
 constexpr std::uint32_t kStartDestroyCode[] = {0xD10183FF, 0xA9017BFD, 0xF90013F9, 0xA9035FF8, 0xA90457F6, 0xA9054FF4,
                                                0x910043FD, 0xD53BD059, 0xAA0003F4, 0xAA0303F5, 0xF9401728, 0x2A0203F6,
@@ -588,6 +590,7 @@ struct Server {
   int handCount = 0;
   // tools
   std::uint64_t nextGuard = 0;
+  int elytraWaits = 0; // looks in a row at which an elytra's durability could not be read yet
   // container preview: the block actor last seen and its container subobject
   std::uintptr_t viewActor = 0, viewType = 0, viewContainer = 0; // viewType: its vtable
   std::uint64_t viewMap = 0; // the map viewContainer was looked up with
@@ -1888,25 +1891,30 @@ const void *itemOf(std::uintptr_t stack) {
   return heapPtr(item) ? reinterpret_cast<const void *>(item) : nullptr;
 }
 
-/** What was just read of a stack's data was not all in the map: memory the game took after it was read. A newer one. */
-void mapIfMissed() {
-  if (!S.map.missed() || S.ticks < S.mapNext) return;
-  requestMap();
-  S.mapNext = S.ticks + 40;
+/** Whether what was just read of a stack's data was not all in the map: memory the game took after it was read. Then a newer one is asked for. */
+bool mapIfMissed() {
+  if (!S.map.missed()) return false;
+  if (S.ticks >= S.mapNext) {
+    requestMap();
+    S.mapNext = S.ticks + 40;
+  }
+  return true;
 }
 
-/** Durability left of the stack's item: -1 when it has none (not a tool), else max damage minus its Damage. */
+constexpr int kNoDurability = -1;      // not a tool
+constexpr int kDurabilityUnknown = -2; // not to be read yet (mapIfMissed): known soon
+/** Durability left of the stack's item, max damage minus its Damage, or one of the two above. */
 int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
   const auto *item = itemOf(stack);
-  if (!item || !gCode.items) return -1;
+  if (!item || !gCode.items) return kNoDurability;
   const int max = virtualFn<MaxDamageFn>(item, gSlots.maxDamage)(item);
   if (maxOut) *maxOut = max;
-  if (max <= 0) return -1;
+  if (max <= 0) return kNoDurability;
   int damage = 0;
   if (const auto user = userDataOf(stack)) {
     (void)S.map.missed();
     damage = intTag(S.map, user, "Damage").value_or(0); // none: not used yet
-    mapIfMissed();
+    if (mapIfMissed()) return kDurabilityUnknown;
   }
   return std::max(0, max - damage);
 }
@@ -1914,7 +1922,7 @@ int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
 struct ToolEval {
   float speed = 1;
   bool special = false; // the right tool for the block's drops
-  int left = -1;        // durability left; -1 none
+  int left = kNoDurability; // durabilityLeft
 };
 
 ToolEval evalTool(const InvSlot &slot, const void *block) {
@@ -1997,7 +2005,7 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
   if (sel < 0 || inv.empty()) return;
   const auto &h = inv[std::size_t(sel)];
   int max = 0;
-  const int left = h.item.empty() ? -1 : durabilityLeft(h.stack, &max);
+  const int left = h.item.empty() ? kNoDurability : durabilityLeft(h.stack, &max);
   hand = {true, h.item, left, max};
   if (left < 0 || left > guardLeft || S.ticks < S.nextGuard) return;
   S.nextGuard = S.ticks + 10;
@@ -2007,7 +2015,7 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
   for (int i = 0; i < kHotbarSlots && to < 0; i++) // an empty slot
     if (!inv[std::size_t(i)].taken) to = i;
   for (int i = 0; i < kHotbarSlots && to < 0; i++) // something that does not wear
-    if (i != sel && durabilityLeft(inv[std::size_t(i)].stack) < 0) to = i;
+    if (i != sel && durabilityLeft(inv[std::size_t(i)].stack) == kNoDurability) to = i;
   std::string note;
   if (to >= 0) {
     selectHotbar(to);
@@ -2083,15 +2091,23 @@ std::uintptr_t chestStack(std::string &chestItem, std::string &seen, bool &unsur
   return chest;
 }
 
+/** A copy of the stack, S.stride bytes; stackDtor ends it. */
+void copyStack(std::uint8_t *to, std::uintptr_t from) {
+  reinterpret_cast<StackCopyFn>(gCode.stackCopy)(to, reinterpret_cast<const void *>(from));
+  if (rd(reinterpret_cast<std::uintptr_t>(to)) == gCode.stackVt) return;
+  std::memcpy(to, &gCode.stackVt, sizeof(gCode.stackVt));
+  std::memcpy(to + kStackBaseSize, reinterpret_cast<const std::uint8_t *>(from) + kStackBaseSize, S.stride - kStackBaseSize);
+}
+
 /** The inventory stack goes on the chest; what was there takes its place. */
 void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
   alignas(16) std::array<std::uint8_t, 512> tmp{};
-  if (S.stride > tmp.size()) return;
+  if (S.stride > tmp.size() || S.stride < kStackBaseSize) return;
   if (chest && gCode.stackCopy && gCode.stackDtor) {
     // Through the game, so it knows (gliding is checked against what it was told): a copy of the new item goes
     // on with setArmor, after the bytes trade places (the old item lands in the inventory slot, and setArmor
     // then frees the new item's original, now on the chest, as it overwrites it).
-    reinterpret_cast<StackCopyFn>(gCode.stackCopy)(tmp.data(), reinterpret_cast<const void *>(slot.stack));
+    copyStack(tmp.data(), slot.stack);
     alignas(16) std::array<std::uint8_t, 512> swap{};
     auto *a = reinterpret_cast<std::uint8_t *>(slot.stack);
     auto *b = reinterpret_cast<std::uint8_t *>(chest);
@@ -2122,27 +2138,32 @@ void runAutoElytra(int threshold) {
   const auto chest = chestStack(chestItem, seen, unsure);
   const bool wearing = chestItem == "minecraft:elytra";
   int maxDamage = 0;
-  const int left = wearing ? durabilityLeft(chest, &maxDamage) : -1;
+  const int left = wearing ? durabilityLeft(chest, &maxDamage) : kNoDurability;
   const int keep = std::max(threshold, 1); // an elytra at 1 durability no longer flies
   const bool need = wearing ? left >= 0 && left <= keep : threshold == 0 && !unsure;
   auto inv = readInventory();
   int best = -1, bestLeft = keep, spare = 0;
+  bool unknown = false;
   for (int i = 0; i < kInventorySlots && !inv.empty(); i++)
     if (inv[std::size_t(i)].item == "minecraft:elytra") {
       spare++;
-      if (const int l = durabilityLeft(inv[std::size_t(i)].stack); l > bestLeft) best = i, bestLeft = l;
+      const int l = durabilityLeft(inv[std::size_t(i)].stack);
+      unknown = unknown || l == kDurabilityUnknown;
+      if (l > bestLeft) best = i, bestLeft = l;
     }
+  S.elytraWaits = need && unknown ? S.elytraWaits + 1 : 0;
+  const bool wait = S.elytraWaits > 0 && S.elytraWaits <= 6; // perhaps the one not read yet is the best: 3 s at most
   seen += "，胸甲位置：" + (chest == 0 ? std::string(unsure ? "认不出（身上有不认识的装备，不自动穿）" : "没找到") : chestItem.empty() ? std::string("空")
                                                     : chestItem.substr(chestItem.find(':') + 1));
-  if (wearing) seen += "（剩 " + std::to_string(left) + "/" + std::to_string(maxDamage) + "）";
+  if (wearing) seen += left < 0 ? "（耐久还没读到）" : "（剩 " + std::to_string(left) + "/" + std::to_string(maxDamage) + "）";
   seen += "，背包鞘翅 " + std::to_string(spare) + " 件" + (best >= 0 ? "（最好的剩 " + std::to_string(bestLeft) + "）" : "");
-  seen += need ? (best >= 0 ? "，换" : "，要换但没有更好的") : "，不用换";
+  seen += !need ? "，不用换" : wait ? "，有的还没读到，等一下" : best >= 0 ? "，换" : "，要换但没有更好的";
   {
     std::lock_guard lock(gMutex);
     gElytraSeen = seen;
     gElytraChecks++;
   }
-  if (!need || best < 0) return;
+  if (!need || wait || best < 0) return;
   wearOnChest(chest, inv[std::size_t(best)]);
   const std::string note = wearing ? "鞘翅快坏了（剩 " + std::to_string(left) + "），换上新的（剩 " + std::to_string(bestLeft) + "）"
                  : "穿上鞘翅（剩 " + std::to_string(bestLeft) + "）";
@@ -3349,18 +3370,26 @@ bool install(std::string &status) {
     c.equipment = c.equipment && gGameDelete;
     { // the first two pairs of calls to one function in setArmor: the copy constructor, then the destructor
       const auto fn = slotOf(c.playerVt, gSlots.setArmor);
-      std::vector<std::uintptr_t> calls;
+      struct Call {
+        std::uintptr_t at, to;
+      };
+      std::vector<Call> calls;
       for (std::size_t i = 0; i < 200 && mod->isCode(fn + i * 4) && calls.size() < 24; i++)
-        if (auto t = blTarget(fn + i * 4, word(fn + i * 4)); t && mod->isCode(*t)) calls.push_back(*t);
-      std::vector<std::uintptr_t> pairs;
+        if (auto t = blTarget(fn + i * 4, word(fn + i * 4)); t && mod->isCode(*t))
+          // Up to 1.26.33 it takes a shared pointer first: twice the helper that adds to a counter (bti c; adrp x16, …).
+          if (word(*t) != 0xD503245Fu || (word(*t + 4) & 0x9F00001Fu) != 0x90000010u) calls.push_back({fn + i * 4, *t});
+      std::vector<Call> pairs; // the second call of each
       for (std::size_t i = 0; i + 1 < calls.size() && pairs.size() < 2; i++)
-        if (calls[i] == calls[i + 1]) {
-          pairs.push_back(calls[i]);
-          i++;
+        if (calls[i].to == calls[i + 1].to) pairs.push_back(calls[++i]);
+      // The copy is of the stack setArmor was given (mov xN, x2 at its start; mov x1, xN before the call); the destructor
+      // begins with ItemStackBase's last member (ldr x0, [x0, #0x78]).
+      if (pairs.size() == 2 && pairs[0].to != pairs[1].to) {
+        const auto given = word(pairs[0].at - 4);
+        if ((given & 0xFFE0FFFFu) == 0xAA0003E1u && hasWord(*mod, fn, 20, 0xAA0203E0u | (given >> 16 & 31)) &&
+            hasWord(*mod, pairs[1].to, 12, 0xF9403C00u)) {
+          c.stackCopy = pairs[0].to;
+          c.stackDtor = pairs[1].to;
         }
-      if (pairs.size() == 2 && pairs[0] != pairs[1]) {
-        c.stackCopy = pairs[0];
-        c.stackDtor = pairs[1];
       }
     }
     // sendArmorDamage(std::bitset<5>), then this one: both start with tst x1, #0x1f, the slot after them does not

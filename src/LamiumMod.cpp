@@ -3385,17 +3385,18 @@ private:
     return world == schematic::Placement::kServer ? mWorldId.empty() : world == mWorldId;
   }
 
-  /** Why the projection is not shown here: "投影在下界，你在别的维度". Empty when it is. mMutex held. */
   /** Whether the selection (保存选区) is in this world and dimension. mMutex held. */
   bool selectionHere() const {
     return inThisWorld(mSettings.selWorld) && sameDimension(mSettings.selDimension, mDimension);
   }
+
   /** The selection is of this world and dimension from now on. mMutex held. */
   void takeSelection() {
     if (worldHere().empty() && mDimension < 0) return; // the title screen
     mSettings.selWorld = worldHere();
     mSettings.selDimension = mDimension;
   }
+
   /** A corner of the selection set here, both of them when the box was in another world. mMutex held. */
   void setCorner(int corner, int x, int y, int z) {
     auto &m = mSettings;
@@ -3406,6 +3407,8 @@ private:
     m.selShow = true;
     saveSettings(settingsFile(), m);
   }
+
+  /** Why the projection is not shown here: "投影在下界，你在别的维度". Empty when it is. mMutex held. */
   std::string whyElsewhere() const {
     const auto &p = mSettings.placement;
     if (!inThisWorld(p.world)) {

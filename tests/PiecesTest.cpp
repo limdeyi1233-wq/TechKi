@@ -395,6 +395,15 @@ void placing() {
     CHECK(sightHeight("minecraft:oak_slab", &half) == 0.5f && sightHeight("minecraft:oak_slab") == 1);
     const auto snow = StateMap{{"height", 3}};
     CHECK(sightHeight("minecraft:snow_layer", &snow) == 0.5f);
+    const auto trapdoor = [](int open, int top) {
+      const auto s = StateMap{{"open_bit", open}, {"upside_down_bit", top}};
+      return sightHeight("minecraft:spruce_trapdoor", &s);
+    };
+    CHECK(trapdoor(0, 0) == 0.1875f && trapdoor(1, 0) == 1 && trapdoor(0, 1) == 1 && sightHeight("minecraft:trapdoor") == 1);
+    const auto up = StateMap{{"rail_direction", 4}}, flat = StateMap{{"rail_direction", 1}};
+    CHECK(sightHeight("minecraft:rail", &up) == 0.5f && sightHeight("minecraft:golden_rail", &flat) == 0.125f);
+    CHECK(sightHeight("minecraft:campfire") == 0.4375f && sightHeight("minecraft:enchanting_table") == 0.75f &&
+          sightHeight("minecraft:cake") == 0.5f && sightHeight("minecraft:red_candle_cake") == 0.5f && sightHeight("minecraft:crafting_table") == 1);
   }
 }
 

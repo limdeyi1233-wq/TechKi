@@ -438,6 +438,27 @@ void testStanding() {
   CHECK(render::armsFromNeighbours(block("oak_fence", {})) && !render::armsFromNeighbours(block("oak_fence", {{"minecraft:connection_north", 0}})));
   const auto told = arms({{"minecraft:connection_north", 1}, {"minecraft:connection_east", 0}, {"minecraft:connection_south", 0}, {"minecraft:connection_west", 0}});
   CHECK(told.part[0].x0 == 6 && told.part[0].x1 == 10 && told.part[1].z0 == 0 && told.part[1].z1 == 10); // 方块自己写着的算数
+
+  // 下面这些照游戏自己的碰撞箱：玻璃板的一根横杆从格子中间开始，没有连着的才有柱子；围墙是一整块，直着过去、没有柱子的薄一点
+  const auto at = [](const render::Standing &s, double x, double z) { // x、z 是一格的十六分之几
+    for (int p = 0; p < s.parts; p++)
+      if (x > s.part[p].x0 && x < s.part[p].x1 && z > s.part[p].z0 && z < s.part[p].z1) return true;
+    return false;
+  };
+  const auto pane = [](unsigned to) { return render::standingOn(block("glass_pane", {}), to); };
+  CHECK(at(pane(0), 8.5, 8.5) && !at(pane(0), 8.5, 5) && at(pane(1), 8.5, 7.5) && !at(pane(1), 8.5, 8.5));
+  CHECK(at(pane(3), 12, 8.5) && at(pane(3), 8.5, 3) && !at(pane(3), 7.5, 8.5) && at(pane(10), 1, 8) && at(pane(10), 15, 8) && !at(pane(10), 8, 3));
+  const auto wall = [](const char *east, const char *south, const char *west, int post) {
+    return render::standingOn(block("cobblestone_wall", {{"wall_connection_type_east", std::string(east)},
+                                                          {"wall_connection_type_south", std::string(south)},
+                                                          {"wall_connection_type_west", std::string(west)},
+                                                          {"wall_connection_type_north", "none"s},
+                                                          {"wall_post_bit", post}}));
+  };
+  CHECK(at(wall("short", "none", "short", 1), 1, 4.5) && !at(wall("short", "none", "short", 0), 1, 4.5) && at(wall("short", "none", "short", 0), 1, 5.5));
+  CHECK(at(wall("tall", "short", "none", 1), 15, 15) && !at(wall("tall", "short", "none", 1), 3, 8) && !at(wall("none", "none", "none", 1), 3, 8));
+  CHECK(!at(render::standingOn(block("honey_block", {})), 0.5, 8) && !at(render::standingOn(block("waterlily", {})), 8, 15.5));
+  CHECK(at(render::standingOn(block("dragon_egg", {})), 0.5, 0.5) && at(render::standingOn(block("conduit", {})), 4.5, 4.5));
 }
 
 /**

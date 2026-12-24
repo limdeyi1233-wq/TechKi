@@ -68,7 +68,7 @@ struct Standing {
     std::uint8_t x0 = 0, z0 = 0, x1 = 16, z1 = 16;
   };
   std::uint8_t height = 0; // 0: one falls through it, or past it; fences, walls and closed gates 24
-  std::uint8_t parts = 1;  // 2: a fence, pane or wall, along x and along z
+  std::uint8_t parts = 1;  // 2: a fence or pane, along x and along z
   Part part[2];
 };
 /** arms: the sides a fence or pane reaches out to (1 north, 2 east, 4 south, 8 west), used where its states do not tell. */

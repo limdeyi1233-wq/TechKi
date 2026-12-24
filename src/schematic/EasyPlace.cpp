@@ -580,20 +580,33 @@ float sightHeight(std::string_view name, const StateMap *states) {
   const auto n = shortOf(name);
   if (openFace(n, states) == 1) return 0.5f; // 下半砖
   if (n == "snow_layer" && states) return float(piecesOf(n, *states)) / 8;
-  if (isRail(n) || n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") ||
-      n.ends_with("carpet") || n.ends_with("pressure_plate") || n == "waterlily")
+  const auto state = [&](const char *key) { // 不知道：-1
+    if (!states) return -1;
+    const auto it = states->find(key);
+    const auto *v = it == states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+    return v ? int(*v) : -1;
+  };
+  if (isRail(n)) return state("rail_direction") >= 2 && state("rail_direction") <= 5 ? 0.5f : 0.125f; // 上坡的高半格
+  if (n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") || n.ends_with("carpet") ||
+      n.ends_with("pressure_plate") || n == "waterlily")
     return 0.125f; // 地毯、红石线还要矮一点：差这么多看不出来
+  if (n.ends_with("trapdoor")) return state("open_bit") == 0 && state("upside_down_bit") == 0 ? 0.1875f : 1.0f; // 合在地上的
   if (n.starts_with("daylight_detector")) return 0.375f;
-  if (n.ends_with("sculk_sensor")) return 0.5f;
-  if (n == "bed") return 0.5625f;
-  if (n == "cactus" || n.ends_with("cake") || n.ends_with("_door") || n == "ladder") return 1;
+  if (n.ends_with("sculk_sensor") || n.ends_with("cake")) return 0.5f;
+  static constexpr std::pair<std::string_view, float> kLow[] = { // 照游戏里的外形框
+      {"bed", 0.5625f}, {"straw_bed", 0.25f}, {"campfire", 0.4375f}, {"soul_campfire", 0.4375f}, {"stonecutter_block", 0.5625f},
+      {"enchanting_table", 0.75f}, {"end_portal_frame", 0.8125f}, {"lectern", 0.9f}, {"heavy_core", 0.5f},
+      {"sculk_shrieker", 0.5f}, {"dried_ghast", 0.625f}};
+  for (const auto &[k, height] : kLow)
+    if (n == k) return height;
+  if (n == "cactus" || n.ends_with("_door") || n == "ladder") return 1;
   BlockSpec b;
   b.name = std::string(name);
   if (attaches(b) || smallOnFloor(b) || isSkull(n) || hangsOnly(n)) return 0;
-  static constexpr std::array<std::string_view, 5> kSmall = {"trip_wire", "tripWire", "iron_chain", "chain", "frog_spawn"};
+  static constexpr std::array<std::string_view, 3> kSmall = {"trip_wire", "tripWire", "frog_spawn"};
   for (auto k : kSmall)
     if (n == k) return 0;
-  return n.ends_with("_sign") || n.ends_with("banner") ? 0.0f : 1.0f;
+  return n.ends_with("_sign") || n.ends_with("banner") || n == "chain" || n.ends_with("_chain") ? 0.0f : 1.0f;
 }
 
 bool stopsSight(float height, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit) {

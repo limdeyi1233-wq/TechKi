@@ -1142,9 +1142,10 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
   if (n.ends_with("_sign")) return sign(b, n);
   if (n == "standing_banner" || n == "wall_banner") return banner(b, n);
   if (n == "candle" || n.ends_with("_candle")) return candles(b);
-  if (n == "frame" || n == "glow_frame") {
-    if (face == 0) return boxes({{2, 15, 2, 14, 16, 14}});
-    return face == 1 ? boxes({{2, 0, 2, 14, 1, 14}}) : facing(boxes({{2, 2, 15, 14, 14, 16}}), face);
+  if (n == "frame" || n == "glow_frame") { // with a map or a photo in it, it covers the whole side
+    const int a = intState(b, "item_frame_map_bit") || intState(b, "item_frame_photo_bit") ? 0 : 2, z = 16 - a;
+    if (face == 0) return boxes({{a, 15, a, z, 16, z}});
+    return face == 1 ? boxes({{a, 0, a, z, 1, z}}) : facing(boxes({{a, a, 15, z, z, 16}}), face);
   }
   if (n == "tripwire_hook") {
     Shape s;
@@ -1374,13 +1375,37 @@ Fill fillOf(const BlockSpec &b) {
 
 namespace {
 
-/** The post and arms of a fence, pane or wall: one piece along x, one along z, `thick` wide. */
-Standing armed(int height, int thick, unsigned arms) {
-  const auto lo = std::uint8_t(8 - thick / 2), hi = std::uint8_t(8 + thick / 2);
+Standing::Part rect(int x0, int z0, int x1, int z1) {
+  return {std::uint8_t(x0), std::uint8_t(z0), std::uint8_t(x1), std::uint8_t(z1)};
+}
+
+/** The post and arms (1 north, 2 east, 4 south, 8 west) of a fence: one piece along x, one along z. */
+Standing onFence(unsigned arms) {
   Standing s;
-  s.height = std::uint8_t(height), s.parts = 2;
-  s.part[0] = {std::uint8_t(arms & 8 ? 0 : lo), lo, std::uint8_t(arms & 2 ? 16 : hi), hi};
-  s.part[1] = {lo, std::uint8_t(arms & 1 ? 0 : lo), hi, std::uint8_t(arms & 4 ? 16 : hi)};
+  s.height = 24, s.parts = 2;
+  s.part[0] = rect(arms & 8 ? 0 : 6, 6, arms & 2 ? 16 : 10, 10);
+  s.part[1] = rect(6, arms & 1 ? 0 : 6, 10, arms & 4 ? 16 : 10);
+  return s;
+}
+
+/** The arms of a pane begin in the middle of the cell; there is a post only without any. */
+Standing onPane(unsigned arms) {
+  Standing s;
+  s.height = 16, s.parts = 0;
+  if (arms & 10) s.part[s.parts++] = rect(arms & 8 ? 0 : 8, 7, arms & 2 ? 16 : 8, 9);
+  if (arms & 5) s.part[s.parts++] = rect(7, arms & 1 ? 0 : 8, 9, arms & 4 ? 16 : 8);
+  if (!arms) s.part[s.parts++] = rect(7, 7, 9, 9);
+  return s;
+}
+
+/** A wall is one box around its post and arms, thinner where it goes straight on without a post. */
+Standing onWall(unsigned arms, bool post) {
+  Standing s;
+  s.height = 24;
+  auto &p = s.part[0];
+  p = rect(arms & 8 ? 0 : 4, arms & 1 ? 0 : 4, arms & 2 ? 16 : 12, arms & 4 ? 16 : 12);
+  if (!post && arms == 5) p.x0 = 5, p.x1 = 11;
+  if (!post && arms == 10) p.z0 = 5, p.z1 = 11;
   return s;
 }
 
@@ -1436,6 +1461,9 @@ std::optional<Standing::Part> ownPart(const BlockSpec &b, std::string_view n) {
   if (n.ends_with("fence_gate")) return facingOf(b)[0] == 0 ? Part{0, 6, 16, 10} : Part{6, 0, 10, 16};
   if (n.ends_with("hanging_sign")) return intState(b, "facing_direction", 2) < 4 ? Part{0, 6, 16, 10} : Part{6, 0, 10, 16}; // its plank
   if (n.ends_with("copper_golem_statue")) return Part{3, 3, 13, 13};
+  if (n == "waterlily" || n == "lily_pad" || n == "honey_block") return Part{1, 1, 15, 15};
+  if (n == "dragon_egg") return Part{0, 0, 16, 16};
+  if (n == "conduit") return Part{4, 4, 12, 12};
   if (n == "chorus_plant") {
     const auto reaches = [&](const char *side) { return intState(b, side) != 0; };
     return Part{std::uint8_t(reaches("minecraft:connection_west") ? 0 : 2), std::uint8_t(reaches("minecraft:connection_north") ? 0 : 2),
@@ -1463,13 +1491,14 @@ bool armsFromNeighbours(const BlockSpec &b) {
 
 Standing standingOn(const BlockSpec &b, unsigned arms) {
   const auto n = shortName(b.name);
-  const bool pane = connectFamily(b.name) == Family::Pane;
   if ((n.ends_with("fence_gate") && intState(b, "open_bit")) || fillOf(b) == Fill::None || n.ends_with("water") || n.ends_with("lava") ||
       n.ends_with("_door") || n == "bubble_column" || n == "powder_snow" || n == "ladder")
     return {};
-  if (connectFamily(b.name) != Family::None)
-    return armed(pane ? 16 : 24, pane ? 2 : 4, armsFromNeighbours(b) ? arms : armsIn(b, "minecraft:connection_"));
-  if (n.ends_with("_wall")) return armed(24, 8, armsIn(b, "wall_connection_type_"));
+  if (const auto family = connectFamily(b.name); family != Family::None) {
+    const unsigned to = armsFromNeighbours(b) ? arms : armsIn(b, "minecraft:connection_");
+    return family == Family::Pane ? onPane(to) : onFence(to);
+  }
+  if (n.ends_with("_wall")) return onWall(armsIn(b, "wall_connection_type_"), intState(b, "wall_post_bit") != 0);
   Standing s;
   const auto quads = blockShape(b).quads;
   // What is flat stands on something, or grows out of it: fire on logs, a saw in its table.

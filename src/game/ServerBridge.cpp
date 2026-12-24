@@ -2189,9 +2189,11 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     }
     return schematic::CellStatus(it->second);
   };
-  // The right block, but without the water the structure has in it.
-  const auto dryAt = [&](std::int32_t water, const BlockPos &pos) {
+  // The right block, but without the water the structure has in it. Seagrass is not asked for: where it was left out the
+  // water stands in the cell itself.
+  const auto dryAt = [&](std::int32_t water, std::uintptr_t have, const BlockPos &pos) {
     if (water < 0 || std::size_t(water) >= expected.size() || !gCode.extra) return false;
+    if (verdict(water, have) == schematic::CellStatus::Correct) return false;
     const auto in = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetExtraBlock)(src, &pos));
     if (!in) return false;
     const auto status = verdict(water, in);
@@ -2212,7 +2214,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
         const BlockPos pos{c.x, c.y, c.z};
         c.have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
         c.status = verdict(c.palette, c.have);
-        c.dry = c.status == schematic::CellStatus::Correct && dryAt(c.water, pos);
+        c.dry = c.status == schematic::CellStatus::Correct && dryAt(c.water, c.have, pos);
         if (c.dry) c.status = schematic::CellStatus::Missing;
       }
       auto live = std::make_shared<ErrorLive>();
@@ -2255,7 +2257,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     const auto have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
     auto status = verdict(idx, have);
     const auto water = schematic::waterIn(st, local->x, local->y, local->z);
-    const bool dry = status == schematic::CellStatus::Correct && dryAt(water, pos);
+    const bool dry = status == schematic::CellStatus::Correct && dryAt(water, have, pos);
     if (dry) status = schematic::CellStatus::Missing;
     switch (status) {
     case schematic::CellStatus::Missing: r.missing++; break;

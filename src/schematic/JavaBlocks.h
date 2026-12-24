@@ -34,6 +34,12 @@ struct Converted {
 std::optional<Converted> javaToBedrock(const JavaBlock &java);
 
 /**
+ * A block of Java's own ("minecraft:") that the table does not know, so a newer one. Both editions get those under the
+ * same name, with the states their kind always had: "snow_brick_stairs" turn like "tuff_stairs".
+ */
+std::optional<Converted> newerJavaBlock(const JavaBlock &java);
+
+/**
  * The item puts a block down ("minecraft:stone", "minecraft:redstone", "minecraft:repeater"…): by the table, and by the
  * blocks the game itself has once learnBlockItems was told of them (those Java does not have, those of newer versions).
  */

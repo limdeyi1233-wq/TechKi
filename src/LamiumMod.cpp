@@ -889,6 +889,7 @@ private:
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // goes up when the textures are read again
   int mTexturesRead = 0;                             // (worker) how often that was asked for
+  int mNamesRead = -1;                               // (worker) the mTextureGen the game's own names were read at
   std::filesystem::path mHome; // schematics, textures and settings (set in load)
   // Waypoints, under mMutex: the open world's list, the selected one, the player's dimension.
   std::string mWorldId;
@@ -3710,6 +3711,10 @@ private:
       if (const int gen = mTexturesRead + game::texturesFoundLater(); gen != mTextureGen) {
         mTextureGen = gen;
         mIcons.clear(); // made again from the new pictures
+      }
+      if (schematic::nameMissed() && mNamesRead != mTextureGen) { // a block newer than the names in here: the game has its own
+        mNamesRead = mTextureGen;
+        for (const auto &text : game::packTexts("texts/zh_CN.lang")) schematic::addNames(text);
       }
       updateUiMode(start);
       if (mMenuDirty.exchange(false) && mUi == Ui::Launcher) registerMenu();

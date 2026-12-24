@@ -1089,6 +1089,18 @@ static void testNames() {
   CHECK(schematic::displayName("minecraft:no_such_block") == "no_such_block");
   CHECK(schematic::displayName("minecraft:stone", false) == "stone");
   CHECK(schematic::displayName("minecraft:stone") == "石头");
+  // Newer than the table: from the game's own language file.
+  schematic::nameMissed();
+  CHECK(schematic::zhName("minecraft:stone") == "石头" && !schematic::nameMissed());
+  CHECK(schematic::zhName("minecraft:test_bricks").empty() && schematic::nameMissed() && !schematic::nameMissed());
+  const std::string lang = "\xEF\xBB\xBFitem.test_bricks.name=物品\r\n## 注释\n\ntile.test_bricks.name=测试砖 \t# 注释\r\n"
+                           "tile.test.old.name=旧写法\nitem.spawn_egg.entity.tester.name=测试员生成蛋\nitem.test_ball=测试球\n"
+                           "tile.minecraft:test_pillar.name=测试柱\ntile.stone.name=别的名字\ntile.test_empty.name=\n没有等号\ntile..name=空\nitem.test_ball.desc=说明";
+  CHECK(schematic::addNames(lang) == 4);
+  CHECK(schematic::zhName("minecraft:test_bricks") == "测试砖" && schematic::zhName("tester_spawn_egg") == "测试员生成蛋");
+  CHECK(schematic::zhName("test_ball") == "测试球" && schematic::displayName("minecraft:test_pillar") == "测试柱");
+  CHECK(schematic::zhName("stone") == "石头" && schematic::zhName("test_empty").empty() && schematic::zhName("test").empty());
+  CHECK(schematic::addNames("tile.test_bricks.name=后来的") == 0 && schematic::zhName("test_bricks") == "测试砖");
 }
 
 static void testSampleFile(const char *dir) {
@@ -1246,6 +1258,35 @@ static void testJavaBlocks() {
   c = javaToBedrock(parseJavaState("minecraft:cave_air"));
   CHECK(c && c->block.isAir());
   CHECK(!javaToBedrock(parseJavaState("somemod:machine")));
+  // Newer than the table: like the others of their kind.
+  using schematic::newerJavaBlock;
+  const auto newer = [&](const char *state) {
+    CHECK(!javaToBedrock(parseJavaState(state)));
+    const auto b = newerJavaBlock(parseJavaState(state));
+    std::string s = b ? b->block.name.substr(10) : "none";
+    if (b)
+      for (const auto &[key, value] : b->block.states)
+        s += "|" + key + "=" + (value.index() == 0 ? std::to_string(std::get<std::int32_t>(value)) : std::get<std::string>(value));
+    return s + (b && b->waterlogged ? " wet" : "") + (b && !b->exact ? " about" : "");
+  };
+  CHECK(newer("minecraft:snow_brick_stairs[facing=east,half=top,shape=inner_left,waterlogged=true]") ==
+        "snow_brick_stairs|minecraft:corner=inner_left|upside_down_bit=1|weirdo_direction=0 wet");
+  CHECK(newer("minecraft:red_wool_slab[type=double,waterlogged=false]") == "red_wool_double_slab|minecraft:vertical_half=bottom");
+  CHECK(newer("minecraft:red_wool_slab[type=top,waterlogged=false]") == "red_wool_slab|minecraft:vertical_half=top");
+  CHECK(newer("minecraft:packed_ice_brick_wall[east=low,north=none,south=tall,up=true,waterlogged=false,west=none]") ==
+        "packed_ice_brick_wall|wall_connection_type_east=short|wall_connection_type_north=none|wall_connection_type_south=tall|"
+        "wall_connection_type_west=none|wall_post_bit=1");
+  CHECK(newer("minecraft:stripped_poplar_log[axis=x]") == "stripped_poplar_log|pillar_axis=x");
+  CHECK(newer("minecraft:poplar_planks") == "poplar_planks" && newer("minecraft:snow_bricks") == "snow_bricks");
+  CHECK(newer("minecraft:poplar_sign[rotation=4,waterlogged=false]") == "poplar_standing_sign|ground_sign_direction=4");
+  CHECK(newer("minecraft:poplar_wall_sign[facing=north,waterlogged=false]") == "poplar_wall_sign|facing_direction=2");
+  CHECK(newer("minecraft:poplar_wall_hanging_sign[facing=north,waterlogged=false]").starts_with("poplar_hanging_sign|"));
+  CHECK(newer("minecraft:calcite_pillar[axis=z]") == "calcite_pillar|pillar_axis=z" && newer("minecraft:brittle_ice[age=2]") == "brittle_ice|age=2");
+  CHECK(newer("minecraft:straw_bed[facing=west,occupied=false,part=head]") ==
+        "straw_bed|head_piece_bit=1|minecraft:cardinal_direction=west|occupied_bit=0");
+  CHECK(newer("minecraft:ice_crystal[facing=down,waterlogged=true]") == "ice_crystal|minecraft:block_face=down wet");
+  CHECK(newer("minecraft:potted_poplar_sapling") == "flower_pot|update_bit=0" && newer("minecraft:some_thing[power=3]") == "some_thing about");
+  CHECK(!newerJavaBlock(parseJavaState("somemod:machine_stairs[facing=east]")) && !newerJavaBlock(parseJavaState("minecraft:")));
 }
 
 static void testSgpk(const char *dir) {

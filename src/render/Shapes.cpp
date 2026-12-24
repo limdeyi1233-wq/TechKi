@@ -1350,7 +1350,7 @@ static std::optional<Fill> fillByName(std::string_view n) {
   };
   // Whole cubes one sees through (before the plants: azalea leaves have flowers).
   if (has(n, "leaves") || has(n, "glass") || has(n, "spawner") || has(n, "copper_grate") || n.ends_with("water") ||
-      n.ends_with("lava") || is({"ice", "frosted_ice", "slime", "honey_block", "barrier", "beacon", "vault", "bubble_column",
+      n.ends_with("lava") || is({"ice", "frosted_ice", "brittle_ice", "slime", "honey_block", "barrier", "beacon", "vault", "bubble_column",
                                  "chorus_flower", "chorus_plant", "pointed_dripstone", "sulfur_spike", "icicle",
                                  "amethyst_cluster", "ice_crystal", "powder_snow", "mangrove_roots"}) ||
       n.ends_with("amethyst_bud"))

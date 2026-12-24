@@ -1,6 +1,7 @@
 #include "schematic/JavaBlocks.h"
 
 #include <climits>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -247,6 +248,46 @@ std::optional<Converted> javaToBedrock(const JavaBlock &java) {
   out.block = t.targets[*target];
   fromJavaProps(out.block, name, java.props);
   if (out.block.name == "minecraft:water" || out.block.name == "minecraft:flowing_water") out.waterlogged = false;
+  return out;
+}
+
+std::optional<Converted> newerJavaBlock(const JavaBlock &java) {
+  if (!java.name.starts_with(kNs)) return std::nullopt;
+  const auto name = stripNs(java.name);
+  if (name.empty()) return std::nullopt;
+  if (name.starts_with("potted_")) return javaToBedrock({"minecraft:potted_poppy", {}}); // the plant: pottedPlant
+  // What the names of a kind end in, longer ones first, and who has one of it in the table; or a whole name and its like.
+  struct Kind {
+    std::string_view end, like;
+  };
+  static constexpr Kind kKinds[] = {{"_wall_hanging_sign", "cherry"}, {"_hanging_sign", "cherry"}, {"_wall_sign", "cherry"},
+                                    {"_sign", "cherry"},              {"_pressure_plate", "cherry"}, {"_fence_gate", "cherry"},
+                                    {"_trapdoor", "cherry"},          {"_sapling", "cherry"},      {"_leaves", "cherry"},
+                                    {"_button", "cherry"},            {"_fence", "cherry"},        {"_shelf", "cherry"},
+                                    {"_door", "cherry"},              {"_wood", "cherry"},         {"_log", "cherry"},
+                                    {"_stairs", "tuff"},              {"_slab", "tuff"},           {"_wall", "tuff"},
+                                    {"icicle", "pointed_dripstone"},  {"ice_crystal", "amethyst_cluster"}};
+  for (const auto &k : kKinds) {
+    const bool part = k.end.front() == '_';
+    if (part ? !name.ends_with(k.end) || name.size() == k.end.size() : name != k.end) continue;
+    const auto own = part ? name.substr(0, name.size() - k.end.size()) : name;
+    auto out = javaToBedrock({std::string(kNs) + std::string(k.like) + std::string(part ? k.end : ""), java.props});
+    if (!out) return std::nullopt;
+    if (const auto at = out->block.name.find(k.like); at != std::string::npos) out->block.name.replace(at, k.like.size(), own);
+    return out;
+  }
+  Converted out;
+  out.block.name = java.name;
+  auto &states = out.block.states;
+  for (const auto &[key, value] : java.props) {
+    if (key == "waterlogged") out.waterlogged = value == "true";
+    else if (key == "axis") states["pillar_axis"] = value;
+    else if (key == "facing") states[value == "up" || value == "down" ? "minecraft:block_face" : "minecraft:cardinal_direction"] = value;
+    else if (key == "part") states["head_piece_bit"] = std::int32_t(value == "head");
+    else if (key == "occupied") states["occupied_bit"] = std::int32_t(value == "true");
+    else if (key == "age" && name == "brittle_ice") states["age"] = std::int32_t(std::atoi(value.c_str()));
+    else out.exact = false;
+  }
   return out;
 }
 

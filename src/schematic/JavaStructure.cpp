@@ -113,7 +113,8 @@ public:
       return old ? *old : unknown(java.name);
     }
     upgradeJava(java, mVersion);
-    const auto c = javaToBedrock(java);
+    auto c = javaToBedrock(java);
+    if (!c) c = newerJavaBlock(java);
     if (!c) return unknown(java.name);
     if (!c->exact) mS.javaInexact++;
     *wet = c->waterlogged;

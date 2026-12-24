@@ -65,6 +65,9 @@ struct PackFile {
  */
 std::vector<PackFile> packFiles(const std::function<bool(const std::string &path)> &want);
 
+/** A text file of the game's packs ("texts/zh_CN.lang"), of every pack that has it: the newest one's first. Worker thread. */
+std::vector<std::string> packTexts(const std::string &path);
+
 /** An image by its place in the packs ("textures/entity/cow/cow"): the newest pack's, else by file name. */
 std::optional<assets::Image> packImage(const std::string &path);
 

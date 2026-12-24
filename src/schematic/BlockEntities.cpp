@@ -627,8 +627,10 @@ std::optional<BlockSpec> pottedPlant(std::string_view javaName) {
   std::string plant(javaName.substr(kPotted.size()));
   if (plant.ends_with("azalea_bush")) plant.resize(plant.size() - 5);
   // As in the hand: a sapling not grown yet, bamboo without leaves.
-  const auto c = javaToBedrock({"minecraft:" + plant,
-                                {{"age", "0"}, {"stage", "0"}, {"leaves", "none"}, {"hanging", "false"}, {"waterlogged", "false"}}});
+  const JavaBlock java{"minecraft:" + plant,
+                       {{"age", "0"}, {"stage", "0"}, {"leaves", "none"}, {"hanging", "false"}, {"waterlogged", "false"}}};
+  auto c = javaToBedrock(java);
+  if (!c) c = newerJavaBlock(java);
   return c ? std::optional(c->block) : std::nullopt;
 }
 

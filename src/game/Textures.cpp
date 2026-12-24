@@ -77,6 +77,7 @@ struct Library {
     FileRef ref;
   };
   std::vector<PackEntry> archived;
+  std::vector<PackFile> texts; // Chinese language files out of a .brarchive
 };
 
 std::mutex gMutex;
@@ -290,6 +291,8 @@ void load(Library &lib) {
         auto [pack, path] = packPath(folder + "/" + e.name);
         for (const char *top : {"textures/", "models/", "entity/"})
           if (e.name.rfind(top, 0) == 0) path = e.name;
+        if (e.name.ends_with("zh_CN.lang") && e.offset <= data->size() && e.size <= data->size() - e.offset)
+          lib.texts.push_back({pack, path, {data->begin() + std::ptrdiff_t(e.offset), data->begin() + std::ptrdiff_t(e.offset + e.size)}});
         const bool image = isImage(e.name), model = isModelJson(path);
         if (!image && !model) continue;
         FileRef ref{int(z), name + "/" + e.name};
@@ -1006,6 +1009,20 @@ std::vector<PackFile> packFiles(const std::function<bool(const std::string &path
     if ((e.pack.empty() || e.pack.rfind("vanilla", 0) == 0) && !isImage(e.path) && want(e.path))
       if (auto data = readRef(gLib, e.ref)) out.push_back({e.pack, e.path, std::move(*data)});
   std::stable_sort(out.begin(), out.end(), [](const PackFile &a, const PackFile &b) { return packBefore(a.pack, b.pack); });
+  return out;
+}
+
+std::vector<std::string> packTexts(const std::string &path) {
+  std::lock_guard lock(gMutex);
+  ensureLoaded();
+  std::vector<std::string> out;
+  for (const auto &[z, prefix] : gLib.packs) // newest overlay first
+    if (auto data = gLib.zips[z].read(prefix + path)) out.emplace_back(data->begin(), data->end());
+  auto texts = gLib.texts;
+  std::stable_sort(texts.begin(), texts.end(), [](const PackFile &a, const PackFile &b) { return packBefore(b.pack, a.pack); });
+  for (const auto &t : texts)
+    if (t.path.ends_with(fs::path(path).filename().string())) out.emplace_back(t.data.begin(), t.data.end());
+  gLib.report += path + ": " + std::to_string(out.size()) + " 个\n";
   return out;
 }
 

@@ -3638,17 +3638,18 @@ private:
         nextInputInstall = steady_clock::now() + seconds(2);
       }
       if (hooked && !easyDone) {
-        bool want;
+        bool want, alerts; // alerts: only for what the player clicked, so they need the hook as well
         {
           std::lock_guard lock(mMutex);
           want = mSettings.easyPlace || (mSettings.printer && mSettings.printerHand) || mSettings.noInteract ||
                  mSettings.placeRestrict != 0;
+          alerts = mSettings.errorAlert;
         }
-        if (want) { // hooked only when used
+        if (want || alerts) { // hooked only when used
           std::string status;
           easyDone = game::easy::install(status);
           mSelf.getLogger().info("Easy place: {}", status);
-          if (status.find("用不了") != std::string::npos) notice(status);
+          if (want && status.find("用不了") != std::string::npos) notice(status);
         }
       }
       if (easyDone) game::easy::workerUpdate();
@@ -7215,7 +7216,7 @@ private:
       what = "方向/状态不对：" + shortName(want.name);
     else if (before == CellStatus::Correct && c.status == CellStatus::Extra && want.isAir())
       what = "这里应是空气，放了 " + shortName(have.name);
-    if (what.empty()) return;
+    if (what.empty() || !game::easy::clickedLately({c.x, c.y, c.z})) return; // pushed by a piston, fallen, put by others
     what += "（" + std::to_string(c.x) + ", " + std::to_string(c.y) + ", " + std::to_string(c.z) + "  第 " +
             std::to_string(c.y - s.placement.origin.y) + " 层）";
     mAlerts.push_back({c.x, c.y, c.z, std::move(what), std::chrono::steady_clock::now()});

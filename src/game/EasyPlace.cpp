@@ -309,8 +309,25 @@ bool clientSide(void *player);
 const float *playerFloats(void *player, std::size_t off);
 void slotClicked(void *player);
 
+/** 玩家点过的那一格，和贴着点的那一面放下去的一格：clickedLately 用。写满了从头写。 */
+struct ClickedCell {
+  schematic::Vec3i cell;
+  Clock::time_point at{};
+};
+std::array<ClickedCell, 1024> gClicked;
+std::size_t gClickedNext = 0;
+
+void noteClicked(const BlockPos &pos, std::uint8_t face) {
+  static constexpr int kOut[6][3] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+  const auto now = Clock::now();
+  std::lock_guard lock(gMutex);
+  gClicked[gClickedNext++ % gClicked.size()] = {{pos.x, pos.y, pos.z}, now};
+  if (face < 6) gClicked[gClickedNext++ % gClicked.size()] = {{pos.x + kOut[face][0], pos.y + kOut[face][1], pos.z + kOut[face][2]}, now};
+}
+
 /** 原来的 buildBlock / continueBuildBlock（没有 hand 参数的版本不传它）。 */
 bool callBuild(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
+  noteClicked(*pos, face);
   const bool r = gB->noHand ? reinterpret_cast<BuildNoHandFn>(original(gBuildOrig))(gm, pos, face, sim)
                             : reinterpret_cast<BuildFn>(original(gBuildOrig))(gm, pos, face, hand, sim);
   if (hand == 0) slotClicked(*reinterpret_cast<void **>(reinterpret_cast<std::uintptr_t>(gm) + 8));
@@ -2564,6 +2581,13 @@ std::vector<schematic::Vec3i> recentlyPlaced(int ms) {
   for (const auto &[cell, at] : gPlaced)
     if (at >= from) out.push_back(cell);
   return out;
+}
+
+bool clickedLately(const schematic::Vec3i &cell) {
+  std::lock_guard lock(gMutex);
+  if (!gHooked) return true;
+  const auto from = Clock::now() - std::chrono::seconds(30);
+  return std::any_of(gClicked.begin(), gClicked.end(), [&](const ClickedCell &c) { return c.at >= from && c.cell == cell; });
 }
 
 std::string status() {

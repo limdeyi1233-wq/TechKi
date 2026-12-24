@@ -128,6 +128,12 @@ std::optional<Mark> lastMark();
  */
 std::vector<schematic::Vec3i> recentlyPlaced(int ms);
 
+/**
+ * 玩家自己最近（半分钟内）点着放过这一格没有：报错模式的提醒只说这些，活塞推来的、掉下来的、别人放的不说。
+ * 钩子没装上时不知道，都算点过。
+ */
+bool clickedLately(const schematic::Vec3i &cell);
+
 /** 一行状态：装上没有、改了几次、拦了几次。 */
 std::string status();
 

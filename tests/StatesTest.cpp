@@ -358,8 +358,9 @@ void testShapesTurn(int part, int parts) {
       auto turned = c->block;
       turned.states = schematic::transformStates(turned.states, t);
       const auto redrawn = render::blockShape(turned);
-      // 锁链交叉的两片各有一张图，转了会换过来，看不出来；书架镜像时书还在原来的格子里
-      const bool pictures = !c->block.name.ends_with("chain") && !(c->block.name.ends_with("chiseled_bookshelf") && (k & 12));
+      // 锁链交叉的两片各有一张图，转了会换过来，看不出来；书架镜像时书还在原来的格子里；红石线十字上的斑点不跟着转
+      const bool pictures = !c->block.name.ends_with("chain") && !c->block.name.ends_with("redstone_wire") &&
+                            !(c->block.name.ends_with("chiseled_bookshelf") && (k & 12));
       if (faces(drawn) != faces(redrawn) && outline(drawn, pictures) != outline(redrawn, pictures))
         wrong.try_emplace(c->block.name, std::string(line.substr(0, tab)) + " 转 " + std::to_string(k));
     }
@@ -530,6 +531,12 @@ void testJoins() {
   const auto trapdoor = [](int direction, int open) { return block("oak_trapdoor", {{"direction", direction}, {"open_bit", open}, {"upside_down_bit", 0}}); };
   CHECK(joins(Family::Fence, trapdoor(1, 1), -1, 0) && !joins(Family::Fence, trapdoor(1, 1), 1, 0) && !joins(Family::Fence, trapdoor(1, 0), -1, 0));
   CHECK(joins(Family::Pane, trapdoor(3, 1), 0, -1) && !joins(Family::Pane, trapdoor(2, 1), 0, -1));
+  // 绊线连绊线，和朝着它的绊线钩；紫颂茎连茎和花
+  const auto hook = [](int direction) { return block("tripwire_hook", {{"direction", direction}}); };
+  CHECK(joins(Family::Wire, block("trip_wire", {}), 1, 0) && !joins(Family::Wire, block("stone", {}), 1, 0));
+  CHECK(joins(Family::Wire, hook(0), 0, -1) && !joins(Family::Wire, hook(0), 0, 1) && !joins(Family::Wire, hook(0), -1, 0));
+  CHECK(joins(Family::Wire, hook(3), -1, 0) && joins(Family::Wire, hook(1), 1, 0) && joins(Family::Wire, hook(2), 0, 1));
+  CHECK(joins(Family::Chorus, block("chorus_flower", {}), 1, 0) && !joins(Family::Chorus, block("end_stone", {}), 1, 0));
   const auto shelf = block("oak_shelf", {{"minecraft:cardinal_direction", "west"s}});
   CHECK(joins(Family::Fence, shelf, -1, 0) && !joins(Family::Fence, shelf, 1, 0) && !joins(Family::Pane, shelf, 0, 1));
   CHECK(joins(Family::Pane, block("piston_arm_collision", {{"facing_direction", 2}}), 0, -1) &&
@@ -537,6 +544,43 @@ void testJoins() {
   CHECK(joins(Family::Fence, block("composter", {}), 1, 0) && joins(Family::Fence, block("glass", {}), 1, 0));
   for (const char *n : {"white_shulker_box", "undyed_shulker_box", "barrier", "powder_snow", "water", "light_block_15", "structure_block", "chorus_flower"})
     CHECK(!joins(Family::Fence, block(n, {}), 1, 0) && !joins(Family::Pane, block(n, {}), 1, 0));
+}
+
+/** 红石线伸向哪几边：和游戏自己的规则逐条对过（22295 种状态、一万五千种周围环境）。 */
+void testDust() {
+  using render::Reach;
+  using At = std::map<std::array<int, 3>, BlockSpec>;
+  const auto dust = block("redstone_wire", {{"redstone_signal", 0}}), stone = block("stone", {});
+  const auto reaches = [](const At &at) { // 北东南西各一个字：. 不连，s 平着连，u 往上爬
+    std::string out;
+    for (const auto r : render::dustReaches([&](int x, int y, int z) -> const BlockSpec * {
+           const auto it = at.find({x, y, z});
+           return it == at.end() ? nullptr : &it->second;
+         }))
+      out += r == Reach::Up ? 'u' : r == Reach::Side ? 's' : '.';
+    return out;
+  };
+  CHECK(render::reachesFromNeighbours(dust) && !render::reachesFromNeighbours(block("redstone_wire", {{"redstone_north", "none"s}})));
+  CHECK(reaches({}) == "ssss" && reaches({{{0, 0, -1}, stone}}) == "ssss"); // 单独一格：十字
+  CHECK(reaches({{{-1, 0, 0}, dust}}) == ".s.s" && reaches({{{0, 0, 1}, dust}}) == "s.s."); // 只连一边：直线
+  CHECK(reaches({{{-1, 0, 0}, dust}, {{0, 0, 1}, dust}}) == "..ss");
+  CHECK(reaches({{{1, 0, 0}, stone}, {{1, 1, 0}, dust}, {{0, 0, -1}, dust}}) == "su.."); // 爬上旁边的方块
+  CHECK(reaches({{{1, 0, 0}, stone}, {{1, 1, 0}, dust}, {{0, 0, -1}, dust}, {{0, 1, 0}, stone}}) == "s.s."); // 头顶压着就爬不上去
+  CHECK(reaches({{{1, 0, 0}, block("oak_slab", {{"minecraft:vertical_half", "top"s}})}, {{1, 1, 0}, dust}, {{0, 0, -1}, dust}}) == "ss..");
+  CHECK(reaches({{{1, -1, 0}, dust}, {{0, 0, -1}, dust}}) == "ss.." && reaches({{{1, 0, 0}, stone}, {{1, -1, 0}, dust}, {{0, 0, -1}, dust}}) == "s.s.");
+  const auto repeater = [](const char *way) { return block("unpowered_repeater", {{"minecraft:cardinal_direction", std::string(way)}}); };
+  CHECK(reaches({{{1, 0, 0}, repeater("west")}, {{0, 0, -1}, dust}}) == "ss.." && reaches({{{1, 0, 0}, repeater("north")}, {{0, 0, -1}, dust}}) == "s.s.");
+  const auto observer = [](const char *way) { return block("observer", {{"minecraft:facing_direction", std::string(way)}}); };
+  CHECK(reaches({{{1, 0, 0}, observer("east")}, {{0, 0, -1}, dust}}) == "ss.." && reaches({{{1, 0, 0}, observer("west")}, {{0, 0, -1}, dust}}) == "s.s.");
+  CHECK(reaches({{{1, 0, 0}, block("piston", {{"facing_direction", 5}})}, {{0, 0, -1}, dust}}) == "s.s." &&
+        reaches({{{1, 0, 0}, block("piston", {{"facing_direction", 4}})}, {{0, 0, -1}, dust}}) == "ss..");
+  // 画出来：直线用直线的图，拐角裁掉不连的两边，往上爬的另立一片
+  const auto line = render::dustShape({Reach::None, Reach::Side, Reach::None, Reach::Side});
+  CHECK(line.quads.size() == 1 && line.quads[0].tex == render::TexFace::Side);
+  const auto corner = render::dustShape({Reach::None, Reach::None, Reach::Side, Reach::Up});
+  CHECK(corner.quads.size() == 2 && corner.quads[0].tex == render::TexFace::Up && corner.quads[0].o.x == 0 && corner.quads[0].u.x == 11.0 / 16 &&
+        corner.quads[0].o.z == 5.0 / 16 && corner.quads[1].u.y == 1);
+  CHECK(render::dustShape({}).quads[0].u.x == 1); // 旧文件里没写往哪连，又没有周围可看：整个十字
 }
 
 /** 存的时候正按着的按钮、有人躺的床：放下去要是平常的样子，不然没有东西让它们松开。 */
@@ -689,6 +733,7 @@ int testBlockStates() {
   testEdgeGuard();
   testCornerShapes();
   testJoins();
+  testDust();
   return gFailed;
 }
 

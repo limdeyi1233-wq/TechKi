@@ -5385,7 +5385,7 @@ private:
     return *slot;
   }
 
-  /** Fences and panes: the shape with arms toward the structure's blocks around (x, y, z). False for others. */
+  /** Fences, panes, redstone dust: the shape with arms toward the structure's blocks around (x, y, z). False for others. */
   bool joinedShape(const Settings &s, const schematic::McStructure &st, int x, int y, int z, int palette,
                    render::Shape &out) {
     return joinedShapeFor(s.placement, st, paletteOf(st), x, y, z, palette, out);
@@ -5397,14 +5397,21 @@ private:
                              render::Shape &out) {
     const auto &spec = palette[std::size_t(index)];
     const auto fam = render::connectFamily(spec.name);
-    if (fam == render::Family::None) return false;
+    const bool dust = render::reachesFromNeighbours(spec);
+    if (fam == render::Family::None && !dust) return false;
     const auto &t = p.transform;
-    out = render::blockShape(spec, [&](int dx, int dz) {
+    const auto around = [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
       for (int i = 0; i < (t.rot & 3); i++) wx = -std::exchange(wz, wx);
-      const int j = expectedAtP(p, st, x + wx, y, z + wz);
-      return j >= 0 && std::size_t(j) < palette.size() && render::joins(fam, palette[std::size_t(j)], dx, dz);
-    });
+      const int j = expectedAtP(p, st, x + wx, y + dy, z + wz);
+      return j >= 0 && std::size_t(j) < palette.size() ? &palette[std::size_t(j)] : nullptr;
+    };
+    if (dust) out = render::dustShape(render::dustReaches(around));
+    else
+      out = render::blockShape(spec, [&](int dx, int dz) {
+        const auto *next = around(dx, 0, dz);
+        return next && render::joins(fam, *next, dx, dz);
+      });
     render::transformShape(out, t.mirrorX, t.mirrorZ, t.rot);
     return true;
   }

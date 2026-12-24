@@ -349,6 +349,34 @@ Shape fence(Family f, const ConnectFn &connects) {
   return boxes(list);
 }
 
+Shape chorusPlant(const ConnectFn &connects) {
+  std::vector<Box> list{{4, 0, 4, 12, 16, 12}};
+  if (connects && connects(0, -1)) list.push_back({4, 4, 0, 12, 12, 4});
+  if (connects && connects(0, 1)) list.push_back({4, 4, 12, 12, 12, 16});
+  if (connects && connects(-1, 0)) list.push_back({0, 4, 4, 4, 12, 12});
+  if (connects && connects(1, 0)) list.push_back({12, 4, 4, 16, 12, 12});
+  return boxes(list);
+}
+
+/** Threads from the middle to the sides it joins (alone: a cross), twice as wide as the game's, to be seen. */
+Shape tripWire(const BlockSpec &b, const ConnectFn &connects) {
+  Shape s;
+  const double y = (intState(b, "suspended_bit") ? 3.5 : 1.5) / 16;
+  const auto arm = [&](int dx, int dz) {
+    Quad q = flat(y, TexFace::Up);
+    q.o = {dx < 0 ? 0 : dx > 0 ? 0.5 : 7.0 / 16, y, dz < 0 ? 0 : dz > 0 ? 0.5 : 7.0 / 16};
+    q.u = {dx ? 0.5 : 0, 0, dz ? 0.5 : 0}, q.v = {dz ? 2.0 / 16 : 0, 0, dx ? 2.0 / 16 : 0};
+    q.t0u = dx + dz < 0 ? 0 : 0.5f, q.t1u = q.t0u + 0.5f, q.t1v = 0.25f;
+    s.quads.push_back(q);
+  };
+  constexpr int kDx[4] = {0, 1, 0, -1}, kDz[4] = {-1, 0, 1, 0};
+  for (int i = 0; i < 4 && connects; i++)
+    if (connects(kDx[i], kDz[i])) arm(kDx[i], kDz[i]);
+  if (s.quads.empty())
+    for (int i = 0; i < 4; i++) arm(kDx[i], kDz[i]);
+  return s;
+}
+
 /** Made for facing south, where its halves swing to when it opens. */
 Shape fenceGate(const BlockSpec &b) {
   const auto c = strState(b, "minecraft:cardinal_direction");
@@ -1237,7 +1265,6 @@ Shape smallShape(const BlockSpec &b, std::string_view n) {
     return s;
   }
   if (n == "azalea" || n == "flowering_azalea") return boxes({{0, 5, 0, 16, 16, 16}});
-  if (n == "chorus_plant") return boxes({{4, 0, 4, 12, 16, 12}});
   if (n.ends_with("_coral_wall_fan")) return wallFan(b);
   if (n == "calibrated_sculk_sensor") return calibratedSensor(b);
   if (n == "straw_bed") return strawBed(b);
@@ -1320,7 +1347,10 @@ Shape hopper(const BlockSpec &b) {
 } // namespace
 
 Family connectFamily(std::string_view name) {
-  if (!schematic::joinsSides(name)) return Family::None;
+  if (!schematic::joinsSides(name)) {
+    const auto n = shortName(name);
+    return n == "trip_wire" || n == "tripwire" ? Family::Wire : n == "chorus_plant" ? Family::Chorus : Family::None;
+  }
   return !name.ends_with("fence") ? Family::Pane : has(name, "nether_brick") ? Family::BrickFence : Family::Fence;
 }
 
@@ -1328,6 +1358,12 @@ bool joins(Family f, const BlockSpec &neighbour, int dx, int dz) {
   if (f == Family::None || neighbour.isAir() || neighbour.isVoid()) return false;
   const auto n = shortName(neighbour.name);
   if (connectFamily(neighbour.name) == f) return true;
+  if (f == Family::Chorus) return n == "chorus_flower";
+  if (f == Family::Wire) { // a hook that points to it
+    constexpr int kDx[4] = {0, 1, 0, -1}, kDz[4] = {-1, 0, 1, 0}; // the hook's direction: south, west, north, east; it is on the other side
+    const int d = intState(neighbour, "direction") & 3;
+    return n == "tripwire_hook" && kDx[d] == dx && kDz[d] == dz;
+  }
   const bool fence = f != Family::Pane;
   if (n.ends_with("fence_gate")) { // at its two ends, not through it
     const auto c = strState(neighbour, "minecraft:cardinal_direction");
@@ -1364,6 +1400,104 @@ bool joins(Family f, const BlockSpec &neighbour, int dx, int dz) {
       n.starts_with("light_block"))
     return false;
   return isFullCube(neighbour);
+}
+
+bool reachesFromNeighbours(const BlockSpec &b) {
+  return shortName(b.name) == "redstone_wire" && !b.states.contains("redstone_north");
+}
+
+namespace {
+
+/** Whether dust reaches out to this block, (dx, dz) from it, at its own height. */
+bool dustJoins(const BlockSpec &b, int dx, int dz) {
+  const auto n = shortName(b.name);
+  const auto c = strState(b, "minecraft:cardinal_direction");
+  if (n.ends_with("_repeater")) return (c.empty() ? (intState(b, "direction") & 1) != 0 : c == "east" || c == "west") == (dx != 0);
+  if (n == "observer") { // only to its back
+    const auto f = strState(b, "minecraft:facing_direction");
+    const int d = f == "north" ? 2 : f == "south" ? 3 : f == "west" ? 4 : f == "east" ? 5 : intState(b, "facing_direction");
+    return d == 2 ? dz < 0 : d == 3 ? dz > 0 : d == 4 ? dx < 0 : d == 5 && dx > 0;
+  }
+  if (n == "piston" || n == "sticky_piston") { // not to the front; its sides are the other way round
+    const int d = intState(b, "facing_direction");
+    return !(d == 2 ? dz < 0 : d == 3 ? dz > 0 : d == 4 ? dx < 0 : d == 5 && dx > 0);
+  }
+  for (const std::string_view k : {"redstone_wire", "redstone_block", "lever", "detector_rail", "target", "lectern", "trapped_chest",
+                                   "tripwire_hook", "bell", "jukebox"})
+    if (n == k) return true;
+  return n.ends_with("_button") || n.ends_with("_pressure_plate") || n.ends_with("redstone_torch") || n.ends_with("_comparator") ||
+         n.ends_with("lightning_rod") || n.ends_with("sculk_sensor") || n.starts_with("daylight_detector");
+}
+
+/** Blocks that part the dust on them from the dust below, and above from beside. */
+bool dustSolid(const BlockSpec &b) {
+  const auto n = shortName(b.name);
+  for (const std::string_view k : {"barrier", "mangrove_roots", "mob_spawner", "slime", "trial_spawner", "vault", "honey_block"})
+    if (n == k) return true;
+  for (const std::string_view k : {"barrel", "jukebox", "observer", "piston", "sticky_piston", "redstone_block", "sea_lantern", "target",
+                                   "border_block", "chalkboard", "moving_block", "invisible_bedrock", "structure_block",
+                                   "compound_creator", "element_constructor", "lab_table", "material_reducer", "disc_press"})
+    if (n == k) return false;
+  return !n.ends_with("shulker_box") && !n.ends_with("tnt") && fillOf(b) == Fill::Full;
+}
+
+/** Whether the side of this block toward the dust is whole: it is drawn up there to dust on top. */
+bool dustClimbs(const BlockSpec &b, int dx, int dz) {
+  if (!shortName(b.name).ends_with("_stairs")) return isFullCube(b);
+  constexpr int kDx[4] = {1, -1, 0, 0}, kDz[4] = {0, 0, 1, -1}; // weirdo_direction: high in the east, west, south, north
+  const int d = intState(b, "weirdo_direction") & 3;
+  return kDx[d] == -dx && kDz[d] == -dz;
+}
+
+} // namespace
+
+Reaches dustReaches(const std::function<const BlockSpec *(int dx, int dy, int dz)> &around) {
+  constexpr int kDx[4] = {0, 1, 0, -1}, kDz[4] = {-1, 0, 1, 0};
+  const auto dust = [&](int dx, int dy, int dz) {
+    const auto *b = around(dx, dy, dz);
+    return b && shortName(b->name) == "redstone_wire";
+  };
+  const auto *above = around(0, 1, 0);
+  const bool open = !above || !dustSolid(*above);
+  Reaches r{};
+  int count = 0;
+  for (std::size_t i = 0; i < 4; i++) {
+    const int dx = kDx[i], dz = kDz[i];
+    const auto *b = around(dx, 0, dz);
+    if (open && b && dust(dx, 1, dz)) r[i] = dustClimbs(*b, dx, dz) ? Reach::Up : Reach::Side;
+    else if ((b && dustJoins(*b, dx, dz)) || ((!b || !dustSolid(*b)) && dust(dx, -1, dz))) r[i] = Reach::Side;
+    count += r[i] != Reach::None;
+  }
+  // Alone it is a cross, and with one side to reach out to a line.
+  for (std::size_t i = 0; i < 4 && count < 2; i++)
+    if (r[i] == Reach::None && (count == 0 || r[i ^ 2] != Reach::None)) r[i] = Reach::Side;
+  return r;
+}
+
+Shape dustShape(const Reaches &reaches) {
+  Shape s;
+  const auto has = [&](std::size_t i) { return reaches[i] != Reach::None; };
+  const bool alongX = has(1) || has(3), alongZ = has(0) || has(2);
+  Quad q = flat(1.0 / 16, TexFace::Up); // the cross
+  if (alongX != alongZ) {               // the line, which the texture has along x
+    q.tex = TexFace::Side;
+    if (alongZ) q.u = {0, 0, 1}, q.v = {1, 0, 0};
+  } else if (alongX) { // without the arms to the sides it does not reach out to (none at all: a whole cross)
+    const double x0 = has(3) ? 0 : 5, x1 = has(1) ? 16 : 11, z0 = has(0) ? 0 : 5, z1 = has(2) ? 16 : 11;
+    q.o = {x0 / 16, q.o.y, z0 / 16}, q.u = {(x1 - x0) / 16, 0, 0}, q.v = {0, 0, (z1 - z0) / 16};
+    q.t0u = float(x0 / 16), q.t1u = float(x1 / 16), q.t0v = float(z0 / 16), q.t1v = float(z1 / 16);
+  }
+  s.quads.push_back(q);
+  constexpr int kWall[4] = {0, 3, 1, 2}; // wallQuad's north, east, south, west
+  for (std::size_t i = 0; i < 4; i++)
+    if (reaches[i] == Reach::Up) { // the line, standing: its length goes up
+      Quad w = wallQuad(kWall[i]);
+      const Vec3 across = w.u;
+      w.o = {w.o.x, 0, w.o.z}, w.u = {0, 1, 0}, w.v = across;
+      w.tex = TexFace::Side;
+      s.quads.push_back(w);
+    }
+  return s;
 }
 
 /** Kinds whose name says it, whatever they are drawn as; none: their shape does. */
@@ -1508,7 +1642,7 @@ std::optional<Standing::Part> ownPart(const BlockSpec &b, std::string_view n) {
 } // namespace
 
 bool armsFromNeighbours(const BlockSpec &b) {
-  return connectFamily(b.name) != Family::None && b.states.find("minecraft:connection_north") == b.states.end();
+  return schematic::joinsSides(b.name) && b.states.find("minecraft:connection_north") == b.states.end();
 }
 
 Standing standingOn(const BlockSpec &b, unsigned arms) {
@@ -1516,9 +1650,9 @@ Standing standingOn(const BlockSpec &b, unsigned arms) {
   if ((n.ends_with("fence_gate") && intState(b, "open_bit")) || fillOf(b) == Fill::None || n.ends_with("water") || n.ends_with("lava") ||
       n.ends_with("_door") || n == "bubble_column" || n == "powder_snow" || n == "ladder")
     return {};
-  if (const auto family = connectFamily(b.name); family != Family::None) {
+  if (schematic::joinsSides(b.name)) {
     const unsigned to = armsFromNeighbours(b) ? arms : armsIn(b, "minecraft:connection_");
-    return family == Family::Pane ? onPane(to) : onFence(to);
+    return connectFamily(b.name) == Family::Pane ? onPane(to) : onFence(to);
   }
   if (n.ends_with("_wall")) return onWall(armsIn(b, "wall_connection_type_"), intState(b, "wall_post_bit") != 0);
   Standing s;
@@ -1559,7 +1693,8 @@ namespace {
 
 Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connects) {
   if (isRailName(n)) return rail(b, n);
-  if (const auto f = connectFamily(b.name); f != Family::None) return fence(f, connects);
+  if (const auto f = connectFamily(b.name); f != Family::None)
+    return f == Family::Wire ? tripWire(b, connects) : f == Family::Chorus ? chorusPlant(connects) : fence(f, connects);
   if (Shape s = smallShape(b, n); !s.quads.empty()) return s;
   if (n.ends_with("_stairs")) return stairs(b);
   if (has(n, "slab") && !has(n, "double")) {
@@ -1613,10 +1748,14 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     return s;
   }
   if (n == "vine") return vine(b);
-  if (n == "redstone_wire" || n == "tripwire" || n == "trip_wire") {
-    Shape s;
-    s.quads.push_back(flat(1.0 / 16, TexFace::Up));
-    return s;
+  if (n == "redstone_wire") {
+    Reaches r{};
+    constexpr std::string_view kSides[4] = {"redstone_north", "redstone_east", "redstone_south", "redstone_west"};
+    for (std::size_t i = 0; i < 4; i++) {
+      const auto v = strState(b, kSides[i]);
+      r[i] = v == "up" ? Reach::Up : v == "side" ? Reach::Side : Reach::None;
+    }
+    return dustShape(r);
   }
   if (n == "waterlily" || n == "lily_pad" || n == "frog_spawn") {
     Shape s;

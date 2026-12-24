@@ -1,6 +1,7 @@
 // The shape of a block for the see-through ghost blocks: slabs, stairs, rails, plants… as textured quads.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string_view>
@@ -47,8 +48,8 @@ struct Shape {
   bool clear = false; // …but one sees through it (glass, leaves, ice…): it only hides others of these
 };
 
-/** Blocks joined to their neighbours by arms (fences, panes): their shape depends on the cells around. */
-enum class Family { None, Fence, BrickFence, Pane };
+/** Blocks joined to their neighbours by arms (fences, panes, trip wire, chorus plants): their shape depends on the cells around. */
+enum class Family { None, Fence, BrickFence, Pane, Wire, Chorus };
 Family connectFamily(std::string_view name);
 
 /** Whether a block is drawn as a whole cube (neighbouring fences join it, its neighbours hide faces). */
@@ -81,6 +82,16 @@ bool joins(Family f, const schematic::BlockSpec &neighbour, int dx, int dz);
 
 /** Side (dx, dz: one of the four horizontal neighbours, in the block's own frame) -> whether an arm goes there. */
 using ConnectFn = std::function<bool(int dx, int dz)>;
+
+/** How redstone dust reaches out to a side: not, along the floor, or up the block there as well. */
+enum class Reach : std::uint8_t { None, Side, Up };
+/** To the north, east, south and west. */
+using Reaches = std::array<Reach, 4>;
+/** Whether only the blocks around tell how this redstone dust reaches out: game versions without states for it. */
+bool reachesFromNeighbours(const schematic::BlockSpec &b);
+/** Those of redstone dust, worked out as the game does. around(dx, dy, dz): the block that far away, or null. */
+Reaches dustReaches(const std::function<const schematic::BlockSpec *(int dx, int dy, int dz)> &around);
+Shape dustShape(const Reaches &reaches);
 
 /** The block's shape in its own (structure) frame. */
 Shape blockShape(const schematic::BlockSpec &b, const ConnectFn &connects = {});

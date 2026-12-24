@@ -9,6 +9,7 @@
 
 #include "schematic/EasyPlace.h"
 #include "schematic/JavaBlocks.h"
+#include "schematic/Materials.h"
 
 namespace {
 
@@ -449,6 +450,56 @@ void farAway() {
   CHECK(d.action == Action::Block && d.why == Why::TooFar);
 }
 
+/** 刚放下、服务器那边可能已经改过的方块（Query::early）：先点别的、对着空气放；只有它能点时说一声早不早。 */
+void stillChanging() {
+  static const std::string kAirName = "minecraft:air", kStone = "minecraft:stone", kLog = "minecraft:oak_log";
+  static const StateMap kNoStates, kAcross = {{"pillar_axis", std::string("x")}};
+  const std::vector<BlockSpec> pal = {block("planks"), block("stone_button", {{"facing_direction", 5}}),
+                                      block("oak_log", {{"pillar_axis", std::string("y")}}), block("air")};
+  int what = 0;
+  const ExpectedFn expected = [&](int x, int y, int z) { return x || y || z ? -1 : what; };
+  bool floor = true;
+  const WorldFn world = [&](int x, int y, int z) -> WorldBlock {
+    if (x == -1 && y == 0 && z == 0) return {&kLog, &kAcross}; // 西边是刚放的原木
+    return {floor && y == -1 ? &kStone : &kAirName, &kNoStates};
+  };
+  Query q;
+  q.held = "minecraft:planks";
+  q.ray = {{0, 0, 0}};
+  q.hitBlock = true, q.hit = {-1, 0, 0}, q.hitFace = 5; // 对着它
+  auto d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0} && !d.click.early);
+  bool changing = true;
+  q.early = [&](const Vec3i &c) { return changing && c == Vec3i{-1, 0, 0}; };
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{0, -1, 0} && !d.click.early); // 地上那块不会变
+  floor = false, q.airPlace = true;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.air && !d.click.early); // 直接放在这一格
+  q.canFix = false; // 别人的服务器上：旁边有能点的就不对着空气放，等它
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0} && d.click.early);
+  changing = false;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0} && !d.click.early);
+  changing = true, q.canFix = true, q.airPlace = false;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0} && d.click.early);
+  // 按钮要贴着它：等它，不改贴地上
+  floor = true, what = 1, q.held = "minecraft:stone_button", q.canFix = false;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{-1, 0, 0} && d.click.early);
+  // 放下后能改方向的：不等，贴着地放了再改
+  what = 2, q.held = "minecraft:oak_log", q.canFix = true;
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.click.support == Vec3i{0, -1, 0} && !d.click.early);
+  // 射线没穿过、旁边差一点的：先放不用等的；都要等时才给等的
+  q.tolerance = 0.5f, q.hitBlock = false, q.ray = {{0, 2, 3}, {0, 1, 0}, {0, 0, 0}};
+  what = 0, q.held = "minecraft:planks";
+  d = decide(q, pal, expected, world);
+  CHECK(d.action == Action::Redirect && d.target == Vec3i{0, 0, 0});
+}
+
 /** 按着扫过去会点开的：箱子、活板门、拉杆；蹲着、「站立不互动」、不是朝着打开的那一面，就只是往旁边放。 */
 void openings() {
   static const std::string kChest = "minecraft:chest", kStone = "minecraft:stone", kTrap = "minecraft:cherry_trapdoor";
@@ -568,6 +619,100 @@ void chains() {
   CHECK(decide(q, pal, expected, world).action == Action::Redirect);
 }
 
+/**
+ * 一节接一节长的、长在水里浮在水上的、没东西托着就掉的、放进水里的。收不收是在电脑上跑 1.26.66 自己的代码问来的。
+ */
+void plants() {
+  using Cells = std::vector<std::pair<Vec3i, BlockSpec>>;
+  bool sneaking = false;
+  Why why = Why::None;
+  const auto click = [&](const BlockSpec &want, const Cells &cells, bool air = true) {
+    const WorldFn world = [&](int x, int y, int z) -> WorldBlock {
+      static const BlockSpec kNothing{"minecraft:air", {}};
+      for (const auto &[at, b] : cells)
+        if (at == Vec3i{x, y, z}) return {&b.name, &b.states};
+      return {&kNothing.name, &kNothing.states};
+    };
+    Query q;
+    q.airPlace = air, q.sneaking = sneaking;
+    q.held = heldItemFor(want).first;
+    q.ray = {{0, 0, 0}};
+    why = decide(q, {want}, [](int x, int y, int z) { return x || y || z ? -1 : 0; }, world).why;
+    return clickInto(q, want, {0, 0, 0}, world);
+  };
+  const auto on = [](const std::optional<Click> &c, const Vec3i &support, int face) {
+    return c && !c->air && c->support == support && c->face == face;
+  };
+  const Vec3i own{0, 0, 0}, under{0, -1, 0}, over{0, 1, 0}, west{-1, 0, 0};
+  const auto water = [](int depth) { return block("water", {{"liquid_depth", depth}}); };
+
+  const auto kelp = block("kelp", {{"kelp_age", 4}});
+  CHECK(on(click(kelp, {{own, water(0)}, {under, block("sand")}}), under, 1));
+  CHECK(on(click(kelp, {{own, water(0)}, {under, kelp}}), under, 1));
+  CHECK(on(click(kelp, {{own, water(8)}, {under, kelp}}), under, 1)); // 往下掉的水里也长
+  CHECK((!click(kelp, {{own, water(3)}, {under, kelp}}) && why == Why::Dry));
+  CHECK((!click(kelp, {{under, block("sand")}}) && why == Why::Dry));
+  for (const char *n : {"reeds", "cactus", "twisting_vines"}) CHECK(on(click(block(n), {{under, block(n)}}), under, 1));
+  CHECK(on(click(block("bamboo"), {{under, block("bamboo_sapling")}}), under, 1));
+  CHECK(on(click(block("weeping_vines"), {{over, block("weeping_vines")}}), over, 0));
+  CHECK((!click(block("weeping_vines"), {{under, block("stone")}}) && why == Why::NoCeiling));
+  const auto vine = block("cave_vines", {{"growing_plant_age", 3}}), berries = block("cave_vines_head_with_berries");
+  CHECK(on(click(vine, {{over, vine}}), over, 0));
+  CHECK((!click(vine, {{over, berries}}) && why == Why::Sneak)); // 站着点，浆果就摘下来了
+  sneaking = true;
+  CHECK(on(click(vine, {{over, berries}}), over, 0));
+  sneaking = false;
+
+  for (const char *n : {"waterlily", "frog_spawn"}) { // 只能点水面，对着空气点不行
+    CHECK(on(click(block(n), {{under, water(0)}}), under, 1));
+    CHECK((!click(block(n), {{under, water(1)}}) && why == Why::Dry));
+    CHECK((!click(block(n), {{under, water(8)}}) && why == Why::Dry));
+    CHECK((!click(block(n), {}) && why == Why::Dry));
+  }
+  CHECK(on(click(block("waterlily"), {{under, block("ice")}}), under, 1));
+
+  const auto pole = [](int stability) { return block("scaffolding", {{"stability", stability}, {"stability_check", 0}}); };
+  CHECK((!click(pole(0), {}) && why == Why::NoFloor)); // 悬空放上去就掉了
+  CHECK(on(click(pole(0), {{under, block("stone")}}, false), under, 1));
+  CHECK(on(click(pole(0), {{under, pole(0)}, {west, block("stone")}}, false), under, 1));
+  CHECK(on(click(pole(3), {{west, pole(2)}}, false), west, 5));
+  CHECK((!click(pole(7), {{west, pole(6)}}) && why == Why::NoFloor)); // 离立着的那根太远
+  CHECK(on(click(pole(0), {{over, pole(1)}, {under, block("stone")}}, false), under, 1)); // 点上面那个的底面，会加到最顶上
+  CHECK((!click(block("chorus_flower"), {}) && why == Why::NoFloor));
+  CHECK(on(click(block("chorus_plant"), {{under, block("chorus_plant")}}), under, 1));
+
+  for (const char *n : {"sand", "white_concrete_powder", "anvil"}) {
+    CHECK((!click(block(n), {{west, block("stone")}}) && why == Why::NoFloor)); // 放得上，马上就掉了
+    CHECK(click(block(n), {{under, block("stone")}}).has_value());
+  }
+
+  // 静止的水里：先点旁边的方块，没有就点这格水；流着的水两边看到的常常不一样，不点
+  const auto dry = click(block("planks"), {{own, water(0)}}), beside = click(block("planks"), {{own, water(0)}, {west, block("stone")}});
+  CHECK((dry && dry->air && on(beside, west, 5)));
+  CHECK((!click(block("planks"), {{own, water(0)}}, false) && !click(block("planks"), {{own, water(3)}})));
+  CHECK(on(click(block("planks"), {{own, water(3)}, {west, block("stone")}}), west, 5));
+}
+
+/** 水桶点着投影里要带水的台阶：水灌进它里面，不拦（点的那一面外面，投影里是空的）。 */
+void waterlogging() {
+  static const std::string kAirName = "minecraft:air", kSlab = "minecraft:oak_slab";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal = {block("oak_slab"), block("air")};
+  const ExpectedFn expected = [](int x, int y, int z) { return x || z || y < 0 || y > 1 ? -1 : y; };
+  bool there = true;
+  const WorldFn world = [&](int x, int y, int z) -> WorldBlock { return {there && !x && !y && !z ? &kSlab : &kAirName, &kNoStates}; };
+  Query q;
+  q.held = "minecraft:water_bucket";
+  q.hitBlock = true, q.hit = {0, 0, 0}, q.hitFace = 1;
+  CHECK((decide(q, pal, expected, world).action == Action::Block)); // 投影里它是干的：上面那格是空的，拦
+  q.wet = [](const Vec3i &c) { return c == Vec3i{0, 0, 0}; };
+  CHECK((decide(q, pal, expected, world).action == Action::Vanilla));
+  q.held = "minecraft:lava_bucket";
+  CHECK((decide(q, pal, expected, world).action == Action::Block));
+  q.held = "minecraft:water_bucket", there = false;
+  CHECK((decide(q, pal, expected, world).action != Action::Redirect)); // 台阶还没放
+}
+
 } // namespace
 
 int testPlaceRules() {
@@ -578,9 +723,12 @@ int testPlaceRules() {
   stances();
   crouching();
   farAway();
+  stillChanging();
   openings();
   turnedShelf();
   otherItem();
   chains();
+  plants();
+  waterlogging();
   return failures;
 }

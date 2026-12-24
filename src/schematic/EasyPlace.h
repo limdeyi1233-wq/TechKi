@@ -98,6 +98,7 @@ struct Click {
   bool air = false;  // 点的是目标格本身（空气）：游戏把方块放进被点的可替换格子里，当作点了顶面
   bool onto = false; // 点的是目标格里已经有的那块（第二层半砖、再加一根蜡烛）：叠上去
   int rest = 0;      // 这一下之后这格还差几个（双层半砖的第一块：1）
+  bool early = false; // 点的那块现在看到的可能不是服务器那边的样子（Query::early）：等它更新过来再点
 };
 
 /** 这一格现在要放什么。 */
@@ -134,6 +135,9 @@ struct Leans {
 };
 /** 投影在那一格要的方块；没有（空气、投影外面、不会放的）是 null。 */
 using Asked = std::function<const BlockSpec *(const Vec3i &)>;
+/** 下面空了会掉下去的：沙子、沙砾、混凝土粉末、铁砧、龙蛋。 */
+bool fallsDown(std::string_view name);
+
 /**
  * want 放在 at 要靠着哪几格，按一碰就会掉的算。floats（创造）：只算投影自己放了东西的那几格，本来就悬空的照样放；生存里掉下来就少一个，
  * 不管投影里有没有都要靠。沙子这类下面空着马上就掉，两种都要。
@@ -172,6 +176,7 @@ enum class Why : std::uint8_t {
   NoFace,      // 旁边没有能让方向放对的面，放好了也改不了（服务器上）：先在它哪一边放好方块
   Sneak,       // 能放对的那面是箱子、漏斗这类点了会打开的方块：要蹲下才贴得上
   TooFar,      // 能点的方块离人太远，服务器不收：走近一点
+  Dry,         // 长在水里、浮在水面上的（海带、睡莲），那里还没有静止的水（hint：哪一格）
 };
 
 /** 人站在哪、面朝哪边。 */
@@ -209,7 +214,7 @@ struct Decision {
   bool near = false;  // 射线没穿过要放的格子，放的是射线旁边最近的那格（tolerance）
   /** 只差物品：手上换成 item 就能放。 */
   [[nodiscard]] bool wantsItem() const { return palette >= 0 && why == Why::WrongItem; }
-  std::string hint;   // Stand：该怎么站（「面朝北」）；NoFace：哪一边要先有方块
+  std::string hint;   // Stand：该怎么站（「面朝北」）；NoFace：哪一边要先有方块；Dry：哪一格要有水
   // WaitSupport：先放这一格（它要贴着的、投影里还空着的那格），放好后这格就能一次放对
   bool hasFirst = false;
   Vec3i first;
@@ -252,6 +257,11 @@ struct Query {
   float range = 0;
   // 单人：放下后方向马上会被改对的方块，改完的样子（没有就空的）。点到的时候可能已经改过了，两种样子都点不开的面才点
   std::function<WorldBlock(int, int, int)> turned;
+  // 这块刚放下，服务器那边可能已经改过了（改方向、栅栏接起来），这边还没收到：点击里带着点的方块和它的状态，对不上就被
+  // 退回。先点别的、对着空气放；只有它能点时照样给出来，写上 Click::early
+  std::function<bool(const Vec3i &)> early;
+  // 投影里这格的方块要带水：水桶点在它上面，水是灌进它里面的（不是点的那一面外面），照原样倒
+  std::function<bool(const Vec3i &)> wet;
 };
 
 /** 床脚（投影里的）要人面朝的方向（面号 2..5），不是床脚 -1。 */

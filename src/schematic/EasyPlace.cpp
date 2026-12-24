@@ -169,6 +169,7 @@ Fit fitOf(const BlockSpec &want) {
   if (n == "fire" || n == "soul_fire" || isPlanted(n)) return {kFloor, kFloor, 0};
   if (isDoorName(n)) return {kFloor, needsFloor(want) ? kFloor : std::uint8_t(0), kFloor};
   if (n == "conduit") return {kFloor, kFloor, kFloor};
+  if (n == "waterlily" || n == "frog_spawn") return {0x3f, kFloor, 0}; // 浮在水上：点水面（clickAmong 把下面的水当作有东西）
   if (hangsOnly(n)) return n.starts_with("cave_vines") ? Fit{kCeiling, kCeiling, 0} : Fit{0x3f, kCeiling, kCeiling};
   if (standsOrHangs(n)) // 没有另一边的方块也能先放再改，不过改好了没东西挂着，一碰就掉：一样不放
     return numState(want, "hanging").value_or(0) ? Fit{0x3f, kCeiling, kCeiling} : Fit{0x3f, kFloor, kFloor};
@@ -183,7 +184,7 @@ Fit fitOf(const BlockSpec &want) {
   if (n.ends_with("button") || n == "lever" || n == "frame" || n == "glow_frame" || n == "bell" ||
       want.states.count("minecraft:block_face"))
     return {0x3f, 0, kFloor};
-  if (needsFloor(want)) return {0x3f, kFloor, kFloor};
+  if (needsFloor(want) || fallsDown(n)) return {0x3f, kFloor, kFloor}; // 沙子放得上，不过马上就掉走了
   return {};
 }
 
@@ -211,7 +212,7 @@ bool isInteractive(std::string_view name) {
     if (n.find(p) != std::string_view::npos) return true;
   for (auto k : kNames)
     if (n == k) return true;
-  return n.ends_with("campfire") || n.ends_with("_shelf");
+  return n.ends_with("campfire") || n.ends_with("_shelf") || n.ends_with("_with_berries"); // 洞穴藤蔓上的发光浆果：摘下来
 }
 
 bool reactsTo(const WorldBlock &b, int face) {
@@ -508,13 +509,13 @@ std::optional<Click> chooseClick(const BlockSpec &want, const Vec3i &target,
   return std::nullopt;
 }
 
-namespace {
-
-/** 下面空了会掉下去的：沙子、沙砾、混凝土粉末、铁砧、龙蛋。 */
-bool falls(std::string_view n) {
+bool fallsDown(std::string_view name) {
+  const auto n = shortOf(name);
   return n == "sand" || n == "red_sand" || n == "gravel" || n == "suspicious_sand" || n == "suspicious_gravel" ||
          n.ends_with("concrete_powder") || n.ends_with("anvil") || n == "dragon_egg";
 }
+
+namespace {
 
 /** 一格连一格搭出去的：下面有东西，或者旁边有同一种（紫颂花靠紫颂植株）。别的方块空。 */
 std::string_view spreadsFrom(std::string_view n) {
@@ -525,7 +526,7 @@ std::string_view spreadsFrom(std::string_view n) {
 
 Leans leansOn(const BlockSpec &want, const Vec3i &at, const Asked &asked, bool floats) {
   const auto n = shortOf(want.name);
-  if (falls(n)) return {0, bit(1)};
+  if (fallsDown(n)) return {0, bit(1)};
   if (n == "end_rod" || n.ends_with("lightning_rod")) return {}; // 方向跟着点的面，不过悬空也站得住
   const auto beside = spreadsFrom(n);
   Leans l;
@@ -750,11 +751,67 @@ bool tooFar(const Query &q, const Vec3i &c) {
   return q.range > 0 && dx * dx + dy * dy + dz * dz > double(q.range) * q.range;
 }
 
-std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3i &target, const WorldFn &world,
-                               int preferFace) {
+namespace {
+
+/** 一节接一节长的：拿着它点同一种的那一节朝外的面，就接在后面（海带、甘蔗、仙人掌、竹子往上，垂泪藤、洞穴藤蔓往下）。 */
+bool growsOn(std::string_view want, std::string_view there, int face) {
+  if (face == 0)
+    return (want == there && (want == "weeping_vines" || want == "pale_hanging_moss")) ||
+           (want.starts_with("cave_vines") && there.starts_with("cave_vines"));
+  return face == 1 && ((want == there && (want == "kelp" || want == "reeds" || want == "cactus" || want == "twisting_vines")) ||
+                       (want == "bamboo" && (there == want || there == "bamboo_sapling")) ||
+                       (want.starts_with("chorus_") && there == "chorus_plant"));
+}
+
+/** 这格水、岩浆多浅：0 是静止的一整格，8 以上是往下掉的；不知道的当 0，不是液体 -1。 */
+int liquidDepth(const WorldBlock &b) {
+  if (!b || liquidFamily(*b).empty()) return -1;
+  if (!b.states) return 0;
+  const auto it = b.states->find("liquid_depth");
+  const auto *depth = it == b.states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+  return depth ? *depth : 0;
+}
+
+/** 静止的一格水；under：睡莲下面的（往下掉的水不算，海带长在里面可以）。照 1.26.66 自己的代码核对过。 */
+bool stillWater(const WorldBlock &b, bool under) {
+  if (!b || liquidFamily(*b) != "water" || shortOf(*b) == "bubble_column") return false;
+  const int depth = liquidDepth(b);
+  return depth == 0 || (!under && depth >= 8);
+}
+
+/** 脚手架、紫颂植物搭出去的（spreadsFrom）：下面有东西，或者旁边有同一种，不然放上去就掉了、断了。没读到的当作有。 */
+bool spreadHolds(std::string_view name, const Vec3i &t, const WorldFn &world) {
+  const auto from = spreadsFrom(name);
+  if (from.empty()) return true;
+  const auto under = world(t.x, t.y - 1, t.z);
+  if (!under || !isReplaceable(*under, under.states)) return true;
+  for (int f = 2; f < 6; f++) {
+    const auto b = world(t.x + kFaceDir[f][0], t.y, t.z + kFaceDir[f][2]);
+    if (!b || shortOf(*b) != from) continue;
+    const auto it = b.states ? b.states->find("stability") : StateMap::const_iterator{};
+    const auto *far = !b.states || it == b.states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+    if (!far || *far < 6) return true; // 脚手架离立着的那根最多六格
+  }
+  return false;
+}
+
+/** 海带、海草要长在水里，睡莲、青蛙卵要浮在水上：那里没有静止的水。下面是方块的（冰、带水的方块）看不出来，让游戏定。 */
+bool tooDry(const BlockSpec &want, const Vec3i &t, const WorldFn &world) {
+  const auto cells = waterCells(want.name);
+  if (cells.size() != 1) return false; // 甘蔗、珊瑚：旁边带水的方块看不出来
+  const bool under = cells[0].y < 0;
+  const auto b = world(t.x + cells[0].x, t.y + cells[0].y, t.z + cells[0].z);
+  return b && !stillWater(b, under) && !(under && !isReplaceable(*b, b.states));
+}
+
+/** settled：不点「刚放下、服务器那边可能已经改过」的（Query::early）。 */
+std::optional<Click> clickAmong(const Query &q, const BlockSpec &want, const Vec3i &target, const WorldFn &world,
+                                int preferFace, bool settled) {
   const auto there = world(target.x, target.y, target.z);
   const auto need = needAt(want, there, q.held, q.creative);
-  if (need.item.empty()) return std::nullopt;
+  const auto name = shortOf(want.name);
+  if (need.item.empty() || tooDry(want, target, world) || !spreadHolds(name, target, world)) return std::nullopt;
+  const bool floats = name == "waterlily" || name == "frog_spawn";
   auto avoided = [&](const Vec3i &c) { return tooFar(q, c) || std::find(q.avoid.begin(), q.avoid.end(), c) != q.avoid.end(); };
   // 单层半砖空着的那一面，拿着同样的半砖点会把它变成双层，放不到外面那格（上下半马上会被改过来的，改完的样子也算）
   auto merges = [&](int x, int y, int z, int face) {
@@ -766,13 +823,17 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
     int face = -1; // 点的是它朝着目标格的那一面
     for (int f = 0; f < 6; f++)
       if (x + kFaceDir[f][0] == target.x && y + kFaceDir[f][1] == target.y && z + kFaceDir[f][2] == target.z) face = f;
-    if (!b || !canSupport(*b)) return false;
+    if (!b) return false;
+    const auto n = shortOf(*b);
+    if (!canSupport(*b) && !growsOn(name, n, face) && !(floats && face == 1 && stillWater(b, true))) return false;
+    if (name == "scaffolding" && n == name && face == 0) return false; // 点脚手架的底面，会加到那一摞的顶上去
     if ((reactsTo(b, face) || (q.turned && reactsTo(q.turned(x, y, z), face))) && !sneaksOn(q, need.item, *b)) return false;
-    return !avoided({x, y, z}) && !(y < target.y && merges(x, y, z, 1)) && !(y > target.y && merges(x, y, z, 0));
+    return !avoided({x, y, z}) && !(y < target.y && merges(x, y, z, 1)) && !(y > target.y && merges(x, y, z, 0)) &&
+           !(settled && q.early({x, y, z}));
   };
   auto hasBlock = [&](int x, int y, int z) {
     const auto b = world(x, y, z);
-    return b && !isReplaceable(*b, b.states);
+    return b && (!isReplaceable(*b, b.states) || (floats && stillWater(b, true)));
   };
   std::optional<Click> c;
   if (const auto *key = sidesKey(shortOf(want.name))) { // 藤蔓、地衣：一次贴一边，只点还缺的那几边的墙
@@ -783,9 +844,15 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
     c = chooseClick(rest, target, canClick, preferFace);
     if (c && !c->exact) c.reset();
   } else if (!need.part) {
-    // 对着空气放：这格是水、岩浆时不行（点的是液体，服务器不收）；点过没留下的也不再这样放；下面是一样的下半砖时会并进去
-    const bool air = q.airPlace && !avoided(target) && liquidFamily(*there).empty() && !merges(target.x, target.y - 1, target.z, 1);
-    c = chooseClick(want, target, canClick, preferFace, air, hasBlock);
+    // 对着空气放：点过没留下的不再这样放；下面是一样的下半砖时会并进它里面。静止的水、岩浆里也行（点的是那格水），不过
+    // 先点旁边的方块；流着的不行：两边看到的深浅常常不一样，服务器会退回。
+    // 别人的服务器上旁边有方块能点时不这样放（有的反作弊不让）：宁可等一等
+    const int depth = liquidDepth(there);
+    const bool air = q.airPlace && !(settled && !q.canFix) && !avoided(target) && depth <= 0 &&
+                     !merges(target.x, target.y - 1, target.z, 1);
+    c = chooseClick(want, target, canClick, preferFace, air && depth < 0, hasBlock);
+    if (air && depth == 0 && !(c && c->exact))
+      if (const auto wet = chooseClick(want, target, canClick, preferFace, true, hasBlock); wet && (!c || wet->exact)) c = wet;
   } else if (!avoided(target)) { // 点这块自己
     c.emplace();
     c->support = target;
@@ -797,6 +864,18 @@ std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3
   }
   if (c) c->rest = need.left - 1;
   return c;
+}
+
+} // namespace
+
+std::optional<Click> clickInto(const Query &q, const BlockSpec &want, const Vec3i &target, const WorldFn &world,
+                               int preferFace) {
+  auto c = clickAmong(q, want, target, world, preferFace, bool(q.early));
+  if (!q.early || (c && (c->exact || (q.canFix && turnsLater(want, q.creative))))) return c;
+  auto soon = clickAmong(q, want, target, world, preferFace, false);
+  if (!soon || (c && !soon->exact)) return c; // 等了也不会更好
+  soon->early = !soon->air && !soon->onto && q.early(soon->support);
+  return soon;
 }
 
 bool leansThere(const BlockSpec &want, const Vec3i &t, const WorldFn &world) {
@@ -817,6 +896,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     return i >= 0 && std::size_t(i) < palette.size() && !palette[std::size_t(i)].isVoid() ? i : -1;
   };
   auto beyond = [](const Vec3i &c, int f) { return Vec3i{c.x + kFaceDir[f][0], c.y + kFaceDir[f][1], c.z + kFaceDir[f][2]}; };
+  // 水桶点着投影里要带水的那块（台阶、栅栏……）：水灌进它里面，不进别的格子
+  if (q.hitBlock && q.wet && shortOf(q.held) == "water_bucket" && q.wet(q.hit)) {
+    const auto b = world(q.hit.x, q.hit.y, q.hit.z);
+    if (b && !isReplaceable(*b, b.states)) return d;
+  }
   auto block = [&](Why why) {
     d.action = Action::Block;
     d.why = why;
@@ -824,6 +908,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   };
   // 放不下时为什么：要站在方块上、吊在方块下的，下面、上面还没有方块；不然就是旁边没有能贴着放的
   auto noPlace = [&](const BlockSpec &w, const Vec3i &t) {
+    if (tooDry(w, t, world)) {
+      d.hint = waterCells(w.name)[0].y < 0 ? "它下面" : "这一格";
+      return Why::Dry;
+    }
+    if (!spreadHolds(shortOf(w.name), t, world)) return Why::NoFloor;
     const Fit fit = fitOf(w);
     for (const int f : {1, 0}) {
       if (!(fit.needs >> f & 1)) continue;
@@ -845,6 +934,10 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       if (each(s, palette[std::size_t(i)])) return;
     }
   };
+  // 旁边哪格先放：过一会儿的事，不管现在点它早不早
+  std::optional<Query> later;
+  if (q.early) later.emplace(q), later->early = nullptr;
+  const Query &calm = later ? *later : q;
   // 方向放不对时先放哪一格：放好它，这格再放就对了。它自己也要先等别的（一排横着的原木）就一路找下去，找到现在就
   // 放得对的那格；互相等着的不算。要贴着的那格自己放不对、不过放好了能改（或者不拦放错的）：也先放它，这格就能放对
   std::vector<Vec3i> waiting;
@@ -855,7 +948,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
         eachPending(w, t, [&](const Vec3i &s, const BlockSpec &sw) {
           if (std::find(waiting.begin(), waiting.end(), s) != waiting.end()) return false;
           if (isInteractive(sw.name) && !sneaksOn(q, heldItemFor(w, q.creative).first, sw.name)) return false; // 放好了也点不了
-          const auto c = clickInto(q, sw, s, world);
+          const auto c = clickInto(calm, sw, s, world);
           if (c && c->exact && !c->air) first = s;
           else if (waiting.size() < 4) first = exactSoon(sw, s);
           if (!first && !last && c && !c->air && !fixable(w) && (fixable(sw) || !(q.protect || q.untapped))) last = s;
@@ -935,7 +1028,8 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   const bool faced = q.hitBlock && q.hitFace >= 0 && q.hitFace <= 5;
   // 点歪了：射线旁边最近的、放得下的那格（点的是投影里的、或点向空中时）
   if (q.tolerance > 0 && !q.ray.empty() &&
-      (!q.hitBlock || (faced && (at(q.hit) >= 0 || at(beyond(q.hit, q.hitFace)) >= 0))))
+      (!q.hitBlock || (faced && (at(q.hit) >= 0 || at(beyond(q.hit, q.hitFace)) >= 0)))) {
+    std::optional<Decision> soon; // 只能点刚放下的那块的：别的都放不了时才用
     for (const auto &[cell, i] : nearTargets(q, palette, expected, world)) {
       const auto &w = palette[std::size_t(i)];
       // 拿对了也放不下、放不对的跳过：不为它换物品（换完又不放，就照原版放到别处去了）
@@ -948,14 +1042,18 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       n.item = needAt(w, world(cell.x, cell.y, cell.z), q.held, q.creative).item;
       n.onRay = n.near = true;
       if (!fits(q.held, w, n.item)) { // 最近的那格要别的：和射线上的一样，换物品（自动换物品）或拦下
+        if (soon) break;
         n.why = Why::WrongItem;
         if (!q.redirectOnly && q.protect && !q.held.empty()) n.action = Action::Block;
         return n;
       }
       n.action = Action::Redirect;
       n.click = *c;
-      return n;
+      if (!c->early) return n;
+      if (!soon) soon = std::move(n);
     }
+    if (soon) return *soon;
+  }
 
   // 没有目标格：原版会放在点中方块的那一面外面。在投影里就看放得对不对。
   if (!faced || q.redirectOnly || !q.protect || q.held.empty()) return d;

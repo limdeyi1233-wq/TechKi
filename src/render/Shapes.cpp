@@ -637,6 +637,25 @@ bool isFrontBlock(std::string_view n) {
   return n.ends_with("copper_chest");
 }
 
+/**
+ * A chest, 14 wide and high, as its pictures show it: all of a side with the dark edge around. A double chest's half goes
+ * on to the side its other half is on, 15 wide, and has no edge there.
+ */
+Shape chestBox(int dx, int dz) {
+  Shape s = boxes({{dx < 0 ? 0 : 1, 0, dz < 0 ? 0 : 1, dx > 0 ? 16 : 15, 14, dz > 0 ? 16 : 15}});
+  const auto whole = [](float &from, float &to) {
+    if (from <= 0) from = 1.0f / 16, to = 1;
+    else if (to >= 1) from = 0, to = 15.0f / 16;
+    else from = 0, to = 1;
+  };
+  for (auto &q : s.quads) {
+    whole(q.t0u, q.t1u);
+    if (q.n.y != 0) whole(q.t0v, q.t1v);
+    else q.t0v = 0, q.t1v = 1;
+  }
+  return s;
+}
+
 /** Trapdoor direction: 0 east, 1 west, 2 south, 3 north (facing). Open: against the side away from it. */
 Shape trapdoor(const BlockSpec &b) {
   const bool open = intState(b, "open_bit"), over = intState(b, "upside_down_bit");
@@ -2275,7 +2294,7 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
     return h == 16 ? cube() : boxes({{0, 0, 0, 16, h, 16}});
   }
   if (n.ends_with("pressure_plate")) return boxes({{1, 0, 1, 15, 1, 15}});
-  if (n.ends_with("chest")) return boxes({{1, 0, 1, 15, 14, 15}});
+  if (n.ends_with("chest")) return chestBox(0, 0);
   if (n == "cake" || n.ends_with("_cake")) { // eaten from the west, where one sees inside then
     const int eaten = std::clamp(intState(b, "bite_counter"), 0, 6);
     Shape s = boxes({{1 + 2 * eaten, 0, 1, 15, 8, 15}});
@@ -2380,6 +2399,36 @@ Shape plainShape(const BlockSpec &b, std::string_view n, const ConnectFn &connec
 }
 
 } // namespace
+
+bool isPairedChest(std::string_view name) {
+  const auto n = shortName(name);
+  return n.ends_with("chest") && n != "ender_chest";
+}
+
+Shape chestHalf(const BlockSpec &b, int dx, int dz) {
+  const IVec front = facingOf(b);
+  if (std::abs(dx) + std::abs(dz) != 1 || front[0] * dx + front[2] * dz != 0 || front[1] != 0 || front == IVec{0, 0, 0})
+    return blockShape(b);
+  Shape s = chestBox(dx, dz);
+  orientTextures(s, b, shortName(b.name));
+  // The lock is where the halves meet: on each the two columns of the front's picture on this side of its middle, the lock
+  // with its shadow, from the third row to the eighth. The rest of the front is what the sides beside have.
+  for (auto &q : s.quads) {
+    if (q.tex != TexFace::Front) continue;
+    const bool right = q.t0u > 0; // the half to the right as one looks at the front
+    const double from = right ? 0 : 13.0 / 15, wide = 2.0 / 15, top = 2.0 / 16, high = 6.0 / 16, out = 0.05 / 16;
+    Quad lock = q;
+    lock.o = {q.o.x + q.u.x * from + q.v.x * top + q.n.x * out, q.o.y + q.u.y * from + q.v.y * top + q.n.y * out,
+              q.o.z + q.u.z * from + q.v.z * top + q.n.z * out};
+    lock.u = {q.u.x * wide, q.u.y * wide, q.u.z * wide}, lock.v = {q.v.x * high, q.v.y * high, q.v.z * high};
+    showPart(lock, right ? Patch{8, 2, 10, 8} : Patch{6, 2, 8, 8});
+    lock.twoSided = true; // no lines around it
+    q.tex = TexFace::Beside;
+    s.quads.push_back(lock);
+    break;
+  }
+  return s;
+}
 
 bool hiddenBy(const Quad &q, const Shape &neighbour) {
   if (!q.onSide) return false;

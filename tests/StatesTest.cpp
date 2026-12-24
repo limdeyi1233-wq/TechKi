@@ -676,6 +676,65 @@ std::set<render::TexFace> picturesIn(const render::Shape &s) {
   return out;
 }
 
+void testChests() {
+  using render::TexFace;
+  const auto facing = [](const char *name, const char *way) { return BlockSpec{std::string("minecraft:") + name, {{"minecraft:cardinal_direction", std::string(way)}}}; };
+  const auto wide = [](const render::Quad &q) { return std::abs(q.u.x) + std::abs(q.u.z); };
+  CHECK(render::isPairedChest("minecraft:chest") && render::isPairedChest("minecraft:waxed_oxidized_copper_chest") && !render::isPairedChest("minecraft:ender_chest") &&
+        !render::isPairedChest("minecraft:barrel"));
+  // 单个的：每面是整张贴图，四周的深色边都在
+  for (const auto &q : render::blockShape(facing("chest", "south")).quads) {
+    CHECK(q.t0u == 0 && q.t1u == 1 && q.t0v == 0 && q.t1v == 1 && q.onSide == (q.n.y < 0));
+  }
+  struct Case {
+    const char *way;
+    int dx, dz; // 正对着它看，右边那一半在哪边
+  };
+  for (const Case &c : {Case{"south", 1, 0}, Case{"north", -1, 0}, Case{"east", 0, -1}, Case{"west", 0, 1}}) {
+    const auto chest = facing("trapped_chest", c.way);
+    const auto left = render::chestHalf(chest, c.dx, c.dz), right = render::chestHalf(chest, -c.dx, -c.dz);
+    CHECK(left.quads.size() == 7 && right.quads.size() == 7);
+    // 中间那一面互相挡住；没有另一半时（已经放好了）照样是关着的箱子
+    for (const auto &[half, other, dx, dz] : {std::tuple(&left, &right, c.dx, c.dz), std::tuple(&right, &left, -c.dx, -c.dz)}) {
+      int seams = 0;
+      for (const auto &q : half->quads) {
+        const bool seam = std::lround(q.n.x) == dx && std::lround(q.n.z) == dz;
+        CHECK(q.onSide == (seam || q.n.y < 0)); // 底面贴着地
+        if (!seam) continue;
+        seams++;
+        CHECK(render::hiddenBy(q, *other));
+      }
+      CHECK(seams == 1);
+    }
+    // 锁一边一半，在正面、挨着中间；别的地方和侧面一样，朝外那头有深色边
+    for (const bool r : {false, true}) {
+      const auto &half = r ? right : left;
+      int locks = 0, fronts = 0;
+      const auto way = render::blockShape(chest);
+      render::Vec3 n{};
+      for (const auto &q : way.quads)
+        if (q.tex == TexFace::Front) n = q.n;
+      for (const auto &q : half.quads) {
+        if (std::lround(q.n.x) != std::lround(n.x) || std::lround(q.n.z) != std::lround(n.z) || q.n.y != 0) continue;
+        if (q.tex == TexFace::Front) {
+          locks++;
+          CHECK(q.twoSided && std::abs(wide(q) - 2.0 / 16) < 1e-9 && q.t0u == (r ? 8 : 6) / 16.0f && q.t1u == (r ? 10 : 8) / 16.0f);
+          // 从中间往外两格
+          const double middle = (q.o.x + q.u.x * (r ? 0 : 1) - 0.5) * c.dx * (r ? -1 : 1) + (q.o.z + q.u.z * (r ? 0 : 1) - 0.5) * c.dz * (r ? -1 : 1);
+          CHECK(std::abs(middle - 0.5) < 1e-9);
+        } else {
+          fronts++;
+          CHECK(q.tex == TexFace::Beside && std::abs(wide(q) - 15.0 / 16) < 1e-9 && q.t0u == (r ? 1 : 0) / 16.0f && q.t1u == (r ? 16 : 15) / 16.0f);
+        }
+      }
+      CHECK(locks == 1 && fronts == 1);
+    }
+    // 另一半不在旁边（坏文件）：当单个的画
+    CHECK(render::chestHalf(chest, c.dz, c.dx).quads.size() == 6 && render::chestHalf(chest, 0, 0).quads.size() == 6 && render::chestHalf(chest, 2, 0).quads.size() == 6);
+  }
+  CHECK(render::chestHalf({"minecraft:chest", {}}, 1, 0).quads.size() == 6);
+}
+
 void testShapesAsTheGame() { // 从游戏自己的画法里读出来的
   using render::TexFace;
   const auto wall = [](const char *n, const char *s, const char *w, const char *e, int post) {
@@ -877,6 +936,7 @@ int testBlockStates() {
   testJoins();
   testDust();
   testPictures();
+  testChests();
   testShapesAsTheGame();
   return gFailed;
 }

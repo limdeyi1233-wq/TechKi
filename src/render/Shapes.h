@@ -99,6 +99,11 @@ int growsTo(const schematic::BlockSpec &b);
 /** Such a plant's shape, with the next one that way: without a tip where it goes on. */
 Shape grownShape(const schematic::BlockSpec &b, const schematic::BlockSpec *next);
 
+/** Whether two of these side by side can be one double chest: not ender chests. */
+bool isPairedChest(std::string_view name);
+/** A chest whose other half is that way, in the frame of its states; a single one when that is not beside its front. */
+Shape chestHalf(const schematic::BlockSpec &b, int dx, int dz);
+
 /** The block's shape in its own (structure) frame. */
 Shape blockShape(const schematic::BlockSpec &b, const ConnectFn &connects = {});
 

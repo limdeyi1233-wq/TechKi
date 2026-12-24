@@ -5412,7 +5412,8 @@ private:
     const auto fam = render::connectFamily(spec.name);
     const bool dust = render::reachesFromNeighbours(spec);
     const int grows = render::growsTo(spec); // kelp, hanging vines: a tip only at the end of the column
-    if (fam == render::Family::None && !dust && !grows) return false;
+    const bool chest = render::isPairedChest(spec.name);
+    if (fam == render::Family::None && !dust && !grows && !chest) return false;
     const auto &t = p.transform;
     const auto around = [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
@@ -5420,7 +5421,15 @@ private:
       const int j = expectedAtP(p, st, x + wx, y + dy, z + wz);
       return j >= 0 && std::size_t(j) < palette.size() ? &palette[std::size_t(j)] : nullptr;
     };
-    if (dust) out = render::dustShape(render::dustReaches(around));
+    if (chest) { // a double one's half
+      const auto at = schematic::toLocal(x - p.origin.x, y - p.origin.y, z - p.origin.z, st.size, t);
+      const auto extra = at ? st.blockExtras.find(st.index(at->x, at->y, at->z)) : st.blockExtras.end();
+      if (extra == st.blockExtras.end()) return false;
+      const int dx = extra->second.pairDx, dz = extra->second.pairDz;
+      const auto *other = dx || dz ? around(dx, 0, dz) : nullptr; // the same block, facing the same way
+      if (!other || other->name != spec.name || other->states != spec.states) return false;
+      out = render::chestHalf(spec, dx, dz);
+    } else if (dust) out = render::dustShape(render::dustReaches(around));
     else if (grows) out = render::grownShape(spec, around(0, grows, 0));
     else
       out = render::blockShape(spec, [&](int dx, int dz) {

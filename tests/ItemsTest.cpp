@@ -216,6 +216,16 @@ void testBlockPictures() {
   // Nothing to draw it with: no picture, and nothing read that is not there.
   const auto shape = render::iconShape(render::iconBlock("stone"));
   CHECK(render::blockPicture(shape, [](render::TexFace) { return nullptr; }, 32).rgba.empty());
+  // What has a front shows it, at the lower right.
+  for (const auto *n : {"furnace", "smoker", "blast_furnace", "chest", "trapped_chest", "ender_chest", "waxed_copper_chest", "carved_pumpkin", "lit_pumpkin",
+                        "beehive", "bee_nest", "loom", "vault", "observer", "dispenser", "dropper"}) {
+    int fronts = 0;
+    for (const auto &q : render::iconShape(render::iconBlock(n)).quads) fronts += q.tex == render::TexFace::Front && q.n.z < -0.9;
+    CHECK(fronts == 1);
+  }
+  int shelves = 0; // a chiseled bookshelf's places for books are at its front only
+  for (const auto &q : render::iconShape(render::iconBlock("chiseled_bookshelf")).quads) shelves += q.tex == render::TexFace::North && q.n.z < -0.9;
+  CHECK(shelves == 6);
   CHECK(render::flatIcon("torch", render::iconShape(render::iconBlock("torch"))) && render::flatIcon("rail", render::iconShape(render::iconBlock("rail"))));
   CHECK(!render::flatIcon("stone", shape) && !render::flatIcon("oak_stairs", render::iconShape(render::iconBlock("oak_stairs"))));
 }

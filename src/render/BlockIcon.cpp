@@ -50,6 +50,8 @@ BlockSpec iconBlock(std::string_view name) {
   }
   if (n.ends_with("mushroom_block")) b.states["huge_mushroom_bits"] = std::int32_t(14); // the skin all around
   if (n == "crafter") b.states["orientation"] = std::string("north_up");
+  if (!b.states.count("facing_direction")) // furnaces, chests, beehives…: without a direction all of their sides are alike
+    b.states["minecraft:cardinal_direction"] = std::string("north");
   return b;
 }
 

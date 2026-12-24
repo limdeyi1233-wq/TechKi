@@ -100,6 +100,22 @@ bool isBlockSource(const ReadableMap &map, std::uintptr_t p, std::uintptr_t lo, 
   return fn && inModule(*fn, lo, hi);
 }
 
+enum class Life : std::uint8_t { Gone, Unknown, Shared };
+
+/**
+ * Whether the block source at p is still in use. The game keeps them by shared_ptr (enable_shared_from_this: itself at +8,
+ * its counts at +16, in them at +8 the owners less one). One given up (another world, another dimension) stays in memory
+ * as it was until something else is put there, vtable and all, but to ask it for blocks is a crash. Unknown: a part of
+ * some other object, not kept that way. The same in every version from 1.21.130 to 1.26.71.
+ */
+Life lifeOf(std::uintptr_t p) {
+  std::uintptr_t self[2];
+  if (!copyMemory(self, p + 8, sizeof(self))) return Life::Gone;
+  if (!self[0] && !self[1]) return Life::Unknown;
+  std::int64_t owners = -1;
+  return self[0] == p && copyMemory(&owners, self[1] + 8, sizeof(owners)) && owners >= 0 ? Life::Shared : Life::Gone;
+}
+
 std::uintptr_t readPath(const std::uint8_t *renderer, std::size_t len, const SourcePath &sp) {
   if (sp.off + 8 > len) return 0;
   std::uintptr_t p;
@@ -125,18 +141,25 @@ int solidAround(const ReadableMap &map, std::uintptr_t p, const float *pos) {
   return solid;
 }
 
-/** Uses the candidate with the most blocks under the feet; the one in use when none has more. */
+/**
+ * Uses the candidate with the most blocks under the feet; the one in use when none has more. Those that are part of
+ * another object, which may be gone, are asked only when no other has any.
+ */
 void pickSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, const float *pos) {
   int best = -1;
   SourcePath pick;
   std::string counts;
-  for (auto &c : gSourceCands) {
-    c.p = readPath(renderer, len, c);
-    std::uintptr_t vptr = 0;
-    if (!c.p || !copyMemory(&vptr, c.p, 8) || vptr != gSourceVtable) continue; // gone since
-    const int n = solidAround(map, c.p, pos);
-    counts += " " + std::to_string(n);
-    if (n > best || (n == best && c.p == gSource)) best = n, pick = c;
+  for (const auto life : {Life::Shared, Life::Unknown}) {
+    if (best > 0) break;
+    for (auto &c : gSourceCands) {
+      c.p = readPath(renderer, len, c);
+      std::uintptr_t vptr = 0;
+      if (!c.p || !copyMemory(&vptr, c.p, 8) || vptr != gSourceVtable || lifeOf(c.p) != life) continue; // or gone since
+      const int n = solidAround(map, c.p, pos);
+      counts += " " + std::to_string(n);
+      if (n > best || (n == best && c.p == gSource)) best = n, pick = c;
+    }
+    counts += life == Life::Shared ? " |" : "";
   }
   if (best < 0) return;
   gSource = pick.p;
@@ -779,8 +802,8 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       return;
     }
   }
-  // The field may be replaced (dimension change): check it still points at the source.
-  if (readPath(renderer, rendererLen, gSourcePath) != gSource) {
+  // The field may be replaced (dimension change): check it still points at the source, and that this is still there.
+  if (readPath(renderer, rendererLen, gSourcePath) != gSource || lifeOf(gSource) == Life::Gone) {
     gSource = 0;
     gEdge = -1;
     gHeight = 0;

@@ -150,6 +150,7 @@ struct LoadedFile {
   std::optional<FileStamp> stamp;
   [[nodiscard]] std::string id() const { return name + "#" + std::to_string(generation); }
   std::shared_ptr<const schematic::McStructure> structure;
+  std::int64_t blockCount = 0; // of the structure: counting them takes its time in a large one
   std::string error;
   // Cells with at least one open side, for the preview: x, y, z.
   std::vector<std::array<int, 3>> shell;
@@ -2453,6 +2454,7 @@ private:
         auto t0 = std::chrono::steady_clock::now();
         auto s = std::make_shared<schematic::McStructure>(schematic::loadStructure(pathOf(file)));
         computeShell(*s, *lf);
+        lf->blockCount = s->blockCount();
         lf->structure = std::move(s);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         mSelf.getLogger().info("Loaded {} in {} ms", file, ms);
@@ -4061,7 +4063,7 @@ private:
       const auto fp = schematic::footprint(st.size, s.placement.transform.rot);
       text(out, x, y,
            lf.name + "  " + std::to_string(fp.x) + "×" + std::to_string(fp.y) + "×" + std::to_string(fp.z) + "  " +
-               std::to_string(st.blockCount()) + " 个方块",
+               std::to_string(lf.blockCount) + " 个方块",
            kWhite, 24);
       if (!st.javaFormat.empty()) {
         std::string line = "Java 版文件（" + st.javaFormat + "），已换成基岩版方块";

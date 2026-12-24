@@ -16,7 +16,7 @@ enum class CellStatus {
   Correct,    // right block, right states
   Missing,    // nothing there yet (air, water, grass and other blocks you can build over), or only a part of it
   WrongBlock, // a different block
-  WrongState, // right block, wrong direction / half / other state
+  WrongState, // right block, wrong direction / half / other state; or one that still has to become it (stepLeft)
   Extra,      // the structure wants air here, the world has a block
 };
 
@@ -80,9 +80,20 @@ Turns turnsThatCount(const BlockSpec &b);
 
 /**
  * The block's name with what the redstone or the machine running changes taken off: a lit furnace is a furnace,
- * an unlit redstone torch a redstone torch, a powered repeater an unpowered one (without "minecraft:").
+ * an unlit redstone torch a redstone torch, a powered repeater an unpowered one (without "minecraft:"). So is what is
+ * planted as one block and grows into another: a bamboo shoot is bamboo.
  */
 std::string_view runningName(std::string_view name);
+
+/**
+ * Whether the game itself made the world's block of the expected one, with nobody touching it: grass or mycelium spread
+ * to the dirt, copper went on oxidising, an amethyst bud grew.
+ */
+bool becameByItself(std::string_view expected, std::string_view actual);
+
+/** What the world's block still needs to be the expected one, when that is not another block. */
+enum class Step { None, Hoe, Shovel, Grass, Oxidise }; // dirt for farmland, for a path; grass or mycelium not there yet; fresher copper
+Step stepLeft(std::string_view expected, std::string_view actual);
 
 /**
  * The states placing decides (isPlacedState) that the world's block of the same kind has otherwise; expected must

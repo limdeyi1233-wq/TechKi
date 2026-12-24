@@ -877,6 +877,7 @@ private:
     bool part;   // Check::part
   };
   std::unordered_map<std::uint64_t, Compared> mCompared;
+  std::unordered_map<const game::BlockInfo *, bool> mCovers; // covers(), kept as long
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
@@ -6239,7 +6240,7 @@ private:
         const char *what = c.dry                                           ? "没灌水"
                            : c.status == schematic::CellStatus::Missing    ? "缺"
                            : c.status == schematic::CellStatus::WrongBlock ? "放错"
-                           : c.status == schematic::CellStatus::WrongState ? "方向不对"
+                           : c.status == schematic::CellStatus::WrongState ? stepWord(c)
                                                                            : "多余";
         std::string name;
         if (c.status == schematic::CellStatus::Extra || c.status == schematic::CellStatus::WrongBlock)
@@ -7076,6 +7077,7 @@ private:
     if (mCompareKey != mExpectedKey) { // the palette changed: what its indices mean too
       mCompareKey = mExpectedKey;
       mCompared.clear();
+      mCovers.clear();
     }
     // (palette, block read) -> status and the world's block as an obstacle; the same pairs come up again and again.
     auto compare = [&](int palette, const game::BlockInfo &have) -> Compared {
@@ -7089,6 +7091,14 @@ private:
                        schematic::piecesLeft(want, have.name, have.states) > 0};
       if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
       return r;
+    };
+    // Grass, farmland and paths under a full block turn to dirt: nothing is left to do there.
+    const auto covered = [&](int x, int y, int z) {
+      const auto pos = game::packPos(x, y + 1, z);
+      for (const auto *in : {nearSnap.get(), snap.get()})
+        if (in)
+          if (const auto it = in->find(pos); it != in->end()) return covers(it->second);
+      return false;
     };
     // 报错模式: compare each cell with the previous read pass once per pass.
     const auto alertKey = mExpectedKey + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," + std::to_string(o.z) + "|" +
@@ -7118,6 +7128,9 @@ private:
       if (have) {
         const auto seen = compare(c.palette, *have);
         c.status = seen.status;
+        if (c.status == schematic::CellStatus::WrongState && schematic::stepLeft(want.name, have->name) != schematic::Step::None &&
+            covered(c.x, c.y, c.z))
+          c.status = schematic::CellStatus::Correct;
         c.worldSolid = seen.solid;
         c.sight = seen.sight;
         if (seen.part && c.status == schematic::CellStatus::Missing) c.part = have;
@@ -7183,9 +7196,7 @@ private:
                     schematic::CellStatus before) {
     using schematic::CellStatus;
     std::string what;
-    // Farmland and paths are made of the dirt put there first.
-    if (schematic::heldItemFor(want, false).first == "minecraft:dirt" && (have.name == "minecraft:dirt" || have.name == "minecraft:grass_block"))
-      return;
+    if (schematic::stepLeft(want.name, have.name) != schematic::Step::None) return; // the dirt put there first, for one
     if (before == CellStatus::Missing && c.status == CellStatus::WrongBlock)
       what = "放错了：应放 " + shortName(want.name) + "，这里是 " + shortName(have.name);
     else if (before == CellStatus::Missing && c.status == CellStatus::WrongState && !schematic::isRail(want.name))
@@ -8008,6 +8019,29 @@ private:
     return std::get<std::string>(v);
   }
 
+  /** Whether nothing grows under this block of the world: a full one that lets no light through. */
+  bool covers(const game::BlockInfo *b) {
+    const auto [it, fresh] = mCovers.try_emplace(b, false);
+    if (fresh) {
+      const schematic::BlockSpec spec{b->name, b->states};
+      it->second = render::fillOf(spec) == render::Fill::Full;
+    }
+    return it->second;
+  }
+
+  /** The error list's word for a cell with the right block in it that is not quite as it should be. */
+  const char *stepWord(const game::server::ErrorCell &c) const {
+    if (c.palette < 0 || std::size_t(c.palette) >= mExpected.size()) return "方向不对";
+    switch (schematic::stepLeft(mExpected[std::size_t(c.palette)].name, game::server::blockName(c.have))) {
+    case schematic::Step::Hoe: return "没锄";
+    case schematic::Step::Shovel: return "没铲";
+    case schematic::Step::Grass: return "没长草";
+    case schematic::Step::Oxidise: return "没氧化";
+    case schematic::Step::None: break;
+    }
+    return "方向不对";
+  }
+
   /** 「应该朝北、3 档，现在朝南、1 档」: what of the block's direction and states is not as the projection has it. */
   std::string stateDifference(const schematic::BlockSpec &want, const game::BlockInfo &have) const {
     schematic::BlockSpec now;
@@ -8022,6 +8056,13 @@ private:
       const bool worded = a && b && !a->empty() && !b->empty() && *a != *b;
       add(should, worded ? *a : k + "=" + stateText(want.states.at(k)));
       add(is, worded ? *b : k + "=" + stateText(have.states.at(k)));
+    }
+    switch (schematic::stepLeft(want.name, have.name)) {
+    case schematic::Step::Hoe: return "已经是" + shortName(have.name) + "：用锄头锄一下";
+    case schematic::Step::Shovel: return "已经是" + shortName(have.name) + "：用铲子点一下";
+    case schematic::Step::Grass: return "现在是" + shortName(have.name) + "：等旁边的草长过来，或者换成" + shortName(want.name);
+    case schematic::Step::Oxidise: return "现在是" + shortName(have.name) + "：还会自己氧化，等着就行";
+    case schematic::Step::None: break;
     }
     if (should.empty()) // the two daylight detectors
       return "模式不对：应该是" + shortName(want.name) + "，现在是" + shortName(have.name) + "，点一下就换";
@@ -8146,9 +8187,11 @@ private:
     if (wantBlock)
       if (auto id = iconFor(schematic::shownAs(*want), want->name); !id.empty()) image(out, x0 + 12, y0 + 12, 64, id);
     using schematic::CellStatus;
-    const auto status = !have  ? CellStatus::Missing
-                        : want ? schematic::compareBlock(*want, have->name, have->states)
-                               : CellStatus::Extra;
+    auto status = !have  ? CellStatus::Missing
+                  : want ? schematic::compareBlock(*want, have->name, have->states)
+                         : CellStatus::Extra;
+    if (status == CellStatus::WrongState && schematic::stepLeft(want->name, have->name) != schematic::Step::None)
+      if (const auto *above = readAt(at.x, at.y + 1, at.z); above && covers(above)) status = CellStatus::Correct;
     // The world block's texture on the right when it is something else.
     std::string other;
     if (status == CellStatus::WrongBlock || status == CellStatus::Extra) other = iconFor(have->name);

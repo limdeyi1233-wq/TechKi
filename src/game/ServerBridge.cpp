@@ -33,6 +33,7 @@
 #include "game/OwnPlayer.h"
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
+#include "render/Shapes.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/Entities.h"
 #include "schematic/ItemKinds.h"
@@ -623,6 +624,7 @@ struct Server {
   std::shared_ptr<ErrorReport> errorPass;
   bool errorFirstDone = false;
   std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
+  std::unordered_map<std::uintptr_t, bool> errorCovers;          // Block -> a full one: nothing grows under it
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
@@ -2255,6 +2257,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     S.errorPass.reset();
     S.errorFirstDone = false;
     S.errorVerdicts.clear();
+    S.errorCovers.clear();
     std::lock_guard lock(gMutex);
     gErrorReport.reset();
     gErrorLive.reset();
@@ -2280,6 +2283,19 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     }
     return schematic::CellStatus(it->second);
   };
+  // As verdict(), but grass, farmland and paths under a full block turn to dirt: nothing is left to do there.
+  const auto judge = [&](std::int32_t idx, std::uintptr_t have, const BlockPos &pos) {
+    const auto status = verdict(idx, have);
+    if (status != schematic::CellStatus::WrongState) return status;
+    const auto spec = pal->specOf(have);
+    if (!spec || schematic::stepLeft(expected[std::size_t(idx)].name, spec->name) == schematic::Step::None) return status;
+    const BlockPos up{pos.x, pos.y + 1, pos.z};
+    const auto above = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &up));
+    const auto [it, fresh] = S.errorCovers.try_emplace(above, false);
+    if (fresh)
+      if (const auto over = pal->specOf(above)) it->second = render::fillOf(*over) == render::Fill::Full;
+    return it->second ? schematic::CellStatus::Correct : status;
+  };
   // The right block, but without the water the structure has in it. Seagrass is not asked for: where it was left out the
   // water stands in the cell itself.
   const auto dryAt = [&](std::int32_t water, std::uintptr_t have, const BlockPos &pos) {
@@ -2304,7 +2320,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
         }
         const BlockPos pos{c.x, c.y, c.z};
         c.have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
-        c.status = verdict(c.palette, c.have);
+        c.status = judge(c.palette, c.have, pos);
         c.dry = c.status == schematic::CellStatus::Correct && dryAt(c.water, c.have, pos);
         if (c.dry) c.status = schematic::CellStatus::Missing;
       }
@@ -2346,7 +2362,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     r.checked++;
     const BlockPos pos{wx, wy, wz};
     const auto have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
-    auto status = verdict(idx, have);
+    auto status = judge(idx, have, pos);
     const auto water = schematic::waterIn(st, local->x, local->y, local->z);
     const bool dry = status == schematic::CellStatus::Correct && dryAt(water, have, pos);
     if (dry) status = schematic::CellStatus::Missing;

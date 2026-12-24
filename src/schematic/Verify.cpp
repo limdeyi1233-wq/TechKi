@@ -234,7 +234,7 @@ Turns turnsThatCount(const BlockSpec &b) {
 }
 
 std::string_view runningName(std::string_view name) {
-  static constexpr std::array<std::pair<std::string_view, std::string_view>, 12> kSame = {{
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 14> kSame = {{
       {"lit_furnace", "furnace"},
       {"lit_blast_furnace", "blast_furnace"},
       {"lit_smoker", "smoker"},
@@ -247,11 +247,48 @@ std::string_view runningName(std::string_view name) {
       {"cave_vines_body_with_berries", "cave_vines"},
       {"cave_vines_head_with_berries", "cave_vines"},
       {"open_eyeblossom", "closed_eyeblossom"}, // by the time of day
+      {"bamboo_sapling", "bamboo"},             // the first one planted, till there is one on top
+      {"torchflower_crop", "torchflower"},
   }};
   const auto n = shortName(name);
   for (const auto &[from, to] : kSame)
     if (n == from) return to;
   return n;
+}
+
+namespace {
+
+/** How far copper has oxidised (0 to 3), and its name without that; copper_block's later stages are called …_copper. */
+std::pair<int, std::string_view> copperStage(std::string_view n) {
+  static constexpr std::array<std::string_view, 3> kStages = {"exposed_", "weathered_", "oxidized_"};
+  for (std::size_t i = 0; i < kStages.size(); i++)
+    if (n.starts_with(kStages[i])) return {int(i) + 1, n.substr(kStages[i].size())};
+  return {0, n == "copper_block" ? std::string_view("copper") : n};
+}
+
+/** 1 to 4 for the buds and the cluster an amethyst grows through, 0 for anything else. */
+int amethystStage(std::string_view n) {
+  return n == "small_amethyst_bud" ? 1 : n == "medium_amethyst_bud" ? 2 : n == "large_amethyst_bud" ? 3 : n == "amethyst_cluster" ? 4 : 0;
+}
+
+} // namespace
+
+bool becameByItself(std::string_view expected, std::string_view actual) {
+  const auto e = shortName(expected), a = shortName(actual);
+  if (e == "dirt") return a == "grass_block" || a == "mycelium";
+  if (const int from = amethystStage(e)) return amethystStage(a) > from;
+  const auto [from, copper] = copperStage(e);
+  const auto [to, same] = copperStage(a);
+  return to > from && same == copper;
+}
+
+Step stepLeft(std::string_view expected, std::string_view actual) {
+  const auto e = shortName(expected), a = shortName(actual);
+  if (e == "farmland" || e == "grass_path") return a != "dirt" && a != "grass_block" ? Step::None : e == "farmland" ? Step::Hoe : Step::Shovel;
+  if (e == "grass_block" || e == "mycelium") return a == "dirt" ? Step::Grass : Step::None;
+  const auto [to, copper] = copperStage(e);
+  const auto [from, same] = copperStage(a);
+  return to > from && same == copper ? Step::Oxidise : Step::None;
 }
 
 namespace {
@@ -301,7 +338,8 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
     if (liquidFamily(actualName) == family && sourceDepth(actualStates)) return CellStatus::Correct;
     return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;
   }
-  if (expected.name == actualName || runningName(expected.name) == runningName(actualName)) {
+  if (expected.name == actualName || runningName(expected.name) == runningName(actualName) ||
+      becameByItself(expected.name, actualName)) {
     for (const auto &[key, value] : expected.states)
       if (differs(expected, key, value, actualStates))
         return piecesLeft(expected, actualName, actualStates) > 0 ? CellStatus::Missing : CellStatus::WrongState;
@@ -309,6 +347,7 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
   }
   if (piecesLeft(expected, actualName, actualStates) > 0) return CellStatus::Missing; // one slab of a double slab
   if (isWild(expected.name) && haveNothing) return CellStatus::Correct;
+  if (stepLeft(expected.name, actualName) != Step::None) return CellStatus::WrongState;
   // An inverted daylight detector is the same block clicked once: its state, not another block.
   auto plainDetector = [](std::string_view n) {
     n = shortName(n);

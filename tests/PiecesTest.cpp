@@ -167,6 +167,27 @@ void status() {
   CHECK(is(block("stone"), block("snow_layer", {{"height", 0}})) == Missing);    // one places right into it
   CHECK(is(block("stone"), block("snow_layer", {{"height", 6}})) == Missing);
   CHECK(is(block("stone"), block("snow_layer", {{"height", 7}})) == WrongBlock); // not into a full one
+  // What the game makes of a block by itself is not a block put wrong…
+  CHECK(is(block("dirt"), block("grass_block")) == Correct && is(block("dirt"), block("mycelium")) == Correct);
+  CHECK(is(block("dirt"), block("coarse_dirt")) == WrongBlock && is(block("coarse_dirt"), block("grass_block")) == WrongBlock);
+  CHECK(is(block("bamboo"), block("bamboo_sapling")) == Correct && is(block("bamboo_sapling"), block("bamboo")) == Correct);
+  CHECK(is(block("copper_block"), block("oxidized_copper")) == Correct && is(block("waxed_copper"), block("exposed_copper")) == WrongBlock);
+  CHECK(is(block("copper_block"), block("waxed_exposed_copper")) == WrongBlock && is(block("copper_block"), block("exposed_cut_copper")) == WrongBlock);
+  const auto stairs = [](const char *name, int way) { return block(name, {{"weirdo_direction", way}, {"upside_down_bit", 0}}); };
+  CHECK(is(stairs("cut_copper_stairs", 2), stairs("weathered_cut_copper_stairs", 2)) == Correct);
+  CHECK(is(stairs("cut_copper_stairs", 2), stairs("weathered_cut_copper_stairs", 3)) == WrongState);
+  CHECK(is(stairs("exposed_cut_copper_stairs", 2), stairs("cut_copper_stairs", 2)) == WrongState);
+  const auto bud = [](const char *name, const char *face) { return block(name, {{"minecraft:block_face", std::string(face)}}); };
+  CHECK(is(bud("small_amethyst_bud", "up"), bud("amethyst_cluster", "up")) == Correct);
+  CHECK(is(bud("small_amethyst_bud", "up"), bud("amethyst_cluster", "down")) == WrongState);
+  CHECK(is(bud("amethyst_cluster", "up"), bud("small_amethyst_bud", "up")) == WrongBlock);
+  // …and one that needs no other block put there, only a hoe, a shovel or time, is not either.
+  CHECK(is(block("farmland"), block("dirt")) == WrongState && is(block("farmland"), block("grass_block")) == WrongState);
+  CHECK(is(block("grass_path"), block("dirt")) == WrongState && is(block("grass_block"), block("dirt")) == WrongState);
+  CHECK(is(block("farmland"), block("sand")) == WrongBlock && is(block("grass_block"), block("podzol")) == WrongBlock);
+  CHECK(stepLeft("minecraft:farmland", "minecraft:dirt") == Step::Hoe && stepLeft("minecraft:grass_path", "minecraft:grass_block") == Step::Shovel);
+  CHECK(stepLeft("minecraft:grass_block", "minecraft:dirt") == Step::Grass && stepLeft("minecraft:dirt", "minecraft:grass_block") == Step::None);
+  CHECK(stepLeft("minecraft:oxidized_copper", "minecraft:copper_block") == Step::Oxidise && stepLeft("minecraft:copper_block", "minecraft:copper_block") == Step::None);
   for (const char *wild : {"short_grass", "fern", "snow_layer", "tall_dry_grass", "crimson_roots", "water"}) {
     CHECK(is(block(wild), block("air")) == (wild == "water"s ? Missing : Correct)); // water comes with a bucket
     CHECK(is(block("air"), block(wild)) == Correct);

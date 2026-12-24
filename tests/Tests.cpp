@@ -1095,8 +1095,9 @@ static void testNames() {
   CHECK(schematic::zhName("minecraft:test_bricks").empty() && schematic::nameMissed() && !schematic::nameMissed());
   const std::string lang = "\xEF\xBB\xBFitem.test_bricks.name=物品\r\n## 注释\n\ntile.test_bricks.name=测试砖 \t# 注释\r\n"
                            "tile.test.old.name=旧写法\nitem.spawn_egg.entity.tester.name=测试员生成蛋\nitem.test_ball=测试球\n"
-                           "tile.minecraft:test_pillar.name=测试柱\ntile.stone.name=别的名字\ntile.test_empty.name=\n没有等号\ntile..name=空\nitem.test_ball.desc=说明";
-  CHECK(schematic::addNames(lang) == 4);
+                           "tile.minecraft:test_pillar.name=测试柱\ntile.stone.name=别的名字\ntile.test_empty.name=\n没有等号\ntile..name=空\nitem.test_ball.desc=说明\n"
+                           "entity.test_ball.name=飞着的测试球\nentity.test_cushion.name=测试坐垫";
+  CHECK(schematic::addNames(lang) == 5 && schematic::zhName("test_cushion") == "测试坐垫");
   CHECK(schematic::zhName("minecraft:test_bricks") == "测试砖" && schematic::zhName("tester_spawn_egg") == "测试员生成蛋");
   CHECK(schematic::zhName("test_ball") == "测试球" && schematic::displayName("minecraft:test_pillar") == "测试柱");
   CHECK(schematic::zhName("stone") == "石头" && schematic::zhName("test_empty").empty() && schematic::zhName("test").empty());

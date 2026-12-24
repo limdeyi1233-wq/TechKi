@@ -45,6 +45,7 @@ std::pair<std::string, int> idOfKey(std::string_view key) {
   if (const auto id = cut("item.spawn_egg.entity.", ".name"); !id.empty()) return {std::string(id) + "_spawn_egg", 1};
   if (const auto id = cut("item.", ".name"); !id.empty()) return {std::string(id), 1};
   if (const auto id = cut("item.", ""); !id.empty()) return {std::string(id), 2};
+  if (const auto id = cut("entity.", ".name"); !id.empty()) return {std::string(id), 3};
   return {};
 }
 

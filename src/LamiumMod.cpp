@@ -94,7 +94,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.92.1";
+constexpr const char *kVersion = "0.93.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -875,6 +875,7 @@ private:
     bool solid;  // Check::worldSolid
     float sight; // Check::sight
     bool part;   // Check::part
+    bool grows;  // not wrong if a plant of the projection grew there: grewIn()
   };
   std::unordered_map<std::uint64_t, Compared> mCompared;
   std::unordered_map<const game::BlockInfo *, bool> mCovers; // covers(), kept as long
@@ -3818,6 +3819,10 @@ private:
           const std::string where = "（" + std::to_string(n->cell.x) + ", " + std::to_string(n->cell.y) + ", " +
                                     std::to_string(n->cell.z) + "）";
           std::string t = "由轻松放置模式阻止的操作：" + where;
+          const auto wanted = [&]() -> const schematic::BlockSpec * { // what the projection has in that place
+            const int i = lf->structure ? expectedAt(s, *lf->structure, n->cell.x, n->cell.y, n->cell.z) : -1;
+            return i >= 0 && std::size_t(i) < mExpected.size() ? &mExpected[std::size_t(i)] : nullptr;
+          };
           switch (n->why) {
           case schematic::easy::Why::WrongItem:
             t += "这一格要" + schematic::displayName(n->item, s.chineseNames);
@@ -3833,16 +3838,14 @@ private:
             break;
           case schematic::easy::Why::FaceBed: {
             std::string dir;
-            if (lf->structure)
-              if (const int i = expectedAt(s, *lf->structure, n->cell.x, n->cell.y, n->cell.z);
-                  i >= 0 && std::size_t(i) < mExpected.size())
-                switch (schematic::easy::bedFacing(mExpected[std::size_t(i)])) {
-                case 2: dir = "北"; break;
-                case 3: dir = "南"; break;
-                case 4: dir = "西"; break;
-                case 5: dir = "东"; break;
-                default: break;
-                }
+            if (const auto *want = wanted())
+              switch (schematic::easy::bedFacing(*want)) {
+              case 2: dir = "北"; break;
+              case 3: dir = "南"; break;
+              case 4: dir = "西"; break;
+              case 5: dir = "东"; break;
+              default: break;
+              }
             t += "床头朝人面朝的方向放，面朝" + (dir.empty() ? std::string("床头那边") : dir) + "再点（不然床头会进别的格子）";
             break;
           }
@@ -3860,7 +3863,13 @@ private:
           case schematic::easy::Why::Soaks: t += "水会灌进点的这一块里（投影里它不带水），点石头、泥土这类装不下水的方块倒"; break;
           case schematic::easy::Why::NoFace: t += "现在放方向会错，它的" + n->item + "先要有方块"; break;
           case schematic::easy::Why::InBody: t = "轻松放置：" + where + "你站在这一格里，走开一点就能放"; break;
-          case schematic::easy::Why::Refused: t = "轻松放置：" + where + "游戏不让放（有生物挡着，或者够不着）"; break;
+          case schematic::easy::Why::Refused: {
+            const auto *want = wanted();
+            const bool dark = want && (want->name == "minecraft:brown_mushroom" || want->name == "minecraft:red_mushroom");
+            t = "轻松放置：" + where + (dark ? "游戏不让放（有生物挡着、够不着，或者太亮：1.26.52 及更早的版本里蘑菇只能放在暗处、菌丝或灰化土上）"
+                                             : "游戏不让放（有生物挡着，或者够不着）");
+            break;
+          }
           case schematic::easy::Why::Full: t += "这一格已经放够了，再点就多了"; break;
           default: break;
           }
@@ -7088,7 +7097,7 @@ private:
       const Compared r{schematic::compareBlock(want, have.name, have.states),
                        !schematic::isReplaceable(have.name, &have.states),
                        schematic::easy::sightHeight(have.name, &have.states),
-                       schematic::piecesLeft(want, have.name, have.states) > 0};
+                       schematic::piecesLeft(want, have.name, have.states) > 0, mayHaveGrown(want, have)};
       if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
       return r;
     };
@@ -7099,6 +7108,12 @@ private:
         if (in)
           if (const auto it = in->find(pos); it != in->end()) return covers(it->second);
       return false;
+    };
+    const auto settled = [&](const Check &c, const Compared &seen, const game::BlockInfo &have) { // done by the game itself
+      if (seen.status == schematic::CellStatus::WrongState &&
+          schematic::stepLeft(mExpected[std::size_t(c.palette)].name, have.name) != schematic::Step::None && covered(c.x, c.y, c.z))
+        return schematic::CellStatus::Correct;
+      return seen.grows && grewIn(s.placement, st, c.x, c.y, c.z, have.name) ? schematic::CellStatus::Correct : seen.status;
     };
     // 报错模式: compare each cell with the previous read pass once per pass.
     const auto alertKey = mExpectedKey + "|" + std::to_string(o.x) + "," + std::to_string(o.y) + "," + std::to_string(o.z) + "|" +
@@ -7127,15 +7142,12 @@ private:
       if (!have) have = passHave;
       if (have) {
         const auto seen = compare(c.palette, *have);
-        c.status = seen.status;
-        if (c.status == schematic::CellStatus::WrongState && schematic::stepLeft(want.name, have->name) != schematic::Step::None &&
-            covered(c.x, c.y, c.z))
-          c.status = schematic::CellStatus::Correct;
+        c.status = settled(c, seen, *have);
         c.worldSolid = seen.solid;
         c.sight = seen.sight;
         if (seen.part && c.status == schematic::CellStatus::Missing) c.part = have;
         if (alertPass && passHave) {
-          const auto passStatus = passHave == have ? c.status : compare(c.palette, *passHave).status;
+          const auto passStatus = passHave == have ? c.status : settled(c, compare(c.palette, *passHave), *passHave);
           auto [last, fresh] = mLastStatus.try_emplace(pos, passStatus);
           if (!fresh) {
             const auto before = std::exchange(last->second, passStatus);
@@ -7351,14 +7363,7 @@ private:
 
   static int expectedAtP(const schematic::Placement &p, const schematic::McStructure &st, int x, int y, int z,
                          bool anyLayer = false) {
-    const auto fp = schematic::footprint(st.size, p.transform.rot);
-    const auto &o = p.origin;
-    if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;
-    if (!anyLayer && !schematic::layerShown(p, y - o.y)) return -1;
-    auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
-    if (!local) return -1;
-    const auto idx = st.at(local->x, local->y, local->z);
-    return idx >= 0 && std::size_t(idx) < st.palette.size() ? int(idx) : -1;
+    return schematic::paletteAt(p, st, x, y, z, anyLayer);
   }
 
   /** Whether the shown part of the projection has water at p, also in a block. */
@@ -8029,6 +8034,20 @@ private:
     return it->second;
   }
 
+  /** Whether the block may be a plant that grew into a place the projection has empty or under water: grewIn() tells. */
+  static bool mayHaveGrown(const schematic::BlockSpec &want, const game::BlockInfo &have) {
+    return (want.isAir() || schematic::isLiquidSource(want)) && schematic::growsOn(have.name);
+  }
+
+  /** Whether a plant the projection has near this place of the world grew there by itself. */
+  [[nodiscard]] bool grewIn(const schematic::Placement &p, const schematic::McStructure &st, int x, int y, int z,
+                            std::string_view actual) const {
+    return schematic::grewThere(actual, [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
+      const int i = schematic::paletteAt(p, st, x + dx, y + dy, z + dz, true);
+      return i >= 0 && std::size_t(i) < mExpected.size() ? &mExpected[std::size_t(i)] : nullptr;
+    });
+  }
+
   /** The error list's word for a cell with the right block in it that is not quite as it should be. */
   const char *stepWord(const game::server::ErrorCell &c) const {
     if (c.palette < 0 || std::size_t(c.palette) >= mExpected.size()) return "方向不对";
@@ -8192,6 +8211,8 @@ private:
                          : CellStatus::Extra;
     if (status == CellStatus::WrongState && schematic::stepLeft(want->name, have->name) != schematic::Step::None)
       if (const auto *above = readAt(at.x, at.y + 1, at.z); above && covers(above)) status = CellStatus::Correct;
+    const bool grown = want && have && mayHaveGrown(*want, *have) && grewIn(p, st, at.x, at.y, at.z, have->name);
+    if (grown) status = CellStatus::Correct;
     // The world block's texture on the right when it is something else.
     std::string other;
     if (status == CellStatus::WrongBlock || status == CellStatus::Extra) other = iconFor(have->name);
@@ -8237,7 +8258,10 @@ private:
       line = "世界：还没读到";
     } else {
       switch (status) {
-      case CellStatus::Correct: line = "✓ 已放对", color = kGreen; break;
+      case CellStatus::Correct:
+        line = grown ? "✓ " + shortName(have->name) + "是自己长出来的，不算多余" : "✓ 已放对";
+        color = kGreen;
+        break;
       case CellStatus::Missing:
         if (const int n = schematic::piecesLeft(*want, have->name, have->states))
           line = "还差 " + std::to_string(n) + " 个 " +

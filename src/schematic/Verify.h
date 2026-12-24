@@ -1,6 +1,7 @@
 // Compares the block the structure expects with the block in the world.
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -90,6 +91,16 @@ std::string_view runningName(std::string_view name);
  * to the dirt, copper went on oxidising, an amethyst bud grew.
  */
 bool becameByItself(std::string_view expected, std::string_view actual);
+
+/**
+ * Whether the world's block grew into a place that is empty in the projection (or has only water) out of what the
+ * projection has near there: sugar cane, cactus, bamboo, kelp and vines get longer, melons and pumpkins come off their
+ * stems, a chorus plant branches, amethyst buds come out of budding amethyst. `at` tells what the projection has that
+ * far from the place, nullptr outside of it.
+ */
+bool grewThere(std::string_view actual, const std::function<const BlockSpec *(int dx, int dy, int dz)> &at);
+/** Whether grewThere() can be true of this block at all. */
+bool growsOn(std::string_view name);
 
 /** What the world's block still needs to be the expected one, when that is not another block. */
 enum class Step { None, Hoe, Shovel, Grass, Oxidise }; // dirt for farmland, for a path; grass or mycelium not there yet; fresher copper

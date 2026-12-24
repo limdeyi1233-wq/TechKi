@@ -70,6 +70,9 @@ bool layerShown(const Placement &p, int y);
 /** The first and the last layer shown of a structure that high, as structure-local y; the last one is lower when none is. */
 std::pair<int, int> shownLayers(const Placement &p, int height);
 
+/** The structure's palette index for a place in the world; -1 outside of it and in layers not shown (unless anyLayer). */
+int paletteAt(const Placement &p, const McStructure &st, int x, int y, int z, bool anyLayer = false);
+
 /** Block states as they must look in the world after the transform. */
 StateMap transformStates(const StateMap &states, const Transform &t);
 

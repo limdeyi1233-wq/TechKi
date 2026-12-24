@@ -105,6 +105,17 @@ bool layerShown(const Placement &p, int y) {
   }
 }
 
+int paletteAt(const Placement &p, const McStructure &st, int x, int y, int z, bool anyLayer) {
+  const auto fp = footprint(st.size, p.transform.rot);
+  const auto &o = p.origin;
+  if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;
+  if (!anyLayer && !layerShown(p, y - o.y)) return -1;
+  const auto local = toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
+  if (!local) return -1;
+  const auto idx = st.at(local->x, local->y, local->z);
+  return idx >= 0 && std::size_t(idx) < st.palette.size() ? int(idx) : -1;
+}
+
 std::pair<int, int> shownLayers(const Placement &p, int height) {
   std::int64_t first = p.layerMode == LayerMode::Single ? p.layer : 0, last = p.layerMode == LayerMode::All ? height - 1 : p.layer;
   first = std::max(first, std::int64_t(p.bottom) - p.origin.y);

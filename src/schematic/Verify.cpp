@@ -276,10 +276,73 @@ int amethystStage(std::string_view n) {
 bool becameByItself(std::string_view expected, std::string_view actual) {
   const auto e = shortName(expected), a = shortName(actual);
   if (e == "dirt") return a == "grass_block" || a == "mycelium";
+  if (e == "chorus_flower") return a == "chorus_plant";
   if (const int from = amethystStage(e)) return amethystStage(a) > from;
   const auto [from, copper] = copperStage(e);
   const auto [to, same] = copperStage(a);
   return to > from && same == copper;
+}
+
+namespace {
+
+/** How a plant gets into empty places by itself. */
+enum class Growth { None, Up, Down, UpOrDown, OffStem, Branches, OnBudding };
+
+Growth growthOf(std::string_view n) {
+  if (n == "reeds" || n == "cactus" || n == "cactus_flower" || n == "bamboo" || n == "kelp" || n == "twisting_vines" ||
+      n == "pitcher_crop")
+    return Growth::Up;
+  if (n == "vine" || n == "weeping_vines" || n == "cave_vines") return Growth::Down;
+  if (n == "pointed_dripstone") return Growth::UpOrDown;
+  if (n == "melon_block" || n == "pumpkin") return Growth::OffStem;
+  if (n == "chorus_plant" || n == "chorus_flower") return Growth::Branches;
+  return amethystStage(n) ? Growth::OnBudding : Growth::None;
+}
+
+} // namespace
+
+bool growsOn(std::string_view name) { return growthOf(runningName(name)) != Growth::None; }
+
+bool grewThere(std::string_view actual, const std::function<const BlockSpec *(int, int, int)> &at) {
+  const auto n = runningName(actual);
+  // The projection's own plant in the same column, with nothing but air and water between.
+  const auto along = [&](int step) {
+    for (int i = 1; i <= 32; i++) { // kelp and vines get 26 long, bamboo 16
+      const auto *b = at(0, i * step, 0);
+      if (!b) return false;
+      const auto have = runningName(b->name);
+      if (have == n || (n == "cactus_flower" && have == "cactus")) return true;
+      if (!b->isAir() && !b->isVoid() && liquidFamily(b->name) != "water") return false;
+    }
+    return false;
+  };
+  const auto beside = [&](int dx, int dy, int dz, std::string_view want) {
+    const auto *b = at(dx, dy, dz);
+    return b && shortName(b->name) == want;
+  };
+  switch (growthOf(n)) {
+  case Growth::None: return false;
+  case Growth::Up: return along(-1);
+  case Growth::Down: return along(1);
+  case Growth::UpOrDown: return along(1) || along(-1);
+  case Growth::OffStem: {
+    const auto stem = n == "pumpkin" ? "pumpkin_stem" : "melon_stem";
+    return beside(1, 0, 0, stem) || beside(-1, 0, 0, stem) || beside(0, 0, 1, stem) || beside(0, 0, -1, stem);
+  }
+  case Growth::OnBudding:
+    for (const auto &[dx, dy, dz] : {std::array{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}})
+      if (beside(dx, dy, dz, "budding_amethyst")) return true;
+    return false;
+  case Growth::Branches: // up to four to the side of where it was planted, some 20 up
+    for (int r = 0; r <= 4; r++)
+      for (int dx = -r; dx <= r; dx++)
+        for (int dz = -r; dz <= r; dz++)
+          if (std::max(std::abs(dx), std::abs(dz)) == r)
+            for (int dy = 0; dy >= -24; dy--)
+              if (beside(dx, dy, dz, "chorus_flower") || beside(dx, dy, dz, "chorus_plant")) return true;
+    return false;
+  }
+  return false;
 }
 
 Step stepLeft(std::string_view expected, std::string_view actual) {

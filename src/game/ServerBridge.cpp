@@ -625,6 +625,7 @@ struct Server {
   bool errorFirstDone = false;
   std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
   std::unordered_map<std::uintptr_t, bool> errorCovers;          // Block -> a full one: nothing grows under it
+  std::unordered_map<std::uintptr_t, bool> errorGrows;           // Block -> schematic::growsOn
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
@@ -2258,6 +2259,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     S.errorFirstDone = false;
     S.errorVerdicts.clear();
     S.errorCovers.clear();
+    S.errorGrows.clear();
     std::lock_guard lock(gMutex);
     gErrorReport.reset();
     gErrorLive.reset();
@@ -2283,9 +2285,24 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     }
     return schematic::CellStatus(it->second);
   };
+  // Whether a plant the projection has near there grew into this place, empty or under water in the projection.
+  const auto grewIn = [&](std::uintptr_t have, const BlockPos &pos) {
+    const auto [it, fresh] = S.errorGrows.try_emplace(have, false);
+    if (!fresh && !it->second) return false;
+    const auto spec = pal->specOf(have);
+    if (!spec || !(it->second = schematic::growsOn(spec->name))) return false;
+    return schematic::grewThere(spec->name, [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
+      const int i = schematic::paletteAt(p, st, pos.x + dx, pos.y + dy, pos.z + dz, true);
+      return i >= 0 ? &expected[std::size_t(i)] : nullptr;
+    });
+  };
   // As verdict(), but grass, farmland and paths under a full block turn to dirt: nothing is left to do there.
   const auto judge = [&](std::int32_t idx, std::uintptr_t have, const BlockPos &pos) {
     const auto status = verdict(idx, have);
+    if (const auto &want = expected[std::size_t(idx)];
+        (status == schematic::CellStatus::Extra || (status == schematic::CellStatus::WrongBlock && schematic::isLiquidSource(want))) &&
+        grewIn(have, pos))
+      return schematic::CellStatus::Correct;
     if (status != schematic::CellStatus::WrongState) return status;
     const auto spec = pal->specOf(have);
     if (!spec || schematic::stepLeft(expected[std::size_t(idx)].name, spec->name) == schematic::Step::None) return status;

@@ -202,6 +202,42 @@ void status() {
   CHECK(is(block("air"), block("leaf_litter")) == Correct && is(block("leaf_litter"), block("air")) == Missing);
 }
 
+/** Plants of the projection that got longer, bore fruit or branched into places it has empty. */
+void grown() {
+  std::map<std::vector<int>, BlockSpec> cells; // the projection: a box 7 x 40 x 7 round (0, 0, 0), air unless put there
+  const BlockSpec air = block("air");
+  const auto grew = [&](const char *actual, int x, int y, int z) {
+    return grewThere("minecraft:"s + actual, [&, x, y, z](int dx, int dy, int dz) -> const BlockSpec * {
+      const int cx = x + dx, cy = y + dy, cz = z + dz;
+      if (cx < -3 || cx > 3 || cz < -3 || cz > 3 || cy < 0 || cy >= 40) return nullptr;
+      const auto it = cells.find({cx, cy, cz});
+      return it == cells.end() ? &air : &it->second;
+    });
+  };
+  const auto put = [&](int x, int y, int z, const char *name) { cells[{x, y, z}] = block(name); };
+  put(0, 1, 0, "reeds"), put(1, 1, 0, "cactus"), put(2, 1, 0, "bamboo_sapling"), put(3, 1, 0, "stone");
+  CHECK(grew("reeds", 0, 2, 0) && grew("reeds", 0, 3, 0) && !grew("reeds", 0, 0, 0) && !grew("reeds", 3, 2, 0) && !grew("reeds", -1, 2, 0));
+  CHECK(grew("cactus", 1, 3, 0) && grew("cactus_flower", 1, 2, 0) && !grew("cactus", 0, 2, 0) && !grew("stone", 0, 2, 0));
+  CHECK(grew("bamboo", 2, 16, 0) && !grew("bamboo", 3, 2, 0));
+  put(0, 5, 0, "stone");
+  CHECK(!grew("reeds", 0, 6, 0)); // something of the projection's own between
+  put(0, 1, 2, "kelp"), put(0, 2, 2, "water"), put(0, 3, 2, "flowing_water");
+  CHECK(grew("kelp", 0, 2, 2) && grew("kelp", 0, 4, 2));
+  put(1, 30, 1, "cave_vines"), put(2, 30, 1, "weeping_vines"), put(3, 30, 1, "vine"), put(3, 1, 1, "twisting_vines");
+  CHECK(grew("cave_vines_head_with_berries", 1, 29, 1) && grew("cave_vines_body_with_berries", 1, 20, 1) && !grew("cave_vines", 1, 31, 1));
+  CHECK(grew("weeping_vines", 2, 29, 1) && grew("vine", 3, 28, 1) && grew("twisting_vines", 3, 2, 1) && !grew("twisting_vines", 2, 29, 1));
+  put(-1, 30, 1, "pointed_dripstone"), put(-1, 1, 1, "pointed_dripstone");
+  CHECK(grew("pointed_dripstone", -1, 28, 1) && grew("pointed_dripstone", -1, 2, 1) && !grew("pointed_dripstone", -2, 2, 1));
+  put(-2, 1, -2, "melon_stem"), put(-2, 1, 2, "pumpkin_stem"), put(-2, 10, 0, "budding_amethyst");
+  CHECK(grew("melon_block", -1, 1, -2) && grew("melon_block", -2, 1, -3) && !grew("melon_block", -1, 1, 2) && !grew("melon_block", -2, 2, -2));
+  CHECK(grew("pumpkin", -2, 1, 3) && grew("pumpkin", -3, 1, 2) && !grew("pumpkin", -1, 1, -2) && !grew("carved_pumpkin", -2, 1, 3));
+  CHECK(grew("small_amethyst_bud", -2, 11, 0) && grew("amethyst_cluster", -3, 10, 0) && !grew("small_amethyst_bud", -3, 11, 0));
+  put(0, 1, -3, "chorus_flower");
+  CHECK(grew("chorus_plant", 0, 5, -3) && grew("chorus_flower", 3, 9, 0) && !grew("chorus_plant", -3, 0, 3) && !grew("chorus_plant", 0, 30, -3));
+  CHECK(compareBlock(block("chorus_flower"), "minecraft:chorus_plant", {}) == CellStatus::Correct);
+  CHECK(growsOn("minecraft:reeds") && growsOn("minecraft:cave_vines_body_with_berries") && !growsOn("minecraft:oak_log") && !growsOn("minecraft:melon_stem"));
+}
+
 /** A small world: air unless put there. */
 struct World {
   std::map<std::vector<int>, BlockSpec> cells;
@@ -434,6 +470,7 @@ int testPieces() {
   items();
   materials();
   status();
+  grown();
   placing();
   return failures;
 }

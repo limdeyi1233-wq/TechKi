@@ -310,7 +310,8 @@ struct PasteStatus {
   bool active = false, finished = false;
   bool undo = false; // putting back what a paste changed
   bool away = false; // the player is in another dimension: waits
-  std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0, refused = 0;
+  std::size_t total = 0, placed = 0, same = 0, outside = 0, refused = 0;
+  std::size_t left = 0, waiting = 0; // still to come; of these, where no chunk was loaded
   std::size_t filled = 0; // block entities loaded (chests' contents…)
   std::size_t covered = 0; // of those there before, the ones with things in them, which the undo puts back
   std::size_t kept = 0;    // shulker boxes left standing: what is in them would be lost
@@ -1727,8 +1728,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
   bool slow = false; // a block entity was read or loaded: look at the clock
   const auto next = std::exchange(S.pasteNext, {});
   std::size_t nextDone = 0;
-  for (int n = 0; (nextDone < next.size() || S.pasteCursor < list.size()) && n < 4096; n++) {
-    if ((std::exchange(slow, false) || (n & 63) == 63) && Clock::now() > deadline) break;
+  for (int n = 0, seen = 0; (nextDone < next.size() || S.pasteCursor < list.size()) && n < 4096; n++, seen++) {
+    if ((std::exchange(slow, false) || (seen & 63) == 63) && Clock::now() > deadline) break;
     const auto &op = nextDone < next.size() ? next[nextDone++] : list[S.pasteCursor++];
     if (!S.undoing && !blockExists(op)) continue;
     if (op.y < minY || op.y >= maxY) {
@@ -1737,6 +1738,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     }
     if (!here(op)) { // once it is loaded
       S.pasteRetry.push_back(op);
+      n--; // no work: many of them a tick
       continue;
     }
     const auto *data = dataOf(op);
@@ -1849,7 +1851,9 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       S.pasteNextRetry = S.ticks + 40;
     }
   }
-  S.paste.waiting = S.pasteRetry.size() + S.pasteNext.size() + (S.pasteOps ? S.pasteOps->size() - S.pasteCursor : 0);
+  const auto rest = S.pasteOps ? S.pasteOps->size() - S.pasteCursor : 0;
+  S.paste.left = S.pasteRetry.size() + S.pasteNext.size() + rest;
+  S.paste.waiting = S.pasteRetry.size() + (S.pasteAgain ? rest : 0);
 }
 
 /** Index of a slot holding item (at least n), preferring the hand, then the hotbar; plain: with no data of its own. */
@@ -4559,11 +4563,12 @@ std::vector<std::string> statusLines() {
   }
   const auto &p = gPasteStatus;
   if (p.active || p.finished) {
-    char buf[200];
+    char buf[320];
     std::snprintf(buf, sizeof(buf), "%s：%s 已放%s %zu，本来就对 %zu%s", p.undo ? "撤销粘贴" : "粘贴",
                   p.active ? "进行中" : "完成", p.undo ? "回" : "", p.placed, p.same,
                   p.away      ? "，你在别的维度：回去就接着放"
-                  : p.waiting ? ("，等区块加载 " + std::to_string(p.waiting) + "（走近一点）").c_str()
+                  : p.waiting ? ("，还有 " + std::to_string(p.left) + "（" + std::to_string(p.waiting) + " 个等区块加载：走近一点）").c_str()
+                  : p.left    ? ("，还有 " + std::to_string(p.left)).c_str()
                               : "");
     out.emplace_back(buf);
     if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));

@@ -1487,7 +1487,7 @@ private:
         {"printer", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
         {"printer", "一键粘贴", "pasteUndo", "撤销上次粘贴", ConfigType::Button, "", "", "",
          "把上次粘贴改掉的方块放回原样，盖掉的箱子等连里面原来的东西一起（按两次确认）；再按一次撤销再前一次的，"
-         "最多记 20 次、共 200 万个方块，只记得这次进世界后、同一维度里的。粘贴出来的箱子你又往里放了东西的，东西掉在地上"},
+         "最多记 20 次、共 200 万个方块，只记得这次进世界后、同一维度里的。粘贴出来的箱子你又往里放了东西的，东西掉在地上；潜影盒留在原地"},
         {"printer", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
          "结构里是空气的位置"},
         // Settings, lining up with the game, and debugging.

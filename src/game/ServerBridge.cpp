@@ -313,6 +313,7 @@ struct PasteStatus {
   std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0, refused = 0;
   std::size_t filled = 0; // block entities loaded (chests' contents…)
   std::size_t covered = 0; // of those there before, the ones with things in them, which the undo puts back
+  std::size_t kept = 0;    // shulker boxes left standing: what is in them would be lost
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
 std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
@@ -1703,6 +1704,10 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     }
     slow = held || data;
     const bool others = S.undoing && contents && !isIn(S.undoFilled); // things put into it since: they fall out
+    if ((others || (contents && !S.undoing && !undoRoom())) && pal && endsWith(pal->nameOf(before), "shulker_box")) {
+      S.paste.kept++; // the game lets nothing fall out of a box it takes away
+      continue;
+    }
     if (contents && !S.undoing && std::none_of(S.undo.begin(), S.undo.end(), [&](const auto &r) { return isIn(r.filled); }) && undoRoom())
       S.paste.covered++;
     if (others && air && data && pal && pal->nameOf(before) == pal->nameOf(op.block)) { // it would not go, only turn
@@ -4493,6 +4498,7 @@ std::vector<std::string> statusLines() {
     out.emplace_back(buf);
     if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));
     if (p.covered) out.push_back("  盖掉 " + std::to_string(p.covered) + " 个装着东西的箱子等：退出世界前「撤销上次粘贴」能放回来");
+    if (p.kept) out.push_back("  留下 " + std::to_string(p.kept) + " 个装着东西的潜影盒：拿掉的话里面的东西就没了");
     if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));
     if (p.refused) out.push_back("  游戏不让放、跳过 " + std::to_string(p.refused));
   }

@@ -6953,7 +6953,7 @@ private:
       schematic::BlockSpec next = b;
       next.name = it->second;
       next.color = -1;
-      next.inside.clear();
+      next.inside.clear(), next.spin = 0;
       const auto turn = next.name.ends_with("shulker_box") == b.name.ends_with("shulker_box") ? b.turn : std::int8_t(-1);
       if (pal)
         if (const auto m = pal->find(next))
@@ -8146,7 +8146,8 @@ private:
 
   std::string shortName(const std::string &n) const { return schematic::displayName(n, mSettings.chineseNames); }
 
-  /** What only a block's data tells: where a shulker box opens to, where a head looks, a note's pitch, a pot's plant. */
+  /** What only a block's data tells: where a shulker box opens to, where a head looks, a note's pitch, a pot's plant, the
+   *  one thing in a frame, a jukebox, a lectern… */
   static std::string onlyInData(const schematic::BlockSpec &want, const schematic::McStructure *st, std::size_t cell, bool chinese) {
     if (want.turn >= 0) return (want.name.ends_with("shulker_box") ? "开口" : "脸") + schematic::turnWords(want);
     if (!st) return {};
@@ -8154,8 +8155,18 @@ private:
     if (it == st->blockExtras.end()) return {};
     const auto &extra = it->second;
     if (extra.note >= 0) return "音高 " + std::to_string(extra.note) + "（新放的要点 " + std::to_string(extra.note) + " 下）";
-    if (want.name == "minecraft:flower_pot" && !extra.items.empty())
-      return "种着" + schematic::displayName(extra.items.front().first, chinese);
+    const auto first = [&] { return schematic::displayName(extra.items.front().first, chinese); };
+    if (want.name == "minecraft:flower_pot" && !extra.items.empty()) return "种着" + first();
+    if (want.name == "minecraft:frame" || want.name == "minecraft:glow_frame") {
+      if (extra.framed.empty()) return {};
+      const auto side = want.states.find("facing_direction");
+      const auto *face = side == want.states.end() ? nullptr : std::get_if<std::int32_t>(&side->second);
+      // Each tap turns it an eighth; how one on the floor lies depends on where the player stood.
+      const bool wall = face && *face >= 2;
+      return "框里是" + schematic::displayName(extra.framed, chinese) +
+             (wall && extra.spin ? "（放上后再点 " + std::to_string(extra.spin) + " 下）" : "");
+    }
+    if (extra.slots.empty() && !extra.items.empty()) return "里面是" + first();
     return {};
   }
 

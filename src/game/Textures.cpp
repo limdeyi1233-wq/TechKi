@@ -853,8 +853,8 @@ void asLeather(assets::Image &img) {
   }
 }
 
-/** What an item looks like in the inventory, kIconSize square; nullopt: not found. */
-std::optional<assets::Image> itemImage(const Library &lib, const std::string &shortName, int damage) {
+/** What an item looks like in the inventory, kIconSize square; nullopt: not found. flat: of a block only its side. */
+std::optional<assets::Image> itemImage(const Library &lib, const std::string &shortName, int damage, bool flat = false) {
   Miss miss = Miss::None;
   for (const auto &head : kHeads)
     if (shortName == head.item) {
@@ -890,7 +890,7 @@ std::optional<assets::Image> itemImage(const Library &lib, const std::string &sh
   if (block || guessedImage(lib, shortName, BlockFace::Side)) {
     const auto shown = render::iconBlock(shortName);
     const auto shape = render::iconShape(shown);
-    if (!render::flatIcon(shortName, shape)) {
+    if (!flat && !render::flatIcon(shortName, shape)) {
       std::map<render::TexFace, std::optional<assets::Image>> faces;
       auto img = render::blockPicture(
           shape,
@@ -949,13 +949,19 @@ std::string blockIcon(const std::string &blockName) {
   return id;
 }
 
+/** An item's name for itemImage, and the number of its kind (`damage`, or the one the name has); 0 for tools: it is wear. */
+static std::pair<std::string, int> pictured(const std::string &itemName, int damage) {
+  const auto [itsId, number] = schematic::splitKind(itemName);
+  std::string shortName = withoutNamespace(std::string(itsId));
+  const int kind = !schematic::hasKinds("minecraft:" + shortName) ? 0 : number >= 0 ? number : damage;
+  return {std::move(shortName), kind};
+}
+
 std::string itemIcon(const std::string &itemName, int damage) {
   std::lock_guard lock(gMutex);
   ensureLoaded();
-  const auto [itsId, number] = schematic::splitKind(itemName);
-  if (number >= 0) damage = number;
-  const std::string shortName = withoutNamespace(std::string(itsId));
-  if (!schematic::hasKinds("minecraft:" + shortName)) damage = 0; // for tools it is wear
+  const auto [shortName, kind] = pictured(itemName, damage);
+  damage = kind;
   const std::string key = shortName + "#" + std::to_string(damage);
   if (auto it = gLib.itemIcons.find(key); it != gLib.itemIcons.end()) return it->second;
   std::string id = "lamium.item." + key;
@@ -971,12 +977,23 @@ std::string itemIcon(const std::string &itemName, int damage) {
   return id;
 }
 
+/** The picture of what is in an item frame (BlockSpec::inside), which render::blockShape puts on its Beside. */
+static bool showsItem(const schematic::BlockSpec &block, BlockFace face) {
+  return face == BlockFace::Beside && !block.inside.empty() && (block.name == "minecraft:frame" || block.name == "minecraft:glow_frame");
+}
+static assets::Image framedPicture(const std::string &item) {
+  const auto [shortName, kind] = pictured(item, 0);
+  if (auto img = itemImage(gLib, shortName, kind, true); img && img->width > 0 && img->height > 0) return *std::move(img);
+  return {1, 1, {0, 0, 0, 0}}; // none: the frame is drawn as an empty one, not with a patch of the ghosts' colour in it
+}
+
 std::optional<assets::Image> blockFaceImage(const schematic::BlockSpec &block, BlockFace face) {
   if (const auto other = render::pictureInside(block, render::TexFace(face)))
     return blockFaceImage(other->first, BlockFace(other->second));
   std::lock_guard lock(gMutex);
   const std::string shortName = withoutNamespace(block.name);
   if (shortName == "bed") return bedPicture(block, face);
+  if (showsItem(block, face)) return ensureLoaded(), framedPicture(block.inside);
   ensureLoaded();
   auto img = faceImage(gLib, shortName, face, render::textureVariant(block, render::TexFace(face)));
   if (!img || img->width <= 0 || img->height <= 0) return std::nullopt;
@@ -994,11 +1011,13 @@ std::vector<std::uint32_t> blockFaceColors(const schematic::BlockSpec &block, Bl
   if (shortName == "bed") return assets::texelGrid(bedPicture(block, face), detail);
   ensureLoaded();
   const int variant = render::textureVariant(block, render::TexFace(face));
-  std::string key = shortName;
+  const bool item = showsItem(block, face);
+  std::string key = item ? shortName + "|" + block.inside : shortName;
   for (const int part : {variant, int(face), detail}) key += "|" + std::to_string(part);
   if (auto it = gLib.faces.find(key); it != gLib.faces.end()) return it->second;
   std::vector<std::uint32_t> colors;
-  if (auto img = faceImage(gLib, shortName, face, variant)) colors = assets::texelGrid(*img, detail);
+  if (item) colors = assets::texelGrid(framedPicture(block.inside), detail);
+  else if (auto img = faceImage(gLib, shortName, face, variant)) colors = assets::texelGrid(*img, detail);
   gLib.faces.emplace(key, colors);
   return colors;
 }

@@ -1649,6 +1649,24 @@ Shape shelf(const BlockSpec &b) {
   return s;
 }
 
+/** What is in a frame that looks to `face`, half a block wide, a little before the leather, as the player reads it. */
+Quad framedItem(int face, int eighths) {
+  const Vec3 n = face == 0 ? Vec3{0, -1, 0} : face == 1 ? Vec3{0, 1, 0} : face == 2 ? Vec3{0, 0, -1} : face == 3 ? Vec3{0, 0, 1}
+                 : face == 4 ? Vec3{-1, 0, 0} : Vec3{1, 0, 0};
+  const Vec3 top = face == 0 ? Vec3{0, 0, 1} : face == 1 ? Vec3{0, 0, -1} : Vec3{0, 1, 0};
+  const Vec3 right{top.y * n.z - top.z * n.y, top.z * n.x - top.x * n.z, top.x * n.y - top.y * n.x}; // top x n
+  const double angle = eighths * 3.14159265358979 / 4, c = std::cos(angle) / 2, s = std::sin(angle) / 2;
+  Quad q;
+  q.u = {right.x * c - top.x * s, right.y * c - top.y * s, right.z * c - top.z * s};
+  q.v = {-top.x * c - right.x * s, -top.y * c - right.y * s, -top.z * c - right.z * s};
+  q.n = n;
+  const auto corner = [&](double n1, double u, double v) { return 0.5 - n1 * 7 / 16 - (u + v) / 2; };
+  q.o = {corner(n.x, q.u.x, q.v.x), corner(n.y, q.u.y, q.v.y), corner(n.z, q.u.z, q.v.z)};
+  q.tex = TexFace::Beside; // no face of a frame's own
+  q.twoSided = true;       // a picture, as plants are: no edge around it, nor anything where it is clear
+  return q;
+}
+
 /** The wooden rim (Back) and the leather a little deeper; with a map or a photo in it, it covers the whole side. */
 Shape frame(const BlockSpec &b) {
   const int a = intState(b, "item_frame_map_bit") || intState(b, "item_frame_photo_bit") ? 0 : 2, z = 16 - a;
@@ -1668,6 +1686,7 @@ Shape frame(const BlockSpec &b) {
   put({a, 0, a, a + 1, 1, z}, true), put({z - 1, 0, a, z, 1, z}, true);
   put({a + 1, 0, a, z - 1, 1, a + 1}, true), put({a + 1, 0, z - 1, z - 1, 1, z}, true);
   put({a + 1, 0, a + 1, z - 1, 1, z - 1}, false);
+  if (a && !b.inside.empty()) s.quads.push_back(framedItem(face, b.spin));
   return s;
 }
 

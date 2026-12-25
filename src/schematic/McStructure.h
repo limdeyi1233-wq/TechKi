@@ -27,7 +27,10 @@ struct BlockSpec {
   // Directions only the block entity has, -1 = none. Shulker boxes: the face they open to, as facing_direction (0 down
   // … 5 east). Heads on the floor: where they look, in sixteenths of a turn clockwise from north.
   std::int8_t turn = -1;
-  std::string inside = {}; // flower pots: the plant in it ("minecraft:poppy"), from the block entity; "": empty
+  // From the block entity, "": empty. Flower pots: the plant in it ("minecraft:poppy"); item frames: the item, with the
+  // number of its kind (ItemKinds.h), and how far it is turned there, in eighths clockwise.
+  std::string inside = {};
+  std::int8_t spin = 0;
 
   [[nodiscard]] bool isAir() const { return name == "minecraft:air"; }
   [[nodiscard]] bool isVoid() const { return name == "minecraft:structure_void"; }
@@ -61,6 +64,8 @@ struct BlockExtra {
   std::optional<float> yaw;                                // heads on the floor: degrees, 0 looks north, 90 east
   std::vector<ItemSlot> slots;                             // the container's own slots, in file order
   std::string plant;                                       // flower pots: the block that stands in it
+  std::string framed;                                      // item frames: the item in it…
+  std::int8_t spin = 0;                                    // …and how far it is turned, in eighths clockwise
   std::string loot;                                        // a container nobody has opened yet: the loot table it is filled from
   /**
    * The block entity as the game loads it: the entries of a Bedrock NBT compound (little-endian, no End), without

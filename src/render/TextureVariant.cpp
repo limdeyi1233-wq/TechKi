@@ -116,7 +116,8 @@ int textureVariant(const BlockSpec &b, TexFace face) {
 }
 
 std::optional<std::pair<BlockSpec, TexFace>> pictureInside(const BlockSpec &b, TexFace face) {
-  if (b.inside.empty() || face == TexFace::Up || face == TexFace::Down || face == TexFace::Side) return std::nullopt;
+  if (b.inside.empty() || shortName(b.name) != "flower_pot") return std::nullopt;
+  if (face == TexFace::Up || face == TexFace::Down || face == TexFace::Side) return std::nullopt;
   if (face == TexFace::Beside) face = TexFace::Side;
   else if (face == TexFace::Front) face = TexFace::Down;
   else if (face == TexFace::Back) face = TexFace::Up;

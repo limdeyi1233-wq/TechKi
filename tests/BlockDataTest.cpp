@@ -492,6 +492,42 @@ void frames() {
   }
   CHECK(frames == 2 && diamonds == 1);
   CHECK(state(blockAt(of(1343, 3), 1), "facing_direction") == 5); // 1.12 counted them another way
+
+  // What is in it is drawn: half a block wide, before the leather, to be read from where the frame looks to.
+  auto shown = s;
+  splitByBlockEntity(shown); // as loadStructure does
+  CHECK(blockAt(shown, 1).inside == "minecraft:diamond" && blockAt(shown, 1).spin == 3);
+  CHECK(blockAt(shown, 2).inside == "minecraft:filled_map" && blockAt(shown, 2).spin == 1);
+  const auto drawn = [](const BlockSpec &b) {
+    std::vector<render::Quad> out;
+    for (const auto &q : render::blockShape(b).quads)
+      if (q.tex == render::TexFace::Beside) out.push_back(q);
+    return out;
+  };
+  const auto near = [](const render::Vec3 &a, const render::Vec3 &b) {
+    return std::abs(a.x - b.x) + std::abs(a.y - b.y) + std::abs(a.z - b.z) < 1e-9;
+  };
+  constexpr render::Vec3 kOut[6] = {{0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}, {-1, 0, 0}, {1, 0, 0}};
+  for (int face = 0; face < 6; face++) {
+    BlockSpec b{"minecraft:frame", {{"facing_direction", std::int32_t(face)}, {"item_frame_map_bit", 0}, {"item_frame_photo_bit", 0}}};
+    CHECK(drawn(b).empty());
+    b.inside = "minecraft:diamond";
+    const auto one = drawn(b);
+    CHECK(one.size() == 1);
+    const auto &q = one[0];
+    const auto &n = kOut[face];
+    CHECK(near(q.n, n) && q.twoSided && !q.alike && !q.onSide);
+    CHECK(near({q.o.x + (q.u.x + q.v.x) / 2, q.o.y + (q.u.y + q.v.y) / 2, q.o.z + (q.u.z + q.v.z) / 2},
+               {0.5 - n.x * 7 / 16, 0.5 - n.y * 7 / 16, 0.5 - n.z * 7 / 16}));
+    // down x right looks out of the frame: not mirrored; on a wall it stands upright
+    CHECK(near({(q.v.y * q.u.z - q.v.z * q.u.y) * 4, (q.v.z * q.u.x - q.v.x * q.u.z) * 4, (q.v.x * q.u.y - q.v.y * q.u.x) * 4}, n));
+    CHECK(face < 2 || near(q.v, {0, -0.5, 0}));
+    b.spin = 2; // a quarter turn clockwise: what was its right side is down
+    const auto turned = drawn(b);
+    CHECK(near(turned[0].u, q.v) && near(turned[0].v, {-q.u.x, -q.u.y, -q.u.z}));
+    b.states["item_frame_map_bit"] = 1;
+    CHECK(drawn(b).empty());
+  }
 }
 
 /** Blocks and items under the names Java had for them before. */
@@ -797,6 +833,9 @@ void pots() {
     CHECK(pot.inside.empty() ? !plants : plants >= 2 && top == 1);
   }
   CHECK(render::pictureInside({"minecraft:stone", {}}, render::TexFace::Beside) == std::nullopt);
+  BlockSpec frame{"minecraft:frame", {}};
+  frame.inside = "minecraft:diamond";
+  CHECK(render::pictureInside(frame, render::TexFace::Beside) == std::nullopt); // an item, no block
 }
 
 /** Shulker boxes: the side they open to is the one clicked; in survival it cannot be put right afterwards. */

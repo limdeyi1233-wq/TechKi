@@ -22,6 +22,7 @@ std::optional<std::uint32_t> textureTint(const schematic::BlockSpec &b, TexFace 
 /**
  * A face that wears another block's picture: the plant in a flower pot (BlockSpec::inside) has its own four sides under
  * the same names, its side, up and down under those no pot has. Which block, and which of its faces; nullopt for others.
+ * What is in an item frame is an item, not a block: see blockFaceImage.
  */
 std::optional<std::pair<schematic::BlockSpec, TexFace>> pictureInside(const schematic::BlockSpec &b, TexFace face);
 

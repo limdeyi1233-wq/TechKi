@@ -501,6 +501,14 @@ BlockExtra readShown(const Compound &c, bool java) {
   readItems(out, listAt(c, "Items"), 0, java);
   for (const char *one : {"RecordItem", "book", "Book", "item", "Item"}) // jukebox, lectern, decorated pot, item frame
     if (const Compound *item = compoundAt(c, one)) readItem(out, *item, 0, java);
+  if (const Compound *item = compoundAt(c, "Item")) {
+    if (auto id = stackId(*item, java); id != "minecraft:air") out.framed = std::move(id);
+    if (const Tag *turned = c.find("ItemRotation")) { // Bedrock: degrees; Java: eighths
+      const auto *degrees = std::get_if<float>(&turned->value);
+      if (!degrees) out.spin = std::int8_t(turned->asInt(0) & 7);
+      else if (std::isfinite(*degrees)) out.spin = std::int8_t(std::lround(std::remainder(*degrees, 360.0f) / 45) & 7);
+    }
+  }
   if (const List *items = listAt(c, "Items"))
     for (const auto &t : items->items)
       if (const Compound *item = t->asCompound()) {
@@ -874,17 +882,17 @@ bool takesColor(std::string_view name) {
 }
 
 void splitByBlockEntity(McStructure &s) {
-  // (palette, name, colour, turn, plant) -> palette entry
-  std::map<std::tuple<std::int32_t, std::string, int, int, std::string>, std::int32_t> split;
+  // (palette, name, colour, turn, what is inside, its turn) -> palette entry
+  std::map<std::tuple<std::int32_t, std::string, int, int, std::string, int>, std::int32_t> split;
   for (const auto &[cell, extra] : s.blockExtras) {
-    if (extra.head <= 0 && extra.color < 0 && extra.facing < 0 && !extra.yaw && extra.plant.empty()) continue;
+    if (extra.head <= 0 && extra.color < 0 && extra.facing < 0 && !extra.yaw && extra.plant.empty() && extra.framed.empty()) continue;
     if (cell >= s.blocks.size()) continue;
     const auto i = s.blocks[cell];
     if (i < 0 || std::size_t(i) >= s.palette.size()) continue;
     const auto &spec = s.palette[std::size_t(i)];
     BlockSpec full = withData(spec, extra);
     if (full.name == spec.name && full.color == spec.color && full.turn == spec.turn && full.inside == spec.inside) continue;
-    auto [it, fresh] = split.try_emplace({i, full.name, full.color, full.turn, full.inside}, 0);
+    auto [it, fresh] = split.try_emplace({i, full.name, full.color, full.turn, full.inside, full.spin}, 0);
     if (fresh) {
       s.palette.push_back(std::move(full));
       it->second = std::int32_t(s.palette.size() - 1);

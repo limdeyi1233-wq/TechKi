@@ -46,6 +46,7 @@ BlockSpec withData(BlockSpec b, const BlockExtra &extra) {
       if (const auto *up = std::get_if<std::int32_t>(&it->second); up && *up == 1) // 放在地上的
         b.turn = std::int8_t(int(std::lround(std::remainder(*extra.yaw, 360.0f) / 22.5f)) & 15);
   if (b.name == kPot && !extra.plant.empty()) b.inside = extra.plant;
+  if (b.name == "minecraft:frame" || b.name == "minecraft:glow_frame") b.inside = extra.framed, b.spin = extra.spin;
   return b;
 }
 

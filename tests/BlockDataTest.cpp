@@ -646,6 +646,8 @@ void bedrock() {
   CHECK(head.head == 4 && head.yaw && *head.yaw == -45 && !nbtOf(head).tag->asCompound()->find("Rotation"));
   const auto old = read([](nbt::Writer &w) { w.stringTag("id", "Skull"), w.byteTag("Rot", 5); });
   CHECK(old.yaw && *old.yaw == 112.5f && !nbtOf(old).tag->asCompound()->find("Rot"));
+  const auto found = read([](nbt::Writer &w) { w.stringTag("id", "Chest"), w.stringTag("LootTable", "loot_tables/chests/simple_dungeon.json"); });
+  CHECK(found.loot == "loot_tables/chests/simple_dungeon.json" && nbtOf(found).tag->asCompound()->find("LootTable") && box.loot.empty());
   const auto note = read([](nbt::Writer &w) { w.stringTag("id", "Music"), w.byteTag("note", 24); });
   CHECK(note.note == 24 && note.nbt);
   const auto pot = read([](nbt::Writer &w) {

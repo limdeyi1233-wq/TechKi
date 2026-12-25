@@ -61,6 +61,7 @@ struct BlockExtra {
   std::optional<float> yaw;                                // heads on the floor: degrees, 0 looks north, 90 east
   std::vector<ItemSlot> slots;                             // the container's own slots, in file order
   std::string plant;                                       // flower pots: the block that stands in it
+  std::string loot;                                        // a container nobody has opened yet: the loot table it is filled from
   /**
    * The block entity as the game loads it: the entries of a Bedrock NBT compound (little-endian, no End), without
    * what depends on where and how it is placed: x, y, z, a double chest's other half, and facing and yaw above.

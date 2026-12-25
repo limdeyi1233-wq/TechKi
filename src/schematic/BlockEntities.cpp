@@ -569,6 +569,7 @@ BlockExtra readBlockEntity(const Compound &c) {
     out.head = int(intAt(c, "SkullType", -1));
     out.yaw = headYaw(c);
   }
+  out.loot = stringAt(c, "LootTable");
   if (id == "Music") out.note = int(std::clamp<std::int64_t>(intAt(c, "note", 0), 0, 24));
   if (const Compound *plant = compoundAt(c, "PlantBlock")) {
     BlockSpec b;

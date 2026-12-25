@@ -137,7 +137,7 @@ void kinds() {
   CHECK(chest("chest", {{"facing_direction", 5}}) == Chest{1, 5}); // 老文件
   CHECK(chest("chest", {{"minecraft:cardinal_direction", std::string("west")}}).front == 4);
   CHECK((chestRow(2) == Vec3i{1, 0, 0} && chestRow(3) == Vec3i{1, 0, 0} && chestRow(4) == Vec3i{0, 0, -1} && chestRow(5) == Vec3i{0, 0, -1}));
-  for (const BlockSpec b : {BlockSpec{"minecraft:trapped_chest", north}, BlockSpec{"minecraft:trapped_chest", {{"facing_direction", 2}}}}) {
+  for (const BlockSpec &b : {BlockSpec{"minecraft:trapped_chest", north}, BlockSpec{"minecraft:trapped_chest", {{"facing_direction", 2}}}}) {
     for (const int front : {2, 3, 4, 5}) CHECK((chestOf(chestFacing(b, front)) == Chest{2, front}));
     CHECK((chestOf(chestFacing(b, 0)) == Chest{2, 2} && chestOf(chestFacing(b, 6)) == Chest{2, 2}));
   }

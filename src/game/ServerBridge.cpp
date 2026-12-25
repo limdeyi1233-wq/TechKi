@@ -1085,6 +1085,10 @@ void *serverLevel() {
   return reinterpret_cast<void *>(p + std::uintptr_t(top));
 }
 
+std::uintptr_t containerOf(std::uintptr_t actor);
+int slotsAt(void *src, const BlockPos &pos);
+std::optional<schematic::BlockExtra> blockEntityAt(void *src, const BlockPos &pos);
+
 /**
  * Loads a block entity of the structure into the one at x, y, z: a CompoundTag read from the bytes (with this
  * position and the double chest's other half), then the block actor's own load, as when the chunk is read from the
@@ -1100,34 +1104,54 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
   if (!a || !heapPtr(a)) return false;
   const auto load = slotOf(rd(a), kSlotActorLoad);
   if (load < gCode.codeLo || load >= gCode.codeHi) return false;
+  const auto read = [&](nbt::Writer &w) {
+    w.intTag("x", x);
+    w.intTag("y", y);
+    w.intTag("z", z);
+    const std::string bytes = w.finish();
+    struct Input { // StringByteInput
+      std::uintptr_t vt;
+      std::size_t position;
+      const char *data;
+      std::size_t size;
+    } input{gCode.inputVt, 0, bytes.data(), bytes.size()};
+    alignas(16) std::uintptr_t tag[4] = {gCode.tagVt, 0, 0, 0}; // vtable, std::map {begin, root, size}
+    tag[1] = reinterpret_cast<std::uintptr_t>(&tag[2]);           // empty: begin is the end node
+    const TagResult r = reinterpret_cast<TagLoadFn>(slotOf(gCode.tagVt, kSlotTagLoad))(tag, &input);
+    const bool ok = (r.bytes[kResultOk] & 1) != 0;
+    if (ok) {
+      std::uintptr_t helper = gCode.helperVt; // DefaultDataLoadHelper: positions and ids as they are
+      reinterpret_cast<ActorLoadFn>(load)(actor, level, tag, &helper);
+    }
+    reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag); // complete destructor: frees the entries
+    return ok;
+  };
+  // Up to 1.26.33 a joined chest empties the half that leads before it reads its list, whichever of the two it is: this one
+  // leads while it reads.
+  const bool joined = slotsAt(src, pos) == 2 * int(schematic::kChestSlots);
+  bool lead = d.lead;
+  if (joined && !d.paired)
+    if (const auto now = blockEntityAt(src, pos)) lead = now->pairLead; // nothing said of it: as it is
   nbt::Writer w;
-  if (d.nbt) w.raw(*d.nbt);
+  if (d.nbt) {
+    w.raw(*d.nbt);
+    const auto has = [&](const char *key) { return d.nbt->find(key) != std::string::npos; };
+    for (const char *own : {"LootTable", "CustomName"}) // a container that stands there already keeps its own else
+      if (has("Items") && !has(own)) w.stringTag(own, "");
+  }
   if (d.facing >= 0) w.byteTag("facing", d.facing);
   if (d.yaw) w.floatTag("Rotation", *d.yaw);
-  w.intTag("x", x);
-  w.intTag("y", y);
-  w.intTag("z", z);
   if (d.paired) {
     w.intTag("pairx", d.pairX);
     w.intTag("pairz", d.pairZ);
-    w.byteTag("pairlead", d.lead);
   }
-  const std::string bytes = w.finish();
-  struct Input { // StringByteInput
-    std::uintptr_t vt;
-    std::size_t position;
-    const char *data;
-    std::size_t size;
-  } input{gCode.inputVt, 0, bytes.data(), bytes.size()};
-  alignas(16) std::uintptr_t tag[4] = {gCode.tagVt, 0, 0, 0}; // vtable, std::map {begin, root, size}
-  tag[1] = reinterpret_cast<std::uintptr_t>(&tag[2]);           // empty: begin is the end node
-  const TagResult r = reinterpret_cast<TagLoadFn>(slotOf(gCode.tagVt, kSlotTagLoad))(tag, &input);
-  const bool ok = (r.bytes[kResultOk] & 1) != 0;
-  if (ok) {
-    std::uintptr_t helper = gCode.helperVt; // DefaultDataLoadHelper: positions and ids as they are
-    reinterpret_cast<ActorLoadFn>(load)(actor, level, tag, &helper);
+  if (d.paired || joined) w.byteTag("pairlead", lead || joined);
+  const bool ok = read(w);
+  if (ok && joined && !lead) {
+    nbt::Writer back;
+    back.byteTag("pairlead", 0);
+    read(back);
   }
-  reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag); // complete destructor: frees the entries
   (ok ? gBlockDataLoaded : gBlockDataFailed).fetch_add(1, std::memory_order_relaxed);
   return ok;
 }
@@ -1178,8 +1202,6 @@ std::optional<schematic::BlockExtra> blockEntityAt(void *src, const BlockPos &po
   }
   return std::nullopt;
 }
-
-std::uintptr_t containerOf(std::uintptr_t actor);
 
 /** How many slots the container at pos opens with (a double chest: those of both halves); 0: none there. */
 int slotsAt(void *src, const BlockPos &pos) {
@@ -1251,7 +1273,7 @@ void tellAgain(void *src, const PlaceOp &op) { setBlock(src, op, kFlagsTell); }
 
 /** Of the things in a container, to know them by later: what lies in which slot, how many, how named. 0: it is empty. */
 std::uint64_t contentsSum(const schematic::BlockExtra &e) {
-  if (e.items.empty()) return 0;
+  if (e.items.empty() && e.loot.empty()) return 0;
   std::uint64_t h = 14695981039346656037ull;
   const auto add = [&](std::string_view bytes) {
     for (const unsigned char c : bytes) h = (h ^ c) * 1099511628211ull;
@@ -1259,6 +1281,7 @@ std::uint64_t contentsSum(const schematic::BlockExtra &e) {
   };
   for (const auto &s : e.slots) add(std::to_string(s.slot)), add(s.id), add(std::to_string(s.count)), add(s.name);
   for (const auto &[id, count] : e.items) add(id), add(std::to_string(count));
+  add(e.loot);
   return h ? h : 1;
 }
 
@@ -1275,7 +1298,10 @@ std::optional<BlockData> heldAt(void *src, const PlaceOp &op, std::uint64_t *con
   return d ? std::optional(std::move(d)) : std::nullopt;
 }
 
-/** Takes the items out of the block entity in op's cell: as its block goes, the game throws them on the ground. */
+/**
+ * Takes the items out of the block entity in op's cell: as its block goes, the game throws them on the ground; the loot
+ * nobody has looked at yet as well, which it makes up at that moment.
+ */
 bool emptyOut(void *src, const PlaceOp &op) {
   static const auto nothing = [] {
     nbt::Writer w;

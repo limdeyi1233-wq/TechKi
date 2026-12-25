@@ -55,6 +55,11 @@ std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell);
 /** 一样，说的是投影里的：cell 和回答的都是世界坐标。 */
 std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const Vec3i &cell);
 
+/** 旁边（dx、dz 一格）是哪个方向：2 北 … 5 东；都是 0：0。 */
+int sideOf(int dx, int dz);
+/** 投影里世界坐标 cell 那格的箱子该和哪边的连成大箱子（世界里的方向，和 sideOf 一样）；0：单个的；空：文件没说，或者另一半在文件外面。 */
+std::optional<int> chestSide(const McStructure &st, const Placement &p, const Vec3i &cell);
+
 /** 结构里 cell 那个容器打开看到的。大箱子是两半一起：先是 pairLead 那半的 27 格，再是另一半的，和游戏里的次序一样。 */
 struct Opened {
   std::vector<ItemSlot> slots;

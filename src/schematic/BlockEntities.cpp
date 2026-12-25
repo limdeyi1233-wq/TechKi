@@ -12,6 +12,7 @@
 #include <tuple>
 
 #include "schematic/BlockUpgrade.h"
+#include "schematic/DataDiff.h"
 #include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
@@ -871,33 +872,19 @@ bool takesColor(std::string_view name) {
 }
 
 void splitByBlockEntity(McStructure &s) {
-  static constexpr std::array<const char *, 7> kHeads = {"skeleton_skull", "wither_skeleton_skull", "zombie_head", "player_head",
-                                                         "creeper_head",   "dragon_head",           "piglin_head"};
-  // (palette, colour, head, turn, plant) -> palette entry
-  std::map<std::tuple<std::int32_t, int, int, int, std::string>, std::int32_t> split;
+  // (palette, name, colour, turn, plant) -> palette entry
+  std::map<std::tuple<std::int32_t, std::string, int, int, std::string>, std::int32_t> split;
   for (const auto &[cell, extra] : s.blockExtras) {
+    if (extra.head <= 0 && extra.color < 0 && extra.facing < 0 && !extra.yaw && extra.plant.empty()) continue;
     if (cell >= s.blocks.size()) continue;
     const auto i = s.blocks[cell];
     if (i < 0 || std::size_t(i) >= s.palette.size()) continue;
     const auto &spec = s.palette[std::size_t(i)];
-    const int head = extra.head > 0 && extra.head < int(kHeads.size()) && spec.name == "minecraft:skeleton_skull" ? extra.head : -1;
-    const int color = extra.color >= 0 && takesColor(spec.name) && spec.color != extra.color ? extra.color : -1;
-    int turn = -1;
-    if (extra.facing >= 0 && spec.name.ends_with("shulker_box")) turn = extra.facing;
-    if (extra.yaw)
-      if (const auto it = spec.states.find("facing_direction"); it != spec.states.end())
-        if (const auto *up = std::get_if<std::int32_t>(&it->second); up && *up == 1) // on the floor
-          turn = int(std::lround(std::remainder(*extra.yaw, 360.0f) / 22.5f)) & 15;
-    const std::string plant = spec.name == "minecraft:flower_pot" ? extra.plant : std::string();
-    if (head < 0 && color < 0 && turn < 0 && plant.empty()) continue;
-    auto [it, fresh] = split.try_emplace({i, color, head, turn, plant}, 0);
+    BlockSpec full = withData(spec, extra);
+    if (full.name == spec.name && full.color == spec.color && full.turn == spec.turn && full.inside == spec.inside) continue;
+    auto [it, fresh] = split.try_emplace({i, full.name, full.color, full.turn, full.inside}, 0);
     if (fresh) {
-      BlockSpec copy = spec;
-      if (head >= 0) copy.name = std::string("minecraft:") + kHeads[std::size_t(head)];
-      if (color >= 0) copy.color = std::int8_t(color);
-      copy.turn = std::int8_t(turn);
-      copy.inside = plant;
-      s.palette.push_back(std::move(copy));
+      s.palette.push_back(std::move(full));
       it->second = std::int32_t(s.palette.size() - 1);
     }
     s.blocks[cell] = it->second;

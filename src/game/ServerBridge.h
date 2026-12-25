@@ -16,6 +16,7 @@
 #include "game/VillageLogic.h"
 #include "schematic/Chests.h"
 #include "schematic/EasyPlace.h"
+#include "schematic/DataDiff.h"
 #include "schematic/McStructure.h"
 #include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
@@ -321,6 +322,7 @@ struct ErrorCell {
   std::uintptr_t have = 0;    // the game's Block there now
   std::int32_t water = -1;    // the water it wants in that block (-1: none)
   bool dry = false;           // Missing: the block is there, the water in it is not
+  std::shared_ptr<const schematic::DataDiff> data = {}; // WrongState: the block is right, what its block entity has is not
 };
 struct ErrorReport {
   const ErrorScan *scan = nullptr; // what it is for
@@ -343,6 +345,19 @@ struct ErrorLive {
   std::vector<ErrorCell> cells; // the watched cells now: status Correct when fixed, Unknown when not known
 };
 std::shared_ptr<const ErrorLive> errorLive();
+/**
+ * The cell the player looks at (single player): where the block is right, whether what only its block entity tells is
+ * too (schematic/DataDiff.h). Read at once and then five times a second, until another one is asked for.
+ */
+struct DataAsk {
+  std::shared_ptr<const schematic::McStructure> structure;
+  schematic::Placement placement;
+  schematic::BlockSpec want; // as placed (turned, replaced)
+  int x = 0, y = 0, z = 0;
+};
+void askData(std::shared_ptr<const DataAsk> ask); // null: none
+/** What is wrong there; null: nothing, or it could not be read (yet). */
+std::shared_ptr<const schematic::DataDiff> dataSeen(const DataAsk *ask);
 /** The name of the game's Block ("" not known). */
 std::string blockName(std::uintptr_t block);
 

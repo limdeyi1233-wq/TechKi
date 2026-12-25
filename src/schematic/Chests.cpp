@@ -90,6 +90,17 @@ std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const 
   return Vec3i{p.origin.x + w.x, p.origin.y + w.y, p.origin.z + w.z};
 }
 
+int sideOf(int dx, int dz) { return dz < 0 ? 2 : dz > 0 ? 3 : dx < 0 ? 4 : dx > 0 ? 5 : 0; }
+
+std::optional<int> chestSide(const McStructure &st, const Placement &p, const Vec3i &cell) {
+  if (const auto other = otherHalf(st, p, cell)) return sideOf(other->x - cell.x, other->z - cell.z);
+  const auto a = toLocal(cell.x - p.origin.x, cell.y - p.origin.y, cell.z - p.origin.z, st.size, p.transform);
+  if (!a) return std::nullopt;
+  const auto it = st.blockExtras.find(st.index(a->x, a->y, a->z));
+  if (it == st.blockExtras.end() || !it->second.nbt || it->second.pairDx || it->second.pairDz) return std::nullopt;
+  return 0;
+}
+
 Opened openedAt(const McStructure &st, std::size_t cell) {
   Opened out;
   const auto mine = st.blockExtras.find(cell);

@@ -3938,6 +3938,7 @@ int testPieces(); // tests/PiecesTest.cpp: failures
 int testKinds();  // tests/KindsTest.cpp: failures
 int testPlaceRules(); // tests/PlaceRulesTest.cpp: failures
 int testChests(); // tests/ChestsTest.cpp: failures
+int testDataDiff(); // tests/DataDiffTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testOldJava();   // tests/OldJavaTest.cpp: failures
 int testShapesTurning(int part, int parts);
@@ -4019,6 +4020,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testKinds());
   TEST(gFailures += testPlaceRules());
   TEST(gFailures += testChests());
+  TEST(gFailures += testDataDiff());
   TEST(gFailures += testBlockData());
   TEST(gFailures += testOldJava());
   TEST(gFailures += testGameObjects());

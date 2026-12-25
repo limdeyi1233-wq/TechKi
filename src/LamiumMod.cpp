@@ -73,6 +73,7 @@
 #include "game/SoulFreecam.h"
 #include "schematic/BlockEntities.h"
 #include "schematic/Chests.h"
+#include "schematic/DataDiff.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/SgpkWriter.h"
@@ -730,6 +731,9 @@ private:
   // that started later sees them; and the latest reading of the watched cells.
   std::unordered_map<std::uint64_t, std::uint64_t> mErrorFixed;
   std::unordered_map<std::uint64_t, game::server::ErrorCell> mErrorLiveCells;
+  std::shared_ptr<const game::server::DataAsk> mDataAsk; // the cell looked at, asked about last
+  std::string mDataKey;
+  bool mDataWanted = false; // in this frame
   std::uint64_t mErrorFixedGen = 0, mErrorNearGen = ~0ull, mErrorLiveTick = ~0ull, mErrorAdjustGen = ~0ull;
   std::shared_ptr<const game::server::ErrorReport> mErrorFixedFor, mErrorAdjustFor;
   std::size_t mErrorAdjust[4] = {0, 0, 0, 0}; // fixed cells of the report: missing, wrong block, wrong state, extra
@@ -3914,7 +3918,7 @@ private:
                                 s.toolSwitch || s.toolGuard ||
                                 s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown || s.redstonePower || s.errorList ||
-                                s.hopperCounter || mSaving || nowMs < mServerWantedUntil.load() ||
+                                s.hopperCounter || mSaving || mDataAsk || nowMs < mServerWantedUntil.load() ||
                                 nowMs < mPasteArmedUntil.load());
         if (auto look = game::server::takeLook()) onLook(s, *look);
         if (mSelectProjection.exchange(false)) selectProjection(s, *lf);
@@ -3927,6 +3931,7 @@ private:
         syncPlacedEntities(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
         submitHud(buildFrame(s, *lf, t));
+        if (!std::exchange(mDataWanted, false)) forgetDataAsk();
       } else {
         if (mUi == Ui::Own) game::overlay::submit(game::overlay::kLayerHud, {});
         if (mScene) {
@@ -4006,6 +4011,7 @@ private:
     game::easy::setNoInteract(false);
     game::easy::setSweep(false, false);
     mSweepWas = false; // on again: says so again
+    forgetDataAsk();
     game::observers::setQuiet({});
     mObserversQuiet = false;
     game::server::setPrinter(false, 1);
@@ -6208,7 +6214,7 @@ private:
                                                  : "全部正确 ✓");
       lines.emplace_back(buf, bad || (r.done && !r.checked) ? kYellow : kGreen);
       if (bad || extra) {
-        std::snprintf(buf, sizeof(buf), "缺 %zu   放错 %zu   方向不对 %zu   多余 %zu", missing, wrongBlock, wrongState,
+        std::snprintf(buf, sizeof(buf), "缺 %zu   放错 %zu   状态不对 %zu   多余 %zu", missing, wrongBlock, wrongState,
                       extra);
         lines.emplace_back(buf, kWhite);
       }
@@ -6251,6 +6257,7 @@ private:
           c.status = it->second.status;
           c.have = it->second.have;
           c.dry = it->second.dry;
+          c.data = it->second.data;
         }
       const int sel = mErrorNear.empty() ? 0 : int(unsigned(mErrorSel.load()) % mErrorNear.size());
       const int room = int((H - 8 - mBelowErrors - top - 14) / (size + 6)) - int(lines.size());
@@ -6258,21 +6265,24 @@ private:
       for (std::size_t k = 0; k < rows; k++) {
         const std::size_t i = sel < int(rows) ? k : k + std::size_t(sel) + 1 - rows; // the chosen one is among them
         const auto &c = mErrorNear[i];
-        const char *what = c.dry                                           ? "没灌水"
-                           : c.status == schematic::CellStatus::Missing    ? "缺"
-                           : c.status == schematic::CellStatus::WrongBlock ? "放错"
-                           : c.status == schematic::CellStatus::WrongState ? stepWord(c)
-                                                                           : "多余";
+        const bool known = c.palette >= 0 && std::size_t(c.palette) < mExpected.size();
+        const std::string what = c.data && known                                 ? schematic::dataWord(mExpected[std::size_t(c.palette)], *c.data)
+                                 : c.dry                                         ? "没灌水"
+                                 : c.status == schematic::CellStatus::Missing    ? "缺"
+                                 : c.status == schematic::CellStatus::WrongBlock ? "放错"
+                                 : c.status == schematic::CellStatus::WrongState ? stepWord(c)
+                                                                                 : "多余";
         std::string name;
         if (c.status == schematic::CellStatus::Extra || c.status == schematic::CellStatus::WrongBlock)
           name = schematic::displayName(game::server::blockName(c.have), s.chineseNames);
-        if (c.status != schematic::CellStatus::Extra && c.palette >= 0 && std::size_t(c.palette) < mExpected.size())
+        if (c.data && known)
+          name = schematic::dataChange(mExpected[std::size_t(c.palette)], *c.data, s.chineseNames);
+        else if (c.status != schematic::CellStatus::Extra && known)
           name = (name.empty() ? "" : name + " → ") + schematic::displayName(mExpected[std::size_t(c.palette)].name, s.chineseNames);
         const double dx = c.x + 0.5 - cam.position[0], dz = c.z + 0.5 - cam.position[2];
         const double dist = std::sqrt(dx * dx + dz * dz + std::pow(c.y + 0.5 - cam.position[1], 2));
-        std::snprintf(buf, sizeof(buf), "%s%s %s  %d, %d, %d  %.0f 格 %s", int(i) == sel ? "▶ " : "   ", what, name.c_str(),
-                      c.x, c.y, c.z, dist, directionWord(dx, dz).c_str());
-        lines.emplace_back(buf, c.status == schematic::CellStatus::Missing      ? kWhite
+        std::snprintf(buf, sizeof(buf), "  %d, %d, %d  %.0f 格 %s", c.x, c.y, c.z, dist, directionWord(dx, dz).c_str());
+        lines.emplace_back((int(i) == sel ? "▶ " : "   ") + what + " " + name + buf, c.status == schematic::CellStatus::Missing      ? kWhite
                                 : c.status == schematic::CellStatus::WrongState ? kYellow
                                                                                 : kRed);
       }
@@ -8157,15 +8167,7 @@ private:
 
   /** What only a block's data tells: where a shulker box opens to, where a head looks, a note's pitch, a pot's plant. */
   static std::string onlyInData(const schematic::BlockSpec &want, const schematic::McStructure *st, std::size_t cell, bool chinese) {
-    if (want.turn >= 0 && want.name.ends_with("shulker_box")) {
-      static constexpr const char *kTo[6] = {"下", "上", "北", "南", "西", "东"};
-      return std::string("开口朝") + kTo[std::size_t(want.turn) % 6];
-    }
-    if (want.turn >= 0) {
-      static constexpr const char *kTo[16] = {"北", "北偏东", "东北", "东偏北", "东", "东偏南", "东南", "南偏东",
-                                              "南", "南偏西", "西南", "西偏南", "西", "西偏北", "西北", "北偏西"};
-      return std::string("脸朝") + kTo[want.turn & 15];
-    }
+    if (want.turn >= 0) return (want.name.ends_with("shulker_box") ? "开口" : "脸") + schematic::turnWords(want);
     if (!st) return {};
     const auto it = st->blockExtras.find(cell);
     if (it == st->blockExtras.end()) return {};
@@ -8179,6 +8181,39 @@ private:
   /** The structure cell under the crosshair: what goes there, its texture, and what the world has. */
   static constexpr float kTargetTop = 124;   // below the game's top buttons
   static constexpr float kTargetWidth = 340; // at least
+
+  /**
+   * What is wrong with the block looked at though it is the right one: its colour, the way it opens… (schematic/DataDiff.h).
+   * Asked of the server (single player), which answers a tick or two later; null: nothing, or not known.
+   */
+  std::shared_ptr<const schematic::DataDiff> dataWrongAt(const LoadedFile &lf, const schematic::Placement &p,
+                                                         const schematic::BlockSpec &want, const render::Cell &at, std::size_t cell) {
+    const auto &st = *lf.structure;
+    const auto extra = st.blockExtras.find(cell);
+    if (!schematic::hasData(want, extra == st.blockExtras.end() ? nullptr : &extra->second) || !game::server::inLocalWorld())
+      return nullptr;
+    const std::string key = mExpectedKey + "|" + std::to_string(at.x) + "," + std::to_string(at.y) + "," + std::to_string(at.z) + "|" +
+                            std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) + "," + std::to_string(p.origin.z);
+    if (!mDataAsk || mDataKey != key || mDataAsk->structure != lf.structure) {
+      auto ask = std::make_shared<game::server::DataAsk>();
+      ask->structure = lf.structure;
+      ask->placement = p;
+      ask->want = want;
+      ask->x = at.x, ask->y = at.y, ask->z = at.z;
+      mDataAsk = std::move(ask);
+      mDataKey = key;
+    }
+    mDataWanted = true;
+    game::server::askData(mDataAsk);
+    return game::server::dataSeen(mDataAsk.get());
+  }
+
+  /** No such cell is looked at any more. */
+  void forgetDataAsk() {
+    if (!mDataAsk) return;
+    mDataAsk.reset();
+    game::server::askData(nullptr);
+  }
 
   /** The block looked at: what belongs there and what is there. In the middle, or wherever the status panel (up to left)
    *  and the preview (from right on) leave room for it. Returns where it ends. */
@@ -8270,6 +8305,8 @@ private:
       if (const auto *above = readAt(at.x, at.y + 1, at.z); above && covers(above)) status = CellStatus::Correct;
     const bool grown = want && have && mayHaveGrown(*want, *have) && grewIn(p, st, at.x, at.y, at.z, have->name);
     if (grown) status = CellStatus::Correct;
+    std::shared_ptr<const schematic::DataDiff> data;
+    if (status == CellStatus::Correct && !grown && wantBlock && cell) data = dataWrongAt(lf, p, *want, at, *cell);
     // The world block's texture on the right when it is something else.
     std::string other;
     if (status == CellStatus::WrongBlock || status == CellStatus::Extra) other = iconFor(have->name);
@@ -8316,8 +8353,10 @@ private:
     } else {
       switch (status) {
       case CellStatus::Correct:
-        line = grown ? "✓ " + shortName(have->name) + "是自己长出来的，不算多余" : "✓ 已放对";
-        color = kGreen;
+        line = data    ? schematic::dataLine(*want, *data, s.chineseNames)
+               : grown ? "✓ " + shortName(have->name) + "是自己长出来的，不算多余"
+                       : "✓ 已放对";
+        color = data ? kState : kGreen;
         break;
       case CellStatus::Missing:
         if (const int n = schematic::piecesLeft(*want, have->name, have->states))
@@ -8351,17 +8390,17 @@ private:
     out[box].h = bottom - y0;
     if (cell)
       if (const auto held = schematic::openedAt(st, *cell); !held.slots.empty())
-        drawStructureContents(out, s, held, wantBlock ? want->name : std::string(), at, x0, bottom + 8, W);
+        drawStructureContents(out, s, held, wantBlock ? want->name : std::string(), at, x0, bottom + 8, W, data != nullptr);
     return bottom;
   }
 
   /**
    * What the structure's container at a cell holds, slot by slot (furnaces, hoppers…) or by item, with the names
    * items were given (a double chest: both halves, as one sees it open); whether the world's container there holds the
-   * same, when the container preview read it.
+   * same, when the container preview read it. saidWrong: the panel above says what is wrong with the block itself.
    */
   void drawStructureContents(std::vector<DrawCommand> &out, const Settings &s, const schematic::Opened &extra,
-                             const std::string &block, const render::Cell &at, float x, float y, float W) {
+                             const std::string &block, const render::Cell &at, float x, float y, float W, bool saidWrong) {
     const auto name = [&](const schematic::ItemSlot &sl) {
       return schematic::displayName(sl.id, s.chineseNames) + " ×" + std::to_string(sl.count) +
              (sl.name.empty() ? std::string() : "「" + clip(sl.name, 24) + "」");
@@ -8384,8 +8423,9 @@ private:
     }
     if (const auto view = game::server::containerView(); view.valid && view.x == at.x && view.y == at.y && view.z == at.z) {
       const bool both = view.slots.size() == 2 * schematic::kChestSlots; // the world's is a double chest
-      if (schematic::chestKind(block) && both != extra.both)
-        lines.push_back({both ? "✗ 世界里它和旁边的箱子连成了大箱子，结构里是单个的" : "✗ 世界里它还没和另一半连成大箱子", kWrong});
+      if (schematic::chestKind(block) && both != extra.both) {
+        if (!saidWrong) lines.push_back({both ? "✗ 世界里它和旁边的箱子连成了大箱子，结构里是单个的" : "✗ 世界里它还没和另一半连成大箱子", kWrong});
+      }
       else if (schematic::sameContents(view.slots, extra)) lines.push_back({"✓ 世界里这个容器和结构里一样", kGreen});
       else lines.push_back({"✗ 世界里这个容器装的和结构里不一样", kWrong});
     }

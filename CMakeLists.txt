@@ -62,6 +62,7 @@ add_library(lamium_core STATIC
     src/schematic/ItemPictures.cpp
     src/schematic/Neighbours.cpp
     src/schematic/Chests.cpp
+    src/schematic/DataDiff.cpp
     src/schematic/PaletteIndex.cpp
     src/schematic/StateWords.cpp
     src/schematic/Verify.cpp
@@ -106,7 +107,7 @@ if(NOT ANDROID)
     foreach(mod TechKi Bot ItemFlat)
         techki_versions_source("${CMAKE_BINARY_DIR}/gen/All${mod}.cpp" ${mod} "${TECHKI_KNOWN_VERSIONS}")
     endforeach()
-    add_executable(lamium_tests tests/Tests.cpp tests/BlockDataTest.cpp tests/ChestsTest.cpp tests/DamagedTest.cpp tests/GameObjectsTest.cpp tests/ItemsTest.cpp tests/KindsTest.cpp tests/OldJavaTest.cpp tests/PiecesTest.cpp tests/PlaceRulesTest.cpp tests/StatesTest.cpp tests/TurnTest.cpp tests/UpgradeTest.cpp tests/VersionsTest.cpp "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp"
+    add_executable(lamium_tests tests/Tests.cpp tests/BlockDataTest.cpp tests/ChestsTest.cpp tests/DamagedTest.cpp tests/DataDiffTest.cpp tests/GameObjectsTest.cpp tests/ItemsTest.cpp tests/KindsTest.cpp tests/OldJavaTest.cpp tests/PiecesTest.cpp tests/PlaceRulesTest.cpp tests/StatesTest.cpp tests/TurnTest.cpp tests/UpgradeTest.cpp tests/VersionsTest.cpp "${CMAKE_BINARY_DIR}/gen/AllTechKi.cpp"
         "${CMAKE_BINARY_DIR}/gen/AllBot.cpp" "${CMAKE_BINARY_DIR}/gen/AllItemFlat.cpp")
     target_link_libraries(lamium_tests PRIVATE lamium_core)
     add_test(NAME lamium_tests COMMAND lamium_tests "${CMAKE_CURRENT_LIST_DIR}/tests/data")

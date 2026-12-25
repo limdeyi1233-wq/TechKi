@@ -34,6 +34,9 @@
 #include "game/SoulFreecam.h"
 #include "nbt/Nbt.h"
 #include "render/Shapes.h"
+#include "schematic/BlockEntities.h"
+#include "schematic/Chests.h"
+#include "schematic/DataDiff.h"
 #include "schematic/EasyPlace.h"
 #include "schematic/Entities.h"
 #include "schematic/ItemKinds.h"
@@ -394,6 +397,9 @@ bool gPreview = false;
 ContainerView gView;
 std::shared_ptr<const ErrorScan> gErrorScan;          // worker -> server
 std::shared_ptr<const ErrorReport> gErrorReport;      // server -> worker
+std::shared_ptr<const DataAsk> gDataAsk;              // worker -> server: the cell looked at
+std::shared_ptr<const schematic::DataDiff> gDataSeen; // server -> worker: for gDataSeenFor
+const DataAsk *gDataSeenFor = nullptr;
 const ErrorScan *gErrorWatchFor = nullptr;            // worker -> server: cells to read every tick
 std::vector<ErrorCell> gErrorWatch;
 std::shared_ptr<const ErrorLive> gErrorLive;          // server -> worker
@@ -626,6 +632,10 @@ struct Server {
   std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
   std::unordered_map<std::uintptr_t, bool> errorCovers;          // Block -> a full one: nothing grows under it
   std::unordered_map<std::uintptr_t, bool> errorGrows;           // Block -> schematic::canHaveGrown
+  const DataAsk *dataAsk = nullptr; // read last (compared only)
+  std::uint64_t errorPasses = 0;                                 // done with this scan
+  std::vector<bool> errorHasData;                                // by palette entry: schematic::mayHaveData
+  std::unordered_map<std::uint64_t, std::shared_ptr<const schematic::DataDiff>> errorData; // cell -> wrong when last read
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
@@ -1087,6 +1097,117 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
   reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag); // complete destructor: frees the entries
   (ok ? gBlockDataLoaded : gBlockDataFailed).fetch_add(1, std::memory_order_relaxed);
   return ok;
+}
+
+/** The game's IDataOutput, writing (through the game's own code) into out. */
+struct TagOutput {
+  std::uintptr_t vt;
+  std::string *out;
+};
+void outputWriteBytes(void *self, const void *data, std::size_t n) {
+  static_cast<TagOutput *>(self)->out->append(static_cast<const char *>(data), n);
+}
+
+/** A CompoundTag's entries as the game writes them (little-endian NBT), without the closing End. */
+bool tagEntries(const void *tag, std::string &out) {
+  out.clear();
+  TagOutput o{reinterpret_cast<std::uintptr_t>(&gOutVtable[2]), &out};
+  reinterpret_cast<TagWriteFn>(slotOf(gCode.tagVt, kSlotTagWrite))(tag, &o);
+  if (out.empty() || out.back() != 0) return false;
+  out.pop_back();
+  return true;
+}
+
+/** The block entity at pos as the game saves it into a structure (id, x, y, z, contents…); false: none. */
+bool blockEntityEntries(void *src, const BlockPos &pos, std::string &out) {
+  const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
+  if (!actor || !heapPtr(actor)) return false;
+  const auto save = slotOf(rd(actor), kSlotActorSave);
+  if (save < gCode.codeLo || save >= gCode.codeHi) return false;
+  alignas(16) std::uintptr_t tag[4] = {gCode.tagVt, 0, 0, 0};
+  tag[1] = reinterpret_cast<std::uintptr_t>(&tag[2]);
+  alignas(16) std::uint8_t context[16] = {kSaveContextStructure};
+  const bool saved = reinterpret_cast<ActorSaveFn>(save)(reinterpret_cast<const void *>(actor), tag, context);
+  const bool ok = saved && tagEntries(tag, out) && !out.empty();
+  reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag);
+  return ok;
+}
+
+/** The block entity at pos, read as one of a structure is (pairDx, pairDz: in the world); null: none, or not to be read. */
+std::optional<schematic::BlockExtra> blockEntityAt(void *src, const BlockPos &pos) {
+  std::string entries;
+  if (!gCode.save || !blockEntityEntries(src, pos, entries)) return std::nullopt;
+  const std::string bytes = std::string("\x0a\0\0", 3) + entries + '\0'; // a compound without a name
+  try {
+    const auto root = nbt::parse({reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()});
+    if (const auto *c = root.tag ? root.tag->asCompound() : nullptr) return schematic::readBlockEntity(*c);
+  } catch (const nbt::ParseError &) {
+  }
+  return std::nullopt;
+}
+
+std::uintptr_t containerOf(std::uintptr_t actor);
+
+/** How many slots the container at pos opens with (a double chest: those of both halves); 0: none there. */
+int slotsAt(void *src, const BlockPos &pos) {
+  const auto container = containerOf(reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos)));
+  const auto *c = reinterpret_cast<const void *>(container);
+  return c ? virtualFn<ContainerSizeFn>(c, kSlotContainerSize)(c) : 0;
+}
+
+/**
+ * Where the block at pos is right (have: the game's Block there): whether what only its block entity tells is as in the
+ * projection too. False: nothing to compare, or not to be read now.
+ */
+bool readDataDiff(void *src, const schematic::PaletteIndex &pal, const schematic::McStructure &st, const schematic::Placement &p,
+                  const schematic::BlockSpec &want, const BlockPos &pos, std::uintptr_t have, schematic::DataDiff &out) {
+  out = {};
+  const auto local = schematic::toLocal(pos.x - p.origin.x, pos.y - p.origin.y, pos.z - p.origin.z, st.size, p.transform);
+  if (!local) return false;
+  const auto it = st.blockExtras.find(st.index(local->x, local->y, local->z));
+  const auto *file = it == st.blockExtras.end() ? nullptr : &it->second;
+  if (!schematic::hasData(want, file)) return false;
+  const schematic::Vec3i at{pos.x, pos.y, pos.z};
+  const bool chest = schematic::chestKind(want.name) != 0;
+  const auto side = chest ? schematic::chestSide(st, p, at) : std::nullopt;
+  if (chest && !side) return false;
+  const auto blockAt = [&](const BlockPos &c) {
+    return pal.specOf(reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &c)));
+  };
+  if (chest) { // as nearly all are: told without saving everything in it
+    const int slots = slotsAt(src, pos);
+    if (slots == schematic::kChestSlots && !*side) return true;
+    if (slots == 2 * schematic::kChestSlots && *side) {
+      const auto o = schematic::otherHalf(st, p, at);
+      const auto beyond = o ? blockAt({2 * pos.x - o->x, pos.y, 2 * pos.z - o->z}) : std::nullopt;
+      if (beyond && schematic::chestOf(*beyond) != schematic::chestOf(want)) return true; // it can be with no other
+    }
+  }
+  const auto world = blockEntityAt(src, pos);
+  if (!world) return false;
+  if (!chest) {
+    const auto spec = pal.specOf(have);
+    if (!spec) return false;
+    out = schematic::dataDiff(want, file, schematic::withData(*spec, *world), *world);
+    return true;
+  }
+  const int now = schematic::sideOf(world->pairDx, world->pairDz);
+  if (now == *side) return true;
+  if (*side && !now) {
+    // The other half has to stand there, the right way; or this one is only waiting for it. Read from a save, only the
+    // half that leads knows of the other until their first tick.
+    const auto o = schematic::otherHalf(st, p, at);
+    if (!o) return false;
+    const BlockPos there{o->x, o->y, o->z};
+    const auto beside = blockAt(there);
+    if (!beside || schematic::chestOf(*beside) != schematic::chestOf(want)) return false;
+    const auto other = blockEntityAt(src, there);
+    if (!other) return false;
+    if (other->pairDx == pos.x - there.x && other->pairDz == pos.z - there.z) return true;
+  }
+  out.what = schematic::DataDiff::What::Pair;
+  out.want = *side, out.have = now;
+  return true;
 }
 
 /**
@@ -2286,6 +2407,11 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     S.errorVerdicts.clear();
     S.errorCovers.clear();
     S.errorGrows.clear();
+    S.errorPasses = 0;
+    S.errorData.clear();
+    S.errorHasData.clear();
+    if (scan && scan->expected)
+      for (const auto &b : *scan->expected) S.errorHasData.push_back(schematic::mayHaveData(b));
     std::lock_guard lock(gMutex);
     gErrorReport.reset();
     gErrorLive.reset();
@@ -2349,6 +2475,22 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     const auto status = verdict(water, in);
     return status != schematic::CellStatus::Correct && status != schematic::CellStatus::Unknown;
   };
+  // The right block, but in another colour, opening to another side…: only its block entity tells. Reading one takes a
+  // while (all a box holds goes along), so what was wrong when last read is kept by cell. Null: nothing wrong.
+  using Diff = std::shared_ptr<const schematic::DataDiff>;
+  const auto cellOf = [](const BlockPos &pos) {
+    return (std::uint64_t(std::uint32_t(pos.x) & 0x3FFFFFF) << 38) | (std::uint64_t(std::uint32_t(pos.y) & 0xFFF) << 26) |
+           std::uint64_t(std::uint32_t(pos.z) & 0x3FFFFFF);
+  };
+  const auto readData = [&](std::int32_t idx, std::uintptr_t have, const BlockPos &pos) -> Diff {
+    schematic::DataDiff d;
+    if (!readDataDiff(src, *pal, st, p, expected[std::size_t(idx)], pos, have, d) || !d) {
+      if (!S.errorData.empty()) S.errorData.erase(cellOf(pos));
+      return nullptr;
+    }
+    return S.errorData[cellOf(pos)] = std::make_shared<const schematic::DataDiff>(std::move(d));
+  };
+  const auto hasData = [&](std::int32_t idx) { return gCode.save && S.errorHasData[std::size_t(idx)]; };
   { // the cells on the list, every tick
     std::vector<ErrorCell> watch;
     {
@@ -2356,7 +2498,9 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
       if (gErrorWatchFor == scan.get()) watch = gErrorWatch;
     }
     if (!watch.empty()) {
-      for (auto &c : watch) {
+      const auto until = Clock::now() + std::chrono::microseconds(500); // for block entities: the rest next time
+      for (std::size_t n = 0; n < watch.size(); n++) {
+        auto &c = watch[(n + S.ticks) % watch.size()];
         if (c.palette < 0 || std::size_t(c.palette) >= expected.size()) {
           c.status = schematic::CellStatus::Unknown;
           continue;
@@ -2365,7 +2509,13 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
         c.have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
         c.status = judge(c.palette, c.have, pos);
         c.dry = c.status == schematic::CellStatus::Correct && dryAt(c.water, c.have, pos);
-        if (c.dry) c.status = schematic::CellStatus::Missing;
+        c.data = nullptr;
+        if (c.dry) {
+          c.status = schematic::CellStatus::Missing;
+        } else if (c.status == schematic::CellStatus::Correct && hasData(c.palette)) {
+          if (Clock::now() > until) c.status = schematic::CellStatus::Unknown;
+          else if ((c.data = readData(c.palette, c.have, pos))) c.status = schematic::CellStatus::WrongState;
+        }
       }
       auto live = std::make_shared<ErrorLive>();
       live->scan = scan.get();
@@ -2385,8 +2535,10 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
   // The first pass fast; later ones (the list's own cells are read every tick) lighter on the game's tick.
   const auto deadline = Clock::now() + std::chrono::microseconds(S.errorFirstDone ? 1000 : 2500);
   const auto floorDiv = [](int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); };
+  bool slow = false; // the last cell's block entity was read
   for (int n = 0; S.errorCursor < total; n++) {
-    if ((n & 255) == 255 && Clock::now() > deadline) break;
+    if ((slow || (n & 255) == 255) && Clock::now() > deadline) break;
+    slow = false;
     const std::size_t i = S.errorCursor++;
     const int y = int(i % std::size_t(fp.y));
     const std::size_t column = i / std::size_t(fp.y);
@@ -2409,6 +2561,15 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     const auto water = schematic::waterIn(st, local->x, local->y, local->z);
     const bool dry = status == schematic::CellStatus::Correct && dryAt(water, have, pos);
     if (dry) status = schematic::CellStatus::Missing;
+    Diff data;
+    if (status == schematic::CellStatus::Correct && hasData(idx)) {
+      // All of them in the first pass; then an eighth in each, and every time those that were wrong.
+      if (!S.errorPasses || (i + S.errorPasses) % 8 == 0 || S.errorData.count(cellOf(pos))) {
+        data = readData(idx, have, pos);
+        slow = true;
+      }
+      if (data) status = schematic::CellStatus::WrongState;
+    }
     switch (status) {
     case schematic::CellStatus::Missing: r.missing++; break;
     case schematic::CellStatus::WrongBlock: r.wrongBlock++; break;
@@ -2417,13 +2578,14 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     default: continue;
     }
     if ((status != schematic::CellStatus::Extra || scan->listExtra) && r.cells.size() < 100000)
-      r.cells.push_back({wx, wy, wz, status, idx, have, water, dry});
+      r.cells.push_back({wx, wy, wz, status, idx, have, water, dry, std::move(data)});
   }
   r.total = total;
   r.scanned = S.errorCursor;
   if (S.errorCursor >= total) { // the pass is done: shown, and the next one starts
     r.done = true;
     S.errorFirstDone = true;
+    S.errorPasses++;
     std::shared_ptr<const ErrorReport> done = std::move(S.errorPass);
     S.errorCursor = 0;
     if (S.errorVerdicts.size() > 100000) S.errorVerdicts.clear();
@@ -2434,6 +2596,29 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     std::lock_guard lock(gMutex);
     gErrorReport = std::move(copy);
   }
+}
+
+/** What is wrong with the block entity of the cell the player looks at (askData). */
+void runDataLook(void *src, const schematic::PaletteIndex *pal) {
+  std::shared_ptr<const DataAsk> ask;
+  {
+    std::lock_guard lock(gMutex);
+    ask = gDataAsk;
+  }
+  const bool fresh = ask.get() != S.dataAsk;
+  S.dataAsk = ask.get();
+  if (!ask || !ask->structure || !pal || !gCode.save || (!fresh && S.ticks % 4)) return;
+  const BlockPos pos{ask->x, ask->y, ask->z};
+  schematic::DataDiff d;
+  const auto have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
+  if (const auto spec = pal->specOf(have);
+      spec && schematic::compareBlock(ask->want, spec->name, spec->states) == schematic::CellStatus::Correct)
+    readDataDiff(src, *pal, *ask->structure, ask->placement, ask->want, pos, have, d);
+  auto seen = d ? std::make_shared<const schematic::DataDiff>(std::move(d)) : nullptr;
+  std::lock_guard lock(gMutex);
+  if (gDataAsk != ask) return;
+  gDataSeen = std::move(seen);
+  gDataSeenFor = ask.get();
 }
 
 /** Whether actor is a ComparatorBlockActor, and where it keeps its signal is known (gComparatorSignalOff). */
@@ -2511,40 +2696,6 @@ void runLook(void *src, const std::unordered_set<std::uintptr_t> *see, const sch
     }
   std::lock_guard lock(gMutex);
   gLookResult = std::move(r);
-}
-
-/** The game's IDataOutput, writing (through the game's own code) into out. */
-struct TagOutput {
-  std::uintptr_t vt;
-  std::string *out;
-};
-void outputWriteBytes(void *self, const void *data, std::size_t n) {
-  static_cast<TagOutput *>(self)->out->append(static_cast<const char *>(data), n);
-}
-
-/** A CompoundTag's entries as the game writes them (little-endian NBT), without the closing End. */
-bool tagEntries(const void *tag, std::string &out) {
-  out.clear();
-  TagOutput o{reinterpret_cast<std::uintptr_t>(&gOutVtable[2]), &out};
-  reinterpret_cast<TagWriteFn>(slotOf(gCode.tagVt, kSlotTagWrite))(tag, &o);
-  if (out.empty() || out.back() != 0) return false;
-  out.pop_back();
-  return true;
-}
-
-/** The block entity at pos as the game saves it into a structure (id, x, y, z, contents…); false: none. */
-bool blockEntityEntries(void *src, const BlockPos &pos, std::string &out) {
-  const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
-  if (!actor || !heapPtr(actor)) return false;
-  const auto save = slotOf(rd(actor), kSlotActorSave);
-  if (save < gCode.codeLo || save >= gCode.codeHi) return false;
-  alignas(16) std::uintptr_t tag[4] = {gCode.tagVt, 0, 0, 0};
-  tag[1] = reinterpret_cast<std::uintptr_t>(&tag[2]);
-  alignas(16) std::uint8_t context[16] = {kSaveContextStructure};
-  const bool saved = reinterpret_cast<ActorSaveFn>(save)(reinterpret_cast<const void *>(actor), tag, context);
-  const bool ok = saved && tagEntries(tag, out) && !out.empty();
-  reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag);
-  return ok;
 }
 
 int floorDiv16(int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); }
@@ -2893,6 +3044,9 @@ void forgetWorld() {
   gPrintPlan = nullptr;
   gErrorScan = nullptr;
   gErrorReport.reset();
+  gDataAsk = nullptr;
+  gDataSeen = nullptr;
+  gDataSeenFor = nullptr;
   gEntityOps = nullptr;
   gErrorLive.reset();
   gComparators.reset();
@@ -3170,6 +3324,7 @@ void serverTick(void *self) {
     runPreview(src, replaceable.get(), pal.get(), *view);
   }
   if (S.ticks % 4 == 2) runComparators(src);
+  runDataLook(src, pal.get());
   runLook(src, replaceable.get(), pal.get());
   runSave(src, pal.get());
   if (gCode.removeItem && gCode.stacks) runHoppers(src, pal.get());
@@ -4062,6 +4217,19 @@ void watchErrors(const ErrorScan *scan, std::vector<ErrorCell> cells) {
 std::shared_ptr<const ErrorLive> errorLive() {
   std::lock_guard lock(gMutex);
   return Clock::now() - gLastTick < std::chrono::seconds(2) ? gErrorLive : nullptr;
+}
+
+void askData(std::shared_ptr<const DataAsk> ask) {
+  std::lock_guard lock(gMutex);
+  if (gDataAsk == ask) return;
+  gDataAsk = std::move(ask);
+  gDataSeen = nullptr;
+  gDataSeenFor = nullptr;
+}
+
+std::shared_ptr<const schematic::DataDiff> dataSeen(const DataAsk *ask) {
+  std::lock_guard lock(gMutex);
+  return ask && gDataSeenFor == ask && Clock::now() - gLastTick < std::chrono::seconds(2) ? gDataSeen : nullptr;
 }
 
 std::string blockName(std::uintptr_t block) {

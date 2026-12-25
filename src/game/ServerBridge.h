@@ -283,6 +283,7 @@ struct ContainerView {
   std::string block; // "minecraft:chest"
   int x = 0, y = 0, z = 0;
   std::vector<std::pair<std::string, int>> slots; // per slot: item ("" empty), count
+  bool loot = false; // nobody has opened it yet: only then the game fills it
 };
 void setContainerPreview(bool on);
 ContainerView containerView();

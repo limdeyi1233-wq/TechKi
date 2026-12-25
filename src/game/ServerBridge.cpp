@@ -2641,9 +2641,8 @@ std::uintptr_t containerOf(std::uintptr_t actor) {
   if (primary < gCode.moduleLo + 16 || primary >= gCode.moduleHi || !S.map.readable(primary - 16, 16)) return 0;
   const auto type = rd(primary - 8);
   std::array<std::uintptr_t, 0x400 / 8> words{};
-  std::size_t have = (0x1000 - (actor & 0xFFF)) / 8; // to the end of its page; the rest only if there is more
-  have = copyMemory(words.data(), actor, sizeof(words)) ? words.size() : std::min(have, words.size());
-  if (have < words.size() && !copyMemory(words.data(), actor, have * 8)) return 0;
+  std::size_t have = words.size();
+  while (have && !copyMemory(words.data(), actor, have * 8)) have -= 16; // where the memory ends right behind it
   std::uintptr_t at = 0;
   for (std::size_t i = 1; i < have && !at; i++) {
     const auto v = words[i];
@@ -2651,7 +2650,7 @@ std::uintptr_t containerOf(std::uintptr_t actor) {
     if (rd(v - 8) != type || std::int64_t(rd(v - 16)) != -std::int64_t(i * 8)) continue; // a base of this object
     if (slotOf(v, kSlotContainerInit) == gCode.containerInit) at = i * 8;
   }
-  S.containerAt.emplace(primary, at);
+  if (at || have == words.size()) S.containerAt.emplace(primary, at);
   return at ? actor + at : 0;
 }
 
@@ -2702,6 +2701,8 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
     InvSlot slot;
     if (readStack(stack, slot)) view.slots[std::size_t(i)] = {slot.item, slot.count};
   }
+  if (std::all_of(view.slots.begin(), view.slots.end(), [](const auto &s) { return s.first.empty(); }))
+    if (const auto e = blockEntityAt(src, hit)) view.loot = !e->loot.empty();
 }
 
 void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const schematic::PaletteIndex *pal) {

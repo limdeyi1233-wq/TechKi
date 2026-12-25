@@ -4659,7 +4659,7 @@ private:
       const std::size_t shown = std::min<std::size_t>(v.size(), 14);
       for (std::size_t i = 0; i < shown; i++) lines.push_back({name(v[i].first) + " ×" + std::to_string(v[i].second), kWhite});
       if (v.size() > shown) lines.push_back({"还有 " + std::to_string(v.size() - shown) + " 种…", kGrey});
-      if (v.empty()) lines.push_back({"空的", kGrey});
+      if (v.empty()) lines.push_back({view.loot ? "还没人打开过：打开时才有战利品" : "空的", kGrey});
     }
     const float size = 20;
     const auto [w, h] = linesBoxSize(lines, size, W);

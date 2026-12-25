@@ -43,7 +43,7 @@ Fit fitOf(const BlockSpec &want);
  */
 bool turnsLater(const BlockSpec &want, bool creative);
 
-/** 点了会打开、切换的方块（箱子、门、按钮……）：不拿来贴着放，也不拦对它们的点击。 */
+/** 点了会打开、切换的方块（箱子、门、按钮……），只看名字；拿着什么点、点哪一面算不算看 reactsTo。 */
 bool isInteractive(std::string_view name);
 /**
  * 会打开的方块里，当作潜行点就不打开、直接贴着放的（箱子、漏斗、熔炉、中继器……）：单人「站立不互动」用。
@@ -65,16 +65,27 @@ bool needsFloor(const BlockSpec &want);
 bool canSupport(std::string_view name);
 
 /**
- * 方块挡视线挡多高（占一格的几分之几）：贴地的一层（红石线、中继器、比较器、铁轨、地毯、压力板）0.125；火把、按钮、拉杆、
- * 花草、告示牌这类小东西 0；下半砖、雪层、合着的活板门按 states（知道的话）；营火、附魔台、床这些矮的照游戏里的高度；
- * 别的当作一整格 1。准星从矮的、小的旁边过去时，后面的格子照样对得着。
+ * 方块挡视线的那一块：一格里的一个长方体，单位是十六分之一格。照游戏里的外形框（点击碰到的就是它；1.26.66 每种方块的每个状态
+ * 都比过）。没有高度（none）：火把、按钮、拉杆、花草、告示牌这类小东西，不挡。准星从旁边过去时，后面的格子照样对得着：
+ * 看得穿开着的门、掀起来的活板门，看得到上半砖下面。
  */
-float sightHeight(std::string_view name, const StateMap *states = nullptr);
+struct Sight {
+  std::uint8_t lo[3] = {0, 0, 0}, hi[3] = {16, 16, 16};
+  bool none() const { return hi[1] == 0; }
+  bool operator==(const Sight &) const = default;
+};
 /**
- * 准星的射线（from 起，沿 dir）到 cell 这格停不停：里面的方块挡 height 这么高（sightHeight）。from 或 dir 是 null 时
- * 有方块就停；hit：游戏说准星正点在这格的方块上（没有时 null），那它再小也停。
+ * states 是 null：只知道名字，当作最大的那种。other：门的另一半（上半的是下面那格，下半的是上面那格）的状态——朝向、开关只有
+ * 下半的准，合页只有上半的准；不知道就当作一整格。栅栏、玻璃板接到哪边状态里没写的版本，也当作一整格。
  */
-bool stopsSight(float height, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit = nullptr);
+Sight sightOf(std::string_view name, const StateMap *states = nullptr, const StateMap *other = nullptr);
+/** 门的另一半在哪边：上半的 -1（下面那格），下半的 1；不是门 0。 */
+int otherHalf(std::string_view name, const StateMap *states);
+/**
+ * 准星的射线（from 起，沿 dir）到 cell 这格停不停：里面的方块挡 s 这么大一块。from 或 dir 是 null 时有方块就停；
+ * hit：游戏说准星正点在这格的方块上（没有时 null），那它再小也停。
+ */
+bool stopsSight(const Sight &s, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit = nullptr);
 
 /** 世界里一格的方块。name 是 null：不知道；states 是 null：只知道名字。 */
 struct WorldBlock {
@@ -86,8 +97,19 @@ struct WorldBlock {
   const std::string &operator*() const { return *name; }
 };
 
-/** 点 b 的 face 面它会不会打开、触发：会打开的方块（isInteractive）；架子只有正面会（把东西放进去）。 */
-bool reactsTo(const WorldBlock &b, int face);
+/** 点一个方块，是用它（打开、切换），还是贴着它放手上的方块。 */
+enum class Reacts : std::uint8_t {
+  No,    // 不理：手上的是方块就贴着它放
+  Maybe, // 看不出来：要看里面有没有书、唱片，人饿不饿（讲台、唱片机、蛋糕）
+  Yes,   // 打开、切换、把手上的放进去
+};
+/**
+ * 拿着 held（"" 空手）点 b 的 face 面，游戏怎么做。照 1.26.66 自己的代码：铁门、铁活板门手点没反应；架子、雕纹书架只有正面会；
+ * 炼药锅、营火、堆肥桶、没充能的重生锚只认几样东西，拿着别的方块点就是贴着放。手上拿的不是方块时放不出东西来，一律交给游戏。
+ */
+Reacts reactsTo(const WorldBlock &b, int face, std::string_view held);
+/** 能扔进堆肥桶的方块（树叶、树苗、花草、南瓜、干草块……）。 */
+bool composts(std::string_view item);
 
 /** 点哪个方块（support）的哪一面：目标格 = support + kFaceDir[face]。hit 是点中的位置（世界坐标）。 */
 struct Click {
@@ -196,7 +218,7 @@ struct Look {
   int level = kAnyLevel;        // 1：在它上面（脚比它的底高）；-1：在它下面（头比它的底低）；0：都不是，或者离它一格半以外
 };
 Look lookFor(const BlockSpec &want);
-/** 锄头、打火石、骨粉、剪刀这些：拿着点方块是去用那个方块，不是往旁边那格放东西。 */
+/** 剑、锄头、打火石、骨粉、食物、烟花、扔出去的……：拿着点方块是去用它们，不是往旁边那格放东西。 */
 bool usedOnBlocks(std::string_view item);
 /** 现在这么站着，把要 l 的方块放在 t 对不对（不知道怎么站的：当作对）。 */
 bool looksRight(const Look &l, const Stance &s, const Vec3i &t);
@@ -220,6 +242,7 @@ struct Decision {
   // WaitSupport、WrongHalf：先放这一格（投影里还空着的），放好后这格就能一次放对
   bool hasFirst = false;
   Vec3i first;
+  bool openable = false; // 没放：点着的那块空手点就打开，「站立不互动」把拿着方块点它当作要贴着放
 };
 
 struct Query {
@@ -278,7 +301,7 @@ using WorldFn = std::function<WorldBlock(int, int, int)>;
 
 /**
  * 射线先穿过的、投影要放方块而世界里还空着（或只放了一部分，needAt）的格子：返回调色板序号并写进 out，没有返回 -1。
- * 射线停在世界里的真方块上（矮的、小的从旁边过去不停，见 stopsSight；没给 from、dir 时都停）；投影里已经有的水
+ * 射线停在世界里的真方块上（不满一格的从旁边过去不停，见 stopsSight；没给 from、dir 时都停）；投影里已经有的水
  * （和别的能直接放进去的东西）看得穿。用 q 的 ray、from、dir、hit、skip、held、creative。
  */
 int findTarget(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected, const WorldFn &world,
@@ -287,8 +310,8 @@ int findTarget(const Query &q, const std::vector<BlockSpec> &palette, const Expe
 /** 点 c 这块，服务器会嫌远退回来（q 的 body、range）。 */
 bool tooFar(const Query &q, const Vec3i &c);
 
-/** 拿着 q.held 点 hit 的 q.hitFace 这一面，会打开它、改它的状态（箱子、活板门、拉杆……），不是往旁边放。用 q 的 sneaking、sneakClicks。 */
-bool opens(const Query &q, const WorldBlock &hit);
+/** 拿着 q.held 点 hit 的 q.hitFace 这一面，会不会打开它、改它的状态，而不是往旁边放（reactsTo，加上 q 的 sneaking、sneakClicks）。 */
+Reacts opens(const Query &q, const WorldBlock &hit);
 
 /**
  * 往定好的 target 这格放投影要的 want，点哪里：空着的贴着邻居放（chooseClick），有了一部分的叠上去。这格放好了、被别的

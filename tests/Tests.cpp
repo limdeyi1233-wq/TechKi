@@ -3145,11 +3145,12 @@ static void testEasyPlace() {
     CHECK((decide(n, pal2, exp2, world).action == Action::Vanilla));
   }
   { // 准星从矮的、小的方块旁边过去：后面的格子照样对得着
-    CHECK((sightHeight("minecraft:unpowered_repeater") == 0.125f && sightHeight("minecraft:redstone_wire") == 0.125f &&
-           sightHeight("minecraft:golden_rail") == 0.125f && sightHeight("minecraft:redstone_torch") == 0 &&
-           sightHeight("minecraft:stone_button") == 0 && sightHeight("minecraft:oak_standing_sign") == 0 &&
-           sightHeight("minecraft:stone") == 1 && sightHeight("minecraft:hopper") == 1 &&
-           sightHeight("minecraft:cactus") == 1 && sightHeight("minecraft:iron_door") == 1));
+    const auto high = [](const char *n) { return int(sightOf(n).hi[1]); };
+    CHECK((high("minecraft:unpowered_repeater") == 2 && high("minecraft:redstone_wire") == 1 && high("minecraft:golden_rail") == 1 &&
+           sightOf("minecraft:redstone_torch").none() && sightOf("minecraft:stone_button").none() &&
+           sightOf("minecraft:oak_standing_sign").none()));
+    for (const char *n : {"stone", "hopper", "cactus", "iron_door", "oak_trapdoor", "oak_slab", "ladder", "cobblestone_wall", "oak_fence", "azalea"})
+      CHECK((sightOf(std::string("minecraft:") + n) == Sight{})); // 只知道名字：一整格
     std::vector<BlockSpec> palS = {spec("minecraft:air"), spec("minecraft:stone")};
     ExpectedFn expS = [](int x, int y, int z) { return x == 4 && y == 0 && z == 0 ? 1 : -1; };
     std::string mid = "minecraft:unpowered_repeater"; // (2,0,0) 上的
@@ -3178,8 +3179,14 @@ static void testEasyPlace() {
     CHECK((decide(sq, palS, expS, worldS).palette < 0));
     // 斜着往下看，过中继器那格时还在它上面
     const float eye[3] = {0.5f, 1.6f, 0.5f}, down[3] = {0.94f, -0.34f, 0};
-    CHECK((!stopsSight(0.125f, {2, 0, 0}, eye, down) && stopsSight(0.125f, {4, 0, 0}, eye, down) &&
-           stopsSight(1, {2, 0, 0}, eye, down) && stopsSight(0.125f, {2, 0, 0}, nullptr, nullptr)));
+    const Sight thin{{0, 0, 0}, {16, 2, 16}}, whole{};
+    CHECK((!stopsSight(thin, {2, 0, 0}, eye, down) && stopsSight(thin, {4, 0, 0}, eye, down) &&
+           stopsSight(whole, {2, 0, 0}, eye, down) && stopsSight(thin, {2, 0, 0}, nullptr, nullptr)));
+    // 上半砖：从它下面看过去；沿着射线的方向不挡，横着的薄板挡
+    const float level[3] = {1, 0, 0}, under[3] = {0.5f, 0.3f, 0.5f}, over[3] = {0.5f, 0.7f, 0.5f};
+    const Sight top{{0, 8, 0}, {16, 16, 16}}, along{{0, 0, 0}, {16, 16, 3}}, across{{13, 0, 0}, {16, 16, 16}};
+    CHECK((!stopsSight(top, {2, 0, 0}, under, level) && stopsSight(top, {2, 0, 0}, over, level)));
+    CHECK((!stopsSight(along, {2, 0, 0}, under, level) && stopsSight(across, {2, 0, 0}, under, level)));
   }
   { // 先不放的格子（刚放不下的）：射线看过去；贴着它的火把还是等它，不随便贴一面
     std::vector<BlockSpec> palK = {spec("minecraft:air"), spec("minecraft:stone"),

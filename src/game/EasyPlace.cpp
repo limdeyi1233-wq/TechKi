@@ -254,9 +254,13 @@ const std::string *putUnseen(const schematic::Vec3i &cell) {
 // 玩家这一次按下（到松开为止）点过投影里的格子（放了、没放成、在等物品）、或者是放好了才点到的：不放到投影外面去。
 // 只在客户端线程
 bool gPressPlanned = false;
+// 这一次按下是用点着的方块（开箱子、开门、拉拉杆）：松开以前不往投影里放。只在客户端线程
+bool gPressUsed = false;
 std::int64_t gPressAt = 0; // 上一次调用（按下、按着）的时间
+std::int64_t gOnBlockAt = 0; // 上一次点着方块的调用的时间
 constexpr std::int64_t kPressGapNs = 400000000; // 对着空中：隔这么久没有调用就是松开过（按着时游戏每 0.2 秒调一次）
 constexpr std::int64_t kAirHoldNs = 260000000;  // 放置限制看的：对着空中隔得比这短才算一直按着（点得快的分不清）
+constexpr std::int64_t kUsedNs = 1000000000;    // 开了门、准星挪到空中：分不清是没松开还是点得快，只当作没松开这么久
 constexpr auto kJustPlaced = std::chrono::milliseconds(400); // 看到放好了、来不及不点
 std::atomic<std::uint64_t> gExtraTaps{0};                    // 没放的多点的
 
@@ -264,7 +268,9 @@ std::atomic<std::uint64_t> gExtraTaps{0};                    // 没放的多点�
 enum class Press : std::uint8_t { Down, Held, Air };
 /** 返回是不是接着上一次一直按着的。 */
 bool pressSeen(std::int64_t now, Press p) {
-  if (p == Press::Down || (p == Press::Air && now - gPressAt > kPressGapNs)) gPressPlanned = false;
+  if (p == Press::Down || (p == Press::Air && now - gPressAt > kPressGapNs)) gPressPlanned = gPressUsed = false;
+  if (p != Press::Air) gOnBlockAt = now;
+  else if (now - gOnBlockAt > kUsedNs) gPressUsed = false;
   const bool held = p == Press::Held || (p == Press::Air && now - gPressAt <= kAirHoldNs);
   gPressAt = now;
   return held;
@@ -609,21 +615,12 @@ std::optional<se::Click> clickFor(const Ctx &c, const Plan &plan, const schemati
 
 bool sweepCamera(float pos[3], float dir[3]);
 
-
 /**
- * 点击的射线。「照视线放」开着时：相机的位置和朝向（屏幕中间，和白框一样），手指点在哪里都一样。
- * 关着时：起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是起点到命中点，
- * 否则用 HitResult 里的射线（不像样就用相机朝向）。
+ * 游戏自己的射线：手指点的地方（鼠标、手柄是屏幕中间）。起点用 HitResult 里的（离相机太远就用相机的）；点中方块时方向就是
+ * 起点到命中点，否则用 HitResult 里的射线（不像样就用相机朝向）。
  */
-bool rayLine(const Ctx &c, float start[3], float dir[3], double &reach) {
+bool hitLine(const Ctx &c, float start[3], float dir[3], double &reach) {
   reach = lookReach();
-  if (gLook.load(std::memory_order_relaxed) && sweepCamera(start, dir)) {
-    const double l = std::sqrt(double(dir[0]) * dir[0] + double(dir[1]) * dir[1] + double(dir[2]) * dir[2]);
-    if (l > 0.5 && l < 2.0) {
-      for (int k = 0; k < 3; k++) dir[k] = float(dir[k] / l);
-      return true;
-    }
-  }
   float hit[3];
   std::int32_t type;
   std::memcpy(start, c.hr + kHrStart, 3 * sizeof(float));
@@ -667,16 +664,33 @@ bool rayLine(const Ctx &c, float start[3], float dir[3], double &reach) {
   return true;
 }
 
+/** 找投影里的格子用的射线。「照视线放」开着时：相机的位置和朝向（屏幕中间，和白框一样），手指点在哪里都一样；关着时就是 hitLine。 */
+bool rayLine(const Ctx &c, float start[3], float dir[3], double &reach) {
+  if (gLook.load(std::memory_order_relaxed) && sweepCamera(start, dir)) {
+    const double l = std::sqrt(double(dir[0]) * dir[0] + double(dir[1]) * dir[1] + double(dir[2]) * dir[2]);
+    if (l > 0.5 && l < 2.0) {
+      for (int k = 0; k < 3; k++) dir[k] = float(dir[k] / l);
+      reach = lookReach();
+      return true;
+    }
+  }
+  return hitLine(c, start, dir, reach);
+}
+
+std::vector<schematic::Vec3i> cellsAlong(const float start[3], const float dir[3], double reach) {
+  const auto cells = render::rayCells({start[0], start[1], start[2]}, {dir[0], dir[1], dir[2]}, reach, 64);
+  std::vector<schematic::Vec3i> out;
+  for (std::size_t i = 1; i < cells.size(); i++) out.push_back({cells[i].x, cells[i].y, cells[i].z}); // 眼睛那格不算
+  return out;
+}
+
 std::vector<schematic::Vec3i> rayOf(const Ctx &c, float *from = nullptr, float *towards = nullptr) {
   float start[3], dir[3];
   double reach = 0;
   if (!rayLine(c, start, dir, reach)) return {};
   if (from) std::copy(start, start + 3, from);
   if (towards) std::copy(dir, dir + 3, towards);
-  const auto cells = render::rayCells({start[0], start[1], start[2]}, {dir[0], dir[1], dir[2]}, reach, 64);
-  std::vector<schematic::Vec3i> out;
-  for (std::size_t i = 1; i < cells.size(); i++) out.push_back({cells[i].x, cells[i].y, cells[i].z}); // 眼睛那格不算
-  return out;
+  return cellsAlong(start, dir, reach);
 }
 
 /** 给玩家的提示和红框；tapped：玩家自己点的（扫放按的不算「拦了」）。 */
@@ -691,7 +705,7 @@ void note(const se::Decision &d, se::Why why, bool tapped = true) {
   if (now - gNoteAt < std::chrono::milliseconds(400)) return;
   gNoteAt = now;
   const bool hint = why == se::Why::Stand || why == se::Why::NoFace || why == se::Why::Dry || why == se::Why::WrongHalf;
-  gNote = Note{why, hint ? d.hint : d.item, d.target};
+  gNote = Note{why, hint ? d.hint : d.item, d.target, d.openable};
 }
 
 /**
@@ -824,12 +838,12 @@ const std::vector<EntityTarget> *entityTargets(const std::shared_ptr<const Plan>
 
 /** 手上拿着实体物品：射线旁边（1 格内）还没放、铁轨或脚下方块已经在的、离射线最近的那个。 */
 std::optional<EntityTarget> findEntityTarget(const Ctx &c, const std::shared_ptr<const Plan> &plan,
-                                             const std::string &item) {
+                                             const std::string &item, bool finger = false) {
   const auto *targets = entityTargets(plan, item);
   if (!targets) return std::nullopt;
   float start[3], dir[3];
   double reach = 0;
-  if (!rayLine(c, start, dir, reach)) return std::nullopt;
+  if (!(finger ? hitLine : rayLine)(c, start, dir, reach)) return std::nullopt;
   std::set<std::size_t> done;
   {
     std::lock_guard lock(gMutex);
@@ -993,7 +1007,7 @@ std::atomic<std::int64_t> gUserHoldAt{0}; // 玩家自己按住放置键（不�
 std::atomic_bool gSweep{false}, gSweepFlip{false};
 struct SweepCells {
   std::unordered_set<std::uint64_t> missing;     // 附近缺的格子（cellKey）
-  std::unordered_map<std::uint64_t, float> solid; // 附近世界里有方块的 -> 挡视线挡多高（se::sightHeight）
+  std::unordered_map<std::uint64_t, se::Sight> solid; // 附近世界里有方块的 -> 挡视线挡多大一块（se::sightOf）
 };
 std::shared_ptr<const SweepCells> gSweepCells; // gMutex
 std::int64_t gSweepNext = 0; // 客户端线程：这之前不看准星
@@ -1671,6 +1685,21 @@ void noteRefused(const Ctx &c, const se::Decision &d) {
   note(d, standingIn(c.player, d.target) ? se::Why::InBody : se::Why::Refused);
 }
 
+/** 手指真的点着的那块（q.hit）会不会打开、切换。foot：它那格；门的上半是下半那格（刚放下的记的是下半）。 */
+se::Reacts touched(const Ctx &c, se::Query &q, schematic::Vec3i &foot) {
+  q.sneakClicks = sneakClicks();
+  q.sneaking = sneaking(c.player);
+  foot = q.hit;
+  std::lock_guard lock(gReadMutex);
+  ensureMap();
+  const auto b = blockAt(c, q.hit.x, q.hit.y, q.hit.z);
+  const auto r = se::opens(q, b);
+  if (r != se::Reacts::No && b.states && b.states->count("door_hinge_bit"))
+    if (const auto it = b.states->find("upper_block_bit"); it != b.states->end())
+      foot.y -= it->second == schematic::StateValue(std::int32_t(1));
+  return r;
+}
+
 /** 点了一个方块，手上的要放上去：照原样放、放到投影要的那格，或者不放。 */
 bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, bool sim) {
   const auto orig = &callBuild;
@@ -1691,9 +1720,19 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
   q.hit = {pos->x, pos->y, pos->z};
   q.hitFace = face;
   q.held = heldName(c.player, hand);
+  schematic::Vec3i foot;
+  // 点着的方块自己来：打开、切换。不是放方块，后面那些放好了才记的都不记
+  const auto useIt = [&] {
+    if (!due(false, hold, now)) return false;
+    gPressPlanned = false, gPressUsed = true;
+    const bool r = orig(gm, pos, face, hand, sim);
+    if (r) gHoldLast = now; // 按着不放：和游戏自己一样，隔 0.2 秒才算下一次
+    return r;
+  };
   // 矿车、盔甲架这类：点到投影里那个实体的铁轨 / 脚下；附近没有就照原样，不拦（放好了还没松开的不算）
   if (schematic::isEntityItem(q.held)) {
     const auto t = findEntityTarget(c, plan, q.held);
+    if (t && !hold && touched(c, q, foot) == se::Reacts::Yes && !findEntityTarget(c, plan, q.held, true)) return useIt();
     if (!t) {
       if (hold && gPressPlanned && gProtect.load(std::memory_order_relaxed)) return false;
       return !due(false, hold, now) ? false : orig(gm, pos, face, hand, sim);
@@ -1708,8 +1747,33 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
     q.held = heldName(c.player, hand);
     d = decideFor(c, *plan, q);
   }
+  bool exact = false; // q 的射线只到定好的那格：再看时不找它旁边的
+  if (!hold) {
+    // 手指点着箱子、门、拉杆这类：就是要用它，屏幕中间对着缺的格子也一样。手上是投影里用得到的，手指和它之间又隔着
+    // 投影里缺的格子时，才是要放那一格
+    if (const auto r = touched(c, q, foot); r != se::Reacts::No) {
+      auto own = q; // 照手指的射线看，到点着的那块为止
+      double reach = 0;
+      own.ray.clear();
+      if (hitLine(c, own.from, own.dir, reach)) own.ray = cellsAlong(own.from, own.dir, reach);
+      own.ray.erase(std::find(own.ray.begin(), own.ray.end(), own.hit), own.ray.end());
+      if (justPlaced(own.ray, foot)) { // 看着就放的刚放好，这一下才点到（来不及不点）：不点开
+        gExtraTaps++;
+        gPressPlanned = true;
+        return false;
+      }
+      if (r == se::Reacts::Yes) {
+        if (!buildingItem(*plan, q.held)) return useIt();
+        auto od = decideFor(c, *plan, own, true);
+        if (!od.onRay) return useIt();
+        if (!d.onRay) q = std::move(own), d = std::move(od), exact = true;
+      }
+    }
+  } else if (gPressUsed && (d.onRay || d.palette >= 0)) {
+    return false; // 开了门还没松开，准星又对着缺的格子
+  }
   if (d.onRay || d.palette >= 0) gPressPlanned = true;
-  const bool exact = firstInstead(c, *plan, q, d); // 换成旁边那格了：再看时也照那格（射线只有它）
+  if (firstInstead(c, *plan, q, d)) exact = true; // 换成旁边那格了
   if (restrictedTarget(*plan, q, d, face, hold)) return false;
   if (hand == 0) switch (pickFor(c, *plan, d, q.held, now)) {
     case Pick::Waiting: return false; // 到手后按一下使用键放
@@ -1737,28 +1801,19 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
     if (!hold) noteRefused(c, d);
     return false;
   case se::Action::Block:
-    // 锄头耕地、打火石点火、剪刀剪南瓜……不是往格子里放：照原样用，用不上才说这格要什么
-    if (se::usedOnBlocks(q.held) && due(false, hold, now) && orig(gm, pos, face, hand, sim)) return true;
+    // 锄头耕地、打火石点火、剪刀剪南瓜，拿着剑、食物点一下……不是往格子里放：照原样用。用不上，准星又正对着缺的格子
+    // 时才说那格要什么
+    if (se::usedOnBlocks(q.held)) {
+      if (due(false, hold, now) && orig(gm, pos, face, hand, sim)) return true;
+      if (!d.onRay) return false;
+    }
     if (!hold) note(d, d.why); // 按住时每帧都会来一次：只算按下去那一下
     return false;
   default: break;
   }
-  // 按着往投影里放，扫过箱子、活板门、拉杆：不去点开。看着就放的刚把门、箱子放好，手指这一下才点到（来不及不点）：也不点开
-  if (!hold || gPressPlanned) {
-    bool opens, upper = false; // 点着门的上半：记下的是下半那格
-    {
-      std::lock_guard lock(gReadMutex);
-      const auto b = blockAt(c, pos->x, pos->y, pos->z);
-      opens = se::opens(q, b);
-      if (opens && b.states && b.states->count("door_hinge_bit"))
-        if (const auto it = b.states->find("upper_block_bit"); it != b.states->end())
-          upper = it->second == schematic::StateValue(std::int32_t(1));
-    }
-    if (opens && (hold || justPlaced({}, {pos->x, pos->y - upper, pos->z}))) {
-      if (!hold) gExtraTaps++, gPressPlanned = true;
-      return false;
-    }
-  }
+  // 按着往投影里放，扫过箱子、活板门、拉杆：不去点开。一开始就是点着门按下的，还按着它：和游戏自己一样
+  if (hold && (gPressPlanned || gPressUsed))
+    if (const auto r = touched(c, q, foot); r != se::Reacts::No) return gPressUsed && r == se::Reacts::Yes ? useIt() : false;
   // 照原样放的（准星正对着要放的格子、点着箱子漏斗这类方块放的……）：放进投影里的格子和改道放的同一个节奏，
   // 也改方向
   int cellIdx = -1; // 手上的是那格要的：调色板序号
@@ -1776,12 +1831,12 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
       else cellIdx = -1;
     }
   }
+  if (hold && gPressUsed && inPlan) return false; // 开了门还没松开
   // 要放到投影外面：拿到物品自动放的、看着就放的刚放好，这一下才点到（来不及不点）；或者按着放投影里的、放完了
-  // 还没松开。都不是想在外面多放一块
+  // 还没松开，开了门还没松开。都不是想在外面多放一块
   if (!inPlan && gProtect.load(std::memory_order_relaxed) && !q.held.empty() && buildingItem(*plan, q.held) &&
-      (hold ? gPressPlanned : justPlaced(q.ray, q.hit))) {
-    if (!hold) gExtraTaps++;
-    gPressPlanned = true; // 手指抬起来以前也不放
+      (hold ? gPressPlanned || gPressUsed : justPlaced(q.ray, q.hit))) {
+    if (!hold) gExtraTaps++, gPressPlanned = true; // 手指抬起来以前也不放
     return false;
   }
   if (inPlan && putUnseen(cell)) { // 刚放的还没显示出来
@@ -1821,6 +1876,7 @@ bool useInAir(void *gm, void *stack, std::uintptr_t a2, std::uintptr_t a3) {
   if (type == 0) return orig(gm, stack, a2, a3); // 点中方块走 buildBlock
   gCallAt = nowNs();
   const bool held = pressSeen(gCallAt, Press::Air);
+  if (gPressUsed) return orig(gm, stack, a2, a3); // 开了门还没松开，准星从打开的门里看出去了
   se::Query q;
   q.ray = rayOf(c, q.from, q.dir);
   q.hitBlock = false;
@@ -2188,11 +2244,11 @@ bool sweepWants(std::int64_t now) {
   for (std::size_t i = 1; i < ray.size(); i++) { // 眼睛那格不算
     const schematic::Vec3i cell{ray[i].x, ray[i].y, ray[i].z};
     const auto key = cellKey(cell.x, cell.y, cell.z);
-    // 射线停在真方块上（和轻松放置找格子一样：矮的、小的从旁边过去不停）
+    // 射线停在真方块上（和轻松放置找格子一样：不满一格的从旁边过去不停）
     if (std::find(placed.begin(), placed.end(), cell) != placed.end()) {
       const int want = expectedAt(*plan, cell.x, cell.y, cell.z);
       const auto *spec = want < 0 ? nullptr : &plan->expected[std::size_t(want)];
-      if (se::stopsSight(spec ? se::sightHeight(spec->name, &spec->states) : 1.0f, cell, pos, dir)) break;
+      if (se::stopsSight(spec ? se::sightOf(spec->name, &spec->states, &spec->states) : se::Sight{}, cell, pos, dir)) break;
       continue;
     }
     // 只放了一部分的（一块半砖）又缺又有方块：先看缺不缺
@@ -2333,14 +2389,14 @@ void setSweep(bool on, bool flipForward) {
 }
 
 void setSweepCells(const std::vector<schematic::Vec3i> &missing,
-                   const std::vector<std::pair<schematic::Vec3i, float>> &solid) {
+                   const std::vector<std::pair<schematic::Vec3i, se::Sight>> &solid) {
   std::shared_ptr<const SweepCells> p;
   if (!missing.empty()) {
     auto set = std::make_shared<SweepCells>();
     set->missing.reserve(missing.size());
     for (const auto &c : missing) set->missing.insert(cellKey(c.x, c.y, c.z));
     set->solid.reserve(solid.size());
-    for (const auto &[c, height] : solid) set->solid.emplace(cellKey(c.x, c.y, c.z), height);
+    for (const auto &[c, sight] : solid) set->solid.emplace(cellKey(c.x, c.y, c.z), sight);
     p = std::move(set);
   }
   std::lock_guard lock(gMutex);

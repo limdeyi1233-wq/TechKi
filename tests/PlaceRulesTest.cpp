@@ -225,10 +225,112 @@ void reacting() {
   // 架子只有正面会把东西放进去
   const std::string shelf = "minecraft:oak_shelf";
   const StateMap north{{"minecraft:cardinal_direction", "north"s}};
-  CHECK((reactsTo({&shelf, &north}, 2) && !reactsTo({&shelf, &north}, 3) && !reactsTo({&shelf, &north}, 1)));
-  CHECK((reactsTo({&shelf}, 1)));
+  CHECK((reactsTo({&shelf, &north}, 2, "") == Reacts::Yes && reactsTo({&shelf, &north}, 3, "") == Reacts::No &&
+         reactsTo({&shelf, &north}, 1, "") == Reacts::No));
+  CHECK((reactsTo({&shelf}, 1, "") == Reacts::Yes));
   const std::string chest = "minecraft:chest";
-  CHECK((reactsTo({&chest, &north}, 1) && !reactsTo({}, 1)));
+  CHECK((reactsTo({&chest, &north}, 1, "") == Reacts::Yes && reactsTo({}, 1, "") == Reacts::No));
+}
+
+/** 手上拿着什么点，才是打开、切换它；别的是贴着它放。 */
+void reactingTo() {
+  const auto is = [](const BlockSpec &b, const char *held, int face = 2) {
+    const std::string item = *held ? "minecraft:"s + held : "";
+    const auto r = reactsTo({&b.name, &b.states}, face, item);
+    return r == Reacts::Yes ? 'y' : r == Reacts::No ? 'n' : '?';
+  };
+  const auto all = [&](const BlockSpec &b, std::vector<const char *> items, int face = 2) {
+    std::string s;
+    for (const auto *i : items) s += is(b, i, face);
+    return s;
+  };
+  // 门、箱子、按钮：拿什么都一样；铁的门手点没反应
+  for (const char *n : {"oak_door", "copper_trapdoor", "chest", "lever", "stone_button", "hopper", "noteblock", "flower_pot", "bed"})
+    CHECK(all(block(n), {"", "stone", "bread", "diamond_sword"}) == "yyyy");
+  for (const char *n : {"iron_door", "iron_trapdoor"}) CHECK(all(block(n), {"", "stone", "bread", "diamond_sword"}) == "nnnn");
+  // 炼药锅、营火：方块里只有几样有反应；不是方块的放不出来，交给游戏
+  CHECK(all(block("cauldron", {{"fill_level", 6}}), {"", "stone", "oak_planks", "water_bucket", "red_shulker_box", "white_banner", "leather_boots"}) == "nnnyyyy");
+  CHECK(all(block("campfire"), {"", "stone", "kelp", "potato", "porkchop", "iron_shovel"}) == "nnyyyy");
+  CHECK(all(block("soul_campfire"), {"", "stone"}) == "nn");
+  // 堆肥桶：满了一点就出骨粉；没满只收能堆肥的
+  const std::vector<const char *> compost{"", "stone", "mossy_cobblestone", "oak_leaves", "moss_block", "cherry_sapling", "hay_block", "bread"};
+  CHECK(all(block("composter", {{"composter_fill_level", 0}}), compost) == "nnnyyyyy");
+  CHECK(all(block("composter", {{"composter_fill_level", 7}}), compost) == "nnnyyyyy");
+  CHECK(all(block("composter", {{"composter_fill_level", 8}}), compost) == "yyyyyyyy");
+  CHECK(all(block("composter"), compost) == "???yyyyy"); // 不知道多满
+  // 重生锚：没充能时只认萤石；充了一点就会炸、会记住
+  CHECK(all(block("respawn_anchor", {{"respawn_anchor_charge", 0}}), {"", "stone", "glowstone"}) == "nny");
+  CHECK(all(block("respawn_anchor", {{"respawn_anchor_charge", 1}}), {"", "stone", "glowstone"}) == "yyy");
+  CHECK(all(block("respawn_anchor"), {"", "stone", "glowstone"}) == "??y");
+  // 里面有没有书、唱片，人饿不饿：看不出来
+  for (const char *n : {"lectern", "jukebox", "cake"}) CHECK(all(block(n), {"", "stone", "written_book", "bread"}) == "y?yy");
+  CHECK(all(block("vault", {{"vault_state", "active"s}}), {"", "stone", "trial_key"}) == "nyy");
+  CHECK(all(block("vault", {{"vault_state", "inactive"s}}), {"", "stone", "trial_key"}) == "nnn");
+  // 雕纹书架：正面才放书（direction：0 南 1 西 2 北 3 东）
+  for (int dir = 0; dir < 4; dir++)
+    for (int f = 0; f < 6; f++)
+      CHECK(is(block("chiseled_bookshelf", {{"direction", dir}}), "stone", f) == (f == (int[]){3, 4, 2, 5}[dir] ? 'y' : 'n'));
+  // 点着的蜡烛会熄灭，长好的浆果丛会掉果子
+  CHECK(is(block("candle", {{"lit", 1}}), "stone") == 'y' && is(block("red_candle", {{"lit", 0}}), "stone") == 'n');
+  CHECK(is(block("sweet_berry_bush", {{"growth", 1}}), "") == 'n' && is(block("sweet_berry_bush", {{"growth", 2}}), "") == 'y');
+
+  // 能堆肥的方块：1.26.66 自己的表
+  for (const char *n : {"oak_leaves", "dark_oak_leaves", "mangrove_leaves", "red_poplar_leaves", "azalea_leaves", "azalea_leaves_flowered", "oak_sapling",
+                        "poplar_sapling", "mangrove_propagule", "seagrass", "grass_block", "kelp", "dried_kelp_block", "beetroot_seeds", "melon_seeds",
+                        "torchflower_seeds", "short_grass", "fern", "cactus", "vine", "weeping_vines", "twisting_vines", "sugar_cane", "nether_sprouts",
+                        "sea_pickle", "waterlily", "pumpkin", "carved_pumpkin", "melon_block", "red_mushroom", "crimson_fungus", "warped_fungus",
+                        "nether_wart", "cocoa_beans", "poppy", "blue_orchid", "allium", "azure_bluet", "red_tulip", "oxeye_daisy", "cornflower",
+                        "lily_of_the_valley", "dandelion", "crimson_roots", "warped_roots", "sunflower", "lilac", "tall_grass", "large_fern", "rose_bush",
+                        "peony", "carrot", "potato", "wheat", "beetroot", "wither_rose", "shroomlight", "hay_block", "brown_mushroom_block",
+                        "red_mushroom_block", "mushroom_stem", "nether_wart_block", "warped_wart_block", "cake", "glow_berries", "sweet_berries",
+                        "moss_carpet", "moss_block", "pale_moss_block", "pale_moss_carpet", "pale_hanging_moss", "hanging_roots", "azalea",
+                        "flowering_azalea", "spore_blossom", "small_dripleaf_block", "big_dripleaf", "glow_lichen", "mangrove_roots", "pink_petals",
+                        "pitcher_plant", "pitcher_pod", "torchflower", "open_eyeblossom", "closed_eyeblossom", "wildflowers", "firefly_bush", "bush",
+                        "leaf_litter", "cactus_flower", "short_dry_grass", "tall_dry_grass", "straw_bed"})
+    CHECK((composts("minecraft:"s + n)));
+  for (const char *n : {"stone", "mossy_cobblestone", "mossy_stone_bricks", "oak_planks", "oak_log", "dirt", "dirt_with_roots", "podzol", "mud",
+                        "muddy_mangrove_roots", "bookshelf", "red_wool", "red_bed", "lit_pumpkin", "bamboo", "deadbush", "sponge", "beehive",
+                        "crimson_nylium", "warped_stem", "brown_carpet", "scaffolding", "honeycomb_block", "sniffer_egg", ""})
+    CHECK((!composts("minecraft:"s + n)));
+}
+
+/** 点着没反应的（铁门、炼药锅、讲台……）旁边：和点石头一样，投影里不要的拦下，要的放上去；会打开的交给游戏。 */
+void besideReacting() {
+  static const std::string kAirName = "minecraft:air";
+  static const StateMap kNoStates;
+  const std::vector<BlockSpec> pal{block("stone"), block("air")};
+  int what = 0;
+  BlockSpec hit = block("chest");
+  Query q;
+  q.hitBlock = true, q.hit = {0, 0, 0}, q.hitFace = 5, q.ray = {{0, 0, 0}};
+  const auto run = [&](const BlockSpec &there, const char *held) {
+    hit = there, q.held = *held ? "minecraft:"s + held : "";
+    const auto d = decide(q, pal, [&](int x, int y, int z) { return Vec3i{x, y, z} == Vec3i{1, 0, 0} ? what : -1; },
+                          [&](int x, int y, int z) -> WorldBlock {
+                            if (Vec3i{x, y, z} == Vec3i{0, 0, 0}) return {&hit.name, &hit.states};
+                            return {&kAirName, &kNoStates};
+                          });
+    if (d.openable) return d.action == Action::Block ? 'o' : '!';
+    return d.action == Action::Vanilla ? 'v' : d.action == Action::Block ? 'b' : d.click.support == Vec3i{0, 0, 0} ? 'r' : '!';
+  };
+  const auto cauldron = block("cauldron", {{"fill_level", 0}}), composter = block("composter", {{"composter_fill_level", 3}});
+  const auto anchor = block("respawn_anchor", {{"respawn_anchor_charge", 0}});
+  for (int i = 0; i < 2; i++) { // 投影那格要石头；要空着
+    what = i;
+    const char right = i ? 'b' : 'r';
+    for (const auto &b : {cauldron, composter, anchor, block("campfire")}) CHECK((run(b, "stone") == right && run(b, "dirt") == 'b' && run(b, "") == 'v'));
+    CHECK((run(block("iron_door"), "dirt") == 'b' && run(block("oak_door"), "dirt") == 'v' && run(block("chest"), "stone") == 'v'));
+    CHECK((run(composter, "oak_leaves") == 'v' && run(anchor, "glowstone") == 'v'));
+    for (const char *n : {"lectern", "jukebox", "cake"}) CHECK((run(block(n), "dirt") == 'b' && run(block(n), "") == 'v' && run(block(n), "written_book") == 'v'));
+  }
+  what = 0;
+  CHECK(run(block("lectern"), "stone") == 'v'); // 只能贴着讲台放：里面有没有书看不出来，不替人点，交给游戏
+  // 「站立不互动」：拿着方块点箱子当作要贴着放，不该放的拦下时说一声空手点就打开；拿着食物、真的蹲着的不用说
+  q.sneakClicks = true;
+  CHECK((run(block("chest"), "dirt") == 'o' && run(block("hopper"), "dirt") == 'o' && run(block("chest"), "bread") == 'v'));
+  CHECK((run(block("oak_door"), "dirt") == 'v' && run(block("iron_door"), "dirt") == 'b' && run(cauldron, "dirt") == 'b'));
+  q.sneaking = true;
+  CHECK((run(block("chest"), "dirt") == 'b' && run(block("oak_door"), "dirt") == 'b'));
 }
 
 /** 拦下时说的原因：下面、上面还没有方块；要贴着的那格还没放时先放那格。 */
@@ -508,21 +610,23 @@ void openings() {
   Query q;
   q.held = "minecraft:pink_wool_stairs", q.hitFace = 1;
   const WorldBlock chest{&kChest, &kNoStates}, trap{&kTrap, &kNoStates}, stone{&kStone, &kNoStates};
-  CHECK((opens(q, chest) && opens(q, trap) && !opens(q, stone) && !opens(q, {})));
+  const auto yes = [&](const WorldBlock &b) { return opens(q, b) == Reacts::Yes; };
+  const auto no = [&](const WorldBlock &b) { return opens(q, b) == Reacts::No; };
+  CHECK((yes(chest) && yes(trap) && no(stone) && no({})));
   q.sneaking = true;
-  CHECK((!opens(q, chest) && !opens(q, trap)));
+  CHECK((no(chest) && no(trap)));
   q.held.clear(); // 蹲着空手：照样打开
-  CHECK(opens(q, chest));
+  CHECK(yes(chest));
   // 「站立不互动」：手上是方块才当作蹲着。Java 里没有的方块（化学的、羊毛楼梯、白杨木）要从游戏自己的表里认
   q.sneaking = false, q.sneakClicks = true, q.held = "minecraft:pink_wool_stairs";
-  CHECK(opens(q, chest));
+  CHECK(yes(chest));
   lamium::schematic::learnBlockItems({"minecraft:pink_wool_stairs", "minecraft:poplar_door", "minecraft:chalkboard"});
-  CHECK((!opens(q, chest) && lamium::schematic::isBlockItem("minecraft:poplar_door") &&
+  CHECK((no(chest) && yes(trap) && lamium::schematic::isBlockItem("minecraft:poplar_door") &&
          lamium::schematic::isBlockItem("minecraft:stone") && !lamium::schematic::isBlockItem("minecraft:bread")));
   q.held = "minecraft:bread";
-  CHECK(opens(q, chest));
+  CHECK(yes(chest));
   q.held = "minecraft:water_bucket";
-  CHECK(opens(q, chest));
+  CHECK(yes(chest));
   lamium::schematic::learnBlockItems({});
 }
 
@@ -583,10 +687,14 @@ void otherItem() {
   CHECK(decide(q, pal, expected, none).action == Action::Vanilla && !decide(q, pal, expected, none).wantsItem());
   d = decide(q, pal, expected, floor);
   CHECK(d.action == Action::Vanilla && d.wantsItem() && d.item == "minecraft:rail");
-  // 锄头、打火石这些是去用那个方块的；方块、种子、装着东西的桶不是
-  for (const char *n : {"iron_hoe", "golden_axe", "flint_and_steel", "bone_meal", "shears", "red_dye", "bucket", "honeycomb"})
-    CHECK(usedOnBlocks("minecraft:"s + n));
-  for (const char *n : {"stone", "water_bucket", "wheat_seeds", "redstone", "oak_door", "element_1", "painting", ""})
+  // 锄头、打火石、剑、食物这些是去用的；方块、种子、装着东西的桶、画和船（会占地方）不是
+  for (const char *n : {"iron_hoe", "golden_axe", "flint_and_steel", "bone_meal", "shears", "red_dye", "bucket", "honeycomb", "diamond_sword",
+                        "bread", "apple", "enchanted_golden_apple", "cooked_beef", "mushroom_stew", "melon_slice", "baked_potato", "dried_kelp",
+                        "beetroot", "milk_bucket", "firework_rocket", "ender_pearl", "splash_potion", "netherite_boots", "bundle", "red_bundle",
+                        "recovery_compass", "trial_key"})
+    CHECK((usedOnBlocks("minecraft:"s + n) && !isBlockItem("minecraft:"s + n)));
+  for (const char *n : {"stone", "water_bucket", "cod_bucket", "wheat_seeds", "redstone", "oak_door", "element_1", "painting", "oak_boat", "kelp",
+                        "carrot", "potato", "sweet_berries", "glow_berries", "cake", "turtle_egg", "sniffer_egg", "dragon_egg", "bookshelf", "?", ""})
     CHECK(!usedOnBlocks("minecraft:"s + n));
 }
 
@@ -746,6 +854,8 @@ int testPlaceRules() {
   faces();
   beside();
   reacting();
+  reactingTo();
+  besideReacting();
   reasons();
   stances();
   crouching();

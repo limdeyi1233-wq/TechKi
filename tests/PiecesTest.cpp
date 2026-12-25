@@ -453,18 +453,57 @@ void placing() {
   }
   { // 下半砖只挡下半格：从它上面过去，后面的格子照样对得着
     const auto half = StateMap{{"minecraft:vertical_half", low}};
-    CHECK(sightHeight("minecraft:oak_slab", &half) == 0.5f && sightHeight("minecraft:oak_slab") == 1);
+    const auto high = [](const char *n, const StateMap *s = nullptr) { return int(sightOf(n, s).hi[1]); };
+    CHECK(high("minecraft:oak_slab", &half) == 8 && high("minecraft:oak_slab") == 16);
     const auto snow = StateMap{{"height", 3}};
-    CHECK(sightHeight("minecraft:snow_layer", &snow) == 0.5f);
+    CHECK(high("minecraft:snow_layer", &snow) == 8);
     const auto trapdoor = [](int open, int top) {
-      const auto s = StateMap{{"open_bit", open}, {"upside_down_bit", top}};
-      return sightHeight("minecraft:spruce_trapdoor", &s);
+      const auto s = StateMap{{"open_bit", open}, {"upside_down_bit", top}, {"direction", 1}};
+      return sightOf("minecraft:spruce_trapdoor", &s);
     };
-    CHECK(trapdoor(0, 0) == 0.1875f && trapdoor(1, 0) == 1 && trapdoor(0, 1) == 1 && sightHeight("minecraft:trapdoor") == 1);
+    CHECK((trapdoor(0, 0) == Sight{{0, 0, 0}, {16, 3, 16}} && trapdoor(0, 1) == Sight{{0, 13, 0}, {16, 16, 16}} &&
+           trapdoor(1, 0) == Sight{{13, 0, 0}, {16, 16, 16}} && trapdoor(1, 1) == trapdoor(1, 0)));
+    // 门：朝向、开关看下半，合页看上半；另一半不知道就当作一整格
+    const auto door = [](int upper, int open, int hinge, const char *way) {
+      return StateMap{{"upper_block_bit", upper}, {"open_bit", open}, {"door_hinge_bit", hinge}, {"minecraft:cardinal_direction", std::string(way)}};
+    };
+    const auto low0 = door(0, 0, 0, "south"), low1 = door(0, 1, 0, "south"), up0 = door(1, 0, 0, "north"), up1 = door(1, 0, 1, "north");
+    const std::string d = "minecraft:oak_door"; // 上半自己的朝向、开关是旧的
+    CHECK((otherHalf(d, &low0) == 1 && otherHalf(d, &up0) == -1 && otherHalf(d, nullptr) == 0 && otherHalf("minecraft:oak_trapdoor", &low0) == 0));
+    CHECK((sightOf(d, &low0) == Sight{{0, 0, 0}, {3, 16, 16}} && sightOf(d, &up0, &low0) == sightOf(d, &low0) && sightOf(d, &up0) == Sight{}));
+    CHECK((sightOf(d, &low1, &up0) == Sight{{0, 0, 0}, {16, 16, 3}} && sightOf(d, &low1, &up1) == Sight{{0, 0, 13}, {16, 16, 16}} &&
+           sightOf(d, &up1, &low1) == sightOf(d, &low1, &up1) && sightOf(d, &low1) == Sight{}));
     const auto up = StateMap{{"rail_direction", 4}}, flat = StateMap{{"rail_direction", 1}};
-    CHECK(sightHeight("minecraft:rail", &up) == 0.5f && sightHeight("minecraft:golden_rail", &flat) == 0.125f);
-    CHECK(sightHeight("minecraft:campfire") == 0.4375f && sightHeight("minecraft:enchanting_table") == 0.75f &&
-          sightHeight("minecraft:cake") == 0.5f && sightHeight("minecraft:red_candle_cake") == 0.5f && sightHeight("minecraft:crafting_table") == 1);
+    CHECK(high("minecraft:rail", &up) == 8 && high("minecraft:golden_rail", &flat) == 1);
+    CHECK(high("minecraft:campfire") == 7 && high("minecraft:enchanting_table") == 12 && high("minecraft:cake") == 8 &&
+          high("minecraft:red_candle_cake") == 8 && high("minecraft:crafting_table") == 16);
+    // 栅栏、玻璃板、墙：往接着的那几边伸到头
+    const auto arms = [](int north, int east) {
+      return StateMap{{"minecraft:connection_north", north}, {"minecraft:connection_south", 0}, {"minecraft:connection_west", 0}, {"minecraft:connection_east", east}};
+    };
+    const auto lone = arms(0, 0), corner = arms(1, 1);
+    CHECK((sightOf("minecraft:oak_fence", &lone) == Sight{{6, 0, 6}, {10, 16, 10}} && sightOf("minecraft:oak_fence", &corner) == Sight{{6, 0, 0}, {16, 16, 10}} &&
+           sightOf("minecraft:iron_bars", &corner) == Sight{{7, 0, 0}, {16, 16, 9}} && sightOf("minecraft:oak_fence") == Sight{}));
+    const auto wall = [](int pole, const char *north, const char *south, const char *west) {
+      return StateMap{{"wall_post_bit", pole}, {"wall_connection_type_north", std::string(north)}, {"wall_connection_type_south", std::string(south)},
+                      {"wall_connection_type_west", std::string(west)}, {"wall_connection_type_east", "none"s}};
+    };
+    const auto strip = wall(0, "short", "short", "none"), tall = wall(0, "tall", "short", "none"), pole = wall(1, "none", "none", "short");
+    CHECK((sightOf("minecraft:cobblestone_wall", &strip) == Sight{{5, 0, 0}, {11, 13, 16}} && sightOf("minecraft:cobblestone_wall", &tall) == Sight{{5, 0, 0}, {11, 16, 16}} &&
+           sightOf("minecraft:cobblestone_wall", &pole) == Sight{{0, 0, 4}, {12, 16, 12}}));
+    { // 看穿开着的门：上半那格自己写着关着，照下半的开关看。缺的石头在 (0,0,0)，门在它前面 (0,0,1)、(0,-1,1)
+      Scene t(block("stone"), "stone");
+      t.world[{0, 0, 1}] = block("oak_door", up0), t.world[{0, -1, 1}] = block("oak_door", door(0, 0, 0, "west"));
+      t.q.ray = {{0, 0, 2}, {0, 0, 1}, {0, 0, 0}, {0, 0, -1}};
+      t.q.hitBlock = false, t.q.redirectOnly = true;
+      t.q.from[0] = 0.5f, t.q.from[1] = 0.5f, t.q.from[2] = 2.5f, t.q.dir[2] = -1;
+      CHECK(t.run().palette < 0); // 关着：挡住
+      t.world[{0, -1, 1}] = block("oak_door", door(0, 1, 0, "west"));
+      const auto through = t.run();
+      CHECK((through.action == Action::Redirect && through.target == Vec3i{0, 0, 0}));
+      t.q.from[0] = 0.9f; // 正对着打开的门板
+      CHECK(t.run().palette < 0);
+    }
   }
 }
 

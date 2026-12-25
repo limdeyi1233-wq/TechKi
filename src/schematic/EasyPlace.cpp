@@ -12,6 +12,7 @@
 #include "schematic/ItemKinds.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Materials.h"
+#include "schematic/Neighbours.h"
 #include "schematic/Verify.h"
 
 namespace lamium::schematic::easy {
@@ -217,12 +218,75 @@ bool isInteractive(std::string_view name) {
   return n.ends_with("campfire") || n.ends_with("_shelf") || n.ends_with("_with_berries"); // 洞穴藤蔓上的发光浆果：摘下来
 }
 
-bool reactsTo(const WorldBlock &b, int face) {
-  if (!b || !isInteractive(*b)) return false;
-  if (!b.states || !shortOf(*b).ends_with("_shelf")) return true;
-  const auto dir = b.states->find("minecraft:cardinal_direction"); // 架子：正面才放东西进去
-  const auto *front = dir == b.states->end() ? nullptr : std::get_if<std::string>(&dir->second);
-  return !front || faceByName(*front) == face;
+bool composts(std::string_view item) {
+  const auto n = shortOf(item);
+  if (n.find("leaves") != std::string_view::npos || n.ends_with("_sapling") || n.ends_with("_tulip") ||
+      n.ends_with("eyeblossom") || n.find("dripleaf") != std::string_view::npos || n.find("moss") != std::string_view::npos ||
+      n.ends_with("_wart_block") || n.ends_with("_mushroom_block") || n.ends_with("_seeds"))
+    return n.find("mossy") == std::string_view::npos; // 苔石
+  static constexpr std::array<std::string_view, 69> kNames = {
+      "mangrove_propagule", "seagrass",       "grass_block",      "kelp",           "dried_kelp_block",   "short_grass",
+      "fern",               "cactus",         "vine",             "weeping_vines",  "twisting_vines",     "sugar_cane",
+      "nether_sprouts",     "sea_pickle",     "waterlily",        "pumpkin",        "carved_pumpkin",     "melon_block",
+      "red_mushroom",       "brown_mushroom", "mushroom_stem",    "crimson_fungus", "warped_fungus",      "nether_wart",
+      "cocoa_beans",        "poppy",          "blue_orchid",      "allium",         "azure_bluet",        "oxeye_daisy",
+      "cornflower",         "dandelion",      "lily_of_the_valley", "wither_rose",  "crimson_roots",      "warped_roots",
+      "hanging_roots",      "mangrove_roots", "sunflower",        "lilac",          "rose_bush",          "peony",
+      "tall_grass",         "large_fern",     "carrot",           "potato",         "wheat",              "beetroot",
+      "shroomlight",        "hay_block",      "cake",             "azalea",         "flowering_azalea",   "spore_blossom",
+      "glow_lichen",        "glow_berries",   "sweet_berries",    "pink_petals",    "wildflowers",        "leaf_litter",
+      "pitcher_plant",      "pitcher_pod",    "torchflower",      "bush",           "firefly_bush",       "cactus_flower",
+      "short_dry_grass",    "tall_dry_grass", "straw_bed"};
+  return std::find(kNames.begin(), kNames.end(), n) != kNames.end();
+}
+
+Reacts reactsTo(const WorldBlock &b, int face, std::string_view held) {
+  if (!b) return Reacts::No;
+  const auto n = shortOf(*b), h = shortOf(held);
+  const auto num = [&](std::string_view key) -> std::optional<std::int32_t> { // 状态不知道、没有这一项的空
+    const auto it = b.states ? b.states->find(std::string(key)) : StateMap::const_iterator{};
+    const auto *v = !b.states || it == b.states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+    return v ? std::optional(*v) : std::nullopt;
+  };
+  const auto text = [&](std::string_view key) -> std::string_view {
+    const auto it = b.states ? b.states->find(std::string(key)) : StateMap::const_iterator{};
+    const auto *v = !b.states || it == b.states->end() ? nullptr : std::get_if<std::string>(&it->second);
+    return v ? std::string_view(*v) : std::string_view{};
+  };
+  // 点着的蜡烛：点一下熄灭；长好的浆果丛：摘果子
+  if (n.ends_with("candle")) return num("lit").value_or(0) ? Reacts::Yes : Reacts::No;
+  if (n == "sweet_berry_bush") return num("growth").value_or(0) >= 2 ? Reacts::Yes : Reacts::No;
+  if (!isInteractive(*b) || n == "iron_door" || n == "iron_trapdoor") return Reacts::No;
+  if (n.ends_with("_shelf")) {
+    const auto front = text("minecraft:cardinal_direction");
+    return front.empty() || faceByName(front) == face ? Reacts::Yes : Reacts::No;
+  }
+  if (n == "chiseled_bookshelf") {
+    constexpr int kFront[4] = {3, 4, 2, 5};
+    const auto dir = num("direction");
+    return !dir || *dir < 0 || *dir > 3 || kFront[*dir] == face ? Reacts::Yes : Reacts::No;
+  }
+  const bool places = h.empty() || isBlockItem(held); // 空手，或者放得出方块的（水桶、岩浆桶也是）
+  const bool bucket = h.find("bucket") != std::string_view::npos;
+  if (n == "cauldron") // 桶、瓶子、皮革……；方块里是能洗掉颜色的潜影盒、旗帜
+    return places && !bucket && !h.ends_with("shulker_box") && !h.ends_with("banner") ? Reacts::No : Reacts::Yes;
+  if (n.ends_with("campfire")) return places && !bucket && h != "kelp" && h != "potato" ? Reacts::No : Reacts::Yes;
+  if (n == "composter") {
+    const auto level = num("composter_fill_level");
+    if (!places || (level && *level >= 8) || (!h.empty() && composts(held))) return Reacts::Yes;
+    return level ? Reacts::No : Reacts::Maybe;
+  }
+  if (n == "respawn_anchor") {
+    const auto charge = num("respawn_anchor_charge");
+    if (!places || (charge && *charge > 0) || h == "glowstone") return Reacts::Yes;
+    return charge ? Reacts::No : Reacts::Maybe;
+  }
+  if (n == "vault") { // 空手没反应；没在等钥匙的也没反应
+    const auto state = text("vault_state");
+    return h.empty() || !(state.empty() || state == "active") ? Reacts::No : Reacts::Yes;
+  }
+  if (n == "lectern" || n == "jukebox" || n.ends_with("cake")) return !h.empty() && isBlockItem(held) ? Reacts::Maybe : Reacts::Yes;
+  return Reacts::Yes;
 }
 
 bool sneakClickable(std::string_view name) {
@@ -353,14 +417,22 @@ std::string standHint(const Look &l, const Stance &s, const Vec3i &t) {
 
 bool usedOnBlocks(std::string_view item) {
   const auto n = shortOf(item);
-  for (const std::string_view end : {"_hoe", "_shovel", "_axe", "_pickaxe", "_sword", "_spear", "_dye", "_spawn_egg"})
+  for (const std::string_view end : {"_hoe", "_shovel", "_axe", "_pickaxe", "_sword", "_spear", "_dye", "_spawn_egg", "_helmet",
+                                     "_chestplate", "_leggings", "_boots", "_apple", "_stew", "_soup", "_potion", "_compass", "bundle"})
     if (n.ends_with(end)) return true;
-  for (const std::string_view name :
-       {"shears", "flint_and_steel", "fire_charge", "bone_meal", "brush", "honeycomb", "ink_sac", "glow_ink_sac", "bucket",
-        "glass_bottle", "potion", "ender_eye", "lead", "name_tag", "trident", "mace", "writable_book", "written_book", "compass",
-        "empty_map", "filled_map", "stick", "debug_stick"})
-    if (n == name) return true;
-  return false;
+  if (n.starts_with("cooked_")) return true;
+  static constexpr std::array<std::string_view, 71> kNames = {
+      "shears", "flint_and_steel", "fire_charge", "bone_meal", "brush", "honeycomb", "ink_sac", "glow_ink_sac", "bucket",
+      "glass_bottle", "potion", "ender_eye", "lead", "name_tag", "trident", "mace", "writable_book", "written_book", "compass",
+      "empty_map", "filled_map", "stick", "debug_stick", "clock", "bow", "crossbow", "shield", "elytra", "fishing_rod", "spyglass",
+      "goat_horn", "totem_of_undying", "carrot_on_a_stick", "warped_fungus_on_a_stick", "saddle",
+      // 扔的、放的
+      "firework_rocket", "ender_pearl", "snowball", "egg", "blue_egg", "brown_egg", "wind_charge", "experience_bottle",
+      // 吃的、喝的（胡萝卜、马铃薯、浆果、海带这些种得下去的不算）
+      "apple", "bread", "cookie", "beef", "porkchop", "chicken", "mutton", "rabbit", "cod", "salmon", "tropical_fish", "pufferfish",
+      "baked_potato", "poisonous_potato", "golden_carrot", "melon_slice", "pumpkin_pie", "beetroot", "spider_eye", "rotten_flesh",
+      "chorus_fruit", "dried_kelp", "honey_bottle", "ominous_bottle", "milk_bucket", "trial_key", "ominous_trial_key", "book"};
+  return std::find(kNames.begin(), kNames.end(), n) != kNames.end();
 }
 
 bool attaches(const BlockSpec &want) {
@@ -370,7 +442,7 @@ bool attaches(const BlockSpec &want) {
       n == "ice_crystal" || n == "cocoa" || n == "frame" || n == "glow_frame" || n.ends_with("_coral_wall_fan") ||
       n == "end_rod" || n.ends_with("lightning_rod") || sidesKey(n))
     return true;
-  // 看状态的（canSupport、sightHeight 只知道名字，不到这里）：挂着的告示牌、吊着的灯笼和石锥、贴墙和吊着的钟
+  // 看状态的（canSupport、sightOf 只知道名字，不到这里）：挂着的告示牌、吊着的灯笼和石锥、贴墙和吊着的钟
   if (n.ends_with("hanging_sign")) return want.states.count("hanging") > 0;
   if (standsOrHangs(n)) return numState(want, "hanging").value_or(0) != 0;
   const auto *a = n == "bell" ? strState(want, "attachment") : nullptr;
@@ -578,52 +650,106 @@ std::span<const Vec3i> waterCells(std::string_view name) {
   return {};
 }
 
-float sightHeight(std::string_view name, const StateMap *states) {
-  const auto n = shortOf(name);
-  if (openFace(n, states) == 1) return 0.5f; // 下半砖
-  if (n == "snow_layer" && states) return float(piecesOf(n, *states)) / 8;
-  const auto state = [&](const char *key) { // 不知道：-1
-    if (!states) return -1;
-    const auto it = states->find(key);
-    const auto *v = it == states->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
-    return v ? int(*v) : -1;
-  };
-  if (isRail(n)) return state("rail_direction") >= 2 && state("rail_direction") <= 5 ? 0.5f : 0.125f; // 上坡的高半格
-  if (n == "redstone_wire" || n.ends_with("repeater") || n.ends_with("comparator") || n.ends_with("carpet") ||
-      n.ends_with("pressure_plate") || n == "waterlily")
-    return 0.125f; // 地毯、红石线还要矮一点：差这么多看不出来
-  if (n.ends_with("trapdoor")) return state("open_bit") == 0 && state("upside_down_bit") == 0 ? 0.1875f : 1.0f; // 合在地上的
-  if (n.starts_with("daylight_detector")) return 0.375f;
-  if (n.ends_with("sculk_sensor") || n.ends_with("cake")) return 0.5f;
-  static constexpr std::pair<std::string_view, float> kLow[] = { // 照游戏里的外形框
-      {"bed", 0.5625f}, {"straw_bed", 0.25f}, {"campfire", 0.4375f}, {"soul_campfire", 0.4375f}, {"stonecutter_block", 0.5625f},
-      {"enchanting_table", 0.75f}, {"end_portal_frame", 0.8125f}, {"lectern", 0.9f}, {"heavy_core", 0.5f},
-      {"sculk_shrieker", 0.5f}, {"dried_ghast", 0.625f}};
-  for (const auto &[k, height] : kLow)
-    if (n == k) return height;
-  if (n == "cactus" || n.ends_with("_door") || n == "ladder") return 1;
-  BlockSpec b;
-  b.name = std::string(name);
-  if (attaches(b) || smallOnFloor(b) || isSkull(n) || hangsOnly(n)) return 0;
-  static constexpr std::array<std::string_view, 3> kSmall = {"trip_wire", "tripWire", "frog_spawn"};
-  for (auto k : kSmall)
-    if (n == k) return 0;
-  return n.ends_with("_sign") || n.ends_with("banner") || n == "chain" || n.ends_with("_chain") ? 0.0f : 1.0f;
+int otherHalf(std::string_view name, const StateMap *states) {
+  if (!states || !shortOf(name).ends_with("_door")) return 0;
+  const auto it = states->find("upper_block_bit");
+  return it != states->end() && it->second == StateValue(std::int32_t(1)) ? -1 : 1;
 }
 
-bool stopsSight(float height, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit) {
-  if (height >= 1 || !from || !dir || (hit && *hit == cell)) return true;
-  if (height <= 0) return false;
-  // 射线碰不碰得到贴地的这一层
-  const double lo[3] = {double(cell.x), double(cell.y), double(cell.z)};
-  const double size[3] = {1, height, 1};
+Sight sightOf(std::string_view name, const StateMap *states, const StateMap *other) {
+  constexpr Sight kWhole{}, kNone{{0, 0, 0}, {16, 0, 16}};
+  const auto n = shortOf(name);
+  const auto num = [](const StateMap *from, const char *key) { // 不知道：-1
+    if (!from) return -1;
+    const auto it = from->find(key);
+    const auto *v = it == from->end() ? nullptr : std::get_if<std::int32_t>(&it->second);
+    return v ? int(*v) : -1;
+  };
+  const auto text = [](const StateMap *from, const char *key) -> std::string_view {
+    if (!from) return {};
+    const auto it = from->find(key);
+    const auto *v = it == from->end() ? nullptr : std::get_if<std::string>(&it->second);
+    return v ? std::string_view(*v) : std::string_view{};
+  };
+  const auto low = [](int h) { return Sight{{0, 0, 0}, {16, std::uint8_t(h), 16}}; };
+  const auto panel = [&](int side) { // 贴着一面的薄板：2 北、3 南、4 西、5 东
+    Sight s;
+    if (side == 2 || side == 4) s.hi[side == 2 ? 2 : 0] = 3;
+    if (side == 3 || side == 5) s.lo[side == 3 ? 2 : 0] = 13;
+    return s;
+  };
+  if (const int open = openFace(n, states); open >= 0) return open == 1 ? low(8) : Sight{{0, 8, 0}, {16, 16, 16}}; // 单层半砖
+  if (n == "snow_layer" && states) return low(2 * std::clamp(piecesOf(n, *states), 1, 8));
+  if (isRail(n)) return low(num(states, "rail_direction") >= 2 && num(states, "rail_direction") <= 5 ? 8 : 1); // 上坡的高半格
+  if (n.ends_with("repeater") || n.ends_with("comparator") || n == "waterlily") return low(2);
+  if (n == "redstone_wire" || n.ends_with("carpet") || n.ends_with("pressure_plate")) return low(1);
+  if (n.ends_with("trapdoor")) {
+    const int open = num(states, "open_bit"), top = num(states, "upside_down_bit"), way = num(states, "direction");
+    if (open == 1 && way >= 0) return panel(way == 0 ? 4 : way == 1 ? 5 : way); // 掀起来的：贴着一边
+    return open != 0 || top < 0 ? kWhole : top ? Sight{{0, 13, 0}, {16, 16, 16}} : low(3);
+  }
+  if (const int half = otherHalf(name, states)) { // 门：一块薄板，开着时转到合页那边
+    const StateMap *lower = half < 0 ? other : states, *upper = half < 0 ? states : other;
+    const auto c = text(lower, "minecraft:cardinal_direction");
+    const int way = c == "south" ? 0 : c == "west" ? 1 : c == "north" ? 2 : c == "east" ? 3 : num(lower, "direction");
+    const int open = num(lower, "open_bit"), hinge = open == 1 ? num(upper, "door_hinge_bit") : 0;
+    constexpr int kSide[4] = {4, 2, 5, 3};
+    return way < 0 || open < 0 || hinge < 0 ? kWhole : panel(kSide[(way + (open ? (hinge ? 3 : 1) : 0)) & 3]);
+  }
+  if (n == "ladder") { // 贴着后面那块
+    const int f = num(states, "facing_direction");
+    return f >= 2 && f <= 5 ? panel(f ^ 1) : kWhole;
+  }
+  // 离边 in 的柱子，往接着的那几边伸到头
+  const auto post = [](int in, int high, bool north, bool south, bool west, bool east) {
+    const auto a = std::uint8_t(in), b = std::uint8_t(16 - in);
+    return Sight{{west ? std::uint8_t(0) : a, 0, north ? std::uint8_t(0) : a}, {east ? std::uint8_t(16) : b, std::uint8_t(high), south ? std::uint8_t(16) : b}};
+  };
+  if (joinsSides(name) && states && states->count("minecraft:connection_north")) // 栅栏、玻璃板、铁栏杆：接到哪边写在状态里的版本
+    return post(n.ends_with("fence") ? 6 : 7, 16, num(states, "minecraft:connection_north") == 1, num(states, "minecraft:connection_south") == 1,
+                num(states, "minecraft:connection_west") == 1, num(states, "minecraft:connection_east") == 1);
+  if (n.ends_with("_wall") && states && states->count("wall_post_bit")) {
+    const auto north = text(states, "wall_connection_type_north"), south = text(states, "wall_connection_type_south"),
+               west = text(states, "wall_connection_type_west"), east = text(states, "wall_connection_type_east");
+    const auto joined = [](std::string_view t) { return t == "short" || t == "tall"; };
+    const bool pole = num(states, "wall_post_bit") == 1;
+    const bool ns = joined(north) && joined(south), we = joined(west) && joined(east);
+    const bool strip = !pole && ((ns && !joined(west) && !joined(east)) || (we && !joined(north) && !joined(south))); // 中间没柱子的一条，细一点
+    const bool tall = pole || north == "tall" || south == "tall" || west == "tall" || east == "tall";
+    return post(strip ? 5 : 4, tall ? 16 : 13, joined(north), joined(south), joined(west), joined(east));
+  }
+  if (n.starts_with("daylight_detector")) return low(6);
+  if (n.ends_with("sculk_sensor") || n.ends_with("cake")) return low(8);
+  static constexpr std::pair<std::string_view, int> kLow[] = {
+      {"bed", 9},       {"straw_bed", 4},        {"campfire", 7},         {"soul_campfire", 7}, {"stonecutter_block", 9},
+      {"enchanting_table", 12}, {"end_portal_frame", 13}, {"lectern", 14}, {"heavy_core", 8},    {"sculk_shrieker", 8},
+      {"dried_ghast", 10}, {"farmland", 15},      {"grass_path", 15}};
+  for (const auto &[k, height] : kLow)
+    if (n == k) return low(height);
+  if (n == "cactus" || n.ends_with("azalea") || n.ends_with("_door")) return kWhole;
+  BlockSpec b;
+  b.name = std::string(name);
+  if (attaches(b) || smallOnFloor(b) || isSkull(n) || hangsOnly(n)) return kNone;
+  static constexpr std::array<std::string_view, 3> kSmall = {"trip_wire", "tripWire", "frog_spawn"};
+  for (auto k : kSmall)
+    if (n == k) return kNone;
+  return n.ends_with("_sign") || n.ends_with("banner") || n == "chain" || n.ends_with("_chain") ? kNone : kWhole;
+}
+
+bool stopsSight(const Sight &s, const Vec3i &cell, const float *from, const float *dir, const Vec3i *hit) {
+  if (!from || !dir || (hit && *hit == cell)) return true;
+  if (s.none()) return false;
+  if (s == Sight{}) return true;
+  // 射线碰不碰得到这一块
+  const double at[3] = {double(cell.x), double(cell.y), double(cell.z)};
   double in = 0, out = 1e9;
   for (int k = 0; k < 3; k++) {
+    const double lo = at[k] + s.lo[k] / 16.0, hi = at[k] + s.hi[k] / 16.0;
     if (std::fabs(dir[k]) < 1e-6f) {
-      if (from[k] < lo[k] || from[k] > lo[k] + size[k]) return false;
+      if (from[k] < lo || from[k] > hi) return false;
       continue;
     }
-    double a = (lo[k] - from[k]) / dir[k], b = (lo[k] + size[k] - from[k]) / dir[k];
+    double a = (lo - from[k]) / dir[k], b = (hi - from[k]) / dir[k];
     if (a > b) std::swap(a, b);
     in = std::max(in, a);
     out = std::min(out, b);
@@ -649,11 +775,13 @@ Need needAt(const BlockSpec &want, const WorldBlock &there, std::string_view hel
 namespace {
 
 /** 射线停在这格（世界里是 there）。 */
-bool stopsRay(const Query &q, const Vec3i &c, const WorldBlock &there) {
+bool stopsRay(const Query &q, const Vec3i &c, const WorldBlock &there, const WorldFn &world) {
   if (isReplaceable(*there, there.states)) return false;
   const bool aimed = q.dir[0] != 0 || q.dir[1] != 0 || q.dir[2] != 0; // 知道射线的方向
-  return stopsSight(sightHeight(*there, there.states), c, aimed ? q.from : nullptr, aimed ? q.dir : nullptr,
-                    q.hitBlock ? &q.hit : nullptr);
+  const int half = otherHalf(*there, there.states);
+  const WorldBlock other = half ? world(c.x, c.y + half, c.z) : WorldBlock{};
+  return stopsSight(sightOf(*there, there.states, half && other && *other == *there ? other.states : nullptr), c,
+                    aimed ? q.from : nullptr, aimed ? q.dir : nullptr, q.hitBlock ? &q.hit : nullptr);
 }
 
 /** 投影里这格的调色板序号，没有东西要放（放好了、外面、空气……）时 -1。 */
@@ -678,7 +806,7 @@ int findTarget(const Query &q, const std::vector<BlockSpec> &palette, const Expe
         out = c;
         return i;
       }
-    if (stopsRay(q, c, there)) break; // 射线停在真方块上
+    if (stopsRay(q, c, there, world)) break; // 射线停在真方块上
   }
   return -1;
 }
@@ -697,7 +825,7 @@ std::vector<std::pair<Vec3i, int>> nearTargets(const Query &q, const std::vector
   std::vector<Vec3i> seen;
   for (const auto &c : q.ray) {
     const auto on = world(c.x, c.y, c.z);
-    if (!on || stopsRay(q, c, on)) break; // 射线停在这里
+    if (!on || stopsRay(q, c, on, world)) break; // 射线停在这里
     for (int dx = -1; dx <= 1; dx++)
       for (int dy = -1; dy <= 1; dy++)
         for (int dz = -1; dz <= 1; dz++) {
@@ -757,8 +885,8 @@ bool sneaksOn(const Query &q, std::string_view item, std::string_view block) {
 
 } // namespace
 
-bool opens(const Query &q, const WorldBlock &hit) {
-  return hit && reactsTo(hit, q.hitFace) && !sneaksOn(q, q.held, *hit);
+Reacts opens(const Query &q, const WorldBlock &hit) {
+  return hit && !sneaksOn(q, q.held, *hit) ? reactsTo(hit, q.hitFace, q.held) : Reacts::No;
 }
 
 bool tooFar(const Query &q, const Vec3i &c) {
@@ -842,7 +970,8 @@ std::optional<Click> clickAmong(const Query &q, const BlockSpec &want, const Vec
     const auto n = shortOf(*b);
     if (!canSupport(*b) && !growsOn(name, n, face) && !(floats && face == 1 && stillWater(b, true))) return false;
     if (name == "scaffolding" && n == name && face == 0) return false; // 点脚手架的底面，会加到那一摞的顶上去
-    if ((reactsTo(b, face) || (q.turned && reactsTo(q.turned(x, y, z), face))) && !sneaksOn(q, need.item, *b)) return false;
+    const auto used = [&](const WorldBlock &w) { return reactsTo(w, face, need.item) != Reacts::No; };
+    if ((used(b) || (q.turned && used(q.turned(x, y, z)))) && !sneaksOn(q, need.item, *b)) return false;
     return !avoided({x, y, z}) && !(y < target.y && merges(x, y, z, 1)) && !(y > target.y && merges(x, y, z, 0)) &&
            !(settled && q.early({x, y, z}));
   };
@@ -938,6 +1067,11 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
     return i >= 0 && std::size_t(i) < palette.size() && !palette[std::size_t(i)].isVoid() ? i : -1;
   };
   auto beyond = [](const Vec3i &c, int f) { return Vec3i{c.x + kFaceDir[f][0], c.y + kFaceDir[f][1], c.z + kFaceDir[f][2]}; };
+  auto towards = [&](const Vec3i &from, const Vec3i &to) { // from 的哪一面朝着挨着它的 to，不挨着 -1
+    for (int f = 0; f < 6; f++)
+      if (beyond(from, f) == to) return f;
+    return -1;
+  };
   auto block = [&](Why why) {
     d.action = Action::Block;
     d.why = why;
@@ -995,7 +1129,8 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
         waiting.push_back(t);
         eachPending(w, t, [&](const Vec3i &s, const BlockSpec &sw) {
           if (std::find(waiting.begin(), waiting.end(), s) != waiting.end()) return false;
-          if (isInteractive(sw.name) && !sneaksOn(q, heldItemFor(w, q.creative).first, sw.name)) return false; // 放好了也点不了
+          const auto item = heldItemFor(w, q.creative).first;
+          if (reactsTo({&sw.name, &sw.states}, towards(s, t), item) != Reacts::No && !sneaksOn(q, item, sw.name)) return false; // 放好了也点不了
           const auto c = clickInto(calm, sw, s, world);
           if (c && c->exact && !c->air) first = s;
           else if (waiting.size() < 4) first = exactSoon(sw, s);
@@ -1041,10 +1176,7 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
       return d;
     };
     if (wrongFacing(w)) return refuse(Why::FaceBed);
-    int prefer = -1;
-    if (q.hitBlock)
-      for (int f = 0; f < 6; f++)
-        if (beyond(q.hit, f) == d.target) prefer = f;
+    const int prefer = q.hitBlock ? towards(q.hit, d.target) : -1;
     const auto c = clickInto(q, w, d.target, world, prefer);
     if (q.range > 0 && (!c || (!c->exact && !fixable(w)))) { // 走近一点就有能点的
       auto near = q;
@@ -1129,7 +1261,8 @@ Decision decide(const Query &q, const std::vector<BlockSpec> &palette, const Exp
   };
   if (const auto hit = world(q.hit.x, q.hit.y, q.hit.z)) {
     if (joins(hit, q.held, q.hitFace)) return adding(q.hit, hit);
-    if (reactsTo(hit, q.hitFace) && !sneaksOn(q, q.held, *hit)) return d; // 开箱子、按按钮
+    if (opens(q, hit) == Reacts::Yes) return d; // 开箱子、按按钮
+    d.openable = !q.sneaking && sneaksOn(q, q.held, *hit);
   }
   const Vec3i p = beyond(q.hit, q.hitFace);
   const int pi = at(p);

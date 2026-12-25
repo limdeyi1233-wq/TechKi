@@ -97,7 +97,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.94.0";
+constexpr const char *kVersion = "0.94.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -829,7 +829,7 @@ private:
     bool worldSolid;      // the world has a real block here (not air, liquid or grass)
     std::int32_t water = -1; // palette index of the water in the block (waterlogged), else -1
     bool needWater = false;  // the block is right but its water is not there yet
-    float sight = 1;         // how high the world's block stands in the way of the view (easy::sightHeight)
+    schematic::easy::Sight sight{}; // how much of the cell the world's block takes, for someone looking past it
     // Missing, but some of it is there (one slab of a double slab): the world's block
     const game::BlockInfo *part = nullptr;
   };
@@ -887,7 +887,7 @@ private:
   struct Compared {
     schematic::CellStatus status;
     bool solid;  // Check::worldSolid
-    float sight; // Check::sight
+    schematic::easy::Sight sight; // Check::sight
     bool part;   // Check::part
     bool grows;  // not wrong if a plant of the projection grew there: grewIn()
   };
@@ -3889,6 +3889,7 @@ private:
           case schematic::easy::Why::Full: t += "这一格已经放够了，再点就多了"; break;
           default: break;
           }
+          if (n->openable) t += "。要打开点着的那块，空手点它"; // held a block: 站立时不和熔炉等方块互动
           std::lock_guard lock(mMutex);
           mNotice = std::move(t);
           mNoticeUntil = steady_clock::now() + milliseconds(2500);
@@ -5831,7 +5832,7 @@ private:
     const auto &want = mExpected[std::size_t(palette)];
     const Compared r{schematic::compareBlock(want, have.name, have.states),
                      !schematic::isReplaceable(have.name, &have.states),
-                     schematic::easy::sightHeight(have.name, &have.states),
+                     schematic::easy::sightOf(have.name, &have.states),
                      schematic::piecesLeft(want, have.name, have.states) > 0, mayHaveGrown(want, have)};
     if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
     return r;
@@ -7239,6 +7240,10 @@ private:
         c.status = settled(c, seen, *have);
         c.worldSolid = seen.solid;
         c.sight = seen.sight;
+        if (const int half = schematic::easy::otherHalf(have->name, &have->states)) // a door: where it is takes both halves
+          if (const auto *other = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y + half, c.z));
+              other && other->name == have->name)
+            c.sight = schematic::easy::sightOf(have->name, &have->states, &other->states);
         if (seen.part && c.status == schematic::CellStatus::Missing) c.part = have;
         if (alertPass && passHave) {
           const auto passStatus = passHave == have ? c.status : settled(c, compare(c.palette, *passHave), *passHave);
@@ -7256,7 +7261,7 @@ private:
           !want.isAir() && placed.count(pos)) { // just placed: taken as done until a read says otherwise
         c.status = schematic::CellStatus::Correct;
         c.worldSolid = true;
-        c.sight = schematic::easy::sightHeight(want.name, &want.states);
+        c.sight = schematic::easy::sightOf(want.name, &want.states, &want.states); // a door's halves both have it all here
         c.part = nullptr;
       }
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
@@ -7974,7 +7979,7 @@ private:
     };
     std::unordered_set<std::uint64_t> checked, solid;
     std::vector<schematic::Vec3i> missing;
-    std::vector<std::pair<schematic::Vec3i, float>> solidCells;
+    std::vector<std::pair<schematic::Vec3i, schematic::easy::Sight>> solidCells;
     for (const auto &c : mChecks) {
       checked.insert(game::packPos(c.x, c.y, c.z));
       if (c.worldSolid) {

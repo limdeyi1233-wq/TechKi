@@ -97,10 +97,10 @@ void setNoInteract(bool on);
 void setSweep(bool on, bool flipForward);
 /**
  * 扫放看的（worker 线程，约每 0.15 秒；从检查结果来）：附近投影里缺的、现在放得下的格子，和世界里有方块的格子
- * （射线停在那里；挡多高见 schematic::easy::sightHeight）。
+ * （射线停在那里；挡多大一块见 schematic::easy::sightOf）。
  */
 void setSweepCells(const std::vector<schematic::Vec3i> &missing,
-                   const std::vector<std::pair<schematic::Vec3i, float>> &solid);
+                   const std::vector<std::pair<schematic::Vec3i, schematic::easy::Sight>> &solid);
 /** 准星放得到多远（格，从眼睛算）：白框、扫放都按这个。联机时点过一下才知道是不是创造。 */
 double lookReach();
 bool noInteractReady();
@@ -113,6 +113,7 @@ struct Note {
   schematic::easy::Why why = schematic::easy::Why::None;
   std::string item; // 这格要的物品
   schematic::Vec3i cell;
+  bool openable = false; // 点着的那块空手点就打开（schematic::easy::Decision）
 };
 std::optional<Note> takeNote();
 

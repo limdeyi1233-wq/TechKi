@@ -6,10 +6,10 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "game/BlockSnapshot.h"
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
 #include "game/EdgeGuard.h"
@@ -19,14 +19,6 @@
 namespace lamium::game {
 
 class ReadableMap;
-
-inline std::uint64_t packPos(int x, int y, int z) {
-  return (std::uint64_t(std::uint32_t(x + (1 << 25)) & 0x3FFFFFF) << 38) |
-         (std::uint64_t(std::uint32_t(y + 2048) & 0xFFF) << 26) | (std::uint64_t(std::uint32_t(z + (1 << 25)) & 0x3FFFFFF));
-}
-
-/** Results of one full pass over the requested positions. BlockInfo pointers stay valid for the session. */
-using BlockSnapshot = std::unordered_map<std::uint64_t, const BlockInfo *>;
 
 /**
  * Positions to read, replacing the previous list (worker thread); `extra`: positions whose second layer (the
@@ -42,6 +34,19 @@ std::shared_ptr<const BlockSnapshot> blockSnapshot();
 
 /** How many positions that pass left out for that reason. */
 std::size_t cellsAway();
+
+/**
+ * More positions, farther from the player: read as well, but slower, so that a long list costs little a frame. Returns
+ * the list's number.
+ */
+std::uint64_t setFarQueries(std::vector<schematic::Vec3i> positions);
+
+struct FarBlocks {
+  std::shared_ptr<const BlockSnapshot> blocks; // as blockSnapshot, of a list set before as long as `list` is not the last one's
+  std::uint64_t list = 0;                      // the list the latest completed pass was over; 0: none yet
+  bool operator==(const FarBlocks &) const = default;
+};
+FarBlocks farBlocks();
 
 /** The second layer at the `extra` positions, from the same pass. */
 std::shared_ptr<const BlockSnapshot> extraSnapshot();

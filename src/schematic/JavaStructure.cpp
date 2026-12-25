@@ -15,6 +15,7 @@
 #include "nbt/Nbt.h"
 #include "schematic/BlockEntities.h"
 #include "schematic/BlockUpgrade.h"
+#include "schematic/Chests.h"
 #include "schematic/Entities.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/Neighbours.h"
@@ -1134,6 +1135,7 @@ McStructure loadStructure(const std::filesystem::path &path) {
   for (auto &b : s.palette) upgradeBedrockBlock(b); // a file from an older game: today's names
   joinDoorHalves(s);
   fillStairCorners(s);
+  pairUnsaidChests(s);
   splitByBlockEntity(s);
   return s;
 }

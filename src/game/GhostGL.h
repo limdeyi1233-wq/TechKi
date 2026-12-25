@@ -39,7 +39,12 @@ struct Mesh {
   // blue when the view is tinted (glass shows as a light blue cube, as in Java's projection mods).
   std::uint32_t clearIndexCount = 0;
   std::shared_ptr<const Atlas> atlas;
+  bool bounded = false; // low and high are set: the box, relative to origin, all vertices are in. Not drawn while out of view
+  float low[3]{}, high[3]{};
 };
+
+/** What is drawn as one: the pieces of a projection. Each is a few calls more for every frame. */
+using Scene = std::vector<std::shared_ptr<const Mesh>>;
 
 struct View {
   bool flipForward = false;
@@ -93,8 +98,11 @@ struct ShapeMesh {
 /** Worker thread: hooks the frame swap once the graphics library is loaded. True when hooked or given up. */
 bool install(std::string &status);
 
-/** What to draw from the next frame on; a null mesh draws nothing. */
-void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
+/**
+ * What to draw from the next frame on; null draws nothing. Meshes that were in the last one too are on the GPU already,
+ * only the others are sent there.
+ */
+void setScene(std::shared_ptr<const Scene> scene, const View &view);
 
 /** The helpers to draw from the next frame on; null draws none. */
 void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view);

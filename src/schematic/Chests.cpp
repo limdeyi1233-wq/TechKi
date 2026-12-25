@@ -1,9 +1,11 @@
 #include "schematic/Chests.h"
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <string>
 #include <variant>
+#include <vector>
 
 namespace lamium::schematic {
 
@@ -80,20 +82,25 @@ Chest chestIn(const McStructure &st, std::size_t cell) {
   return i >= 0 && std::size_t(i) < st.palette.size() ? chestOf(st.palette[std::size_t(i)]) : Chest{};
 }
 
+/** Where the file says cell's other half is, whatever stands there. */
+std::optional<std::size_t> otherHalfSaid(const McStructure &st, std::size_t cell) {
+  const auto it = st.blockExtras.find(cell);
+  if (it == st.blockExtras.end() || (!it->second.pairDx && !it->second.pairDz)) return std::nullopt;
+  const auto a = st.position(cell);
+  const int x = a[0] + it->second.pairDx, z = a[2] + it->second.pairDz;
+  if (x < 0 || z < 0 || x >= st.size.x || z >= st.size.z) return std::nullopt;
+  return st.index(x, a[1], z);
+}
+
 } // namespace
 
 std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell) {
-  const auto it = st.blockExtras.find(cell);
-  if (it == st.blockExtras.end()) return std::nullopt;
-  const int dx = it->second.pairDx, dz = it->second.pairDz;
-  const auto a = st.position(cell);
-  const int bx = a[0] + dx, bz = a[2] + dz;
-  if ((!dx && !dz) || bx < 0 || bz < 0 || bx >= st.size.x || bz >= st.size.z) return std::nullopt;
-  const auto b = st.index(bx, a[1], bz);
-  if (const auto c = chestIn(st, cell); !c || c != chestIn(st, b)) return std::nullopt;
-  if (const auto o = st.blockExtras.find(b); o != st.blockExtras.end())
-    if (const int ox = o->second.pairDx, oz = o->second.pairDz; (ox || oz) && (ox != -dx || oz != -dz)) return std::nullopt;
-  return b;
+  const auto b = otherHalfSaid(st, cell);
+  if (!b) return std::nullopt;
+  if (const auto c = chestIn(st, cell); !c || c != chestIn(st, *b)) return std::nullopt;
+  const auto o = st.blockExtras.find(*b);
+  const bool says = o != st.blockExtras.end() && (o->second.pairDx || o->second.pairDz);
+  return !says || otherHalfSaid(st, *b) == cell ? b : std::nullopt;
 }
 
 std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const Vec3i &cell) {
@@ -105,25 +112,56 @@ std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const 
   return Vec3i{p.origin.x + w.x, p.origin.y + w.y, p.origin.z + w.z};
 }
 
-std::optional<BlockExtra> unsaidChest(const McStructure &st, std::size_t cell) {
-  const auto own = chestIn(st, cell);
-  if (!own || st.blockExtras.count(cell)) return std::nullopt;
-  std::optional<BlockExtra> out;
-  const auto a = st.position(cell);
-  for (const int k : {1, -1}) {
-    const auto row = chestRow(own.front);
-    const int dx = row.x * k, dz = row.z * k, x = a[0] + dx, z = a[2] + dz;
-    if (x < 0 || z < 0 || x >= st.size.x || z >= st.size.z) continue;
-    const auto beside = st.index(x, a[1], z);
-    const auto it = st.blockExtras.find(beside);
-    if (it == st.blockExtras.end() || !it->second.nbt || chestIn(st, beside) != own) continue;
-    if (!out) out.emplace().nbt = std::make_shared<const std::string>();
-    if (it->second.pairDx != -dx || it->second.pairDz != -dz) continue;
-    out->pairDx = std::int8_t(dx), out->pairDz = std::int8_t(dz);
-    out->pairLead = !it->second.pairLead;
-    break;
+void pairUnsaidChests(McStructure &st) {
+  static constexpr std::size_t kMost = 200'000; // about 40 MB
+  std::vector<bool> chest(st.palette.size());
+  for (std::size_t i = 0; i < chest.size(); i++) chest[i] = bool(chestOf(st.palette[i]));
+  if (std::find(chest.begin(), chest.end(), true) == chest.end()) return;
+  std::vector<std::size_t> unsaid; // cells, in order
+  for (std::size_t cell = 0; cell < st.blocks.size() && st.blockExtras.size() + unsaid.size() < kMost; cell++) {
+    const auto i = st.blocks[cell];
+    if (i < 0 || std::size_t(i) >= chest.size() || !chest[std::size_t(i)]) continue;
+    if (const auto it = st.blockExtras.find(cell); it == st.blockExtras.end() || !it->second.nbt) unsaid.push_back(cell);
   }
-  return out;
+  // The cell k steps along the row of `cell`'s chest, if one like it stands there.
+  const auto beside = [&](std::size_t cell, int k) -> std::optional<std::size_t> {
+    const auto own = chestIn(st, cell);
+    const auto row = chestRow(own.front);
+    const auto a = st.position(cell);
+    const int x = a[0] + row.x * k, z = a[2] + row.z * k;
+    if (x < 0 || z < 0 || x >= st.size.x || z >= st.size.z) return std::nullopt;
+    const auto o = st.index(x, a[1], z);
+    return chestIn(st, o) == own ? std::optional(o) : std::nullopt;
+  };
+  const auto pair = [&](std::size_t cell, std::size_t with, bool lead) {
+    const auto a = st.position(cell), b = st.position(with);
+    auto &e = st.blockExtras[cell];
+    e.pairDx = std::int8_t(b[0] - a[0]), e.pairDz = std::int8_t(b[2] - a[2]);
+    e.pairLead = lead;
+  };
+  std::vector<bool> paired(unsaid.size());
+  for (std::size_t n = 0; n < unsaid.size(); n++)
+    for (const int k : {1, -1}) {
+      const auto o = beside(unsaid[n], k);
+      const auto it = o ? st.blockExtras.find(*o) : st.blockExtras.end();
+      if (it == st.blockExtras.end() || !it->second.nbt || otherHalfSaid(st, *o) != unsaid[n]) continue;
+      pair(unsaid[n], *o, !it->second.pairLead);
+      paired[n] = true;
+      break;
+    }
+  for (std::size_t n = 0; n < unsaid.size(); n++)
+    for (const int k : {1, -1}) { // as in the game: the first like it that stands there already and is still alone
+      const auto o = paired[n] ? std::nullopt : beside(unsaid[n], k);
+      if (!o || *o > unsaid[n]) continue;
+      const auto at = std::lower_bound(unsaid.begin(), unsaid.begin() + std::ptrdiff_t(n), *o);
+      const auto m = std::size_t(at - unsaid.begin());
+      if (m == n || *at != *o || paired[m]) continue;
+      pair(*o, unsaid[n], true);
+      pair(unsaid[n], *o, false);
+      paired[n] = paired[m] = true;
+    }
+  const auto nothing = std::make_shared<const std::string>();
+  for (const auto cell : unsaid) st.blockExtras[cell].nbt = nothing;
 }
 
 int sideOf(int dx, int dz) { return dz < 0 ? 2 : dz > 0 ? 3 : dx < 0 ? 4 : dx > 0 ? 5 : 0; }

@@ -237,11 +237,11 @@ std::atomic<std::uintptr_t> gSourceVt{0};    // BlockSource's vtable, once the t
 std::atomic<std::uint32_t> gHeightOffs{0};   // where it keeps its lowest y, and the one above the highest << 16; 0: not known
 std::atomic<std::uint32_t> gChunkSlot{0};    // its getChunk(x, z); 0: not known
 
-/** What heightOf() and chunkLoaded() ask a BlockSource, on any thread. */
-void tellSource(const Code &c) {
+/** For heightOf() and chunkLoaded() on any thread, what readSource found. */
+void tellSource(const Code &c, const ServerSlots &slots) {
   if (c.minHeightOff && c.maxHeightOff && c.minHeightOff <= 0xFFFF && c.maxHeightOff <= 0xFFFF)
     gHeightOffs = std::uint32_t(c.minHeightOff) | std::uint32_t(c.maxHeightOff) << 16;
-  if (c.chunks) gChunkSlot = std::uint32_t(gSlots.getChunkXZ);
+  if (c.chunks) gChunkSlot = std::uint32_t(slots.getChunkXZ);
   gSourceVt.store(c.sourceVt, std::memory_order_release);
 }
 void *gOriginal = nullptr; // written by the hook library
@@ -3744,6 +3744,8 @@ void serverTick(void *self) {
       auto &f = S.fixes.emplace_back();
       f.op = op, f.data = data, f.turn = turn;
       f.asked = S.ticks;
+      if (!data.nbt && pal && schematic::chestKind(pal->nameOf(op.block))) // 替换方块 made it a chest: a single one
+        f.data.nbt = std::make_shared<const std::string>();
     }
     gFixQueue.clear();
   }
@@ -3884,6 +3886,17 @@ template <std::size_t N> std::uintptr_t findCode(const GameModule &mod, const st
   return found;
 }
 
+/** What the code behind BlockSource's virtual table (c.sourceVt) tells: where it keeps the world's height, its getChunk. */
+void readSource(const GameModule &mod, const ServerSlots &slots, Code &c) {
+  if (const auto fn = slotOf(c.sourceVt, slots.getChunkXZ); mod.isCode(fn) && mod.isCode(fn + 0x2c))
+    c.chunks = word(fn + 0x20) == kStpW1W2Sp && word(fn + 0x28) == (kLdrX8X8 | std::uint32_t(slots.getChunkXZ + 1) << 10);
+  for (auto [slotIndex, out] : {std::pair{slots.minHeight, &c.minHeightOff}, std::pair{slots.maxHeight, &c.maxHeightOff}}) {
+    const auto fn = slotOf(c.sourceVt, slotIndex);
+    if (!mod.isCode(fn) || word(fn + 4) != kRet) continue;
+    if (auto off = ldrImm(word(fn), kLdrh, 2, 0, 0)) *out = *off;
+  }
+}
+
 std::string hex(std::uintptr_t v) {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "0x%" PRIxPTR, v);
@@ -3933,13 +3946,7 @@ bool install(std::string &status) {
             hasMasked(*mod, removeFn, 64, 0xFFFFFC1Fu, kLdrX6 | std::uint32_t(gSlots.setBlock) << 10);
   c.extra = c.place && mod->isCode(slotOf(c.sourceVt, gSlots.setExtraBlock)) &&
             mod->isCode(slotOf(c.sourceVt, kSlotGetExtraBlock));
-  if (const auto fn = slotOf(c.sourceVt, gSlots.getChunkXZ); mod->isCode(fn) && mod->isCode(fn + 0x2c))
-    c.chunks = word(fn + 0x20) == kStpW1W2Sp && word(fn + 0x28) == (kLdrX8X8 | std::uint32_t(gSlots.getChunkXZ + 1) << 10);
-  for (auto [slotIndex, out] : {std::pair{gSlots.minHeight, &c.minHeightOff}, std::pair{gSlots.maxHeight, &c.maxHeightOff}}) {
-    const auto fn = slotOf(c.sourceVt, slotIndex);
-    if (!mod->isCode(fn) || word(fn + 4) != kRet) continue;
-    if (auto off = ldrImm(word(fn), kLdrh, 2, 0, 0)) *out = *off;
-  }
+  readSource(*mod, gSlots, c);
   if (const auto fn = slotOf(c.sourceVt, kSlotGetDimension); mod->isCode(fn) && word(fn + 4) == kRet)
     if (auto off = ldrImm(word(fn), kLdr64, 8, 0, 0)) c.dimensionOff = *off;
 
@@ -4187,7 +4194,7 @@ bool install(std::string &status) {
     c.moduleHi = std::max(c.moduleHi, s.start + s.size);
   }
   gCode = c;
-  tellSource(c);
+  tellSource(c, gSlots);
   if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
   if (c.startDestroy &&
@@ -4213,6 +4220,17 @@ bool install(std::string &status) {
   gInstallStatus = "自动放置：已挂钩";
   status = gInstallStatus + (c.place ? "" : "（放方块的函数不一致，粘贴/打印不可用）");
   return true;
+}
+
+void learnSource(std::uintptr_t source) {
+  if (!source || gSourceVt.load(std::memory_order_acquire)) return;
+  const auto mod = GameModule::find();
+  if (!mod) return;
+  const auto &slots = gameDataOrNearest().server;
+  Code c;
+  c.sourceVt = rd(source);
+  readSource(*mod, slots, c);
+  tellSource(c, slots);
 }
 
 std::optional<std::pair<int, int>> heightOf(std::uintptr_t source) {
@@ -4376,9 +4394,8 @@ BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placeme
   if (!local) return {};
   const auto cell = st.index(local->x, local->y, local->z);
   const auto it = st.blockExtras.find(cell);
-  const auto chest = it == st.blockExtras.end() ? schematic::unsaidChest(st, cell) : std::nullopt;
-  if (it == st.blockExtras.end() && !chest) return {};
-  const auto &extra = chest ? *chest : it->second;
+  if (it == st.blockExtras.end()) return {};
+  const auto &extra = it->second;
   if (alone)
     if (const auto i = st.at(local->x, local->y, local->z);
         i >= 0 && std::size_t(i) < st.palette.size() && st.palette[std::size_t(i)].name.ends_with("piston"))

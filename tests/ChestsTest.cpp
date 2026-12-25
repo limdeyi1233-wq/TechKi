@@ -185,29 +185,69 @@ void halves() {
   CHECK((!otherHalf(s, p, {1, 0, 1})));
 }
 
-/** 文件没说的箱子，旁边同样的箱子说了：说和它一对就是一对，不然它是单个的。 */
+/** 文件没说的箱子：旁边说了和它一对的就是一对，其余的像游戏里那样两两连上。 */
 void unsaid() {
-  auto s = pairOfChests();
-  const auto west = s.index(1, 0, 1), east = s.index(2, 0, 1);
-  CHECK(!unsaidChest(s, west) && !unsaidChest(s, s.index(0, 0, 0))); // 文件说了；不是箱子
-  s.blockExtras.erase(east);
-  CHECK(!unsaidChest(s, east)); // 旁边那个的内容没存
-  auto &beside = s.blockExtras[west];
-  beside.nbt = std::make_shared<const std::string>("x");
-  for (const bool lead : {false, true}) {
-    beside.pairLead = lead;
-    const auto e = unsaidChest(s, east);
-    CHECK(e && e->nbt && e->nbt->empty() && e->pairDx == -1 && e->pairDz == 0 && e->pairLead == !lead);
+  const auto said = pairOfChests();
+  const auto west = said.index(1, 0, 1), east = said.index(2, 0, 1);
+  for (const auto &[gone, kept] : {std::pair{west, east}, std::pair{east, west}})
+    for (const bool lead : {false, true}) {
+      auto s = said; // 只说了一半：另一半和它一对
+      s.blockExtras.erase(gone);
+      s.blockExtras[kept].nbt = std::make_shared<const std::string>("x");
+      s.blockExtras[kept].pairLead = lead;
+      pairUnsaidChests(s);
+      const auto &e = s.blockExtras.at(gone);
+      CHECK(e.nbt && e.nbt->empty() && otherHalf(s, gone) == kept && otherHalf(s, kept) == gone && e.pairLead == !lead);
+      CHECK(*s.blockExtras.at(kept).nbt == "x" && s.blockExtras.size() == 2);
+    }
+  // 随便摆的：和一格一格放过去、每放一个就照游戏的规矩连一次的一样；说了的不动，也不和它们连。
+  unsigned seed = 11;
+  const auto next = [&](unsigned n) { return seed = seed * 1103515245u + 12345u, (seed >> 16) % n; };
+  int pairs = 0, alone = 0;
+  for (int round = 0; round < 3000; round++) {
+    McStructure s;
+    s.size = {3 + int(next(4)), 1 + int(next(2)), 3 + int(next(4))};
+    s.palette = {{"minecraft:air", {}}, {"minecraft:barrel", {}}};
+    for (const char *kind : {"minecraft:chest", "minecraft:trapped_chest", "minecraft:copper_chest", "minecraft:waxed_copper_chest"})
+      for (const char *front : {"north", "south", "west", "east"})
+        s.palette.push_back({kind, {{"minecraft:cardinal_direction", std::string(front)}}});
+    s.blocks.assign(std::size_t(s.size.x) * std::size_t(s.size.y) * std::size_t(s.size.z), 0);
+    const unsigned kinds = 1 + next(4), fronts = 1 + next(4), full = 1 + next(4);
+    for (auto &b : s.blocks) b = !next(full + 1) ? int(next(2)) : 2 + int(next(kinds) * 4 + next(fronts));
+    std::set<std::size_t> told;
+    for (std::size_t c = 0; c < s.blocks.size(); c++)
+      if (s.blocks[c] > 1 && !next(5)) s.blockExtras[c].nbt = std::make_shared<const std::string>("x"), told.insert(c);
+    std::map<std::size_t, std::size_t> with;
+    std::set<std::size_t> stands;
+    for (std::size_t c = 0; c < s.blocks.size(); c++) {
+      const auto own = s.blocks[c] > 1 ? chestOf(s.palette[std::size_t(s.blocks[c])]) : Chest{};
+      if (!own || told.count(c)) continue;
+      const auto at = s.position(c);
+      const auto row = chestRow(own.front);
+      for (const int k : {1, -1}) {
+        const int x = at[0] + row.x * k, z = at[2] + row.z * k;
+        if (x < 0 || z < 0 || x >= s.size.x || z >= s.size.z) continue;
+        const auto o = s.index(x, at[1], z);
+        if (!stands.count(o) || with.count(o) || chestOf(s.palette[std::size_t(s.blocks[o])]) != own) continue;
+        with[c] = o, with[o] = c;
+        break;
+      }
+      stands.insert(c);
+    }
+    pairUnsaidChests(s);
+    int wrong = 0;
+    for (std::size_t c = 0; c < s.blocks.size(); c++) {
+      const auto it = s.blockExtras.find(c);
+      if ((s.blocks[c] > 1) != (it != s.blockExtras.end() && it->second.nbt)) wrong++;
+      const auto o = otherHalf(s, c);
+      const auto w = with.find(c);
+      if (o.has_value() != (w != with.end()) || (o && *o != w->second)) wrong++;
+      else if (o && (s.blockExtras.at(c).pairLead != (c < *o) || otherHalf(s, *o) != c)) wrong++; // 先放下的领头
+      else if (s.blocks[c] > 1) (o ? pairs : alone)++;
+    }
+    CHECK(!wrong);
   }
-  for (const int with : {0, -1}) { // 旁边那个是单个的，或者和再过去那格是一对
-    beside.pairDx = std::int8_t(with);
-    const auto e = unsaidChest(s, east);
-    CHECK(e && e->nbt && !e->pairDx && !e->pairDz);
-  }
-  beside.pairDx = 0, beside.pairDz = 1; // 一对的朝向和这排不一样
-  CHECK(unsaidChest(s, east) && !unsaidChest(s, east)->pairDx);
-  s.blocks[east] = 2; // 朝向不一样，本来就连不上
-  CHECK(!unsaidChest(s, east));
+  CHECK(pairs > 10000 && alone > 10000);
 }
 
 /** 打开看到的：两半合成 54 格，领头那半的在前；从哪一半看都一样。 */

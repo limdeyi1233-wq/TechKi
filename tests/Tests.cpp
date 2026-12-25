@@ -958,6 +958,26 @@ static void testMemory() {
   CHECK(!game::readCxxString(map, reinterpret_cast<std::uintptr_t>(shortStr)));
   CHECK(!map.readable(8, 8));
   CHECK(game::packPos(1, 2, 3) != game::packPos(3, 2, 1) && game::packPos(-5, -64, 7) != game::packPos(-5, -63, 7));
+  {
+    std::vector<schematic::Vec3i> cells;
+    for (int x = -40; x < 40; x++)
+      for (int y = -64; y < -56; y++)
+        for (int z = 30'000; z < 30'040; z++) cells.push_back({x, y, z});
+    cells.push_back({-40, -64, 30'000}); // a second time
+    const auto list = std::make_shared<const game::CellList>(cells);
+    std::vector<game::BlockInfo> kinds(7);
+    std::vector<const game::BlockInfo *> blocks;
+    for (std::size_t i = 0; i < cells.size(); i++) blocks.push_back(i % 8 == 7 ? nullptr : &kinds[i % 8]);
+    const game::BlockSnapshot seen(list, blocks), none(std::make_shared<const game::CellList>(), {});
+    int wrong = 0;
+    for (std::size_t i = 0; i + 1 < cells.size(); i++) {
+      const auto pos = game::packPos(cells[i].x, cells[i].y, cells[i].z);
+      wrong += list->find(pos) != i || seen.at(pos) != blocks[i] || seen[i] != blocks[i] || none.at(pos) ||
+               game::seenIn({nullptr, &none, &seen}, pos) != blocks[i];
+    }
+    CHECK(!wrong && list->find(game::packPos(40, -64, 30'000)) == cells.size() && !seen.at(40, -64, 30'000) && !none.at(0, 0, 0));
+    CHECK(seen.known() == cells.size() - cells.size() / 8 && none.known() == 0);
+  }
 }
 
 static void testRay() {
@@ -3931,6 +3951,7 @@ int testPieces(); // tests/PiecesTest.cpp: failures
 int testKinds();  // tests/KindsTest.cpp: failures
 int testPlaceRules(); // tests/PlaceRulesTest.cpp: failures
 int testChests(); // tests/ChestsTest.cpp: failures
+int testSections(); // tests/SectionsTest.cpp: failures
 int testDataDiff(); // tests/DataDiffTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testOldJava();   // tests/OldJavaTest.cpp: failures
@@ -4013,6 +4034,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testKinds());
   TEST(gFailures += testPlaceRules());
   TEST(gFailures += testChests());
+  TEST(gFailures += testSections());
   TEST(gFailures += testDataDiff());
   TEST(gFailures += testBlockData());
   TEST(gFailures += testOldJava());

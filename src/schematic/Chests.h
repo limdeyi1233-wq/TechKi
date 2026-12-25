@@ -53,10 +53,10 @@ std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell);
 std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const Vec3i &cell);
 
 /**
- * cell 是文件没说的箱子（没有方块实体），而旁边同样的箱子说了：说和它是一对的，就和那边一对；说是单个的、或者和别的
- * 一对，它就算单个的，不能去和它们连。空：文件说了，或者旁边的也都没说（放下去游戏怎么连就怎么连）。
+ * 文件没说和谁一对的箱子（没有方块实体：在服务器上保存的选区，或者转换时丢了）：旁边说了和它是一对的，就和那边一对；剩下
+ * 的按一格一格放过去游戏会连的那样两两一对，再剩下的是单个的。写进 blockExtras，以后和文件说了的一样。
  */
-std::optional<BlockExtra> unsaidChest(const McStructure &st, std::size_t cell);
+void pairUnsaidChests(McStructure &st);
 
 /** 旁边（dx、dz 一格）是哪个方向：2 北 … 5 东；都是 0：0。 */
 int sideOf(int dx, int dz);

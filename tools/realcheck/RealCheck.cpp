@@ -269,6 +269,22 @@ int main(int argc, char **argv) {
 
   std::printf("本体\n");
   check(game != nullptr, "build-id 在 versions/Games.h 里");
+  // 只开着投影时服务器那边没装，方块读取自己去认 BlockSource：照它的虚表做一个假的，看世界高度是从哪两个位置读的
+  // （一处写 there、别处都写 others，写在那个位置上时才读得出来）
+  const auto readFrom = [vt = mod->findVtable("BlockSource")](std::int16_t others, std::int16_t there) -> int {
+    alignas(8) std::array<std::int16_t, 0x200> source;
+    source.fill(others);
+    std::memcpy(source.data(), &vt, sizeof(vt));
+    const auto at = reinterpret_cast<std::uintptr_t>(source.data());
+    if (vt) server::learnSource(at);
+    for (std::size_t i = sizeof(vt) / 2; i < source.size(); i++) {
+      source[i] = there;
+      if (server::heightOf(at)) return int(i * 2);
+      source[i] = others;
+    }
+    return 0;
+  };
+  const std::pair learned{readFrom(320, -64), readFrom(-64, 320)};
   install("server", "服务器那边（打印机、粘贴、补货、换工具……）", 3, [](std::string &s) { return server::install(s); });
   {
     // report() 第一行："server: save=1 removeItem=1 … dimension=0x38"，0 就是没对上
@@ -299,7 +315,7 @@ int main(int argc, char **argv) {
     const auto height = server::heightOf(reinterpret_cast<std::uintptr_t>(source.data()));
     char at[80];
     std::snprintf(at, sizeof(at), "世界高度：最低在 +0x%x，最高在 +0x%x", lo, hi);
-    check(fits && height == std::pair<int, int>{-64, 320}, at);
+    check(fits && height == std::pair<int, int>{-64, 320} && learned == std::pair{int(lo), int(hi)}, at);
   }
   {
     // 假人每刻也走玩家的那个函数：靠虚表认出来，不然会把它当成玩家

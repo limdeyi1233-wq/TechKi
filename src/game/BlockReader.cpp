@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -28,17 +29,42 @@ namespace {
 
 constexpr std::size_t kGetBlockSlot = 2; // after the two destructors: getBlock(BlockPos const&) const
 constexpr std::size_t kGetExtraBlockSlot = 5; // getExtraBlock(BlockPos const&) const: the second layer
-constexpr std::size_t kPerFrame = 1200;
+constexpr double kPerFrame = 1200, kFarPerFrame = 600; // cells read in a 60th of a second: of the main list, of the far one
 
 struct BlockPos {
   int x, y, z;
 };
 using GetBlockFn = const void *(*)(const void *self, const BlockPos *pos);
 
-std::mutex gMutex; // queries, snapshot, status
-std::vector<schematic::Vec3i> gQueries, gExtraQueries;
-std::uint64_t gQueryGen = 0;
-std::shared_ptr<const BlockSnapshot> gSnapshot, gExtraSnapshot;
+std::mutex gMutex; // queries, snapshots, status
+
+/** A list of cells read over and over, some each frame. What a whole round saw is published when something in it is new. */
+struct Pass {
+  // Under gMutex. The snapshots are written by the render thread only: it needs no lock to read them.
+  std::shared_ptr<const CellList> asked = std::make_shared<CellList>(), askedExtra = asked; // extra: of these the second layer
+  std::uint64_t askedGen = 0;
+  std::shared_ptr<const BlockSnapshot> seen, seenExtra;
+  std::uint64_t seenGen = 0; // askedGen of the last complete round
+  std::atomic<std::size_t> away{0}; // of its cells: in chunks that are not loaded, never seen
+  // Render thread only.
+  std::shared_ptr<const CellList> work = asked, workExtra = asked;
+  std::uint64_t workGen = ~0ull;
+  std::size_t cursor = 0; // over work, then workExtra: what this round read so far; the blocks are in pending
+  std::vector<const BlockInfo *> pending, pendingExtra;
+  bool changed = false; // the round in progress read something the published one does not have
+  std::size_t pendingAway = 0;
+
+  void restart() { cursor = 0; }
+  void takeAsked() { // gMutex held
+    if (workGen == askedGen) return;
+    work = asked, workExtra = askedExtra;
+    workGen = askedGen;
+    restart();
+  }
+  std::size_t read(const ReadableMap &map, std::size_t most);
+  void publish(); // gMutex held
+};
+Pass gPass, gFar; // what is asked for near the player; the projection's blocks farther away
 std::string gStatus = "方块读取：等待进入世界";
 std::atomic<std::uint32_t> gHeight{0}; // the world's lowest y | the one above its highest << 16; 0 not known
 std::string gReport;
@@ -56,21 +82,15 @@ std::uint64_t gFramesSinceCheck = 0;
 std::uintptr_t gSourceVtable = 0;
 const void *gLastRenderer = nullptr;
 BlockCache gBlocks;
-std::vector<schematic::Vec3i> gWork, gExtraWork;
-std::uint64_t gWorkGen = ~0ull;
-std::size_t gCursor = 0; // over gWork, then gExtraWork
-std::shared_ptr<BlockSnapshot> gPending, gPendingExtra;
-// The cells of gWork near the camera, read again every few frames so a block just placed or broken shows at once.
+// The cells of gPass near the camera, read again every few frames so a block just placed or broken shows at once.
 constexpr int kNearRadius = 6;
 constexpr std::size_t kNearMax = 2500;
-std::vector<schematic::Vec3i> gNearWork;
+std::shared_ptr<const CellList> gNearWork;
+std::vector<std::size_t> gNearPlaces; // of gNearWork in gPass.work
 std::uint64_t gNearWorkGen = ~0ull;
 int gNearAt[3] = {0, 0, 0};
 unsigned gNearFrame = 0;
-bool gPassChanged = false; // the pass in progress read something the published one does not have
-std::size_t gPassAway = 0; // its cells in chunks that are not loaded, never seen
-std::atomic<std::size_t> gAway{0}; // of the last one
-std::vector<std::pair<std::uint64_t, const BlockInfo *>> gNearRead;
+std::vector<const BlockInfo *> gNearRead;
 std::shared_ptr<const BlockSnapshot> gNearLast;     // render thread's copy of gNearSnapshot
 std::shared_ptr<const BlockSnapshot> gNearSnapshot; // under gMutex
 std::uint64_t gFramesSinceSearch = 0;
@@ -89,17 +109,88 @@ const void *getBlock(int x, int y, int z, bool extra = false) {
   return fn(reinterpret_cast<const void *>(gSource), &pos);
 }
 
-/** Whether the chunk of a cell is loaded, for many cells in a row; where it is not, getBlock answers that there is air. */
+/**
+ * Chunks that were not loaded when one of their cells had its turn, and since when they are: the game gets a chunk's
+ * blocks a moment after the chunk, until then they read as air.
+ */
+std::unordered_map<std::uint64_t, std::optional<std::chrono::steady_clock::time_point>> gNewChunks;
+constexpr std::size_t kMostNewChunks = 4096; // more are not remembered
+
+std::uint64_t chunkKey(int x, int z) { return std::uint64_t(std::uint32_t(x)) << 32 | std::uint32_t(z); }
+
+/** Every few frames: which of them came. */
+void watchNewChunks() {
+  static std::size_t frames = 0;
+  if (++frames < 8 + gNewChunks.size() / 64) return; // many of them: less often
+  frames = 0;
+  const auto now = std::chrono::steady_clock::now();
+  for (auto &[key, since] : gNewChunks) {
+    if (!server::chunkLoaded(gSource, std::int32_t(key >> 32), std::int32_t(key))) since.reset(); // came and went again
+    else if (!since) since = now;
+  }
+}
+
+/** Whether what getBlock says in this chunk is so: where it is not loaded, or its blocks are still to come, it says air. */
+bool blocksThere(int x, int z) {
+  const auto it = gNewChunks.find(chunkKey(x, z));
+  if (!server::chunkLoaded(gSource, x, z)) {
+    if (it != gNewChunks.end()) it->second.reset();
+    else if (gNewChunks.size() < kMostNewChunks) gNewChunks.try_emplace(chunkKey(x, z));
+    return false;
+  }
+  if (it == gNewChunks.end()) return true;
+  if (!it->second || std::chrono::steady_clock::now() - *it->second < std::chrono::milliseconds(700)) return false;
+  gNewChunks.erase(it);
+  return true;
+}
+
+/** blocksThere of the cells' chunks, for many cells in a row. */
 class Loaded {
   int mX = INT_MIN, mZ = INT_MIN;
   bool mIs = true;
 
 public:
   bool operator()(const schematic::Vec3i &q) {
-    if (q.x >> 4 != mX || q.z >> 4 != mZ) mX = q.x >> 4, mZ = q.z >> 4, mIs = server::chunkLoaded(gSource, mX, mZ);
+    if (q.x >> 4 != mX || q.z >> 4 != mZ) mX = q.x >> 4, mZ = q.z >> 4, mIs = blocksThere(mX, mZ);
     return mIs;
   }
 };
+
+/** Reads on, `most` cells at most; returns how many held a block that is not known. */
+std::size_t Pass::read(const ReadableMap &map, std::size_t most) {
+  if (!cursor) {
+    pending.assign(work->size(), nullptr), pendingExtra.assign(workExtra->size(), nullptr);
+    changed = !seen || !seenExtra || seen->cells() != work || seenExtra->cells() != workExtra;
+    pendingAway = 0;
+  }
+  std::size_t failed = 0;
+  Loaded loaded;
+  for (std::size_t done = 0; cursor < work->size() + workExtra->size() && done < most; cursor++, done++) {
+    const bool extra = cursor >= work->size();
+    const auto i = extra ? cursor - work->size() : cursor;
+    const auto &list = extra ? workExtra : work;
+    const auto &before = extra ? seenExtra : seen;
+    const auto &q = (*list)[i];
+    const auto *last = !before ? nullptr : before->cells() == list ? (*before)[i] : before->at(q.x, q.y, q.z);
+    const BlockInfo *info = last; // too far away: as it was seen last, if ever
+    if (loaded(q)) failed += !(info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z, extra))));
+    else if (!last && !extra) pendingAway++;
+    (extra ? pendingExtra : pending)[i] = info;
+    changed |= info != last;
+  }
+  return failed;
+}
+
+/** When a round is complete: published if something is new, and the next one starts. */
+void Pass::publish() {
+  if (cursor < work->size() + workExtra->size()) return;
+  if (changed)
+    seen = std::make_shared<BlockSnapshot>(work, std::move(pending)),
+    seenExtra = std::make_shared<BlockSnapshot>(workExtra, std::move(pendingExtra));
+  away = pendingAway;
+  seenGen = workGen;
+  restart();
+}
 
 /** Whether p is a BlockSource whose getBlock is in the game. */
 bool isBlockSource(const ReadableMap &map, std::uintptr_t p, std::uintptr_t lo, std::uintptr_t hi,
@@ -691,23 +782,36 @@ std::string lightProblem() {
 }
 
 void setBlockQueries(std::vector<schematic::Vec3i> positions, std::vector<schematic::Vec3i> extra) {
+  auto cells = std::make_shared<const CellList>(std::move(positions)), second = std::make_shared<const CellList>(std::move(extra));
   std::lock_guard lock(gMutex);
-  gQueries = std::move(positions);
-  gExtraQueries = std::move(extra);
-  gQueryGen++;
+  gPass.asked = std::move(cells);
+  gPass.askedExtra = std::move(second);
+  gPass.askedGen++;
 }
 
 std::shared_ptr<const BlockSnapshot> extraSnapshot() {
   std::lock_guard lock(gMutex);
-  return gExtraSnapshot;
+  return gPass.seenExtra;
 }
 
 std::shared_ptr<const BlockSnapshot> blockSnapshot() {
   std::lock_guard lock(gMutex);
-  return gSnapshot;
+  return gPass.seen;
 }
 
-std::size_t cellsAway() { return gAway; }
+std::size_t cellsAway() { return gPass.away; }
+
+std::uint64_t setFarQueries(std::vector<schematic::Vec3i> positions) {
+  auto cells = std::make_shared<const CellList>(std::move(positions));
+  std::lock_guard lock(gMutex);
+  gFar.asked = std::move(cells);
+  return ++gFar.askedGen;
+}
+
+FarBlocks farBlocks() {
+  std::lock_guard lock(gMutex);
+  return {gFar.seen, gFar.seenGen};
+}
 
 std::shared_ptr<const BlockSnapshot> nearSnapshot() {
   std::lock_guard lock(gMutex);
@@ -734,38 +838,35 @@ std::string blockReaderReport() {
 static void readNear(const ReadableMap &map, const float *cameraPos) {
   if (++gNearFrame % 3 != 0) return;
   const int at[3] = {int(std::floor(cameraPos[0])), int(std::floor(cameraPos[1])), int(std::floor(cameraPos[2]))};
-  if (gNearWorkGen != gWorkGen || at[0] != gNearAt[0] || at[1] != gNearAt[1] || at[2] != gNearAt[2]) {
-    gNearWorkGen = gWorkGen;
+  if (!gNearWork || gNearWorkGen != gPass.workGen || at[0] != gNearAt[0] || at[1] != gNearAt[1] || at[2] != gNearAt[2]) {
+    gNearWorkGen = gPass.workGen;
     std::copy(at, at + 3, gNearAt);
-    gNearWork.clear();
-    for (const auto &q : gWork) {
+    std::vector<schematic::Vec3i> cells;
+    gNearPlaces.clear();
+    for (std::size_t i = 0; i < gPass.work->size() && cells.size() < kNearMax; i++) {
+      const auto &q = (*gPass.work)[i];
       const std::int64_t dx = q.x - at[0], dy = q.y - at[1], dz = q.z - at[2]; // perhaps from another world
-      if (dx * dx + dy * dy + dz * dz <= kNearRadius * kNearRadius) gNearWork.push_back(q);
-      if (gNearWork.size() >= kNearMax) break;
+      if (dx * dx + dy * dy + dz * dz <= kNearRadius * kNearRadius) cells.push_back(q), gNearPlaces.push_back(i);
     }
+    gNearWork = std::make_shared<CellList>(std::move(cells));
   }
-  gNearRead.clear();
-  bool changed = !gNearLast;
+  gNearRead.assign(gNearWork->size(), nullptr);
+  const bool same = gNearLast && gNearLast->cells() == gNearWork; // the list
+  bool changed = !gNearLast || gNearLast->cells()->size() != gNearWork->size();
   Loaded loaded;
-  for (const auto &q : gNearWork) {
-    if (!loaded(q)) continue;
-    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z)));
-    if (!info) continue;
-    const auto key = packPos(q.x, q.y, q.z);
-    gNearRead.emplace_back(key, info);
-    if (!changed) {
-      auto it = gNearLast->find(key);
-      changed = it == gNearLast->end() || it->second != info;
-    }
+  for (std::size_t i = 0; i < gNearRead.size(); i++) {
+    const auto &q = (*gNearWork)[i];
+    const auto *info = gNearRead[i] =
+        loaded(q) ? infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z))) : nullptr;
+    changed = changed || (same ? (*gNearLast)[i] : gNearLast->at(q.x, q.y, q.z)) != info;
     // A pass that read this cell before the change would show the old block for another second.
-    if (gPending)
-      if (auto it = gPending->find(key); it != gPending->end() && it->second != info) {
-        it->second = info;
-        gPassChanged = true;
-      }
+    if (const auto place = gNearPlaces[i]; info && place < gPass.cursor && gPass.pending[place] && gPass.pending[place] != info) {
+      gPass.pending[place] = info;
+      gPass.changed = true;
+    }
   }
-  if (!changed && gNearLast->size() == gNearRead.size()) return;
-  auto snap = std::make_shared<BlockSnapshot>(gNearRead.begin(), gNearRead.end());
+  if (!changed) return;
+  auto snap = std::make_shared<BlockSnapshot>(gNearWork, std::move(gNearRead));
   gNearLast = snap;
   std::lock_guard lock(gMutex);
   gNearSnapshot = std::move(snap);
@@ -773,18 +874,15 @@ static void readNear(const ReadableMap &map, const float *cameraPos) {
 
 /** Another world or dimension: what was read is of the last one. */
 static void forgetReads() {
-  gPending.reset();
-  gPendingExtra.reset();
-  gCursor = 0;
+  for (auto *p : {&gPass, &gFar}) p->restart(), p->away = 0;
+  gNewChunks.clear();
   gPower = PowerState{};
   gSurf = SurfaceState{};
   gNearWorkGen = ~0ull;
   gNearLast.reset();
-  gAway = 0;
   gFramesSinceMap = 300;
   std::lock_guard lock(gMutex);
-  gSnapshot.reset();
-  gExtraSnapshot.reset();
+  for (auto *p : {&gPass, &gFar}) p->seen.reset(), p->seenExtra.reset(), p->seenGen = 0;
   gNearSnapshot.reset();
   gPowerSnap.reset();
   gSurfSnap.reset();
@@ -799,6 +897,8 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     requestMap();
     gFramesSinceMap = 300;
   }
+  // At a low frame rate more a frame, so that a round takes no longer.
+  const double frames = std::clamp(std::chrono::duration<double>(now - last).count() * 60, 1.0, 8.0);
   last = now;
   if (renderer != gLastRenderer) { // new world: everything is found again
     gLastRenderer = renderer;
@@ -821,6 +921,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       gStatus = "方块读取：没找到 BlockSource";
       return;
     }
+    server::learnSource(gSource);
   }
   // The field may be replaced (dimension change): check it still points at the source, and that this is still there.
   if (readPath(renderer, rendererLen, gSourcePath) != gSource || lifeOf(gSource) == Life::Gone) {
@@ -856,75 +957,28 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
 
   {
     std::lock_guard lock(gMutex);
-    if (gWorkGen != gQueryGen) {
-      gWork = gQueries;
-      gExtraWork = gExtraQueries;
-      gWorkGen = gQueryGen;
-      gCursor = 0;
-      gPending.reset();
-      gPendingExtra.reset();
-    }
+    gPass.takeAsked(), gFar.takeAsked();
   }
   powerFrame(map, cameraPos);
   surfaceFrame(map, cameraPos);
   hudFrame(map, camera, moduleLo, moduleHi);
   edgeFrame(map, cameraPos);
 
-  if (!gPending) {
-    gPending = std::make_shared<BlockSnapshot>();
-    gPassChanged = false;
-    gPassAway = 0;
-  }
-  if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();
-  std::size_t done = 0, failed = 0;
-  const std::size_t total = gWork.size() + gExtraWork.size();
-  Loaded loaded;
-  for (; gCursor < total && done < kPerFrame; gCursor++, done++) {
-    const bool extra = gCursor >= gWork.size();
-    const auto &q = extra ? gExtraWork[gCursor - gWork.size()] : gWork[gCursor];
-    const auto key = packPos(q.x, q.y, q.z);
-    const auto &before = extra ? gExtraSnapshot : gSnapshot; // only this thread writes these: no lock to read them
-    if (!loaded(q)) { // too far away: as it was seen last, if ever
-      if (const auto it = before ? before->find(key) : BlockSnapshot::const_iterator{}; before && it != before->end())
-        (*(extra ? gPendingExtra : gPending))[key] = it->second;
-      else if (!extra)
-        gPassAway++;
-      continue;
-    }
-    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z, extra)));
-    if (!info) {
-      failed++;
-      continue;
-    }
-    (*(extra ? gPendingExtra : gPending))[key] = info;
-    if (!gPassChanged) {
-      auto it = before ? before->find(key) : BlockSnapshot::const_iterator{};
-      gPassChanged = !before || it == before->end() || it->second != info;
-    }
-  }
+  watchNewChunks();
+  const std::size_t failed = gPass.read(map, std::size_t(kPerFrame * frames)) + gFar.read(map, std::size_t(kFarPerFrame * frames));
   if (++gFramesSinceMap >= 300 && failed) { // the block was made after this map was read
     requestMap();
     gFramesSinceMap = 0;
   }
   readNear(map, cameraPos);
   std::lock_guard lock(gMutex);
-  if (gCursor >= total) { // pass complete: publish (when something is new) and start over
-    if (gPassChanged || !gSnapshot || !gExtraSnapshot || gPending->size() != gSnapshot->size() ||
-        gPendingExtra->size() != gExtraSnapshot->size()) {
-      gSnapshot = std::move(gPending);
-      gExtraSnapshot = std::move(gPendingExtra);
-    }
-    gAway = gPassAway;
-    gPending.reset();
-    gPendingExtra.reset();
-    gCursor = 0;
-  }
+  gPass.publish(), gFar.publish();
   char buf[256];
   std::size_t which = 0;
   for (std::size_t i = 0; i < gSourceCands.size(); i++)
     if (gSourceCands[i].p == gSource) which = i + 1;
   std::snprintf(buf, sizeof(buf), "方块读取：脚下 %s  已知方块 %zu 种  检查 %zu 格%s  来源 %zu/%zu", gFeetName.c_str(),
-                gBlocks.kinds(), gWork.size(), failed ? "（有读不出的）" : "", which, gSourceCands.size());
+                gBlocks.kinds(), gPass.work->size() + gFar.work->size(), failed ? "（有读不出的）" : "", which, gSourceCands.size());
   if (gPowerSnap) {
     std::size_t zero = 0;
     for (const auto &c : gPowerSnap->cells) zero += c.power == 0;

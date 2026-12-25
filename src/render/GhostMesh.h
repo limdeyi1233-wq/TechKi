@@ -29,6 +29,10 @@ struct MeshWorld {
   // Whole cubes of the structure already built: the ghost faces against them are left out, and they hide the
   // ghosts behind them (drawn into the depth only).
   std::vector<schematic::Vec3i> built;
+  // For a piece of a projection, what is there in the other pieces too: the palette index of the ghost at a cell (-1: none
+  // there), and whether one of the cubes already built is. Without them: only what is in the lists given.
+  std::function<int(int, int, int)> ghostAt;
+  std::function<bool(int, int, int)> builtAt;
 };
 
 /**
@@ -47,5 +51,8 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
  * counter-clockwise seen from their front are counter-clockwise on the screen too (above zero: mirrored).
  */
 double determinant(const float m[16]);
+
+/** Whether a box is wholly outside of what a 4 x 4 column-major matrix brings onto the screen. */
+bool outOfView(const float mvp[16], const float low[3], const float high[3]);
 
 } // namespace lamium::render

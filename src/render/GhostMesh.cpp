@@ -1,6 +1,8 @@
 #include "render/GhostMesh.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -50,18 +52,29 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
   mesh->atlas = atlasPtr;
   mesh->frontFaces = true;
   std::unordered_map<std::uint64_t, int> ghosts;
-  for (const auto &c : cells) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
   std::unordered_set<std::uint64_t> built;
-  if (world) {
+  if (!world || !world->ghostAt)
+    for (const auto &c : cells) ghosts[game::packPos(c.x, c.y, c.z)] = c.palette;
+  if (world && !world->builtAt) {
     built.reserve(world->built.size());
     for (const auto &b : world->built) built.insert(game::packPos(b.x, b.y, b.z));
+  }
+  const auto ghostAt = [&](int x, int y, int z) {
+    if (world && world->ghostAt) return world->ghostAt(x, y, z);
+    const auto it = ghosts.find(game::packPos(x, y, z));
+    return it == ghosts.end() ? -1 : it->second;
+  };
+  const auto builtAt = [&](int x, int y, int z) {
+    return world && world->builtAt ? world->builtAt(x, y, z) : built.count(game::packPos(x, y, z)) != 0;
+  };
+  if (world) {
     // Their faces not against another one.
     for (const auto &b : world->built)
       for (int axis = 0; axis < 3; axis++)
         for (int side = 0; side < 2; side++) {
           int n[3] = {b.x, b.y, b.z};
           n[axis] += side ? 1 : -1;
-          if (built.count(game::packPos(n[0], n[1], n[2]))) continue;
+          if (builtAt(n[0], n[1], n[2])) continue;
           const auto base = std::uint32_t(mesh->vertices.size());
           for (int k = 0; k < 4; k++) {
             float at[3];
@@ -109,14 +122,13 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
     for (const auto &q : shape->quads) {
       if (q.onSide) {
         const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
-        const auto np = game::packPos(c->x + nx, c->y + ny, c->z + nz);
-        if (auto it = ghosts.find(np); it != ghosts.end()) {
-          if (const auto &next = shapeOf(it->second); hiddenBy(q, next) && (!next.clear || shape->clear)) continue;
+        if (const int other = ghostAt(c->x + nx, c->y + ny, c->z + nz); other >= 0) {
+          if (const auto &next = shapeOf(other); hiddenBy(q, next) && (!next.clear || shape->clear)) continue;
           // An arm's end against the next pane's or fence's arm.
-          if (shape == &joinedOut && joined({c->x + nx, c->y + ny, c->z + nz, it->second}, joinedNext) && hiddenBy(q, joinedNext))
+          if (shape == &joinedOut && joined({c->x + nx, c->y + ny, c->z + nz, other}, joinedNext) && hiddenBy(q, joinedNext))
             continue;
         }
-        if (built.count(np)) continue; // against a whole block already there
+        if (builtAt(c->x + nx, c->y + ny, c->z + nz)) continue; // against a whole block already there
       }
       // Smooth lighting: each corner of a face on the block's side darker for each whole cube touching it in front.
       float ao[4] = {1, 1, 1, 1};
@@ -191,6 +203,12 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
   }
   mesh->clearIndexCount = std::uint32_t(clear.size());
   mesh->indices.insert(mesh->indices.end(), clear.begin(), clear.end());
+  for (const auto &v : mesh->vertices)
+    for (int i = 0; i < 3; i++) {
+      mesh->low[i] = mesh->bounded ? std::min(mesh->low[i], v.pos[i]) : v.pos[i];
+      mesh->high[i] = mesh->bounded ? std::max(mesh->high[i], v.pos[i]) : v.pos[i];
+      mesh->bounded |= i == 2;
+    }
   return mesh;
 }
 
@@ -202,6 +220,18 @@ double determinant(const float m[16]) {
            at(c2, 0) * (at(c0, 1) * at(c1, 2) - at(c1, 1) * at(c0, 2));
   };
   return -at(0, 3) * det3(1, 2, 3) + at(1, 3) * det3(0, 2, 3) - at(2, 3) * det3(0, 1, 3) + at(3, 3) * det3(0, 1, 2);
+}
+
+bool outOfView(const float mvp[16], const float low[3], const float high[3]) {
+  int past[6] = {}; // of the 8 corners: how many are outside of each side of the view
+  for (int k = 0; k < 8; k++) {
+    float at[4];
+    for (int r = 0; r < 4; r++)
+      at[r] = mvp[r] * (k & 1 ? high : low)[0] + mvp[4 + r] * (k & 2 ? high : low)[1] + mvp[8 + r] * (k & 4 ? high : low)[2] +
+              mvp[12 + r];
+    for (int i = 0; i < 3; i++) past[i * 2] += at[i] < -at[3], past[i * 2 + 1] += at[i] > at[3];
+  }
+  return std::any_of(std::begin(past), std::end(past), [](int n) { return n == 8; });
 }
 
 } // namespace lamium::render

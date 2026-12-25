@@ -17,9 +17,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
-#include <string_view>
 #include <mutex>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 #include "game/CameraProbe.h"
 #include "game/GameScreen.h"
@@ -41,7 +42,7 @@ bool gInstalled = false;                                 // worker thread
 int gHookedSlots = 0;                                    // import slots pointed at the detours
 
 std::mutex gMutex;
-std::shared_ptr<const Mesh> gMesh;
+std::shared_ptr<const Scene> gScene;
 View gView;
 std::shared_ptr<const HelperMesh> gHelpers;
 View gHelperView;
@@ -229,15 +230,19 @@ struct Buffers {
   Clock::time_point retryAt{};
 };
 
-/** The buffers and texture of one textured mesh (the ghost blocks, the entities). */
+/** The buffers of one textured mesh. */
 struct MeshSlot {
   Buffers buf;
-  GLuint tex = 0;
   const Mesh *mesh = nullptr; // uploaded (kept alive by meshKeep)
   std::shared_ptr<const Mesh> meshKeep;
-  const Atlas *atlas = nullptr;
+};
+
+/** An atlas on the GPU. */
+struct AtlasSlot {
+  GLuint tex = 0;
+  const Atlas *atlas = nullptr; // uploaded (kept alive by atlasKeep)
   std::shared_ptr<const Atlas> atlasKeep;
-  int mipLevels = 0; // of the uploaded atlas
+  int mipLevels = 0;
 };
 
 using FramebufferTexture2DMultisampleFn = void(GL_APIENTRY *)(GLenum, GLenum, GLenum, GLuint, GLint, GLsizei);
@@ -260,8 +265,12 @@ struct GL {
   GLuint msFbo = 0, msColorRb = 0, msDepthRb = 0;
   FramebufferTexture2DMultisampleFn fbTexMs = nullptr;
   RenderbufferStorageMultisampleFn rbStorageMs = nullptr;
-  MeshSlot ghosts, entities;
+  std::shared_ptr<const Scene> scene; // the ghost blocks: these pieces have each a slot, in their order
+  std::vector<MeshSlot> ghosts;
+  MeshSlot entities;
   std::array<MeshSlot, kMaxExtraMeshes> extras;
+  AtlasSlot ghostTex, entityTex;
+  std::array<AtlasSlot, kMaxExtraMeshes> extraTex;
   // The helpers.
   GLuint help = 0, fontTex = 0;
   Buffers helpBuf;
@@ -403,7 +412,7 @@ bool fill(Buffers &b, const M *&there, std::shared_ptr<const M> &keep, const std
   return !b.noRoom;
 }
 
-/** Buffers and texture for a mesh slot, made on first use. */
+/** Buffers for a mesh slot, made on first use. */
 void initSlot(MeshSlot &slot) {
   if (slot.buf.vao) return;
   initBuffers(slot.buf);
@@ -418,7 +427,6 @@ void initSlot(MeshSlot &slot) {
   attr(3, 1, offsetof(Vertex, shade));
   attr(4, 2, offsetof(Vertex, edge));
   attr(5, 2, offsetof(Vertex, size));
-  glGenTextures(1, &slot.tex);
 }
 
 bool initHelpers() {
@@ -682,6 +690,7 @@ void compositeHelpers(std::uint8_t kinds, int w, int h) {
 /** One textured mesh to draw this frame. */
 struct MeshDraw {
   MeshSlot *slot;
+  AtlasSlot *tex;
   std::shared_ptr<const Mesh> mesh;
   const View *view;
   CameraState cam;
@@ -689,13 +698,14 @@ struct MeshDraw {
 };
 
 /** The mesh's buffers and atlas on the GPU (again only when they changed); false when they do not fit there. */
-bool upload(MeshSlot &slot, const std::shared_ptr<const Mesh> &mesh) {
+bool upload(MeshSlot &slot, AtlasSlot &tex, const std::shared_ptr<const Mesh> &mesh) {
   initSlot(slot);
   if (!fill(slot.buf, slot.mesh, slot.meshKeep, mesh)) return false;
-  if (slot.atlas != mesh->atlas.get()) {
-    slot.mipLevels = uploadTexture(slot.tex, *mesh->atlas);
-    slot.atlas = mesh->atlas.get();
-    slot.atlasKeep = mesh->atlas;
+  if (!tex.tex) glGenTextures(1, &tex.tex);
+  if (tex.atlas != mesh->atlas.get()) {
+    tex.mipLevels = uploadTexture(tex.tex, *mesh->atlas);
+    tex.atlas = mesh->atlas.get();
+    tex.atlasKeep = mesh->atlas;
   }
   return true;
 }
@@ -707,6 +717,33 @@ void release(MeshSlot &slot) {
   slot.buf.noRoom = false;
   slot.mesh = nullptr;
   slot.meshKeep.reset();
+}
+
+/** A slot for each piece of the scene: the one that has it already, or one of a piece that is gone; none are left over. */
+void arrange(const std::shared_ptr<const Scene> &scene) {
+  if (gGL.scene == scene) return;
+  std::vector<MeshSlot> slots(scene ? scene->size() : 0), old = std::move(gGL.ghosts);
+  for (std::size_t i = 0; i < slots.size(); i++)
+    for (auto &s : old)
+      if (s.mesh && s.mesh == (*scene)[i].get()) {
+        slots[i] = std::exchange(s, {});
+        break;
+      }
+  auto next = old.begin();
+  const auto another = [&] { // of the old ones not taken yet
+    next = std::find_if(next, old.end(), [](const MeshSlot &s) { return s.buf.vao; });
+    return next != old.end();
+  };
+  for (auto &s : slots)
+    if (!s.buf.vao && another()) s = std::exchange(*next, {});
+  while (another()) {
+    glDeleteVertexArrays(1, &next->buf.vao);
+    glDeleteBuffers(1, &next->buf.vbo);
+    glDeleteBuffers(1, &next->buf.ibo);
+    *next = {};
+  }
+  gGL.ghosts = std::move(slots);
+  gGL.scene = scene;
 }
 
 /** False for a new context: the old objects went with the old one, everything is made again. */
@@ -725,7 +762,9 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
   if (!gGL.prog && !initGL()) return false;
   std::erase_if(draws, [&](MeshDraw &d) { return !cameraMatrix(d.cam, *d.view, d.mesh->origin, w, h, d.mvp); });
   if (draws.empty() || !ensureTarget(w, h)) return false;
-  std::erase_if(draws, [](const MeshDraw &d) { return !upload(*d.slot, d.mesh); });
+  std::erase_if(draws, [](const MeshDraw &d) { return d.mesh->bounded && render::outOfView(d.mvp, d.mesh->low, d.mesh->high); });
+  if (draws.empty()) return true; // nothing of them to be seen
+  std::erase_if(draws, [](const MeshDraw &d) { return !upload(*d.slot, *d.tex, d.mesh); });
   if (draws.empty()) return false;
 
   const bool ms = smooth && ensureMsTarget(w, h); // several samples a pixel: smooth edges
@@ -786,8 +825,8 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     glUniform2f(gGL.uTileSize, float(a.tile) / float(a.width), float(a.tile) / float(a.height));
     glUniform1f(gGL.uOutline, d.view->outlines ? 1.0f : 0.0f);
     glUniform1f(gGL.uTint, std::clamp(d.view->tint, 0.0f, 1.0f));
-    glBindTexture(GL_TEXTURE_2D, d.slot->tex);
-    if (d.slot->mipLevels)
+    glBindTexture(GL_TEXTURE_2D, d.tex->tex);
+    if (d.tex->mipLevels)
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, smooth ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST);
     glBindVertexArray(d.slot->buf.vao);
     glDrawElements(GL_TRIANGLES, GLsizei(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(from * sizeof(std::uint32_t)));
@@ -913,7 +952,7 @@ thread_local bool tInSwap = false;
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   const auto idle = [] { gLastIdleMs = nowMs(); };
   if (screen::hideHud()) return idle(); // a chest, the inventory, the pause menu… is over the world
-  std::shared_ptr<const Mesh> mesh;
+  std::shared_ptr<const Scene> scene;
   std::shared_ptr<const HelperMesh> helpers;
   std::shared_ptr<const ShapeMesh> shapes;
   std::shared_ptr<const Mesh> entities;
@@ -923,7 +962,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     std::lock_guard lock(gMutex);
     extras = gExtras;
     extraView = gExtraView;
-    mesh = gMesh;
+    scene = gScene;
     view = gView;
     entities = gEntities;
     entityView = gEntityView;
@@ -932,33 +971,34 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     shapes = gShapes;
     shapeView = gShapeView;
   }
-  if (mesh && (mesh->indices.size() <= mesh->occluderIndexCount || !mesh->atlas || mesh->atlas->rgba.empty()))
-    mesh.reset();
+  const auto drawable = [](const std::shared_ptr<const Mesh> &m) { return m && m->atlas && !m->atlas->rgba.empty(); };
+  const auto hasFaces = [](const std::shared_ptr<const Mesh> &m) { return m->indices.size() > m->occluderIndexCount; };
+  // Pieces with nothing but blocks already built hide what is behind them in the others: only a scene of these is nothing.
+  if (scene && (!std::all_of(scene->begin(), scene->end(), drawable) || std::none_of(scene->begin(), scene->end(), hasFaces)))
+    scene.reset();
   if (helpers && (helpers->indices.size() <= helpers->occluderIndexCount || !helpers->font ||
                   helpers->font->rgba.empty()))
     helpers.reset();
   if (shapes && shapes->indices.empty()) shapes.reset();
   if (entities && (entities->indices.empty() || !entities->atlas || entities->atlas->rgba.empty())) entities.reset();
-  std::erase_if(extras, [](const std::shared_ptr<const Mesh> &m) {
-    return !m || m->indices.size() <= m->occluderIndexCount || !m->atlas || m->atlas->rgba.empty();
-  });
+  std::erase_if(extras, [&](const std::shared_ptr<const Mesh> &m) { return !drawable(m) || !hasFaces(m); });
   if (extras.size() > kMaxExtraMeshes) extras.resize(kMaxExtraMeshes);
   const auto unused = [&](const MeshSlot &slot, bool shown) { return slot.mesh && !shown; };
-  bool leftover = unused(gGL.ghosts, bool(mesh)) || unused(gGL.entities, bool(entities));
+  bool leftover = (gGL.scene && !scene) || unused(gGL.entities, bool(entities));
   for (std::size_t i = 0; i < gGL.extras.size(); i++) leftover |= unused(gGL.extras[i], i < extras.size());
   if (leftover)
     if (const EGLContext ctx = eglGetCurrentContext(); ctx != EGL_NO_CONTEXT) {
       if (enterContext(ctx)) {
         SavedState saved;
         saved.save();
-        if (!mesh) release(gGL.ghosts);
+        if (!scene) arrange(nullptr);
         if (!entities) release(gGL.entities);
         for (std::size_t i = extras.size(); i < gGL.extras.size(); i++) release(gGL.extras[i]);
         saved.restore();
       }
     }
-  if (!mesh && !helpers && !shapes && !entities && extras.empty()) return idle();
-  if (!mesh) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entityView;
+  if (!scene && !helpers && !shapes && !entities && extras.empty()) return idle();
+  if (!scene) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entityView;
   const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return idle();
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
@@ -985,13 +1025,16 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   saved.save();
   // The ghost blocks, the other projections and the entities: one pass for those seen alike (usually all).
   std::vector<MeshDraw> draws;
-  auto add = [&](MeshSlot &slot, const std::shared_ptr<const Mesh> &m, const View &v) {
+  auto add = [&](MeshSlot &slot, AtlasSlot &tex, const std::shared_ptr<const Mesh> &m, const View &v) {
     const auto c = v.lagFrames == view.lagFrames ? cam : cameraFramesAgo(v.lagFrames);
-    if (c.valid) draws.push_back({&slot, m, &v, c, {}});
+    if (c.valid) draws.push_back({&slot, &tex, m, &v, c, {}});
   };
-  if (mesh) add(gGL.ghosts, mesh, view);
-  for (std::size_t i = 0; i < extras.size(); i++) add(gGL.extras[i], extras[i], extraView);
-  if (entities) add(gGL.entities, entities, entityView);
+  if (scene) {
+    arrange(scene);
+    for (std::size_t i = 0; i < scene->size(); i++) add(gGL.ghosts[i], gGL.ghostTex, (*scene)[i], view);
+  }
+  for (std::size_t i = 0; i < extras.size(); i++) add(gGL.extras[i], gGL.extraTex[i], extras[i], extraView);
+  if (entities) add(gGL.entities, gGL.entityTex, entities, entityView);
   bool ok = true, meshesOk = false;
   while (!draws.empty() && !gGL.failed) {
     const float alpha = std::clamp(draws.front().view->alpha, 0.1f, 1.0f);
@@ -1003,7 +1046,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     if (renderMeshes(batch, alpha, smooth, w, h)) meshesOk = true;
     else if (!gGL.prog) gGL.failed = true;
   }
-  const bool anyMesh = mesh || !extras.empty() || entities;
+  const bool anyMesh = scene || !extras.empty() || entities;
   if (anyMesh) ok = meshesOk;
   if (helpers && !gGL.failed) {
     const auto hcam = helperView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(helperView.lagFrames);
@@ -1027,8 +1070,10 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
         std::snprintf(smooth, sizeof(smooth), "不支持");
       else if (view.smooth)
         std::snprintf(smooth, sizeof(smooth), "%d×%s", gGL.msSamples, gGL.msImplicit ? "" : "（复制）");
-      const bool noRoom = gGL.ghosts.buf.noRoom || gGL.entities.buf.noRoom || gGL.helpBuf.noRoom || gGL.shapeBuf.noRoom ||
-                          std::any_of(gGL.extras.begin(), gGL.extras.end(), [](const MeshSlot &m) { return m.buf.noRoom; });
+      const auto noRoomFor = [](const MeshSlot &m) { return m.buf.noRoom; };
+      const bool noRoom = std::any_of(gGL.ghosts.begin(), gGL.ghosts.end(), noRoomFor) || noRoomFor(gGL.entities) ||
+                          gGL.helpBuf.noRoom || gGL.shapeBuf.noRoom ||
+                          std::any_of(gGL.extras.begin(), gGL.extras.end(), noRoomFor);
       char buf[440];
       std::snprintf(buf, sizeof(buf),
                     "3D：%s 画面 %d×%d 界面 %.0f×%.0f 游戏视口 %d×%d FOV %.1f° 宽高比 %.3f（%s，游戏 %.3f） 延迟 %d 帧 平滑 %s",
@@ -1179,9 +1224,9 @@ bool installed() { return gInstalled; }
 
 bool swapHooked() { return gHookedSlots > 0; }
 
-void setScene(std::shared_ptr<const Mesh> mesh, const View &view) {
+void setScene(std::shared_ptr<const Scene> scene, const View &view) {
   std::lock_guard lock(gMutex);
-  gMesh = std::move(mesh);
+  gScene = std::move(scene);
   gView = view;
 }
 

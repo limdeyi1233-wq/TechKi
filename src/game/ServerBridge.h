@@ -182,6 +182,8 @@ struct HotbarLayout {
 };
 std::optional<HotbarLayout> hotbarLayout();
 
+/** For the two below where nothing of the server side is on (install not called): looks at the code of this BlockSource. */
+void learnSource(std::uintptr_t source);
 /**
  * The lowest y of the world a BlockSource (the client's or the server's) reads, and the one above its highest. Null when not
  * known: another class, or this game version's code looks otherwise. On a thread that may read the source.

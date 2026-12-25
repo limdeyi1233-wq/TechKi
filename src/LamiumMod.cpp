@@ -56,6 +56,7 @@
 #include "render/TextureVariant.h"
 #include "render/Figures.h"
 #include "render/GhostMesh.h"
+#include "render/GhostSections.h"
 #include "render/Mips.h"
 #include "game/GameData.h"
 #include "game/GhostGL.h"
@@ -96,7 +97,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.93.0";
+constexpr const char *kVersion = "0.94.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -840,16 +841,24 @@ private:
   bool mReplaced = false; // some palette entry is replaced
   std::vector<Check> mChecks;                  // cells near the camera
   std::vector<Check> mCells;                   // the same, not classified yet (rebuilt when the camera moves a block)
+  game::CellList mPlaces;                      // where each is, in mCells and mChecks
   // 完整结构 and the structure (its shown layers) no bigger than this: all of it read, not only near the camera
   static constexpr std::int64_t kReadAllCells = 60'000;
   bool mReadAll = false;
   // Farther from the camera than this (from another world, say) nothing of the structure is read or drawn but its box
   static constexpr double kSeenWithin = 2000;
   bool mInSight = true;
-  // Otherwise the structure's outer blocks, placed (drawn past the cells read), at most this many
+  // Otherwise the structure's outer blocks, placed (drawn past the cells near the camera): the nearest, at most this many
   static constexpr std::size_t kMaxFarCells = 60'000;
-  std::vector<render::MeshCell> mFarCells;
+  std::vector<render::MeshCell> mFarCells, mFarNext; // shown; being read
+  enum class Far : std::uint8_t { Missing, Built, Other };
+  std::vector<Far> mFarStates;                 // of each shown
+  std::uint64_t mFarShown = 0, mFarList = 0;   // the reader's numbers for the two lists; 0: nothing is being read
   std::string mFarKey;
+  bool mFarCut = false;                        // there are more: chosen again as the camera moves
+  schematic::Vec3i mFarAt;                     // where it was then, in steps of 16 blocks
+  game::FarBlocks mFarRead;                    // the last one read to the end
+  std::uint64_t mFarGen = 0, mSceneFar = 0;    // counts the changes of what is shown; as of when the 3D mesh was looked at
   std::array<std::pair<std::string, render::PreviewModel>, 3> mPreviewModels; // of what, for how much room (see drawPreview)
   // Where the boxes on the screen were in the last frame, so that those of the next keep clear of each other.
   float mLeftBottom = 0;      // the end of those at the left edge
@@ -886,14 +895,14 @@ private:
   std::unordered_map<const game::BlockInfo *, bool> mCovers; // covers(), kept as long
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
-  std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
+  render::GhostSections mGhosts;                     // 3D: the missing blocks as the GL renderer draws them
+  bool mGhostsShown = false;                         // it has them, or there are none
   std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // chunk borders and redstone numbers, drawn by GL
   struct HelperKey {
     std::shared_ptr<const void> power, surface, signals; // kept: a new reading may not come to the address of these
     bool hideZero = false;
     bool operator==(const HelperKey &) const = default;
   } mHelperKey;
-  std::uint64_t mSceneKey = 0;                       // the cells it was built from
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // goes up when the textures are read again
@@ -1378,7 +1387,7 @@ private:
         {"view", "3D 绘制", "gl3dLag", "3D 画面延迟（帧）", ConfigType::SliderInt, std::to_string(s.gl3dLag), "0", "4",
          "转视角时方块超前就调大，落后就调小"},
         {"view", "范围和线条", "showAll", "显示范围", ConfigType::Radio, s.showAll ? "1" : "0", "附近（下面的格数）,完整结构",
-         "", "完整结构：整个投影都画出来、都检查（超过 6 万格的大结构：附近照常检查，远处的外层画出来）"},
+         "", "完整结构：整个投影都画出来、都检查（超过 6 万格的大结构：附近照常检查，远处只画外层还没放的）"},
         {"view", "范围和线条", "radius", "附近范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48", ""},
         {"view", "范围和线条", "lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6", ""},
         {"view", "屏幕上的信息", "showPanel", "左上角信息面板", ConfigType::Toggle, b(s.showPanel), "", "", ""},
@@ -3934,10 +3943,10 @@ private:
         if (!std::exchange(mDataWanted, false)) forgetDataAsk();
       } else {
         if (mUi == Ui::Own) game::overlay::submit(game::overlay::kLayerHud, {});
-        if (mScene) {
+        if (mGhostsShown) {
           game::ghostgl::setScene(nullptr, {});
-          mScene.reset();
-          mSceneKey = 0;
+          mGhosts.clear();
+          mGhostsShown = false;
         }
         if (mExtraScenesSet || !mExtraViews.empty()) {
           game::ghostgl::setExtraScenes({}, {});
@@ -4183,7 +4192,7 @@ private:
     planEasy(s, lf);
     planStock(s, lf, cam);
     planSweep(s, lf, cam);
-    updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
+    updateGhostScene(s, lf, cam, W, H);
     updateExtras(s, cam, W, H);
     updateEntityScene(s, lf, cam, W, H);
     if (s.easyPlace) {
@@ -4277,7 +4286,7 @@ private:
         std::string line = "含水方块：附近还有 " + std::to_string(dry) + " 格没水";
         if (s.debugText) {
           const auto layer = game::extraSnapshot();
-          line += "，共 " + std::to_string(wet) + " 格（第二层已读 " + std::to_string(layer ? layer->size() : 0) + " 格）";
+          line += "，共 " + std::to_string(wet) + " 格（第二层已读 " + std::to_string(layer ? layer->known() : 0) + " 格）";
         }
         text(out, x, y, line, dry ? kYellow : kGreen, 18);
       }
@@ -4368,8 +4377,7 @@ private:
     if (s.gl3d && (s.ghostStyle == 1 || s.redstonePower || s.chunkBorders) &&
         (s.debugText || game::ghostgl::stuck())) {
       y += 22;
-      const auto verts = mScene ? mScene->indices.size() / 6 : 0;
-      text(out, x, y, game::ghostgl::status() + "  面 " + std::to_string(verts),
+      text(out, x, y, game::ghostgl::status() + "  面 " + std::to_string(mGhosts.faces()),
            game::ghostgl::stuck() ? kYellow : kGrey, 18);
     }
     if (s.debugText && mUi == Ui::Own) {
@@ -5295,12 +5303,9 @@ private:
       mCandChecks = mChecksGen;
       mCandAt[0] = cx, mCandAt[1] = cy, mCandAt[2] = cz;
       mCand.clear();
-      std::unordered_map<std::uint64_t, const Check *> byPos;
-      byPos.reserve(mChecks.size());
-      for (const auto &c : mChecks) byPos[game::packPos(c.x, c.y, c.z)] = &c;
       auto solidAt = [&](int x, int y, int z) {
-        auto it = byPos.find(game::packPos(x, y, z));
-        return it != byPos.end() && it->second->worldSolid;
+        const auto *c = checkAt(x, y, z);
+        return c && c->worldSolid;
       };
       // A world block with real blocks on all six sides cannot be seen: not outlined (outlines show through).
       auto buried = [&](const Check &c) {
@@ -5309,10 +5314,8 @@ private:
                solidAt(c.x, c.y, c.z - 1);
       };
       auto pending = [&](int x, int y, int z) {
-        auto it = byPos.find(game::packPos(x, y, z));
-        if (it == byPos.end()) return false;
-        return it->second->status == CellStatus::Missing ||
-               (it->second->status == CellStatus::Unknown && !mExpected.empty()); // unknown cells: not built
+        const auto *c = checkAt(x, y, z);
+        return !c || c->status == CellStatus::Missing || c->status == CellStatus::Unknown;
       };
       for (const auto &c : mChecks) {
         const auto &want = mExpected[std::size_t(c.palette)];
@@ -5340,7 +5343,7 @@ private:
           color = kExtra, priority = 0;
           break;
         case CellStatus::Missing:
-          if (!c.exposed && pending(c.x, c.y - 1, c.z)) continue;
+          if (!c.exposed && pending(c.x, c.y - 1, c.z)) continue; // inside: the layer above what is built
           break;
         case CellStatus::Unknown:
           if (want.isAir()) continue;
@@ -5684,12 +5687,9 @@ private:
       if (v.classified && v.usedSnap == snap && v.usedNear == nearSnap) continue;
       v.classified = true;
       v.usedSnap = snap, v.usedNear = nearSnap;
-      std::unordered_set<std::uint64_t> pending;
+      std::unordered_set<std::uint64_t> there;
       for (auto &c : v.cells) {
-        const game::BlockInfo *info = nullptr;
-        for (const auto *sn : {nearSnap.get(), snap.get()})
-          if (sn && !info)
-            if (auto it = sn->find(game::packPos(c.x, c.y, c.z)); it != sn->end()) info = it->second;
+        const auto *info = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y, c.z));
         if (!info) {
           c.status = CellStatus::Unknown;
         } else {
@@ -5704,7 +5704,7 @@ private:
           }
           c.status = CellStatus(it->second);
         }
-        if (c.status == CellStatus::Missing || c.status == CellStatus::Unknown) pending.insert(game::packPos(c.x, c.y, c.z));
+        if (c.status != CellStatus::Missing && c.status != CellStatus::Unknown) there.insert(game::packPos(c.x, c.y, c.z));
       }
       v.missing.clear();
       v.built.clear();
@@ -5718,7 +5718,7 @@ private:
           continue;
         }
         if (c.status == CellStatus::Missing) {
-          if (!c.exposed && pending.count(game::packPos(c.x, c.y - 1, c.z))) continue; // inside: the layer above what is built
+          if (!c.exposed && !there.count(game::packPos(c.x, c.y - 1, c.z))) continue; // inside: the layer above what is built
         } else if (c.status != CellStatus::Unknown || !c.exposed) {
           continue;
         }
@@ -5817,45 +5817,170 @@ private:
     }
   }
 
+  /** What was found at a cell near the camera; null: not one of the projection's. */
+  const Check *checkAt(int x, int y, int z) const {
+    const auto i = mPlaces.find(game::packPos(x, y, z));
+    return i < mChecks.size() ? &mChecks[i] : nullptr;
+  }
+
+  /** An expected block against the one in the world (mCompareKey is mExpectedKey); the same pairs come up again and again. */
+  Compared compared(int palette, const game::BlockInfo &have) {
+    const auto k = std::uint64_t(reinterpret_cast<std::uintptr_t>(&have)) << 16 ^ std::uint64_t(palette);
+    if (palette < 0xFFFF)
+      if (auto it = mCompared.find(k); it != mCompared.end()) return it->second;
+    const auto &want = mExpected[std::size_t(palette)];
+    const Compared r{schematic::compareBlock(want, have.name, have.states),
+                     !schematic::isReplaceable(have.name, &have.states),
+                     schematic::easy::sightHeight(have.name, &have.states),
+                     schematic::piecesLeft(want, have.name, have.states) > 0, mayHaveGrown(want, have)};
+    if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
+    return r;
+  }
+
   /**
-   * 3D: the missing blocks near the camera as one mesh for the GL renderer, rebuilt when the cells change. The
-   * camera is not needed: the renderer reads it every frame.
+   * 完整结构 of a structure too big to check all of: which of its outer blocks to show past the cells near the camera,
+   * and which of these are there already. Others chosen take their place once they are read. While it is not `shown`,
+   * nothing is read, but what was read is kept.
    */
-  void updateGhostScene(const Settings &s, const LoadedFile &lf, bool want, float W, float H) {
-    if (!want || s.ghostStyle != 1 || !lf.structure || !projectionShown() || mExpected.empty()) {
-      if (mScene) {
+  void updateFarShell(const Settings &s, const LoadedFile &lf, const game::CameraState &cam, bool wanted, bool shown) {
+    if (!shown || !wanted) {
+      if (mFarList) game::setFarQueries({});
+      mFarList = 0;
+      if (!wanted && !mFarKey.empty()) {
+        mFarKey.clear();
+        mFarCells = {}, mFarNext = {}, mFarStates = {}, mFarRead = {};
+        mFarGen++;
+      }
+      return;
+    }
+    const auto &st = *lf.structure;
+    const auto &p = s.placement;
+    const std::string key = mExpectedKey + "|" + std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) + "," +
+                            std::to_string(p.origin.z) + "|" + layerKey(p);
+    const auto step = [](double at) { return int(std::floor(at / 16)); };
+    const schematic::Vec3i at{step(cam.position[0]), step(cam.position[1]), step(cam.position[2])};
+    if (key != mFarKey) mFarKey = key, mFarRead = {}, mFarList = 0;
+    const auto showUnread = [this] { // nothing is known of them yet
+      mFarCells = mFarNext;
+      mFarStates.assign(mFarCells.size(), Far::Missing);
+      mFarShown = mFarList;
+      mFarGen++;
+    };
+    // The nearest again when the camera has moved, but not before the last list was read.
+    if (!mFarList || (mFarCut && !(at == mFarAt) && (mFarRead.list == mFarList || !mFarRead.blocks))) {
+      mFarAt = at;
+      auto cells = outerCells(s, lf, {int(std::floor(cam.position[0])), int(std::floor(cam.position[1])),
+                                      int(std::floor(cam.position[2]))}, mFarCut);
+      mFarNext.clear();
+      for (const auto &c : cells)
+        if (const auto in = schematic::toLocal(c.x - p.origin.x, c.y - p.origin.y, c.z - p.origin.z, st.size, p.transform))
+          mFarNext.push_back({c.x, c.y, c.z, int(st.at(in->x, in->y, in->z))});
+      mFarList = game::setFarQueries(std::move(cells));
+      if (!mFarRead.blocks) showUnread();
+    }
+    auto read = game::farBlocks();
+    if (!read.list && mFarRead.blocks) { // it begins anew: another world
+      mFarRead = {};
+      showUnread();
+    }
+    if (!read.blocks || read.list != mFarList || read == mFarRead) return;
+    mFarRead = std::move(read);
+    std::vector<Far> states;
+    states.reserve(mFarNext.size());
+    for (const auto &c : mFarNext) {
+      const auto *info = mFarRead.blocks->at(c.x, c.y, c.z);
+      const auto is = info ? compared(c.palette, *info).status : schematic::CellStatus::Missing; // null: its chunk is not loaded
+      states.push_back(is == schematic::CellStatus::Missing                                               ? Far::Missing
+                       : is == schematic::CellStatus::Correct || is == schematic::CellStatus::WrongState ? Far::Built
+                                                                                                          : Far::Other);
+    }
+    if (mFarShown == mFarList && states == mFarStates) return;
+    if (mFarShown != mFarList) mFarCells = mFarNext, mFarShown = mFarList;
+    mFarStates = std::move(states);
+    mFarGen++;
+  }
+
+  /** The placed structure's blocks one can see, of the shown layers: the kMaxFarCells nearest to `eye`; `cut`: there are more. */
+  std::vector<schematic::Vec3i> outerCells(const Settings &s, const LoadedFile &lf, schematic::Vec3i eye, bool &cut) const {
+    const auto &st = *lf.structure;
+    const auto &p = s.placement;
+    std::vector<schematic::Vec3i> cells;
+    cut = false;
+    const auto fewer = [&] {
+      cut |= cells.size() > kMaxFarCells;
+      schematic::keepNearest(cells, kMaxFarCells, eye);
+    };
+    const auto add = [&](int x, int y, int z) {
+      const auto idx = st.at(x, y, z);
+      if (idx < 0 || std::size_t(idx) >= mExpected.size()) return;
+      const auto &b = mExpected[std::size_t(idx)];
+      if (b.isAir() || b.isVoid() || schematic::comesByItself(b.name)) return;
+      const auto pc = schematic::toPlaced(x, y, z, st.size, p.transform);
+      cells.push_back({p.origin.x + pc.x, p.origin.y + pc.y, p.origin.z + pc.z});
+      if (cells.size() >= 4 * kMaxFarCells) fewer();
+    };
+    // Where the shown layers end inside the structure one looks onto the whole layer, not only its outer blocks.
+    const auto [first, last] = schematic::shownLayers(p, st.size.y);
+    const auto whole = [&, first = first, last = last](int y) { return (y == last && last < st.size.y - 1) || (y == first && first > 0); };
+    const bool listed = lf.spread.empty() || lf.exposed.empty(); // all of them are in lf.shell, or there is nothing better
+    for (int y = first; y <= last; y++)
+      if (whole(y) || !listed)
+        for (int x = 0; x < st.size.x; x++)
+          for (int z = 0; z < st.size.z; z++)
+            if (whole(y) || lf.exposed[st.index(x, y, z)]) add(x, y, z);
+    if (listed)
+      for (const auto &c : lf.shell)
+        if (schematic::layerShown(p, c[1]) && !whole(c[1])) add(c[0], c[1], c[2]);
+    fewer();
+    // Chunk by chunk: the reader asks once for each whether it is loaded.
+    std::sort(cells.begin(), cells.end(), [](const schematic::Vec3i &a, const schematic::Vec3i &b) {
+      return std::pair(a.x >> 4, a.z >> 4) < std::pair(b.x >> 4, b.z >> 4);
+    });
+    return cells;
+  }
+
+  /**
+   * 3D: the missing blocks near the camera (完整结构: all of them) as one mesh for the GL renderer, rebuilt when the
+   * cells change; the renderer reads the camera every frame.
+   */
+  void updateGhostScene(const Settings &s, const LoadedFile &lf, const game::CameraState &cam, float W, float H) {
+    const bool any = s.gl3d && s.ghostStyle == 1 && lf.structure && !mExpected.empty();
+    const bool want = any && cam.valid && projectionShown();
+    updateFarShell(s, lf, cam, any && s.showAll && !mReadAll && mInSight, want);
+    if (!want) {
+      if (mGhostsShown) {
         game::ghostgl::setScene(nullptr, {});
-        mScene.reset();
-        mSceneKey = 0;
+        mGhosts.clear();
+        mGhostsShown = false;
       }
       return;
     }
     auto view = glView(s, s.ghostAlpha, W, H);
     view.tint = s.ghostBlue ? kBlueTint : 0.0f;
-    // The cells were not classified again (nothing read changed): the same mesh.
+    // The cells were not classified again (nothing read changed): the same scene.
     const auto textures = std::uint64_t(mTextureGen.load());
-    if (mScene && mSceneChecks == mChecksGen && mSceneTextures == textures) {
-      game::ghostgl::setScene(mScene, view);
+    if (mGhostsShown && mSceneChecks == mChecksGen && mSceneFar == mFarGen && mSceneTextures == textures) {
+      game::ghostgl::setScene(mGhosts.scene(), view);
       return;
     }
+    mGhostsShown = true;
     mSceneChecks = mChecksGen;
+    mSceneFar = mFarGen;
     mSceneTextures = textures;
     const auto &st = *lf.structure;
     const auto &p = s.placement;
     using schematic::CellStatus;
-    std::unordered_map<std::uint64_t, const Check *> byPos;
-    byPos.reserve(mChecks.size());
-    for (const auto &c : mChecks) byPos[game::packPos(c.x, c.y, c.z)] = &c;
-    auto pending = [&](int x, int y, int z) {
-      auto it = byPos.find(game::packPos(x, y, z));
-      return it != byPos.end() && (it->second->status == CellStatus::Missing || it->second->status == CellStatus::Unknown);
+    const auto open = [](const Check &c) { return c.status == CellStatus::Missing || c.status == CellStatus::Unknown; };
+    using render::GhostSections;
+    std::vector<GhostSections::Block> blocks;
+    const auto ghost = [](int palette) { return std::uint64_t(palette) + GhostSections::kGhost; };
+    const auto unfinishedBeside = [&](const Check &c) {
+      for (const auto &d : {std::array{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}})
+        if (const auto *n = checkAt(c.x + d[0], c.y + d[1], c.z + d[2]);
+            n && n->status != CellStatus::Correct && n->status != CellStatus::WrongState)
+          return true;
+      return false;
     };
-    std::vector<const Check *> cells;
-    std::uint64_t key = std::hash<std::string>{}(mExpectedKey) ^ (std::uint64_t(mTextureGen) << 48);
-    auto mix = [&key](std::uint64_t v) { key = (key ^ v) * 0x100000001B3ull; };
-    mix(std::uint64_t(std::uint32_t(p.origin.x)) << 32 | std::uint32_t(p.origin.z));
-    mix(std::uint64_t(std::uint32_t(p.origin.y)) | std::uint64_t(p.layer) << 32 | std::uint64_t(p.layerMode) << 48);
-    mix(std::uint64_t(std::uint32_t(p.bottom)) << 32 | std::uint32_t(p.top));
     // Whole cubes one cannot see through: shadows in the corners next to them, and the built ones hide the ghosts.
     std::vector<signed char> solidPalette(st.palette.size(), -1);
     auto solid = [&](int i) {
@@ -5864,86 +5989,43 @@ private:
         known = std::size_t(i) < mExpected.size() && placedShape(s, st, i).full && !placedShape(s, st, i).clear;
       return known == 1;
     };
-    MeshWorld world;
     for (const auto &c : mChecks) {
       if (c.palette < 0 || std::size_t(c.palette) >= st.palette.size()) continue;
       const auto &want = mExpected[std::size_t(c.palette)];
       if (want.isAir() || want.isVoid() || schematic::comesByItself(want.name)) continue;
+      const MeshCell cell{c.x, c.y, c.z, c.palette};
       if (c.status == CellStatus::Correct || c.status == CellStatus::WrongState) {
-        if (solid(c.palette)) {
-          world.built.push_back({c.x, c.y, c.z});
-          mix(game::packPos(c.x, c.y, c.z) * 37 + 5);
-        }
+        // Past the cells near the camera only outer blocks are known: walking must not make these others.
+        if (solid(c.palette))
+          blocks.push_back({cell, c.exposed || mReadAll || unfinishedBeside(c) ? GhostSections::kBuilt : GhostSections::kBuiltInside});
         continue;
       }
-      if (c.status == CellStatus::Missing) {
-        if (!c.exposed && pending(c.x, c.y - 1, c.z)) continue;
-      } else if (c.status == CellStatus::Unknown) {
-        if (!c.exposed) continue;
-      } else {
-        continue;
+      if (!open(c)) continue;
+      if (!c.exposed) { // inside: the layer above what is built
+        const auto *under = checkAt(c.x, c.y - 1, c.z);
+        if (c.status == CellStatus::Unknown || !under || open(*under)) continue;
       }
-      cells.push_back(&c);
-      mix(game::packPos(c.x, c.y, c.z) * 31 + std::uint64_t(c.palette));
-      if (c.part) mix(reinterpret_cast<std::uintptr_t>(c.part));
+      blocks.push_back({cell, c.part ? reinterpret_cast<std::uintptr_t>(c.part) : ghost(c.palette)});
     }
-    // 完整结构 of a structure too big to read all of: past the cells checked, its outer blocks (not known: drawn).
-    std::vector<MeshCell> far;
-    if (s.showAll && !mReadAll && mInSight) {
-      const std::string farKey = mExpectedKey + "|" + std::to_string(p.origin.x) + "," + std::to_string(p.origin.y) +
-                                 "," + std::to_string(p.origin.z) + "|" + layerKey(p);
-      if (farKey != mFarKey) {
-        mFarKey = farKey;
-        mFarCells.clear();
-        const auto add = [&](int x, int y, int z) {
-          const auto idx = st.at(x, y, z);
-          if (idx < 0 || std::size_t(idx) >= mExpected.size()) return;
-          const auto &b = mExpected[std::size_t(idx)];
-          if (b.isAir() || b.isVoid() || schematic::comesByItself(b.name)) return;
-          const auto pc = schematic::toPlaced(x, y, z, st.size, p.transform);
-          mFarCells.push_back({p.origin.x + pc.x, p.origin.y + pc.y, p.origin.z + pc.z, int(idx)});
-        };
-        // Where the shown layers end inside the structure one looks onto the whole layer, not only its outer blocks.
-        std::set<int> whole;
-        if (const auto [first, last] = schematic::shownLayers(p, st.size.y); first <= last) {
-          if (last < st.size.y - 1) whole.insert(last);
-          if (first > 0) whole.insert(first);
-        }
-        for (const int y : whole)
-          for (int x = 0; x < st.size.x && mFarCells.size() < kMaxFarCells * 3 / 4; x++)
-            for (int z = 0; z < st.size.z; z++) add(x, y, z);
-        for (const auto &c : lf.shell) {
-          if (mFarCells.size() >= kMaxFarCells) break;
-          if (schematic::layerShown(p, c[1]) && !whole.count(c[1])) add(c[0], c[1], c[2]);
-        }
-      }
-      for (const auto &c : mFarCells)
-        if (!byPos.count(game::packPos(c.x, c.y, c.z))) far.push_back(c);
-      mix(std::hash<std::string>{}(mCellsKey));
-      mix(std::hash<std::string>{}(farKey));
+    // Past the cells checked, the outer blocks of a structure too big for that.
+    for (std::size_t i = 0; i < mFarCells.size(); i++) {
+      const auto &c = mFarCells[i];
+      if (mFarStates[i] == Far::Other || checkAt(c.x, c.y, c.z)) continue;
+      if (mFarStates[i] == Far::Missing) blocks.push_back({c, ghost(c.palette)});
+      else if (solid(c.palette)) blocks.push_back({c, GhostSections::kBuilt});
     }
-    if (key == mSceneKey && mScene) {
-      game::ghostgl::setScene(mScene, view);
-      return;
-    }
-    mSceneKey = key;
     if (mAtlasKey != mExpectedKey + "#" + std::to_string(mTextureGen) || !mAtlas) {
       mAtlasKey = mExpectedKey + "#" + std::to_string(mTextureGen);
       mAtlas = buildAtlas(paletteOf(st), [&](int i) -> const render::Shape & { return placedShape(s, st, i); });
     }
-    std::vector<MeshCell> meshCells;
-    meshCells.reserve(cells.size());
-    for (const auto *c : cells) meshCells.push_back({c->x, c->y, c->z, c->palette});
-    meshCells.insert(meshCells.end(), far.begin(), far.end());
-    world.fullAt = [&](int x, int y, int z) {
-      const int i = expectedAt(s, st, x, y, z);
-      return i >= 0 && solid(i);
-    };
-    auto mesh = render::ghostMesh(
-        p.origin, meshCells, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
+    std::uint64_t about = std::hash<std::string>{}(mAtlasKey);
+    for (const int v : {p.origin.x, p.origin.y, p.origin.z, int(p.layerMode), p.layer, p.bottom, p.top})
+      about = (about ^ std::uint32_t(v)) * 0x100000001B3ull;
+    const auto &scene = mGhosts.update(
+        about, p.origin, blocks, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
         [&](const MeshCell &c, render::Shape &out) {
-          if (const auto it = byPos.find(game::packPos(c.x, c.y, c.z)); it != byPos.end() && it->second->part) {
-            const auto &have = *it->second->part;
+          if (const auto *check = checkAt(c.x, c.y, c.z); check && check->part) {
+            const auto &have = *check->part;
             if (const auto rest = schematic::restOf(mExpected[std::size_t(c.palette)], have.name, have.states)) {
               out = render::blockShape(*rest); // its states are as placed already
               return true;
@@ -5951,9 +6033,11 @@ private:
           }
           return joinedShape(s, st, c.x, c.y, c.z, c.palette, out);
         },
-        &world);
-    mScene = mesh;
-    game::ghostgl::setScene(mesh, view);
+        [&](int x, int y, int z) {
+          const int i = expectedAt(s, st, x, y, z);
+          return i >= 0 && solid(i);
+        });
+    game::ghostgl::setScene(scene, view);
   }
 
   /**
@@ -6845,10 +6929,7 @@ private:
                                         {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip}, 48.0);
     for (std::size_t i = 1; i < cells.size(); i++) {
       const auto &c = cells[i];
-      const game::BlockInfo *info = nullptr;
-      for (const auto *sn : {nearSnap.get(), snap.get()})
-        if (sn && !info)
-          if (auto it = sn->find(game::packPos(c.x, c.y, c.z)); it != sn->end()) info = it->second;
+      const auto *info = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y, c.z));
       const bool inside = c.x >= o.x && c.y >= o.y && c.z >= o.z && c.x < o.x + fp.x && c.y < o.y + fp.y &&
                           c.z < o.z + fp.z && schematic::layerShown(p, c.y - o.y);
       if (inside)
@@ -7076,6 +7157,10 @@ private:
             mCells.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, water, false});
           }
       }
+      std::vector<schematic::Vec3i> places;
+      places.reserve(mCells.size());
+      for (const auto &c : mCells) places.push_back({c.x, c.y, c.z});
+      mPlaces = game::CellList(std::move(places));
       if (key != mQueryKey) {
         mQueryKey = key;
         // Past what a pass reads in about a second: the nearest, the blocks before the cells to be left empty.
@@ -7116,26 +7201,11 @@ private:
       mCompared.clear();
       mCovers.clear();
     }
-    // (palette, block read) -> status and the world's block as an obstacle; the same pairs come up again and again.
-    auto compare = [&](int palette, const game::BlockInfo &have) -> Compared {
-      const auto k = std::uint64_t(reinterpret_cast<std::uintptr_t>(&have)) << 16 ^ std::uint64_t(palette);
-      if (palette < 0xFFFF)
-        if (auto it = mCompared.find(k); it != mCompared.end()) return it->second;
-      const auto &want = mExpected[std::size_t(palette)];
-      const Compared r{schematic::compareBlock(want, have.name, have.states),
-                       !schematic::isReplaceable(have.name, &have.states),
-                       schematic::easy::sightHeight(have.name, &have.states),
-                       schematic::piecesLeft(want, have.name, have.states) > 0, mayHaveGrown(want, have)};
-      if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
-      return r;
-    };
+    const auto compare = [this](int palette, const game::BlockInfo &have) { return compared(palette, have); };
     // Grass, farmland and paths under a full block turn to dirt: nothing is left to do there.
     const auto covered = [&](int x, int y, int z) {
-      const auto pos = game::packPos(x, y + 1, z);
-      for (const auto *in : {nearSnap.get(), snap.get()})
-        if (in)
-          if (const auto it = in->find(pos); it != in->end()) return covers(it->second);
-      return false;
+      const auto *above = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(x, y + 1, z));
+      return above && covers(above);
     };
     const auto settled = [&](const Check &c, const Compared &seen, const game::BlockInfo &have) { // done by the game itself
       if (seen.status == schematic::CellStatus::WrongState &&
@@ -7161,12 +7231,8 @@ private:
     for (auto &c : mChecks) {
       const auto &want = mExpected[std::size_t(c.palette)];
       const auto pos = game::packPos(c.x, c.y, c.z);
-      const game::BlockInfo *have = nullptr;
-      if (nearSnap)
-        if (auto it = nearSnap->find(pos); it != nearSnap->end()) have = it->second;
-      const game::BlockInfo *passHave = nullptr;
-      if (snap)
-        if (auto it = snap->find(pos); it != snap->end()) passHave = it->second;
+      const auto *passHave = snap ? snap->at(pos) : nullptr;
+      const auto *have = nearSnap ? nearSnap->at(pos) : nullptr;
       if (!have) have = passHave;
       if (have) {
         const auto seen = compare(c.palette, *have);
@@ -7194,9 +7260,9 @@ private:
         c.part = nullptr;
       }
       if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
-        if (auto it = waterSnap->find(pos); it != waterSnap->end()) {
+        if (const auto *second = waterSnap->at(pos)) {
           // Seagrass is not asked for: without it the water stands in the cell itself.
-          if (compare(c.water, *it->second).status != schematic::CellStatus::Correct &&
+          if (compare(c.water, *second).status != schematic::CellStatus::Correct &&
               !(have && compare(c.water, *have).status == schematic::CellStatus::Correct)) {
             c.needWater = true;
             mNeedWater.insert(pos);
@@ -7555,9 +7621,7 @@ private:
         const auto &c = cells[i];
         const int idx = expectedAt(s, st, c.x, c.y, c.z);
         if (idx < 0) continue; // outside: not read, assume open
-        const game::BlockInfo *info = nullptr;
-        if (snap)
-          if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) info = it->second;
+        const auto *info = snap ? snap->at(c.x, c.y, c.z) : nullptr;
         if (mNeedWater.count(game::packPos(c.x, c.y, c.z))) { // a block that should hold water
           wanted = "minecraft:water_bucket";
           break;
@@ -7606,10 +7670,8 @@ private:
         const int i = expectedAt(s, st, p.x, p.y, p.z);
         return i < 0 || !handleOf(i) || schematic::isWild(mExpected[std::size_t(i)].name) ? nullptr : &mExpected[std::size_t(i)];
       };
-      const auto thereAt = [&](const game::BlockSnapshot *in, const schematic::Vec3i &p) -> const game::BlockInfo * {
-        if (!in) return nullptr;
-        const auto it = in->find(game::packPos(p.x, p.y, p.z));
-        return it == in->end() ? nullptr : it->second;
+      const auto thereAt = [&](const game::BlockSnapshot *in, const schematic::Vec3i &p) {
+        return in ? in->at(p.x, p.y, p.z) : nullptr;
       };
       const auto isWater = [](const game::BlockInfo *b) { return b && schematic::liquidFamily(b->name) == "water"; };
       const auto waterSnap = game::extraSnapshot();
@@ -7625,10 +7687,10 @@ private:
         // A rail the game turned toward its neighbours when it or a later rail went in: set it again.
         bool fix = false;
         if (c.status == schematic::CellStatus::WrongState && schematic::isRail(want.name) && snap)
-          if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) {
-            const auto have = it->second->states.find("rail_direction");
+          if (const auto *is = snap->at(c.x, c.y, c.z)) {
+            const auto have = is->states.find("rail_direction");
             const auto need = want.states.find("rail_direction");
-            fix = need != want.states.end() && (have == it->second->states.end() || have->second != need->second);
+            fix = need != want.states.end() && (have == is->states.end() || have->second != need->second);
           }
         if (c.needWater && handleOf(c.water)) { // pour the water into the block
           const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
@@ -7836,9 +7898,7 @@ private:
         if (i >= 0 && std::size_t(i) < mExpected.size() && schematic::easy::isInteractive(mExpected[std::size_t(i)].name))
           continue;
         if (snap)
-          if (auto it = snap->find(game::packPos(op.x, op.y, op.z));
-              it != snap->end() && schematic::easy::isInteractive(it->second->name))
-            continue;
+          if (const auto *is = snap->at(op.x, op.y, op.z); is && schematic::easy::isInteractive(is->name)) continue;
       }
       found.emplace_back(d2, std::move(op));
     }
@@ -7877,9 +7937,7 @@ private:
         [&](int x, int y, int z) -> schematic::easy::WorldBlock {
           const int i = expectedAt(s, st, x, y, z);
           if (i < 0 || mExpected[std::size_t(i)].isVoid()) return &kAir; // 没读：当作空的
-          for (const auto *sn : {nearSnap.get(), snap.get()})
-            if (sn)
-              if (auto it = sn->find(game::packPos(x, y, z)); it != sn->end()) return {&it->second->name, &it->second->states};
+          if (const auto *is = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(x, y, z))) return {&is->name, &is->states};
           return {};
         },
         at);
@@ -8222,11 +8280,8 @@ private:
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
     const auto snap = game::blockSnapshot(), nearSnap = game::nearSnapshot();
-    auto readAt = [&](int x, int y, int z) -> const game::BlockInfo * {
-      for (const auto *sn : {nearSnap.get(), snap.get()})
-        if (sn)
-          if (auto it = sn->find(game::packPos(x, y, z)); it != sn->end()) return it->second;
-      return nullptr;
+    const auto readAt = [&](int x, int y, int z) {
+      return game::seenIn({nearSnap.get(), snap.get(), mFarRead.blocks.get()}, game::packPos(x, y, z));
     };
     const double flip = s.flipForward ? -1.0 : 1.0;
     const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},

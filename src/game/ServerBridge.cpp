@@ -233,14 +233,16 @@ bool gInstallDone = false;
 int gInstallTries = 0;
 std::string gInstallStatus = "自动放置：等待游戏加载";
 Code gCode;
-std::atomic<std::uintptr_t> gHeightVt{0};    // BlockSource's vtable, once where its height is kept is known
-std::atomic<std::uint32_t> gHeightOffs{0};   // its lowest y, and the one above the highest << 16
+std::atomic<std::uintptr_t> gSourceVt{0};    // BlockSource's vtable, once the two below are known
+std::atomic<std::uint32_t> gHeightOffs{0};   // where it keeps its lowest y, and the one above the highest << 16; 0: not known
+std::atomic<std::uint32_t> gChunkSlot{0};    // its getChunk(x, z); 0: not known
 
-/** Where a BlockSource keeps the world's height, for heightOf() on any thread. */
-void tellHeightOffs(const Code &c) {
-  if (!c.minHeightOff || !c.maxHeightOff || c.minHeightOff > 0xFFFF || c.maxHeightOff > 0xFFFF) return;
-  gHeightOffs = std::uint32_t(c.minHeightOff) | std::uint32_t(c.maxHeightOff) << 16;
-  gHeightVt.store(c.sourceVt, std::memory_order_release);
+/** What heightOf() and chunkLoaded() ask a BlockSource, on any thread. */
+void tellSource(const Code &c) {
+  if (c.minHeightOff && c.maxHeightOff && c.minHeightOff <= 0xFFFF && c.maxHeightOff <= 0xFFFF)
+    gHeightOffs = std::uint32_t(c.minHeightOff) | std::uint32_t(c.maxHeightOff) << 16;
+  if (c.chunks) gChunkSlot = std::uint32_t(gSlots.getChunkXZ);
+  gSourceVt.store(c.sourceVt, std::memory_order_release);
 }
 void *gOriginal = nullptr; // written by the hook library
 // worker -> server
@@ -1791,6 +1793,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
         if (chest) joinHalves(src, op, *data, *pal);
       }
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back({op, true});
+      if (S.pasteAgain) fitOutside(op); // those across the chunk's edge saw nothing here, an earlier round
       continue;
     }
     // What the undo puts back need not lie about as well, nor what the paste brought.
@@ -4184,7 +4187,7 @@ bool install(std::string &status) {
     c.moduleHi = std::max(c.moduleHi, s.start + s.size);
   }
   gCode = c;
-  tellHeightOffs(c);
+  tellSource(c);
   if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
   if (c.startDestroy &&
@@ -4213,14 +4216,22 @@ bool install(std::string &status) {
 }
 
 std::optional<std::pair<int, int>> heightOf(std::uintptr_t source) {
-  const auto vt = gHeightVt.load(std::memory_order_acquire);
-  if (!source || !vt || rd(source) != vt) return std::nullopt;
+  const auto vt = gSourceVt.load(std::memory_order_acquire);
   const auto offs = gHeightOffs.load(std::memory_order_relaxed);
+  if (!source || !vt || !offs || rd(source) != vt) return std::nullopt;
   std::int16_t lo = 0, hi = 0;
   std::memcpy(&lo, reinterpret_cast<const void *>(source + (offs & 0xFFFF)), sizeof(lo));
   std::memcpy(&hi, reinterpret_cast<const void *>(source + (offs >> 16)), sizeof(hi));
   if (lo > 0 || lo < -2048 || hi < 64 || hi > 2048 || (lo & 15) || (hi & 15)) return std::nullopt; // worlds are whole subchunks high
   return std::pair<int, int>{lo, hi};
+}
+
+bool chunkLoaded(std::uintptr_t source, int x, int z) {
+  const auto vt = gSourceVt.load(std::memory_order_acquire);
+  const auto slot = gChunkSlot.load(std::memory_order_relaxed);
+  if (!source || !vt || !slot || rd(source) != vt) return true;
+  const auto *of = reinterpret_cast<const void *>(source);
+  return virtualFn<GetChunkFn>(of, slot)(of, x, z) != nullptr;
 }
 
 Blocks palette() {

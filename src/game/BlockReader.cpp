@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -67,6 +68,8 @@ std::uint64_t gNearWorkGen = ~0ull;
 int gNearAt[3] = {0, 0, 0};
 unsigned gNearFrame = 0;
 bool gPassChanged = false; // the pass in progress read something the published one does not have
+std::size_t gPassAway = 0; // its cells in chunks that are not loaded, never seen
+std::atomic<std::size_t> gAway{0}; // of the last one
 std::vector<std::pair<std::uint64_t, const BlockInfo *>> gNearRead;
 std::shared_ptr<const BlockSnapshot> gNearLast;     // render thread's copy of gNearSnapshot
 std::shared_ptr<const BlockSnapshot> gNearSnapshot; // under gMutex
@@ -85,6 +88,18 @@ const void *getBlock(int x, int y, int z, bool extra = false) {
   const auto fn = *reinterpret_cast<const GetBlockFn *>(vptr + (extra ? kGetExtraBlockSlot : kGetBlockSlot) * 8);
   return fn(reinterpret_cast<const void *>(gSource), &pos);
 }
+
+/** Whether the chunk of a cell is loaded, for many cells in a row; where it is not, getBlock answers that there is air. */
+class Loaded {
+  int mX = INT_MIN, mZ = INT_MIN;
+  bool mIs = true;
+
+public:
+  bool operator()(const schematic::Vec3i &q) {
+    if (q.x >> 4 != mX || q.z >> 4 != mZ) mX = q.x >> 4, mZ = q.z >> 4, mIs = server::chunkLoaded(gSource, mX, mZ);
+    return mIs;
+  }
+};
 
 /** Whether p is a BlockSource whose getBlock is in the game. */
 bool isBlockSource(const ReadableMap &map, std::uintptr_t p, std::uintptr_t lo, std::uintptr_t hi,
@@ -692,6 +707,8 @@ std::shared_ptr<const BlockSnapshot> blockSnapshot() {
   return gSnapshot;
 }
 
+std::size_t cellsAway() { return gAway; }
+
 std::shared_ptr<const BlockSnapshot> nearSnapshot() {
   std::lock_guard lock(gMutex);
   return gNearSnapshot;
@@ -729,7 +746,9 @@ static void readNear(const ReadableMap &map, const float *cameraPos) {
   }
   gNearRead.clear();
   bool changed = !gNearLast;
+  Loaded loaded;
   for (const auto &q : gNearWork) {
+    if (!loaded(q)) continue;
     const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z)));
     if (!info) continue;
     const auto key = packPos(q.x, q.y, q.z);
@@ -761,6 +780,7 @@ static void forgetReads() {
   gSurf = SurfaceState{};
   gNearWorkGen = ~0ull;
   gNearLast.reset();
+  gAway = 0;
   gFramesSinceMap = 300;
   std::lock_guard lock(gMutex);
   gSnapshot.reset();
@@ -853,22 +873,31 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   if (!gPending) {
     gPending = std::make_shared<BlockSnapshot>();
     gPassChanged = false;
+    gPassAway = 0;
   }
   if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();
   std::size_t done = 0, failed = 0;
   const std::size_t total = gWork.size() + gExtraWork.size();
+  Loaded loaded;
   for (; gCursor < total && done < kPerFrame; gCursor++, done++) {
     const bool extra = gCursor >= gWork.size();
     const auto &q = extra ? gExtraWork[gCursor - gWork.size()] : gWork[gCursor];
+    const auto key = packPos(q.x, q.y, q.z);
+    const auto &before = extra ? gExtraSnapshot : gSnapshot; // only this thread writes these: no lock to read them
+    if (!loaded(q)) { // too far away: as it was seen last, if ever
+      if (const auto it = before ? before->find(key) : BlockSnapshot::const_iterator{}; before && it != before->end())
+        (*(extra ? gPendingExtra : gPending))[key] = it->second;
+      else if (!extra)
+        gPassAway++;
+      continue;
+    }
     const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z, extra)));
     if (!info) {
       failed++;
       continue;
     }
-    const auto key = packPos(q.x, q.y, q.z);
     (*(extra ? gPendingExtra : gPending))[key] = info;
-    if (!gPassChanged) { // only this thread writes the published snapshots: no lock to read them
-      const auto &before = extra ? gExtraSnapshot : gSnapshot;
+    if (!gPassChanged) {
       auto it = before ? before->find(key) : BlockSnapshot::const_iterator{};
       gPassChanged = !before || it == before->end() || it->second != info;
     }
@@ -885,6 +914,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       gSnapshot = std::move(gPending);
       gExtraSnapshot = std::move(gPendingExtra);
     }
+    gAway = gPassAway;
     gPending.reset();
     gPendingExtra.reset();
     gCursor = 0;

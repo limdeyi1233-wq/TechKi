@@ -187,6 +187,8 @@ std::optional<HotbarLayout> hotbarLayout();
  * known: another class, or this game version's code looks otherwise. On a thread that may read the source.
  */
 std::optional<std::pair<int, int>> heightOf(std::uintptr_t source);
+/** Whether it has the chunk (x, z: of the chunk) loaded, true when not known. Where it has none, getBlock answers air. */
+bool chunkLoaded(std::uintptr_t source, int x, int z);
 /**
  * 联机（没有本机的服务器玩家）：从客户端玩家读出快捷栏的布局（同一个类），客户端线程调；已经有了直接 true。
  * 读不出时 5 秒内不再试。

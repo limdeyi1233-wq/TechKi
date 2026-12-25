@@ -34,8 +34,14 @@ using BlockSnapshot = std::unordered_map<std::uint64_t, const BlockInfo *>;
  */
 void setBlockQueries(std::vector<schematic::Vec3i> positions, std::vector<schematic::Vec3i> extra = {});
 
-/** Latest completed pass; null until the first one finishes. */
+/**
+ * Latest completed pass; null until the first one finishes. A cell whose chunk is not loaded (too far away) is in it as it
+ * was seen last, and is left out if it never was.
+ */
 std::shared_ptr<const BlockSnapshot> blockSnapshot();
+
+/** How many positions that pass left out for that reason. */
+std::size_t cellsAway();
 
 /** The second layer at the `extra` positions, from the same pass. */
 std::shared_ptr<const BlockSnapshot> extraSnapshot();

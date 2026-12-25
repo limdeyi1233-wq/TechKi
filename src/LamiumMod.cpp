@@ -4303,7 +4303,10 @@ private:
         text(out, x, y, line, kWrong, 18);
         y += 26;
       }
-      if (checked == 0) {
+      const int unseen = std::min(mCounts[0], int(game::cellsAway())); // in chunks that are not loaded
+      if (checked == 0 && unseen) {
+        text(out, x, y, "投影那里的区块没加载，走近才核对", kYellow, 18);
+      } else if (checked == 0) {
         const bool far = mCells.empty() && game::blockSnapshot(); // it reads, there is only nothing of it near
         if (far && outside.empty() && away <= kSeenWithin && projectionsOn()) // farther away it says so above
           text(out, x, y, "附近 " + std::to_string(s.radius) + " 格内没有要核对的方块，走近投影才核对", kYellow, 18);
@@ -4318,7 +4321,10 @@ private:
         text(out, x, y,
              "显示范围：" + (mReadAll ? std::string("完整结构") : s.showAll ? range + "（远处只画外层）" : range), kWhite, 22);
         y += 28;
-        text(out, x, y, "建造进度：" + n(CellStatus::Correct) + " / " + std::to_string(total), kWhite, 22);
+        text(out, x, y,
+             "建造进度：" + n(CellStatus::Correct) + " / " + std::to_string(total) +
+                 (unseen ? "（" + std::to_string(unseen) + " 格太远，还没看到）" : std::string()),
+             kWhite, 22);
         y += 28;
         text(out, x, y, "朝向错误：" + n(CellStatus::WrongState), kState, 22);
         y += 28;

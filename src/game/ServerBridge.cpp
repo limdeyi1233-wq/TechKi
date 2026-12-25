@@ -1534,6 +1534,8 @@ std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src, std::shared_ptr<
     op.block = it->block;
     op.extra = it->extra;
     op.data = it->data;
+    if (op.extra && !ops.empty() && !ops.back().extra && ops.back().x == op.x && ops.back().y == op.y && ops.back().z == op.z)
+      ops.back().wet = true; // what stood there had this in it
     ops.push_back(op);
   }
   return std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
@@ -1661,8 +1663,11 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     if (op.z == S.pasteBox[2]) beside(0, -1);
     if (op.z == S.pasteBox[3]) beside(0, 1);
   };
+  const auto here = [&](const PlaceOp &op) { // not known: taken as loaded
+    return !gCode.chunks || virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, op.x >> 4, op.z >> 4);
+  };
   const auto retry = [&](PlaceOp op) { // its chunk is not loaded yet, or the game does not want the block there
-    if (gCode.chunks && virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, op.x >> 4, op.z >> 4) && ++op.tries > 3)
+    if (gCode.chunks && here(op) && ++op.tries > 3)
       S.paste.refused++;
     else
       S.pasteRetry.push_back(op);
@@ -1681,7 +1686,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     }
     const auto *data = dataOf(op);
     const bool chest = data && pal && gCode.save && !op.extra && schematic::chestKind(pal->nameOf(op.block));
-    if (chest && besideChanged(op)) {
+    const auto waits = [&](const PlaceOp &o) { return o.x == op.x && o.y == op.y && o.z == op.z; };
+    if ((chest && besideChanged(op)) || (op.extra && std::any_of(S.pasteNext.rbegin(), S.pasteNext.rend(), waits))) { // its water with it
       S.pasteNext.push_back(op);
       continue;
     }
@@ -1747,7 +1753,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back({op, false});
       fitOutside(op);
-    } else if (op.extra) {
+    } else if (op.extra && here(op)) {
       S.paste.same++; // water cannot be set there: not tried again
     } else if (isOneOf(fitted, op.block) && isOneOf(fitted, before) && pal && pal->nameOf(op.block) == pal->nameOf(before)) {
       S.paste.same++; // fitted to the blocks around it, the stair came out as it was

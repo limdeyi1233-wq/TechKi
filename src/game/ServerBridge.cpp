@@ -283,7 +283,7 @@ std::vector<FixRequest> gFixQueue; // easy place: blocks to set to the structure
 std::atomic<std::uint64_t> gBlockDataLoaded{0}, gBlockDataFailed{0};
 std::atomic<std::uint64_t> gFixesDone{0};
 std::atomic_bool gActive{false};
-std::atomic_bool gHoppersPaused{false};
+std::atomic_bool gPaused{false};
 bool gPaletteFailed = false;
 bool gCreative = false;
 // server -> worker
@@ -565,6 +565,8 @@ struct Server {
   std::vector<Fitted> pasteFitted;
   std::array<int, 4> pasteBox{}; // of the paste: least and greatest x, least and greatest z
   std::size_t pasteFitCursor = 0;
+  std::unordered_set<std::uint64_t> pasteAway; // chunks this round found not loaded: the next one's
+  bool pasteAgain = false; // in a later round: what was not loaded before
   std::vector<PlaceOp> pasteFilled; // got something into them: noted in the undo record at the end
   // Chests on their way in (setChest, resetChest): till tick `at`, `now` stands where they go, with what goes into them.
   struct ChestGoing {
@@ -585,17 +587,18 @@ struct Server {
     std::int32_t x, y, z;
     std::uint32_t extra : 1, data : 31; // data: 1 + index of what it held; 0: nothing
   };
+  using Filled = std::unordered_multimap<std::uint64_t, std::uint64_t>; // cell -> what a paste has put into it (contentsSum)
   struct UndoRecord {
     void *source = nullptr; // the dimension's BlockSource it was pasted in
     std::vector<Old> old;
     std::vector<BlockData> data;
     std::size_t bytes = 0; // of data and filled
-    std::unordered_map<std::uint64_t, std::uint64_t> filled; // cell -> what the paste has put into it (contentsSum)
+    Filled filled;
     bool partial = false; // more than kUndoMax: only the first ones kept
   };
   std::vector<UndoRecord> undo; // oldest first
   bool undoing = false;         // the paste going on is an undo: nothing recorded
-  std::unordered_map<std::uint64_t, std::uint64_t> undoFilled; // then: UndoRecord::filled of what it undoes
+  Filled undoFilled;            // then: UndoRecord::filled of what it undoes
   // tick stats
   std::int64_t statWall = 0, statCpu = 0, lastWall = 0, lastCpu = 0;
   int statTicks = 0;
@@ -1517,28 +1520,60 @@ bool undoRoom() {
   return !S.undo.empty() && !full();
 }
 
-/** The newest undo record as ops putting the old blocks back, newest change first; dropped from the records. */
-std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src, std::shared_ptr<const std::vector<BlockData>> &data) {
-  if (S.undo.empty() || S.undo.back().source != src) return nullptr;
-  auto rec = std::move(S.undo.back());
-  S.undo.pop_back();
-  S.undoFilled = std::move(rec.filled);
-  data = std::make_shared<const std::vector<BlockData>>(std::move(rec.data));
+/** The newest undo record of this dimension (rend: none). */
+auto newestUndo(const void *src) {
+  return std::find_if(S.undo.rbegin(), S.undo.rend(), [&](const Server::UndoRecord &r) { return r.source == src; });
+}
+
+/** The newest `records` of them as ops putting the old blocks back, newest change first; dropped from the records. */
+std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src, int records, std::shared_ptr<const std::vector<BlockData>> &data) {
   std::vector<PlaceOp> ops;
-  ops.reserve(rec.old.size());
-  for (auto it = rec.old.rbegin(); it != rec.old.rend(); ++it) {
-    PlaceOp op;
-    op.x = it->x;
-    op.y = it->y;
-    op.z = it->z;
-    op.block = it->block;
-    op.extra = it->extra;
-    op.data = it->data;
-    if (op.extra && !ops.empty() && !ops.back().extra && ops.back().x == op.x && ops.back().y == op.y && ops.back().z == op.z)
-      ops.back().wet = true; // what stood there had this in it
-    ops.push_back(op);
+  std::vector<BlockData> held;
+  S.undoFilled.clear();
+  for (; records > 0; records--) {
+    const auto newest = newestUndo(src);
+    if (newest == S.undo.rend()) break;
+    auto rec = std::move(*newest);
+    S.undo.erase(std::next(newest).base());
+    const auto first = std::uint32_t(held.size());
+    held.insert(held.end(), std::make_move_iterator(rec.data.begin()), std::make_move_iterator(rec.data.end()));
+    S.undoFilled.insert(rec.filled.begin(), rec.filled.end());
+    ops.reserve(ops.size() + rec.old.size());
+    for (auto it = rec.old.rbegin(); it != rec.old.rend(); ++it) {
+      PlaceOp op;
+      op.x = it->x;
+      op.y = it->y;
+      op.z = it->z;
+      op.block = it->block;
+      op.extra = it->extra;
+      op.data = it->data ? first + it->data : 0;
+      if (op.extra && !ops.empty() && !ops.back().extra && ops.back().x == op.x && ops.back().y == op.y && ops.back().z == op.z)
+        ops.back().wet = true; // what stood there had this in it
+      ops.push_back(op);
+    }
   }
+  data = std::make_shared<const std::vector<BlockData>>(std::move(held));
   return std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
+}
+
+/** What is left of an undo that was not through (stopped, or something else is pasted now): to be undone another time. */
+bool keepUndo() {
+  if (!S.undoing || !S.paste.active || !S.pasteOps) return false;
+  auto left = std::move(S.pasteRetry); // in the order they were to come
+  left.insert(left.end(), S.pasteNext.begin(), S.pasteNext.end());
+  left.insert(left.end(), S.pasteOps->begin() + std::ptrdiff_t(S.pasteCursor), S.pasteOps->end());
+  S.pasteRetry.clear();
+  if (left.empty()) return false;
+  auto &rec = S.undo.emplace_back();
+  rec.source = S.pasteSource;
+  rec.old.reserve(left.size());
+  for (auto it = left.rbegin(); it != left.rend(); ++it) rec.old.push_back({it->block, it->x, it->y, it->z, it->extra, it->data});
+  if (S.pasteData) rec.data = *S.pasteData;
+  rec.filled = std::move(S.undoFilled);
+  rec.bytes = 48 * rec.filled.size();
+  for (const auto &d : rec.data) rec.bytes += sizeof(BlockData) + (d.nbt ? d.nbt->size() : 0);
+  S.undoFilled.clear();
+  return true;
 }
 
 void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
@@ -1553,7 +1588,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       const auto &op = S.pasteFilled.back();
       const auto e = blockEntityAt(src, {op.x, op.y, op.z});
       auto &rec = S.undo.back();
-      if (const auto sum = e ? contentsSum(*e) : 0; sum && rec.bytes < kUndoHeld) rec.filled[packPos(op.x, op.y, op.z)] = sum, rec.bytes += 48;
+      if (const auto sum = e ? contentsSum(*e) : 0; sum && rec.bytes < kUndoHeld) rec.filled.emplace(packPos(op.x, op.y, op.z), sum), rec.bytes += 48;
     }
     return true;
   };
@@ -1564,10 +1599,11 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     if (undo && !src) return; // the list is built from the records of this dimension: wait for it
     if (src && !stop && turning(S.ticks)) return; // the last one's chests first
     if (src && src == S.pasteSource) noteFilled(Clock::now() + std::chrono::milliseconds(50));
+    const bool more = keepUndo() && S.undo.back().source == src; // asked for the next one while one still went on: both
     S.pasteGen = gen;
     S.undoing = undo;
     S.pasteData = undo ? nullptr : data;
-    if (undo) ops = takeUndo(src, S.pasteData);
+    if (undo) ops = takeUndo(src, more ? 2 : 1, S.pasteData);
     else if (ops && !ops->empty()) {
       S.undo.emplace_back().source = src;
       if (S.undo.size() > 20) S.undo.erase(S.undo.begin());
@@ -1580,6 +1616,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     S.pasteFixPasses = 0;
     S.pasteFitted.clear();
     S.pasteFitCursor = 0;
+    S.pasteAway.clear();
+    S.pasteAgain = false;
     S.pasteFilled.clear();
     S.pasteBox = {INT_MAX, INT_MIN, INT_MAX, INT_MIN};
     if (ops)
@@ -1595,8 +1633,11 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     S.paste.total = ops ? ops->size() : 0;
     S.paste.undo = undo;
   }
-  if (stop && std::exchange(S.paste.active, false) && src && src == S.pasteSource)
-    noteFilled(Clock::now() + std::chrono::milliseconds(50));
+  if (stop && S.paste.active) {
+    if (src && src == S.pasteSource) noteFilled(Clock::now() + std::chrono::milliseconds(50));
+    keepUndo();
+    S.paste.active = false;
+  }
   if (!S.paste.active || !S.pasteOps || !src) return;
   S.paste.away = src != S.pasteSource;
   if (S.paste.away) return;
@@ -1649,7 +1690,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     in.block = air;
     return setBlock(src, in, kFlagsPaste);
   };
-  // A fence, stairs, redstone dust… right outside the paste joins what was put (or taken away) next to it.
+  // A fence, stairs, redstone dust… right outside the paste joins what was put (or taken away) next to it; so does one
+  // that went in in an earlier round, across the edge of a chunk that was not loaded then.
   const auto fitOutside = [&](const PlaceOp &op) {
     if (op.extra || !fitted) return;
     const auto beside = [&](int dx, int dz) {
@@ -1658,16 +1700,25 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       out.block = reinterpret_cast<std::uintptr_t>(getBlock(src, out));
       if (isOneOf(fitted, out.block)) S.pasteFitted.push_back({out, true});
     };
-    if (op.x == S.pasteBox[0]) beside(-1, 0);
-    if (op.x == S.pasteBox[1]) beside(1, 0);
-    if (op.z == S.pasteBox[2]) beside(0, -1);
-    if (op.z == S.pasteBox[3]) beside(0, 1);
+    const auto edge = [&](int at, int end, int inChunk) { return at == end || (S.pasteAgain && (at & 15) == inChunk); };
+    if (edge(op.x, S.pasteBox[0], 0)) beside(-1, 0);
+    if (edge(op.x, S.pasteBox[1], 15)) beside(1, 0);
+    if (edge(op.z, S.pasteBox[2], 0)) beside(0, -1);
+    if (edge(op.z, S.pasteBox[3], 15)) beside(0, 1);
   };
-  const auto here = [&](const PlaceOp &op) { // not known: taken as loaded
-    return !gCode.chunks || virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, op.x >> 4, op.z >> 4);
+  // Whether op's chunk is loaded (not known: taken as so), and was when this round came to it first: what is to go into a
+  // cell must go in in order. Where none is loaded, the game answers that there is air.
+  auto here = [src, x = INT_MIN, z = INT_MIN, is = true](const PlaceOp &op) mutable {
+    if (gCode.chunks && (op.x >> 4 != x || op.z >> 4 != z)) {
+      x = op.x >> 4, z = op.z >> 4;
+      const auto chunk = packPos(x, 0, z);
+      is = !S.pasteAway.count(chunk) && virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, x, z);
+      if (!is) S.pasteAway.insert(chunk);
+    }
+    return is;
   };
-  const auto retry = [&](PlaceOp op) { // its chunk is not loaded yet, or the game does not want the block there
-    if (gCode.chunks && here(op) && ++op.tries > 3)
+  const auto retry = [&](PlaceOp op) { // the game does not want the block there: a few times more
+    if (gCode.chunks && ++op.tries > 3)
       S.paste.refused++;
     else
       S.pasteRetry.push_back(op);
@@ -1684,6 +1735,10 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       S.paste.outside++;
       continue;
     }
+    if (!here(op)) { // once it is loaded
+      S.pasteRetry.push_back(op);
+      continue;
+    }
     const auto *data = dataOf(op);
     const bool chest = data && pal && gCode.save && !op.extra && schematic::chestKind(pal->nameOf(op.block));
     const auto waits = [&](const PlaceOp &o) { return o.x == op.x && o.y == op.y && o.z == op.z; };
@@ -1698,9 +1753,9 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     bool same = before == op.block;
     std::uint64_t contents = 0;
     auto held = !op.extra && before != air && (!same || data) ? heldAt(src, op, &contents) : std::nullopt;
-    const auto isIn = [&, at = packPos(op.x, op.y, op.z)](const auto &list) {
-      const auto it = list.find(at);
-      return it != list.end() && it->second == contents;
+    const auto isIn = [&, at = packPos(op.x, op.y, op.z)](const Server::Filled &list) {
+      const auto [from, to] = list.equal_range(at);
+      return std::any_of(from, to, [&](const auto &e) { return e.second == contents; });
     };
     if (held && !S.undoing) { // a double chest: its second half is alone by the time it is looked at
       if (const auto it = S.pasteHalves.find(packPos(op.x, op.y, op.z)); it != S.pasteHalves.end())
@@ -1743,6 +1798,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     if (set == ChestSet::No && emptied) loadBlockData(src, op.x, op.y, op.z, *held);
     if (set != ChestSet::No) {
       S.paste.placed++;
+      S.pasteFixPasses = 0;
       if (water.block && !dried) remember(water, water.block); // before the block: the undo goes backwards, and dries it too
       remember(op, before, held);
       if (!op.wet)
@@ -1753,7 +1809,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
       if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back({op, false});
       fitOutside(op);
-    } else if (op.extra && here(op)) {
+    } else if (op.extra) {
       S.paste.same++; // water cannot be set there: not tried again
     } else if (isOneOf(fitted, op.block) && isOneOf(fitted, before) && pal && pal->nameOf(op.block) == pal->nameOf(before)) {
       S.paste.same++; // fitted to the blocks around it, the stair came out as it was
@@ -1763,8 +1819,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     }
   }
   S.pasteNext.insert(S.pasteNext.end(), next.begin() + std::ptrdiff_t(nextDone), next.end());
-  if (S.pasteCursor >= list.size() && S.pasteNext.empty()) {
-    if (S.pasteRetry.empty() && S.pasteFitCursor < S.pasteFitted.size()) {
+  if (S.pasteCursor >= list.size() && S.pasteNext.empty()) { // a round is through: what it did is still loaded
+    if (S.pasteFitCursor < S.pasteFitted.size()) {
       if (!air) return; // the block list is being read
       for (int n = 0; S.pasteFitCursor < S.pasteFitted.size() && ((n & 63) != 63 || Clock::now() <= deadline); n++) {
         const auto &[op, stood] = S.pasteFitted[S.pasteFitCursor++];
@@ -1775,16 +1831,21 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
         if (water.block) remember(water, water.block);
         remember(op, was);
       }
-    } else if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
+    } else if (S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
       for (const auto &op : S.pasteRails) fixRail(src, op, rails, kFlagsPaste);
       S.pasteFixPasses++;
     } else if (S.pasteRetry.empty() && S.pasteFillLater.empty()) {
       S.paste.active = turning(0) || !noteFilled(deadline); // the last chests are turned back in the next tick
       S.paste.finished = !S.paste.active;
-    } else if (S.ticks >= S.pasteNextRetry) { // try the rest again every two seconds
+    } else if (!turning(0) && noteFilled(deadline) && S.ticks >= S.pasteNextRetry && !gPaused.load(std::memory_order_relaxed)) {
+      // the rest again every two seconds
       S.pasteOps = std::make_shared<const std::vector<PlaceOp>>(std::move(S.pasteRetry));
       S.pasteRetry.clear();
       S.pasteCursor = 0;
+      S.pasteFitted.clear();
+      S.pasteFitCursor = 0;
+      S.pasteAway.clear();
+      S.pasteAgain = true;
       S.pasteNextRetry = S.ticks + 40;
     }
   }
@@ -3251,7 +3312,7 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
 
 /** Hopper counters: what is in each hopper now is counted and taken out. */
 void runHoppers(void *src, const schematic::PaletteIndex *pal) {
-  if (gHoppersPaused.load(std::memory_order_relaxed)) return;
+  if (gPaused.load(std::memory_order_relaxed)) return;
   std::vector<std::array<int, 3>> want;
   std::uint64_t reset;
   {
@@ -3332,6 +3393,7 @@ void forgetWorld() {
   S.pasteHalves.clear();
   S.pasteRails.clear();
   S.pasteFitted.clear();
+  S.pasteAway.clear();
   S.pasteFilled.clear();
   S.undoFilled.clear();
   S.chests.clear();
@@ -3770,12 +3832,8 @@ void serverTick(void *self) {
   }
 
   UndoInfo undoInfo;
-  for (const auto &r : S.undo)
-    if (r.source == src) {
-      undoInfo.pastes++;
-      undoInfo.blocks += r.old.size();
-    }
-  if (!S.undo.empty() && S.undo.back().source == src) undoInfo.partial = S.undo.back().partial;
+  undoInfo.pastes = std::size_t(std::count_if(S.undo.begin(), S.undo.end(), [&](const auto &r) { return r.source == src; }));
+  if (const auto newest = newestUndo(src); newest != S.undo.rend()) undoInfo.blocks = newest->old.size(), undoInfo.partial = newest->partial;
   std::lock_guard lock(gMutex);
   gPasteStatus = S.paste;
   gUndoInfo = undoInfo;
@@ -4242,6 +4300,11 @@ UndoInfo undoInfo() {
   return gUndoInfo;
 }
 
+bool undoing() {
+  std::lock_guard lock(gMutex);
+  return gPasteStatus.active && gPasteStatus.undo;
+}
+
 TickStats tickStats() {
   std::lock_guard lock(gMutex);
   auto t = gTickStats;
@@ -4694,7 +4757,7 @@ bool toggleHopper(int x, int y, int z, bool &nowOn) {
   return true;
 }
 
-void pauseHoppers(bool paused) { gHoppersPaused = paused; }
+void setPaused(bool paused) { gPaused = paused; }
 
 void resetHoppers() {
   std::lock_guard lock(gMutex);

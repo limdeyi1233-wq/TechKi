@@ -105,12 +105,14 @@ void stopPaste();
  */
 void undoPaste();
 
-/** Pastes that can be undone (this world, this dimension), and whether the last one was too big to keep whole. */
+/** Pastes that can be undone (this world, this dimension); of the last one: how much it changed, and whether that was too much to keep whole. */
 struct UndoInfo {
   std::size_t pastes = 0, blocks = 0;
   bool partial = false;
 };
 UndoInfo undoInfo();
+/** Whether an undo is going on: stopped, what is left of it can be undone another time. */
+bool undoing();
 
 /** The local server's ticks per second and the server thread's busy time per tick (single player). */
 struct TickStats {
@@ -425,8 +427,9 @@ struct HopperCount {
 /** False when this game version's functions did not check out, or there are 4 already. */
 bool toggleHopper(int x, int y, int z, bool &nowOn);
 void resetHoppers();
-/** Paused: the hoppers keep what comes in, the counters what they have. */
-void pauseHoppers(bool paused);
+/** Paused, with the mod switched off: the hoppers keep what comes in, the counters what they have; what is left of a
+ *  paste, where nothing was loaded, does not go in as the player comes there. */
+void setPaused(bool paused);
 std::vector<HopperCount> hopperCounts();
 bool canCountHoppers();
 

@@ -2017,7 +2017,7 @@ private:
     }
     if (key == "pasteStop") {
       mPasteStop = true;
-      notice("已停止粘贴");
+      notice(game::server::undoing() ? "已停止撤销：剩下的再按「撤销上次粘贴」接着撤" : "已停止粘贴");
       return;
     }
     if (key == "errorNext") {
@@ -3895,7 +3895,7 @@ private:
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
         game::server::setVillageScan(s.villages);
-        game::server::pauseHoppers(false);
+        game::server::setPaused(false);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
         if (const auto v = game::soulcam::takeSpeedChange()) { // /fc speed N: kept, and shown in the menu
@@ -4023,7 +4023,7 @@ private:
     game::server::setAutoElytra(false, 10);
     game::server::setVillageScan(false);
     game::server::watchComparators({});
-    game::server::pauseHoppers(true);
+    game::server::setPaused(true);
     game::nightvision::set(false, 0);
     game::input::setSprint(false);
     game::input::setEdgeGuard(false, 0);

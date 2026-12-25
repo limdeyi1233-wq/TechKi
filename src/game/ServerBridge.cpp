@@ -1127,8 +1127,8 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
     reinterpret_cast<TagDtorFn>(slotOf(gCode.tagVt, 0))(tag); // complete destructor: frees the entries
     return ok;
   };
-  // Up to 1.26.33 a joined chest empties the half that leads before it reads its list, whichever of the two it is: this one
-  // leads while it reads.
+  // Before a joined chest reads its list it empties the slots in which it has something, by the numbers of the double chest:
+  // those of the half that leads, whichever of the two it is. So this one leads while it reads.
   const bool joined = slotsAt(src, pos) == 2 * int(schematic::kChestSlots);
   bool lead = d.lead;
   if (joined && !d.paired)

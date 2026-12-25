@@ -1,5 +1,7 @@
 #include "schematic/Chests.h"
 
+#include <array>
+#include <memory>
 #include <string>
 #include <variant>
 
@@ -22,6 +24,14 @@ Chest chestOf(std::string_view name, const StateMap &states) {
     if (const auto *face = std::get_if<std::int32_t>(&old->second)) c.front = *face >= 2 && *face <= 5 ? *face : -1;
   }
   return c;
+}
+
+BlockSpec chestFacing(BlockSpec b, int front) {
+  if (front < 2 || front > 5) return b;
+  if (const auto it = b.states.find("minecraft:cardinal_direction"); it != b.states.end())
+    it->second = std::string(std::array{"north", "south", "west", "east"}[std::size_t(front - 2)]);
+  else if (const auto old = b.states.find("facing_direction"); old != b.states.end()) old->second = std::int32_t(front);
+  return b;
 }
 
 Vec3i chestRow(int front) { return front < 4 ? Vec3i{1, 0, 0} : Vec3i{0, 0, -1}; }
@@ -63,6 +73,15 @@ int chestFirst(const ChestRow &row) {
 
 bool chestWaits(const ChestRow &row) { return stepBefore(row, 0) != 0; }
 
+namespace {
+
+Chest chestIn(const McStructure &st, std::size_t cell) {
+  const int i = st.blocks[cell];
+  return i >= 0 && std::size_t(i) < st.palette.size() ? chestOf(st.palette[std::size_t(i)]) : Chest{};
+}
+
+} // namespace
+
 std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell) {
   const auto it = st.blockExtras.find(cell);
   if (it == st.blockExtras.end()) return std::nullopt;
@@ -71,11 +90,7 @@ std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell) {
   const int bx = a[0] + dx, bz = a[2] + dz;
   if ((!dx && !dz) || bx < 0 || bz < 0 || bx >= st.size.x || bz >= st.size.z) return std::nullopt;
   const auto b = st.index(bx, a[1], bz);
-  const auto chestAt = [&](std::size_t c) {
-    const int i = st.blocks[c];
-    return i >= 0 && std::size_t(i) < st.palette.size() ? chestOf(st.palette[std::size_t(i)]) : Chest{};
-  };
-  if (const auto c = chestAt(cell); !c || c != chestAt(b)) return std::nullopt;
+  if (const auto c = chestIn(st, cell); !c || c != chestIn(st, b)) return std::nullopt;
   if (const auto o = st.blockExtras.find(b); o != st.blockExtras.end())
     if (const int ox = o->second.pairDx, oz = o->second.pairDz; (ox || oz) && (ox != -dx || oz != -dz)) return std::nullopt;
   return b;
@@ -88,6 +103,27 @@ std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const 
   const auto b = st.position(*other);
   const auto w = toPlaced(b[0], b[1], b[2], st.size, p.transform);
   return Vec3i{p.origin.x + w.x, p.origin.y + w.y, p.origin.z + w.z};
+}
+
+std::optional<BlockExtra> unsaidChest(const McStructure &st, std::size_t cell) {
+  const auto own = chestIn(st, cell);
+  if (!own || st.blockExtras.count(cell)) return std::nullopt;
+  std::optional<BlockExtra> out;
+  const auto a = st.position(cell);
+  for (const int k : {1, -1}) {
+    const auto row = chestRow(own.front);
+    const int dx = row.x * k, dz = row.z * k, x = a[0] + dx, z = a[2] + dz;
+    if (x < 0 || z < 0 || x >= st.size.x || z >= st.size.z) continue;
+    const auto beside = st.index(x, a[1], z);
+    const auto it = st.blockExtras.find(beside);
+    if (it == st.blockExtras.end() || !it->second.nbt || chestIn(st, beside) != own) continue;
+    if (!out) out.emplace().nbt = std::make_shared<const std::string>();
+    if (it->second.pairDx != -dx || it->second.pairDz != -dz) continue;
+    out->pairDx = std::int8_t(dx), out->pairDz = std::int8_t(dz);
+    out->pairLead = !it->second.pairLead;
+    break;
+  }
+  return out;
 }
 
 int sideOf(int dx, int dz) { return dz < 0 ? 2 : dz > 0 ? 3 : dx < 0 ? 4 : dx > 0 ? 5 : 0; }

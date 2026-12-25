@@ -1743,7 +1743,7 @@ static void testBlockEntityData(const char *dir) {
     const auto &inner = *box.find("tag")->asCompound()->find("Items")->asList()->items[0]->asCompound();
     CHECK(*inner.find("Name")->asString() == "minecraft:iron_ingot" && inner.find("Slot")->asInt() == 26 &&
           inner.find("Count")->asInt() == 64);
-    CHECK(r2.tag->asCompound()->find("pairlead")->asInt() == 1);
+    CHECK(e2.pairLead && !r2.tag->asCompound()->find("pairlead"));
   }
   // Bedrock: kept as it is, without x, y, z and the pair's coordinates; the pair as an offset.
   {
@@ -1755,6 +1755,7 @@ static void testBlockEntityData(const char *dir) {
       w.intTag("pairx", 100);
       w.intTag("pairz", -21);
       w.byteTag("pairlead", 0);
+      w.byteTag("forceunpair", 1);
       w.beginList("Items", TagType::Compound);
       w.beginCompound({});
       w.byteTag("Slot", 5);
@@ -1773,7 +1774,7 @@ static void testBlockEntityData(const char *dir) {
     CHECK(e.slots.size() == 1 && e.slots[0].slot == 5 && e.slots[0].name == "Box" && e.slots[0].count == 7);
     const auto r = itemsOf(e);
     const auto &c = *r.tag->asCompound();
-    CHECK(!c.find("x") && !c.find("pairx") && c.find("pairlead") && c.find("Items") && c.find("id"));
+    CHECK(!c.find("x") && !c.find("pairx") && !c.find("pairlead") && !c.find("forceunpair") && !e.pairLead && c.find("Items") && c.find("id"));
     const auto arm = build([](nbt::Writer &w) { w.stringTag("id", "PistonArm"); });
     CHECK(!schematic::readBlockEntity(*arm.tag->asCompound()).nbt);
   }
@@ -1867,14 +1868,6 @@ void testPaletteIndex() {
     CHECK((spec && spec->name == "minecraft:oak_leaves" && std::get<std::int32_t>(spec->states.at("persistent_bit")) == 1));
     CHECK(!idx.specOf(999));
   }
-
-  // Another state of the same block: a bit that placing does not decide before a way it faces.
-  CHECK(idx.anotherState(200) == 201 && idx.anotherState(201) == 200);
-  CHECK(idx.anotherState(1) == 0 && idx.anotherState(999) == 0); // only one, none
-  idx.add("minecraft:bed", StateMap{{"direction", 0}, {"occupied_bit", 0}}, 400);
-  idx.add("minecraft:bed", StateMap{{"direction", 1}, {"occupied_bit", 0}}, 401);
-  idx.add("minecraft:bed", StateMap{{"direction", 0}, {"occupied_bit", 1}}, 402);
-  CHECK(idx.anotherState(400) == 402 && idx.anotherState(402) == 400 && idx.anotherState(401) == 400);
 
   idx.add("minecraft:rail", StateMap{{"rail_direction", 0}}, 300);
   idx.add("minecraft:golden_rail", StateMap{{"rail_direction", 1}, {"rail_data_bit", 0}}, 301);

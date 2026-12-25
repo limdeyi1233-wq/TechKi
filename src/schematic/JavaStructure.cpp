@@ -137,7 +137,7 @@ public:
           }
       }
     }
-    if (mChestPair.count(index) || stateInBlockEntity(java)) mJava.emplace(index, java);
+    if (stateInBlockEntity(java)) mJava.emplace(index, java);
     return index;
   }
 

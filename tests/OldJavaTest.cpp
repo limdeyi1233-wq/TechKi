@@ -225,14 +225,18 @@ void around() {
     const auto s = numbered({4, 1, 1}, {{0, 0, 0, 54, 2}, {1, 0, 0, 54, 2}, {3, 0, 0, 146, 2}});
     const auto &a = s.blockExtras.at(s.index(0, 0, 0)), &b = s.blockExtras.at(s.index(1, 0, 0));
     CHECK(a.pairDx == 1 && a.pairDz == 0 && b.pairDx == -1 && b.pairDz == 0);
-    CHECK(num(in(loaded(s, 0)), "pairlead") == 1 && num(in(loaded(s, 1)), "pairlead") == 0);
-    CHECK(!s.blockExtras.count(s.index(3, 0, 0)));
+    CHECK(a.nbt && b.nbt && a.pairLead && !b.pairLead);
+    const auto single = [](const McStructure &st, int x) { // and known to be one
+      const auto &e = st.blockExtras.at(st.index(x, 0, 0));
+      return e.nbt && !e.pairDx && !e.pairDz;
+    };
+    CHECK(single(s, 3));
     for (const int data : {4, 5}) { // whichever way they face, the northern one's slots come first
       const auto row = numbered({1, 1, 2}, {{0, 0, 0, 54, data}, {0, 0, 1, 54, data}});
-      CHECK(num(in(loaded(row, 0, 0, 0)), "pairlead") == 1 && num(in(loaded(row, 0, 0, 1)), "pairlead") == 0);
+      CHECK(row.blockExtras.at(row.index(0, 0, 0)).pairLead && !row.blockExtras.at(row.index(0, 0, 1)).pairLead);
     }
     const auto side = numbered({2, 1, 1}, {{0, 0, 0, 54, 5}, {1, 0, 0, 54, 5}}); // one behind the other
-    CHECK(side.blockExtras.empty());
+    CHECK(single(side, 0) && single(side, 1));
   }
   { // a door's halves, a tall plant's, a gate and a stem
     const auto s = numbered({5, 2, 3}, {{0, 0, 0, 64, 5},   {0, 1, 0, 64, 9},  {1, 0, 0, 175, 4}, {1, 1, 0, 175, 8},

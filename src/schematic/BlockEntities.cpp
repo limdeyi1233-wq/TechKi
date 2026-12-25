@@ -586,7 +586,8 @@ BlockExtra readBlockEntity(const Compound &c) {
   if (id != "MovingBlock" && (!piston || still)) {
     nbt::Writer w;
     for (const auto &[k, t] : c.entries) {
-      if (k == "x" || k == "y" || k == "z" || k == "pairx" || k == "pairz") continue;
+      if (k == "x" || k == "y" || k == "z") continue;
+      if (k == "pairx" || k == "pairz" || k == "pairlead" || k == "forceunpair") continue; // pairDx, pairDz, pairLead
       if ((box && k == "facing") || (head && (k == "Rotation" || k == "Rot"))) continue; // turned with the placement
       if (piston && (k == "AttachedBlocks" || k == "BreakBlocks")) continue;
       w.tag(k, *t);
@@ -726,7 +727,8 @@ bool stateInBlockEntity(const JavaBlock &java) {
   return n.ends_with("shulker_box") || n.ends_with("_bed") || n.ends_with("_banner") || n.starts_with("potted_") ||
          (isJavaHead(n) && n.find("wall_") == std::string_view::npos) ||
          (n == "note_block" && numberOf(propOf(java, "note"))) ||
-         ((n == "piston" || n == "sticky_piston") && propOf(java, "extended") == "true");
+         ((n == "piston" || n == "sticky_piston") && propOf(java, "extended") == "true") ||
+         (n.ends_with("chest") && !propOf(java, "type").empty()); // a half of a double one, or on its own
 }
 
 BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pairDx, int pairDz, bool lead,
@@ -839,7 +841,6 @@ BlockExtra readJavaBlockEntity(const Compound &c, const BlockSpec &block, int pa
     out.pairDx = std::int8_t(pairDx);
     out.pairDz = std::int8_t(pairDz);
     out.pairLead = lead;
-    w.byteTag("pairlead", lead ? 1 : 0);
   }
   // As the block says: without it the game takes a skeleton's.
   if ((b.ends_with("_head") || b.ends_with("_skull")) && (out.yaw || !w.bytes().empty())) w.byteTag("SkullType", -1);

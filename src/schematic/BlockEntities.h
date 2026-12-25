@@ -32,7 +32,8 @@ BlockExtra readJavaBlockEntity(const nbt::Compound &c, const BlockSpec &block, i
 
 /**
  * True when Bedrock keeps part of this Java state in the block entity: the way a shulker box or a head on the floor
- * faces, a note block's pitch, the plant in a pot, a piston that is out, the colour of beds and banners.
+ * faces, a note block's pitch, the plant in a pot, a piston that is out, the colour of beds and banners, whether a
+ * chest is half of a double one.
  */
 bool stateInBlockEntity(const JavaBlock &java);
 

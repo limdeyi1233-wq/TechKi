@@ -135,7 +135,8 @@ void javaStates() {
                           {"minecraft:chest[facing=north,type=right,waterlogged=false]"},
                           {"minecraft:red_bed[facing=north,occupied=false,part=foot]"},
                           {"minecraft:waxed_copper_chest[facing=south,type=right,waterlogged=false]"},
-                          {"minecraft:waxed_copper_chest[facing=south,type=left,waterlogged=false]"}});
+                          {"minecraft:waxed_copper_chest[facing=south,type=left,waterlogged=false]"},
+                          {"minecraft:trapped_chest[facing=south,type=single,waterlogged=false]"}});
   nbt::NamedRoot k;
   const auto extra = [&](int x) -> const BlockExtra & {
     static const BlockExtra kNone;
@@ -164,9 +165,10 @@ void javaStates() {
   CHECK(extra(10).empty());
   // A double chest saved without its block entities still joins.
   // Open, the right half's slots come first.
-  CHECK(extra(11).pairDx == 1 && extra(12).pairDx == -1 && num(loaded(s, 11, k), "pairlead") == 0 &&
-        num(loaded(s, 12, k), "pairlead") == 1 && !extra(11).pairLead && extra(12).pairLead);
+  CHECK(extra(11).pairDx == 1 && extra(12).pairDx == -1 && !extra(11).pairLead && extra(12).pairLead &&
+        !loaded(s, 12, k).find("pairlead"));
   CHECK(blockAt(s, 14).name == "minecraft:waxed_copper_chest" && extra(14).pairDx == 1 && extra(15).pairDx == -1);
+  CHECK(extra(16).nbt && !extra(16).pairDx && !extra(16).pairDz); // and one on its own is known to be
   CHECK(blockAt(s, 13).color == 14 && num(loaded(s, 13, k), "color") == 14);
   // The sapling and the azalea are needed too.
   int saplings = 0;

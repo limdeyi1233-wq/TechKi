@@ -103,6 +103,7 @@ constexpr std::uint32_t kContinueDestroyCode[] = {0xD10383FF, 0x6D0723E9, 0xA908
 
 constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
 constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
+constexpr int kFlagsTell = kFlagsPaste | 16; // the players are told even of the same block (as the game's chests do it)
 constexpr int kInventorySlots = 36, kHotbarSlots = 9;
 constexpr std::size_t kPlayerScan = 0x1800, kObjectScan = 0x1000;
 
@@ -311,6 +312,7 @@ struct PasteStatus {
   bool away = false; // the player is in another dimension: waits
   std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0, refused = 0;
   std::size_t filled = 0; // block entities loaded (chests' contents…)
+  std::size_t covered = 0; // of those there before, the ones with things in them, which the undo puts back
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
 std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
@@ -542,6 +544,12 @@ struct Server {
   std::shared_ptr<const std::vector<BlockData>> pasteData;
   std::vector<PlaceOp> pasteRetry;
   std::vector<PlaceOp> pasteFillLater; // the block is in, its block entity was not yet: tried once more
+  std::vector<PlaceOp> pasteNext;      // chests put off till the next tick (besideChanged)
+  struct HalfChest {
+    int x = 0, z = 0;  // where its other half was
+    bool lead = false; // whether this one led
+  };
+  std::unordered_map<std::uint64_t, HalfChest> pasteHalves; // of double chests one half of which the paste has covered
   std::size_t pasteCursor = 0;
   std::uint64_t pasteNextRetry = 0;
   void *pasteSource = nullptr;       // the dimension's BlockSource it goes into
@@ -549,22 +557,44 @@ struct Server {
   std::vector<PlaceOp> pasteRails; // set again at the end: rails placed later turn their neighbours
   int pasteFixPasses = 0;
   // Fences, panes, stairs, redstone dust: set anew at the end, when all their neighbours are in (refit).
-  std::vector<PlaceOp> pasteFitted;
+  struct Fitted {
+    PlaceOp op;
+    bool stood = false; // there already, not put in by the paste: the undo has to know
+  };
+  std::vector<Fitted> pasteFitted;
   std::array<int, 4> pasteBox{}; // of the paste: least and greatest x, least and greatest z
   std::size_t pasteFitCursor = 0;
+  std::vector<PlaceOp> pasteFilled; // got something into them: noted in the undo record at the end
+  // Chests on their way in (setChest, resetChest): till tick `at`, `now` stands where they go, with what goes into them.
+  struct ChestGoing {
+    PlaceOp op;
+    BlockData data;    // where its other half is, and what goes into it
+    bool load = false; // else nothing does
+    int flags = 0;
+    const void *source = nullptr; // the dimension's BlockSource
+    std::uintptr_t now = 0;
+    std::uint64_t at = 0;
+  };
+  std::vector<ChestGoing> chests;
+  std::unordered_set<std::uint64_t> chestsChanged; // the cells of those put in, turned or taken out in tick chestsTick
+  std::uint64_t chestsTick = 0;
   // undo: per paste, the blocks it changed as they were before, in the order it changed them
   struct Old {
     std::uintptr_t block;
     std::int32_t x, y, z;
-    bool extra;
+    std::uint32_t extra : 1, data : 31; // data: 1 + index of what it held; 0: nothing
   };
   struct UndoRecord {
     void *source = nullptr; // the dimension's BlockSource it was pasted in
     std::vector<Old> old;
+    std::vector<BlockData> data;
+    std::size_t bytes = 0; // of data and filled
+    std::unordered_map<std::uint64_t, std::uint64_t> filled; // cell -> what the paste has put into it (contentsSum)
     bool partial = false; // more than kUndoMax: only the first ones kept
   };
   std::vector<UndoRecord> undo; // oldest first
   bool undoing = false;         // the paste going on is an undo: nothing recorded
+  std::unordered_map<std::uint64_t, std::uint64_t> undoFilled; // then: UndoRecord::filled of what it undoes
   // tick stats
   std::int64_t statWall = 0, statCpu = 0, lastWall = 0, lastCpu = 0;
   int statTicks = 0;
@@ -598,9 +628,9 @@ struct Server {
   // tools
   std::uint64_t nextGuard = 0;
   int elytraWaits = 0; // looks in a row at which an elytra's durability could not be read yet
-  // container preview: the block actor last seen and its container subobject
-  std::uintptr_t viewActor = 0, viewType = 0, viewContainer = 0; // viewType: its vtable
-  std::uint64_t viewMap = 0; // the map viewContainer was looked up with
+  // block actors' classes (vtables) -> where their Container is (0: none, containerOf)
+  std::unordered_map<std::uintptr_t, std::uintptr_t> containerAt;
+  // container preview
   std::uintptr_t viewBlock = 0;
   std::string viewName;
   // player info
@@ -614,8 +644,12 @@ struct Server {
   // easy place: placed blocks to turn the structure's way, until a tick
   struct Fix {
     PlaceOp op;
-    std::uint64_t until = 0; // tick
+    std::uint64_t asked = 0; // tick; watched for two seconds
     std::uintptr_t seen = 0; // the block there when last looked
+    std::uint64_t there = 0; // a chest: the tick it was first seen there
+    std::uint64_t set = 0;   // the last tick it was changed
+    bool doubt = false;      // a chest its player may see joined with another one than it is (seenOtherwise)
+    std::uint64_t tell = 0;  // the tick at which the double chests beside it are told of again
     int sets = 0;
     BlockData data; // creative: loaded once the block is there
     bool filled = false;
@@ -659,8 +693,6 @@ struct Server {
   struct Hopper {
     HopperCount count;
     std::unordered_map<std::string, std::uint64_t> items;
-    std::uintptr_t actor = 0, container = 0;
-    std::uint64_t map = 0; // the map container was looked up with
     void *source = nullptr;
   };
   std::vector<Hopper> hoppers;
@@ -1078,6 +1110,7 @@ bool loadBlockData(void *src, int x, int y, int z, const BlockData &d) {
   if (d.paired) {
     w.intTag("pairx", d.pairX);
     w.intTag("pairz", d.pairZ);
+    w.byteTag("pairlead", d.lead);
   }
   const std::string bytes = w.finish();
   struct Input { // StringByteInput
@@ -1212,22 +1245,199 @@ bool readDataDiff(void *src, const schematic::PaletteIndex &pal, const schematic
 
 /**
  * Players are told what a block entity holds (a sign's text, a double chest's other half, the item in a frame) only
- * along with a change of its block: before what a block that is there already holds is loaded, it goes to another of its
- * states and back. Between its states the game does not take a block away, so nothing falls out of it. One with a single
- * state (a shulker box, a spawner) is emptied, taken off and set again. False when it did not come back.
+ * along with their block: this one, which is there already and gets something else into it, once more.
  */
-bool showAgain(void *src, const PlaceOp &op, const schematic::PaletteIndex *pal) {
-  if (!pal) return true;
-  PlaceOp other = op;
-  other.block = pal->anotherState(op.block);
-  if (!other.block) {
-    const auto air = pal->find(schematic::BlockSpec{"minecraft:air", {}});
-    BlockData nothing;
-    nothing.nbt = std::make_shared<const std::string>();
-    if (!air || !loadBlockData(src, op.x, op.y, op.z, nothing)) return true;
-    other.block = air->handle;
+void tellAgain(void *src, const PlaceOp &op) { setBlock(src, op, kFlagsTell); }
+
+/** Of the things in a container, to know them by later: what lies in which slot, how many, how named. 0: it is empty. */
+std::uint64_t contentsSum(const schematic::BlockExtra &e) {
+  if (e.items.empty()) return 0;
+  std::uint64_t h = 14695981039346656037ull;
+  const auto add = [&](std::string_view bytes) {
+    for (const unsigned char c : bytes) h = (h ^ c) * 1099511628211ull;
+    h = (h ^ 0x100) * 1099511628211ull; // where it ends
+  };
+  for (const auto &s : e.slots) add(std::to_string(s.slot)), add(s.id), add(std::to_string(s.count)), add(s.name);
+  for (const auto &[id, count] : e.items) add(id), add(std::to_string(count));
+  return h ? h : 1;
+}
+
+/** The block entity in op's cell, to be loaded there again; none: there is none, or it is not to be read. */
+std::optional<BlockData> heldAt(void *src, const PlaceOp &op, std::uint64_t *contents = nullptr) {
+  const auto e = blockEntityAt(src, {op.x, op.y, op.z});
+  if (!e) return std::nullopt;
+  if (contents) *contents = contentsSum(*e);
+  BlockData d;
+  d.nbt = e->nbt;
+  d.facing = e->facing;
+  d.yaw = e->yaw;
+  if (e->pairDx || e->pairDz) d.paired = true, d.lead = e->pairLead, d.pairX = op.x + e->pairDx, d.pairZ = op.z + e->pairDz;
+  return d ? std::optional(std::move(d)) : std::nullopt;
+}
+
+/** Takes the items out of the block entity in op's cell: as its block goes, the game throws them on the ground. */
+bool emptyOut(void *src, const PlaceOp &op) {
+  static const auto nothing = [] {
+    nbt::Writer w;
+    w.beginList("Items", nbt::TagType::Compound); // a chest keeps what it has when there is no list
+    w.endList();
+    return std::make_shared<const std::string>(w.bytes());
+  }();
+  BlockData d;
+  d.nbt = nothing;
+  return loadBlockData(src, op.x, op.y, op.z, d);
+}
+
+// ---- chests ----------------------------------------------------------------------------------------------
+// A chest joins one like it beside it only as it goes in, the first it finds (schematic/Chests.h); a mere turn joins
+// nothing. And players, who are told of a tick's changes chunk by chunk, let it join on their side in that order. So
+// beside one like it that is not its other half, it goes in turned aside, and is turned back a tick later (runChests).
+// Its other half then comes with what the one that leads holds: loaded with where that is, the two join in the next tick.
+
+schematic::Chest chestOfBlock(std::uintptr_t block, const schematic::PaletteIndex &pal) {
+  if (!schematic::chestKind(pal.nameOf(block))) return {};
+  const auto spec = pal.specOf(block);
+  return spec ? schematic::chestOf(*spec) : schematic::Chest{};
+}
+
+schematic::Chest chestAt(void *src, int x, int y, int z, const schematic::PaletteIndex &pal) {
+  PlaceOp at;
+  at.x = x, at.y = y, at.z = z;
+  return chestOfBlock(reinterpret_cast<std::uintptr_t>(getBlock(src, at)), pal);
+}
+
+/** Notes that the chest in op's cell is changed in this tick. */
+void chestChanged(const PlaceOp &op) {
+  if (S.chestsTick != S.ticks) S.chestsChanged.clear(), S.chestsTick = S.ticks;
+  S.chestsChanged.insert(packPos(op.x, op.y, op.z));
+}
+
+/**
+ * Of two beside each other in different chunks only one is changed in a tick: the players may hear of the later one
+ * first, and it would join the other as that was before.
+ */
+bool besideChanged(const PlaceOp &op) {
+  if (S.chestsTick != S.ticks) return false;
+  const auto changed = [&](int dx, int dz) {
+    const int x = op.x + dx, z = op.z + dz;
+    return (x >> 4 != op.x >> 4 || z >> 4 != op.z >> 4) && S.chestsChanged.count(packPos(x, op.y, z));
+  };
+  return changed(1, 0) || changed(-1, 0) || changed(0, 1) || changed(0, -1);
+}
+
+/** Which side of op its other half belongs on (schematic::sideOf); 0: it is a single one. */
+int halfSide(const PlaceOp &op, const BlockData &d) {
+  return d.paired ? schematic::sideOf(d.pairX - op.x, d.pairZ - op.z) : 0;
+}
+
+/** The chest `spec`, as it is or else turned, so that nothing beside op's cell joins it but the half on side `half`; 0: none. */
+std::uintptr_t joinsNone(void *src, const PlaceOp &op, const schematic::BlockSpec &spec, int half,
+                         const schematic::PaletteIndex &pal) {
+  const auto own = schematic::chestOf(spec);
+  for (const int front : {own.front, 2, 3, 4, 5}) {
+    auto chest = own;
+    chest.front = front;
+    const auto row = schematic::chestRow(front);
+    const auto other = [&](int k) {
+      return !(chest == own && half && schematic::sideOf(row.x * k, row.z * k) == half) &&
+             chestAt(src, op.x + row.x * k, op.y, op.z + row.z * k, pal) == chest;
+    };
+    if (other(1) || other(-1)) continue;
+    if (const auto m = pal.find(schematic::chestFacing(spec, front)); m && chestOfBlock(m->handle, pal) == chest) return m->handle;
   }
-  return !setBlock(src, other, kFlagsPaste) || setBlock(src, op, kFlagsPaste);
+  return 0;
+}
+
+/** Whether the chest in op's cell is joined with another than the half it belongs with. */
+bool joinedWrong(void *src, const PlaceOp &op, const BlockData &d, const schematic::PaletteIndex &pal) {
+  const auto chest = chestAt(src, op.x, op.y, op.z, pal);
+  if (!chest || slotsAt(src, {op.x, op.y, op.z}) != 2 * schematic::kChestSlots) return false;
+  if (!d.paired) return true;
+  if (chestAt(src, 2 * op.x - d.pairX, op.y, 2 * op.z - d.pairZ, pal) != chest) return false; // it can be with no other
+  const auto now = blockEntityAt(src, {op.x, op.y, op.z});
+  return now && (now->pairDx || now->pairDz) && schematic::sideOf(now->pairDx, now->pairDz) != halfSide(op, d);
+}
+
+/** Loads what goes into op's chest, d, into what stands there till it is turned: nothing gets lost if that is all that comes. */
+void loadAside(void *src, const PlaceOp &op, BlockData d) {
+  d.paired = false;
+  loadBlockData(src, op.x, op.y, op.z, d);
+}
+
+/** Where the two halves of op's double chest stand, each still alone: has them join. */
+void joinHalves(void *src, const PlaceOp &op, const BlockData &d, const schematic::PaletteIndex &pal) {
+  if (!d.paired) return;
+  PlaceOp other = op;
+  other.x = d.pairX, other.z = d.pairZ;
+  const auto alone = [&](const PlaceOp &at) { return slotsAt(src, {at.x, at.y, at.z}) == schematic::kChestSlots; };
+  const auto chest = chestAt(src, op.x, op.y, op.z, pal);
+  if (!chest || chestAt(src, other.x, other.y, other.z, pal) != chest || !alone(op) || !alone(other)) return;
+  const auto &first = d.lead ? op : other, &second = d.lead ? other : op;
+  auto held = heldAt(src, first);
+  if (!held) return;
+  held->paired = held->lead = true;
+  held->pairX = second.x, held->pairZ = second.z;
+  loadBlockData(src, first.x, first.y, first.z, *held);
+}
+
+/**
+ * Takes a chest out that is joined with the wrong one, and puts it in again (runChests): op, with d or, if not `load`, with
+ * what it holds now. Another kind of chest stands there for a tick: one that is only turned stays joined, on the players'
+ * side too; and water in its cell stays.
+ */
+bool resetChest(void *src, const PlaceOp &op, const BlockData &d, bool load, int flags, const schematic::PaletteIndex &pal) {
+  const auto held = heldAt(src, op);
+  const bool plain = schematic::chestKind(pal.nameOf(op.block)) == 1;
+  const auto kind = pal.find(schematic::BlockSpec{plain ? "minecraft:trapped_chest" : "minecraft:chest", {}});
+  const auto spec = kind ? pal.specOf(kind->handle) : std::nullopt;
+  PlaceOp now = op;
+  now.block = spec ? joinsNone(src, op, *spec, 0, pal) : 0;
+  if (!held || !now.block || !emptyOut(src, op)) return false;
+  if (!setBlock(src, now, kFlagsPaste)) return loadBlockData(src, op.x, op.y, op.z, *held), false;
+  chestChanged(op);
+  auto data = d;
+  if (!load) data.nbt = held->nbt;
+  loadAside(src, op, data);
+  S.chests.push_back({op, std::move(data), true, flags, src, now.block, S.ticks + 1});
+  return true;
+}
+
+enum class ChestSet { No, Done, Later };
+
+/** setBlock for a chest whose other half is known (d), not besideChanged. Later: runChests sees to the rest, and loads d if `load`. */
+ChestSet setChest(void *src, const PlaceOp &op, const BlockData &d, bool load, int flags, const schematic::PaletteIndex &pal) {
+  PlaceOp now = op;
+  if (pal.nameOf(reinterpret_cast<std::uintptr_t>(getBlock(src, op))) == pal.nameOf(op.block)) { // only turned: joins nothing
+    if (slotsAt(src, {op.x, op.y, op.z}) == 2 * schematic::kChestSlots && resetChest(src, op, d, load, flags, pal)) return ChestSet::Later;
+  } else if (const auto spec = pal.specOf(op.block)) {
+    if (const auto aside = joinsNone(src, op, *spec, halfSide(op, d), pal)) now.block = aside; // none: as the game has it
+  }
+  if (!setBlock(src, now, flags)) return ChestSet::No;
+  chestChanged(op);
+  if (now.block == op.block) return ChestSet::Done;
+  if (load) loadAside(src, op, d);
+  S.chests.push_back({op, d, load, flags, src, now.block, S.ticks + 1});
+  return ChestSet::Later;
+}
+
+/** The chests set aside a tick ago: as they are to stand, with what they hold, joined with their other half. */
+void runChests(void *src, const schematic::PaletteIndex &pal) {
+  for (auto &c : std::exchange(S.chests, {})) {
+    const bool here = c.source == src && (!gCode.chunks || virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, c.op.x >> 4, c.op.z >> 4));
+    if (!here || S.ticks < c.at || besideChanged(c.op)) {
+      if (here) c.at = std::max(c.at, S.ticks + 1);
+      S.chests.push_back(std::move(c));
+      continue;
+    }
+    if (reinterpret_cast<std::uintptr_t>(getBlock(src, c.op)) != c.now) continue; // someone was quicker
+    const bool other = pal.nameOf(c.now) != pal.nameOf(c.op.block);
+    if (other && c.load) emptyOut(src, c.op); // else its things fall out as it goes
+    const auto set = setChest(src, c.op, c.data, c.load, c.flags, pal);
+    if (set == ChestSet::No && other && c.load) loadAside(src, c.op, c.data);
+    if (set != ChestSet::Done) continue;
+    if (c.load) loadBlockData(src, c.op.x, c.op.y, c.op.z, c.data);
+    joinHalves(src, c.op, c.data, pal);
+  }
 }
 
 bool isOneOf(const std::unordered_set<std::uintptr_t> *handles, std::uintptr_t block) {
@@ -1267,18 +1477,26 @@ void refit(void *src, const PlaceOp &op, std::uintptr_t air, const std::unordere
 }
 
 constexpr std::size_t kUndoMax = 2000000; // blocks kept for undo, all pastes together (24 bytes each)
+constexpr std::size_t kUndoHeld = 64 << 20; // bytes of what they held
 
-std::size_t undoBlocks() {
-  std::size_t n = 0;
-  for (const auto &r : S.undo) n += r.old.size();
-  return n;
+/** Room for one more in the newest undo record: older pastes go first. */
+bool undoRoom() {
+  const auto full = [] {
+    std::size_t blocks = 0, bytes = 0;
+    for (const auto &r : S.undo) blocks += r.old.size(), bytes += r.bytes;
+    return blocks >= kUndoMax || bytes >= kUndoHeld;
+  };
+  while (S.undo.size() > 1 && full()) S.undo.erase(S.undo.begin());
+  return !S.undo.empty() && !full();
 }
 
 /** The newest undo record as ops putting the old blocks back, newest change first; dropped from the records. */
-std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src) {
+std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src, std::shared_ptr<const std::vector<BlockData>> &data) {
   if (S.undo.empty() || S.undo.back().source != src) return nullptr;
   auto rec = std::move(S.undo.back());
   S.undo.pop_back();
+  S.undoFilled = std::move(rec.filled);
+  data = std::make_shared<const std::vector<BlockData>>(std::move(rec.data));
   std::vector<PlaceOp> ops;
   ops.reserve(rec.old.size());
   for (auto it = rec.old.rbegin(); it != rec.old.rend(); ++it) {
@@ -1288,6 +1506,7 @@ std::shared_ptr<const std::vector<PlaceOp>> takeUndo(void *src) {
     op.z = it->z;
     op.block = it->block;
     op.extra = it->extra;
+    op.data = it->data;
     ops.push_back(op);
   }
   return std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
@@ -1297,22 +1516,42 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
               const std::shared_ptr<const std::vector<BlockData>> &data, std::uint64_t gen, bool stop, bool undo,
               const std::unordered_set<std::uintptr_t> *rails, const std::unordered_set<std::uintptr_t> *fitted,
               const schematic::PaletteIndex *pal) {
+  // What the paste has filled holds now: at the undo, what still holds that goes with it, and what does not has got
+  // things of the player's into it, which fall out as from any block taken away. True: all is noted.
+  const auto noteFilled = [src](Clock::time_point until) {
+    for (; !S.pasteFilled.empty() && !S.undo.empty(); S.pasteFilled.pop_back()) {
+      if (Clock::now() > until) return false;
+      const auto &op = S.pasteFilled.back();
+      const auto e = blockEntityAt(src, {op.x, op.y, op.z});
+      auto &rec = S.undo.back();
+      if (const auto sum = e ? contentsSum(*e) : 0; sum && rec.bytes < kUndoHeld) rec.filled[packPos(op.x, op.y, op.z)] = sum, rec.bytes += 48;
+    }
+    return true;
+  };
+  const auto turning = [src](std::uint64_t after) { // chests set aside, to be turned back in a tick later than that
+    return std::any_of(S.chests.begin(), S.chests.end(), [&](const auto &c) { return c.source == src && c.at > after; });
+  };
   if (gen != S.pasteGen) {
     if (undo && !src) return; // the list is built from the records of this dimension: wait for it
+    if (src && !stop && turning(S.ticks)) return; // the last one's chests first
+    if (src && src == S.pasteSource) noteFilled(Clock::now() + std::chrono::milliseconds(50));
     S.pasteGen = gen;
     S.undoing = undo;
-    if (undo) ops = takeUndo(src);
+    S.pasteData = undo ? nullptr : data;
+    if (undo) ops = takeUndo(src, S.pasteData);
     else if (ops && !ops->empty()) {
-      S.undo.push_back({src, {}, false});
+      S.undo.emplace_back().source = src;
       if (S.undo.size() > 20) S.undo.erase(S.undo.begin());
     }
     S.pasteOps = ops;
-    S.pasteData = undo ? nullptr : data;
     S.pasteFillLater.clear();
+    S.pasteNext.clear();
+    S.pasteHalves.clear();
     S.pasteRails.clear();
     S.pasteFixPasses = 0;
     S.pasteFitted.clear();
     S.pasteFitCursor = 0;
+    S.pasteFilled.clear();
     S.pasteBox = {INT_MAX, INT_MIN, INT_MAX, INT_MIN};
     if (ops)
       for (const auto &op : *ops) {
@@ -1327,7 +1566,8 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
     S.paste.total = ops ? ops->size() : 0;
     S.paste.undo = undo;
   }
-  if (stop) S.paste.active = false;
+  if (stop && std::exchange(S.paste.active, false) && src && src == S.pasteSource)
+    noteFilled(Clock::now() + std::chrono::milliseconds(50));
   if (!S.paste.active || !S.pasteOps || !src) return;
   S.paste.away = src != S.pasteSource;
   if (S.paste.away) return;
@@ -1340,24 +1580,31 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
   const auto dataOf = [](const PlaceOp &op) -> const BlockData * {
     return op.data && S.pasteData && op.data <= S.pasteData->size() ? &(*S.pasteData)[op.data - 1] : nullptr;
   };
+  const auto filled = [](const PlaceOp &op) {
+    S.paste.filled++;
+    if (!S.undoing) S.pasteFilled.push_back(op);
+  };
   auto fill = [&](const PlaceOp &op, bool again) {
     const auto *d = dataOf(op);
     if (!d) return;
-    if (loadBlockData(src, op.x, op.y, op.z, *d)) S.paste.filled++;
+    if (loadBlockData(src, op.x, op.y, op.z, *d)) filled(op);
     else if (again) S.pasteFillLater.push_back(op);
   };
   for (const auto &op : std::exchange(S.pasteFillLater, {})) {
-    if (getBlock(src, op) == reinterpret_cast<const void *>(op.block)) showAgain(src, op, pal);
+    if (getBlock(src, op) == reinterpret_cast<const void *>(op.block)) tellAgain(src, op);
     fill(op, false);
   }
   const auto airBlock = pal ? pal->find(schematic::BlockSpec{"minecraft:air", {}}) : std::nullopt;
   const std::uintptr_t air = airBlock ? airBlock->handle : 0;
-  const auto remember = [](const PlaceOp &op, std::uintptr_t old) { // for the undo
+  const auto remember = [](const PlaceOp &op, std::uintptr_t old, const std::optional<BlockData> &held = {}) { // for the undo
     if (S.undoing || !old || S.undo.empty()) return;
-    while (S.undo.size() > 1 && undoBlocks() >= kUndoMax) S.undo.erase(S.undo.begin()); // older pastes go first
     auto &rec = S.undo.back();
-    if (rec.old.size() < kUndoMax) rec.old.push_back({old, op.x, op.y, op.z, op.extra});
-    else rec.partial = true;
+    if (!undoRoom()) {
+      rec.partial = true;
+      return;
+    }
+    if (held) rec.data.push_back(*held), rec.bytes += sizeof(BlockData) + (held->nbt ? held->nbt->size() : 0);
+    rec.old.push_back({old, op.x, op.y, op.z, op.extra, held ? std::uint32_t(rec.data.size()) : 0});
   };
   // The second layer of a block's cell: what it holds (the water in a stair), 0 for nothing. LevelChunk::setBlock leaves
   // it, moves water the block goes into there, and lets it out into the first layer where air comes in.
@@ -1380,7 +1627,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       PlaceOp out;
       out.x = op.x + dx, out.y = op.y, out.z = op.z + dz;
       out.block = reinterpret_cast<std::uintptr_t>(getBlock(src, out));
-      if (isOneOf(fitted, out.block)) S.pasteFitted.push_back(out);
+      if (isOneOf(fitted, out.block)) S.pasteFitted.push_back({out, true});
     };
     if (op.x == S.pasteBox[0]) beside(-1, 0);
     if (op.x == S.pasteBox[1]) beside(1, 0);
@@ -1394,59 +1641,109 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       S.pasteRetry.push_back(op);
   };
   const auto &list = *S.pasteOps;
-  for (int n = 0; S.pasteCursor < list.size() && n < 4096; n++) {
-    if ((n & 63) == 63 && Clock::now() > deadline) break;
-    const auto &op = list[S.pasteCursor++];
+  bool slow = false; // a block entity was read or loaded: look at the clock
+  const auto next = std::exchange(S.pasteNext, {});
+  std::size_t nextDone = 0;
+  for (int n = 0; (nextDone < next.size() || S.pasteCursor < list.size()) && n < 4096; n++) {
+    if ((std::exchange(slow, false) || (n & 63) == 63) && Clock::now() > deadline) break;
+    const auto &op = nextDone < next.size() ? next[nextDone++] : list[S.pasteCursor++];
     if (!S.undoing && !blockExists(op)) continue;
     if (op.y < minY || op.y >= maxY) {
       S.paste.outside++;
       continue;
     }
-    const auto held = second(op);
-    const bool dried = held.block && !op.wet && dry(held);
-    if (dried) remember(held, held.block);
-    const void *before = getBlock(src, op);
-    if (before == reinterpret_cast<const void *>(op.block)) {
-      (dried ? S.paste.placed : S.paste.same)++;
-      if (dataOf(op) && !showAgain(src, op, pal)) {
-        retry(op);
-        continue;
-      }
-      fill(op, true);
-      if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
+    const auto *data = dataOf(op);
+    const bool chest = data && pal && gCode.save && !op.extra && schematic::chestKind(pal->nameOf(op.block));
+    if (chest && besideChanged(op)) {
+      S.pasteNext.push_back(op);
       continue;
     }
-    if (setBlock(src, op, op.update ? kFlagsPrint : kFlagsPaste)) {
+    const auto water = second(op);
+    const bool dried = water.block && !op.wet && dry(water);
+    if (dried) remember(water, water.block);
+    const auto before = reinterpret_cast<std::uintptr_t>(getBlock(src, op));
+    bool same = before == op.block;
+    std::uint64_t contents = 0;
+    auto held = !op.extra && before != air && (!same || data) ? heldAt(src, op, &contents) : std::nullopt;
+    const auto isIn = [&, at = packPos(op.x, op.y, op.z)](const auto &list) {
+      const auto it = list.find(at);
+      return it != list.end() && it->second == contents;
+    };
+    if (held && !S.undoing) { // a double chest: its second half is alone by the time it is looked at
+      if (const auto it = S.pasteHalves.find(packPos(op.x, op.y, op.z)); it != S.pasteHalves.end())
+        held->paired = true, held->lead = it->second.lead, held->pairX = it->second.x, held->pairZ = it->second.z;
+      else if (held->paired)
+        S.pasteHalves[packPos(held->pairX, op.y, held->pairZ)] = {op.x, op.z, !held->lead};
+    }
+    slow = held || data;
+    const bool others = S.undoing && contents && !isIn(S.undoFilled); // things put into it since: they fall out
+    if (contents && !S.undoing && std::none_of(S.undo.begin(), S.undo.end(), [&](const auto &r) { return isIn(r.filled); }) && undoRoom())
+      S.paste.covered++;
+    if (others && air && data && pal && pal->nameOf(before) == pal->nameOf(op.block)) { // it would not go, only turn
+      PlaceOp gone = op;
+      gone.block = air;
+      if (setBlock(src, gone, kFlagsPaste)) same = false;
+    }
+    if (same) {
+      (dried ? S.paste.placed : S.paste.same)++;
+      if (data) {
+        if (held) remember(op, before, held);
+        if (chest && joinedWrong(src, op, *data, *pal) && setChest(src, op, *data, true, kFlagsPaste, *pal) == ChestSet::Later) {
+          filled(op);
+          continue;
+        }
+        tellAgain(src, op);
+        fill(op, true);
+        if (chest) joinHalves(src, op, *data, *pal);
+      }
+      if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back({op, true});
+      continue;
+    }
+    // What the undo puts back need not lie about as well, nor what the paste brought.
+    const bool emptied = contents && !others && (S.undoing || undoRoom()) && emptyOut(src, op);
+    const int flags = op.update ? kFlagsPrint : kFlagsPaste;
+    const auto set = chest ? setChest(src, op, *data, true, flags, *pal) : setBlock(src, op, flags) ? ChestSet::Done : ChestSet::No;
+    if (set == ChestSet::No && emptied) loadBlockData(src, op.x, op.y, op.z, *held);
+    if (set != ChestSet::No) {
       S.paste.placed++;
-      if (held.block && !dried) remember(held, held.block); // before the block: the undo goes backwards, and dries it too
-      remember(op, reinterpret_cast<std::uintptr_t>(before));
+      if (water.block && !dried) remember(water, water.block); // before the block: the undo goes backwards, and dries it too
+      remember(op, before, held);
       if (!op.wet)
         if (const auto moved = second(op); moved.block) dry(moved); // the water the block went into
-      fill(op, true);
+      if (set == ChestSet::Done) fill(op, true);
+      else filled(op);
+      if (set == ChestSet::Done && chest) joinHalves(src, op, *data, *pal); // one that was only turned joined nothing
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
-      if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back(op);
+      if (!op.extra && isOneOf(fitted, op.block)) S.pasteFitted.push_back({op, false});
       fitOutside(op);
     } else if (op.extra) {
       S.paste.same++; // water cannot be set there: not tried again
-    } else if (isOneOf(fitted, op.block) && isOneOf(fitted, reinterpret_cast<std::uintptr_t>(before)) && pal &&
-               pal->nameOf(op.block) == pal->nameOf(reinterpret_cast<std::uintptr_t>(before))) {
+    } else if (isOneOf(fitted, op.block) && isOneOf(fitted, before) && pal && pal->nameOf(op.block) == pal->nameOf(before)) {
       S.paste.same++; // fitted to the blocks around it, the stair came out as it was
-      S.pasteFitted.push_back(op);
+      S.pasteFitted.push_back({op, true});
     } else {
       retry(op);
     }
   }
-  if (S.pasteCursor >= list.size()) {
+  S.pasteNext.insert(S.pasteNext.end(), next.begin() + std::ptrdiff_t(nextDone), next.end());
+  if (S.pasteCursor >= list.size() && S.pasteNext.empty()) {
     if (S.pasteRetry.empty() && S.pasteFitCursor < S.pasteFitted.size()) {
       if (!air) return; // the block list is being read
-      for (int n = 0; S.pasteFitCursor < S.pasteFitted.size() && ((n & 63) != 63 || Clock::now() <= deadline); n++)
-        refit(src, S.pasteFitted[S.pasteFitCursor++], air, fitted, *pal);
+      for (int n = 0; S.pasteFitCursor < S.pasteFitted.size() && ((n & 63) != 63 || Clock::now() <= deadline); n++) {
+        const auto &[op, stood] = S.pasteFitted[S.pasteFitCursor++];
+        const auto was = reinterpret_cast<std::uintptr_t>(getBlock(src, op));
+        const auto water = second(op);
+        refit(src, op, air, fitted, *pal);
+        if (!stood || reinterpret_cast<std::uintptr_t>(getBlock(src, op)) == was) continue;
+        if (water.block) remember(water, water.block);
+        remember(op, was);
+      }
     } else if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
       for (const auto &op : S.pasteRails) fixRail(src, op, rails, kFlagsPaste);
       S.pasteFixPasses++;
     } else if (S.pasteRetry.empty() && S.pasteFillLater.empty()) {
-      S.paste.active = false;
-      S.paste.finished = true;
+      S.paste.active = turning(0) || !noteFilled(deadline); // the last chests are turned back in the next tick
+      S.paste.finished = !S.paste.active;
     } else if (S.ticks >= S.pasteNextRetry) { // try the rest again every two seconds
       S.pasteOps = std::make_shared<const std::vector<PlaceOp>>(std::move(S.pasteRetry));
       S.pasteRetry.clear();
@@ -1454,7 +1751,7 @@ void runPaste(void *src, std::shared_ptr<const std::vector<PlaceOp>> ops,
       S.pasteNextRetry = S.ticks + 40;
     }
   }
-  S.paste.waiting = S.pasteRetry.size() + (S.pasteOps ? S.pasteOps->size() - S.pasteCursor : 0);
+  S.paste.waiting = S.pasteRetry.size() + S.pasteNext.size() + (S.pasteOps ? S.pasteOps->size() - S.pasteCursor : 0);
 }
 
 /** Index of a slot holding item (at least n), preferring the hand, then the hotbar; plain: with no data of its own. */
@@ -1489,31 +1786,6 @@ std::shared_ptr<const std::string> colorData(std::string_view item) {
   else if (id == "minecraft:banner") w.intTag("Base", number);
   else return nullptr;
   return std::make_shared<const std::string>(w.bytes());
-}
-
-/** The game joins a chest with one beside it as it goes in: whether that would be the wrong one now (schematic/Chests.h). */
-bool joinsWrongChest(void *src, const PrintOp &op, const std::unordered_set<std::uintptr_t> &replaceable) {
-  if (!op.chests || !S.palette) return false;
-  const auto chestOf = [&](std::uintptr_t block) {
-    if (!schematic::chestKind(S.palette->nameOf(block))) return schematic::Chest{};
-    const auto spec = S.palette->specOf(block);
-    return spec ? schematic::chestOf(*spec) : schematic::Chest{};
-  };
-  const auto chest = chestOf(op.place.block);
-  if (!chest) return false;
-  const auto row = schematic::chestRow(chest.front);
-  return schematic::chestWaits([&](int k) {
-    schematic::ChestSpot s;
-    const int i = k + schematic::kChestSees;
-    if (i < 0 || i > 2 * schematic::kChestSees) return s;
-    PlaceOp at = op.place;
-    at.x += row.x * k, at.z += row.z * k;
-    const auto there = reinterpret_cast<std::uintptr_t>(getBlock(src, at));
-    s.stands = chestOf(there) == chest;
-    s.half = op.chests->half[i];
-    s.asked = !s.stands && (op.chests->asked >> i & 1) && replaceable.count(there);
-    return s;
-  });
 }
 
 void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &plan, int rate,
@@ -1571,9 +1843,13 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
           return !replaceable->count(reinterpret_cast<std::uintptr_t>(getBlock(src, at)));
         }))
       continue;
-    if (joinsWrongChest(src, op, *replaceable)) continue; // the one beside it gets its own half first
     if (S.placedAt.size() > 4096) std::erase_if(S.placedAt, [](const auto &kv) { return kv.second.over(S.ticks); });
-    const bool placed = setBlock(src, op.place, kFlagsPrint);
+    BlockData data = op.data, companionData = op.companionData;
+    const bool chest = data.nbt && !op.place.extra && S.palette && gCode.save && schematic::chestKind(S.palette->nameOf(op.place.block));
+    if (chest && besideChanged(op.place)) continue; // in the next tick
+    const auto set = chest ? setChest(src, op.place, data, free, kFlagsPrint, *S.palette)
+                     : setBlock(src, op.place, kFlagsPrint) ? ChestSet::Done : ChestSet::No;
+    const bool placed = set != ChestSet::No;
     if (placed || op.place.extra) S.placedAt[cell].again(S.ticks); // water the game refuses: try again later
     if (op.place.extra) // water into a block: read back whether the game kept it
       (placed && getBlock(src, op.place) == reinterpret_cast<const void *>(op.place.block) ? gWaterSet : gWaterRefused)++;
@@ -1600,7 +1876,6 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     }
     printed++;
     S.printBudget -= 1;
-    BlockData data = op.data, companionData = op.companionData;
     if (!free) { // survival: the new, empty box is only turned; beds and banners have the colour of the item
       if (!data.onlyTurns()) {
         data = {};
@@ -1609,7 +1884,7 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       companionData = {};
       if (const auto color = colorData(op.item)) data.nbt = companionData.nbt = color;
     }
-    if (data && !op.place.extra) loadBlockData(src, op.place.x, op.place.y, op.place.z, data);
+    if (data && !op.place.extra && set == ChestSet::Done) loadBlockData(src, op.place.x, op.place.y, op.place.z, data);
     if (op.hasCompanion) {
       const auto *there = getBlock(src, op.companion);
       if (blockExists(op.companion) && replaceable->count(reinterpret_cast<std::uintptr_t>(there)) &&
@@ -2324,20 +2599,29 @@ void runAutoElytra(int threshold) {
 
 // ---- container preview ----------------------------------------------------------------------------------------
 
-/** The Container inside a block actor (a base class at some offset), or 0. */
+/**
+ * The Container inside a block actor just had from the game (a base class at some offset), or 0. The block actor may lie in
+ * memory mapped since the map was read, so the first of its class is copied by the kernel; in all others it is there too.
+ */
 std::uintptr_t containerOf(std::uintptr_t actor) {
-  if (!heapPtr(actor) || !S.map.readable(actor, 8)) return 0;
+  if (!heapPtr(actor) || !gCode.containerInit) return 0;
   const auto primary = rd(actor);
-  if (!S.map.readable(primary - 16, 16)) return 0;
+  if (const auto it = S.containerAt.find(primary); it != S.containerAt.end()) return it->second ? actor + it->second : 0;
+  if (primary < gCode.moduleLo + 16 || primary >= gCode.moduleHi || !S.map.readable(primary - 16, 16)) return 0;
   const auto type = rd(primary - 8);
-  for (std::size_t o = 8; o < 0x400; o += 8) {
-    if (!S.map.readable(actor + o, 8)) return 0;
-    const auto v = rd(actor + o);
+  std::array<std::uintptr_t, 0x400 / 8> words{};
+  std::size_t have = (0x1000 - (actor & 0xFFF)) / 8; // to the end of its page; the rest only if there is more
+  have = copyMemory(words.data(), actor, sizeof(words)) ? words.size() : std::min(have, words.size());
+  if (have < words.size() && !copyMemory(words.data(), actor, have * 8)) return 0;
+  std::uintptr_t at = 0;
+  for (std::size_t i = 1; i < have && !at; i++) {
+    const auto v = words[i];
     if (v < gCode.moduleLo + 16 || v >= gCode.moduleHi || (v & 7) || !S.map.readable(v - 16, 16 + 8 * (kSlotContainerSize + 1))) continue;
-    if (rd(v - 8) != type || std::int64_t(rd(v - 16)) != -std::int64_t(o)) continue; // a base of this object
-    if (slotOf(v, kSlotContainerInit) == gCode.containerInit) return actor + o;
+    if (rd(v - 8) != type || std::int64_t(rd(v - 16)) != -std::int64_t(i * 8)) continue; // a base of this object
+    if (slotOf(v, kSlotContainerInit) == gCode.containerInit) at = i * 8;
   }
-  return 0;
+  S.containerAt.emplace(primary, at);
+  return at ? actor + at : 0;
 }
 
 /** The first block along the crosshair within reach that is not in see (air, grass, water…): not through walls. */
@@ -2369,21 +2653,12 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
   if (!looked) return;
   const auto [hit, hitBlock] = *looked;
   const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &hit));
-  if (!actor) return;
-  const bool other = actor != S.viewActor || rd(actor) != S.viewType; // another one may come to the address of one gone
-  if (other || (!S.viewContainer && S.viewMap != S.map.generation())) {
-    S.viewActor = actor;
-    S.viewType = rd(actor);
-    S.viewMap = S.map.generation();
-    S.viewContainer = containerOf(actor);
-    if (!S.viewContainer && other) requestMap(); // maybe in memory mapped since the map was read: again with a newer one
-  }
-  if (!S.viewContainer) return;
+  const auto *container = reinterpret_cast<const void *>(containerOf(actor));
+  if (!container) return;
   if (reinterpret_cast<std::uintptr_t>(hitBlock) != S.viewBlock) {
     S.viewBlock = reinterpret_cast<std::uintptr_t>(hitBlock);
     S.viewName = pal ? pal->nameOf(S.viewBlock) : "";
   }
-  const auto *container = reinterpret_cast<const void *>(S.viewContainer);
   const int size = std::clamp(virtualFn<ContainerSizeFn>(container, kSlotContainerSize)(container), 0, 64);
   view.valid = true;
   view.block = S.viewName;
@@ -2975,17 +3250,11 @@ void runHoppers(void *src, const schematic::PaletteIndex *pal) {
     const auto block = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
     if (pal && block && pal->nameOf(block) == "minecraft:hopper") {
       const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &pos));
-      const bool other = actor != h.actor;
-      if (heapPtr(actor) && (other || (!h.container && h.map != S.map.generation()))) {
-        h.actor = actor;
-        h.map = S.map.generation();
-        h.container = containerOf(actor);
-        if (!h.container && other) requestMap();
-      }
-      if (heapPtr(actor) && h.container && slotOf(rd(h.container), kSlotRemoveItem) == gCode.removeItem) {
+      const auto inside = containerOf(actor);
+      if (inside && slotOf(rd(inside), kSlotRemoveItem) == gCode.removeItem) {
         c.found = true;
         c.ticks++;
-        auto *container = reinterpret_cast<void *>(h.container);
+        auto *container = reinterpret_cast<void *>(inside);
         const int size = std::clamp(virtualFn<ContainerSizeFn>(container, kSlotContainerSize)(container), 0, 5);
         for (int i = 0; i < size; i++) {
           const auto stack = reinterpret_cast<std::uintptr_t>(virtualFn<ContainerItemFn>(container, kSlotContainerItem)(container, i));
@@ -3021,8 +3290,13 @@ void forgetWorld() {
   S.pasteData = nullptr;
   S.pasteRetry.clear();
   S.pasteFillLater.clear();
+  S.pasteNext.clear();
+  S.pasteHalves.clear();
   S.pasteRails.clear();
   S.pasteFitted.clear();
+  S.pasteFilled.clear();
+  S.undoFilled.clear();
+  S.chests.clear();
   S.fixes.clear();
   S.hoppers.clear();
   S.placedAt.clear();
@@ -3030,7 +3304,7 @@ void forgetWorld() {
   S.comparators.clear();
   S.comparatorsShown = false;
   S.noSuchItem.clear(); // this world may have other add-ons
-  S.viewActor = S.viewContainer = S.viewBlock = 0;
+  S.viewBlock = 0;
   S.digging = {};
   S.errorScan = nullptr; // begun again
   if (S.save.active) endSave("换了世界，没保存");
@@ -3057,6 +3331,41 @@ void forgetWorld() {
   gReplaceable = gRails = gFitted = nullptr;
 }
 
+/** Has the players hear once more which of the double chests beside op's cell belong together: the half that leads says it. */
+void tellPairsBeside(void *src, const PlaceOp &op) {
+  for (const auto &[dx, dz] : {std::pair{1, 0}, std::pair{-1, 0}, std::pair{0, 1}, std::pair{0, -1}}) {
+    PlaceOp at;
+    at.x = op.x + dx, at.y = op.y, at.z = op.z + dz;
+    if (slotsAt(src, {at.x, at.y, at.z}) != 2 * schematic::kChestSlots) continue;
+    const auto e = blockEntityAt(src, {at.x, at.y, at.z});
+    if (!e) continue;
+    if (!e->pairLead) at.x += e->pairDx, at.z += e->pairDz;
+    at.block = reinterpret_cast<std::uintptr_t>(getBlock(src, at));
+    tellAgain(src, at);
+  }
+}
+
+constexpr std::uint64_t kFixTicks = 40, kSettled = 10;
+
+/**
+ * The player who puts a chest down sees it join one beside it at once, by what stands there on their side: when one of
+ * those was turned here a moment before, they had not heard of it yet. And other players hear only how things are at the
+ * end of a tick, and of two that went in in the same one on both sides of a chunk border maybe the other way round.
+ */
+bool seenOtherwise(void *src, const Server::Fix &f, const schematic::PaletteIndex &pal) {
+  const auto itsHalf = [&](int x, int z) { return f.data.paired && x == f.data.pairX && z == f.data.pairZ; };
+  const int kind = schematic::chestKind(pal.nameOf(f.op.block));
+  const auto other = [&](int dx, int dz) { // one it does not belong with
+    return !itsHalf(f.op.x + dx, f.op.z + dz) && chestAt(src, f.op.x + dx, f.op.y, f.op.z + dz, pal).kind == kind;
+  };
+  const auto changed = [&](const Server::Fix &g) {
+    if (g.op.y != f.op.y || std::abs(g.op.x - f.op.x) + std::abs(g.op.z - f.op.z) != 1) return false;
+    if (g.set && g.set <= f.there && f.there - g.set <= kSettled) return true;
+    return g.there == f.there && !itsHalf(g.op.x, g.op.z) && (g.op.x >> 4 != f.op.x >> 4 || g.op.z >> 4 != f.op.z >> 4);
+  };
+  return std::any_of(S.fixes.begin(), S.fixes.end(), changed) && (other(1, 0) || other(-1, 0) || other(0, 1) || other(0, -1));
+}
+
 /**
  * Easy place: once the block is there and is the structure's block turned another way (by where the player
  * looked), its turn states (facing, axis, half, repeater delay…) become the structure's; powered/lit and the like
@@ -3065,14 +3374,49 @@ void forgetWorld() {
  */
 void runFixes(void *src, const schematic::PaletteIndex &pal) {
   std::erase_if(S.fixes, [&](Server::Fix &f) {
-    if (S.ticks > f.until) return true;
+    if (S.ticks > f.asked + kFixTicks) return true;
     const auto have = reinterpret_cast<std::uintptr_t>(getBlock(src, f.op));
-    if (!have) return false;
+    if (!have || std::any_of(S.chests.begin(), S.chests.end(), [&](const auto &c) {
+          return c.op.x == f.op.x && c.op.y == f.op.y && c.op.z == f.op.z; // on its way
+        }))
+      return false;
     const bool fill = f.data && !f.filled && (creative() || f.data.onlyTurns());
     const bool look = f.turn && have != f.seen && f.sets < 3;
     if (f.turn) f.seen = have;
+    const auto done = [&](std::uintptr_t now) {
+      f.sets++;
+      f.set = S.ticks;
+      f.seen = now;
+      gFixesDone.fetch_add(1, std::memory_order_relaxed);
+    };
     bool same = have == f.op.block; // it is the structure's block, turned right or not
-    if (!same && (fill || look)) {
+    const bool chest = f.data.nbt && gCode.save && schematic::chestKind(pal.nameOf(have)) && pal.nameOf(have) == pal.nameOf(f.op.block);
+    if (f.tell && S.ticks >= f.tell) tellPairsBeside(src, f.op), f.tell = 0;
+    if (chest && !f.there) f.there = S.ticks;
+    if (chest && S.ticks < f.there + kSettled) f.doubt = f.doubt || seenOtherwise(src, f, pal);
+    if (chest && look) { // turned, and with the half it belongs with
+      if (!same || joinedWrong(src, f.op, f.data, pal)) {
+        // The other players have to hear of it as it went in, before it is turned: new there, it would join one beside it.
+        if (f.there == S.ticks || besideChanged(f.op)) {
+          f.seen = 0;
+          return false;
+        }
+        const auto set = setChest(src, f.op, f.data, fill, kFlagsPrint, pal);
+        if (set == ChestSet::No) return false;
+        done(set == ChestSet::Done ? f.op.block : have);
+        if (set == ChestSet::Later) {
+          f.filled = f.filled || fill;
+          return false;
+        }
+        same = true;
+      }
+      joinHalves(src, f.op, f.data, pal);
+    } else if (chest && same && !fill && f.doubt && S.ticks >= std::max(f.there, f.set) + kSettled) { // put in once more, for all to see
+      if (besideChanged(f.op)) return false;
+      f.doubt = false;
+      if (resetChest(src, f.op, f.data, false, kFlagsPrint, pal)) f.set = S.ticks, f.tell = S.ticks + kSettled / 2;
+      return false;
+    } else if (!same && (fill || look)) {
       const auto haveSpec = pal.specOf(have), wantSpec = pal.specOf(f.op.block);
       same = haveSpec && wantSpec && haveSpec->name == wantSpec->name;
       const auto turned = look && haveSpec && wantSpec ? schematic::easy::turnedLike(*haveSpec, *wantSpec) : std::nullopt;
@@ -3090,10 +3434,8 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
           }
         }
         if (setBlock(src, op, kFlagsPrint)) {
-          f.sets++;
-          f.seen = m->handle;
+          done(m->handle);
           same = true;
-          gFixesDone.fetch_add(1, std::memory_order_relaxed);
         } else {
           PlaceOp back = op;
           back.block = have;
@@ -3104,8 +3446,9 @@ void runFixes(void *src, const schematic::PaletteIndex &pal) {
     if (fill && same) { // after the turn, which may take the block out
       PlaceOp now = f.op;
       now.block = reinterpret_cast<std::uintptr_t>(getBlock(src, f.op));
-      showAgain(src, now, &pal);
+      tellAgain(src, now);
       f.filled = loadBlockData(src, f.op.x, f.op.y, f.op.z, f.data) || ++f.fillTries >= 3;
+      if (chest) joinHalves(src, f.op, f.data, pal);
     }
     return !f.turn && f.filled; // only the contents: done once they are in
   });
@@ -3290,10 +3633,14 @@ void serverTick(void *self) {
     for (const auto &[op, data, turn] : gFixQueue) {
       // the same cell again: watch it from now
       std::erase_if(S.fixes, [&](const Server::Fix &f) { return f.op.x == op.x && f.op.y == op.y && f.op.z == op.z; });
-      if (S.fixes.size() < 256) S.fixes.push_back({op, S.ticks + 40, 0, 0, data, false, 0, turn});
+      if (S.fixes.size() >= 256) continue;
+      auto &f = S.fixes.emplace_back();
+      f.op = op, f.data = data, f.turn = turn;
+      f.asked = S.ticks;
     }
     gFixQueue.clear();
   }
+  if (!S.chests.empty() && pal) runChests(src, *pal);
   if (!S.fixes.empty() && pal) runFixes(src, *pal);
   if ((gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0) && S.gameModeOff) {
     const auto g = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.gameModeOff);
@@ -3911,20 +4258,24 @@ bool canLoadBlockData() {
 BlockData blockDataAt(const schematic::McStructure &st, const schematic::Placement &p, int x, int y, int z, bool alone) {
   const auto local = schematic::toLocal(x - p.origin.x, y - p.origin.y, z - p.origin.z, st.size, p.transform);
   if (!local) return {};
-  const auto it = st.blockExtras.find(st.index(local->x, local->y, local->z));
-  if (it == st.blockExtras.end()) return {};
+  const auto cell = st.index(local->x, local->y, local->z);
+  const auto it = st.blockExtras.find(cell);
+  const auto chest = it == st.blockExtras.end() ? schematic::unsaidChest(st, cell) : std::nullopt;
+  if (it == st.blockExtras.end() && !chest) return {};
+  const auto &extra = chest ? *chest : it->second;
   if (alone)
     if (const auto i = st.at(local->x, local->y, local->z);
         i >= 0 && std::size_t(i) < st.palette.size() && st.palette[std::size_t(i)].name.ends_with("piston"))
       return {};
   BlockData d;
-  d.nbt = it->second.nbt;
+  d.nbt = extra.nbt;
   const auto &t = p.transform;
-  if (it->second.facing >= 0) d.facing = std::int8_t(schematic::turnedFace(it->second.facing, t));
-  if (it->second.yaw) d.yaw = std::remainder(schematic::placedYaw(*it->second.yaw, t.mirrorX, t.mirrorZ, t.rot), 360.0f);
-  if (it->second.pairDx || it->second.pairDz) { // the other half, turned with the placement
+  if (extra.facing >= 0) d.facing = std::int8_t(schematic::turnedFace(extra.facing, t));
+  if (extra.yaw) d.yaw = std::remainder(schematic::placedYaw(*extra.yaw, t.mirrorX, t.mirrorZ, t.rot), 360.0f);
+  if (extra.pairDx || extra.pairDz) { // the other half, turned with the placement
+    d.lead = extra.pairLead;
     const auto a = schematic::toPlaced(local->x, local->y, local->z, st.size, p.transform);
-    const auto b = schematic::toPlaced(local->x + it->second.pairDx, local->y, local->z + it->second.pairDz, st.size,
+    const auto b = schematic::toPlaced(local->x + extra.pairDx, local->y, local->z + extra.pairDz, st.size,
                                        p.transform);
     d.paired = true;
     d.pairX = x + (b.x - a.x);
@@ -4115,6 +4466,7 @@ std::vector<std::string> statusLines() {
                               : "");
     out.emplace_back(buf);
     if (p.filled) out.push_back("  箱子等的内容装好 " + std::to_string(p.filled));
+    if (p.covered) out.push_back("  盖掉 " + std::to_string(p.covered) + " 个装着东西的箱子等：退出世界前「撤销上次粘贴」能放回来");
     if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));
     if (p.refused) out.push_back("  游戏不让放、跳过 " + std::to_string(p.refused));
   }

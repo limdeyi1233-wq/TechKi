@@ -48,11 +48,6 @@ public:
   [[nodiscard]] std::vector<std::string> allNames() const;
   /** The name of the block with this handle ("" if not one of them). */
   [[nodiscard]] const std::string &nameOf(std::uintptr_t handle) const;
-  /**
-   * The same block in another state, one that placing does not decide where there is one (a bed taken, a pot's update
-   * bit); 0 when it has only one.
-   */
-  [[nodiscard]] std::uintptr_t anotherState(std::uintptr_t handle) const;
   /** The block with this handle, as a spec; nullopt if not one of them. */
   [[nodiscard]] std::optional<BlockSpec> specOf(std::uintptr_t handle) const;
 

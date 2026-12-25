@@ -63,7 +63,7 @@ struct BlockExtra {
   std::string plant;                                       // flower pots: the block that stands in it
   /**
    * The block entity as the game loads it: the entries of a Bedrock NBT compound (little-endian, no End), without
-   * what depends on where and how it is placed: x, y, z, a double chest's pairx / pairz, and facing and yaw above.
+   * what depends on where and how it is placed: x, y, z, a double chest's other half, and facing and yaw above.
    * Null when there is none.
    */
   std::shared_ptr<const std::string> nbt;

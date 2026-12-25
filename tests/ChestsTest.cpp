@@ -137,6 +137,10 @@ void kinds() {
   CHECK(chest("chest", {{"facing_direction", 5}}) == Chest{1, 5}); // 老文件
   CHECK(chest("chest", {{"minecraft:cardinal_direction", std::string("west")}}).front == 4);
   CHECK((chestRow(2) == Vec3i{1, 0, 0} && chestRow(3) == Vec3i{1, 0, 0} && chestRow(4) == Vec3i{0, 0, -1} && chestRow(5) == Vec3i{0, 0, -1}));
+  for (const BlockSpec b : {BlockSpec{"minecraft:trapped_chest", north}, BlockSpec{"minecraft:trapped_chest", {{"facing_direction", 2}}}}) {
+    for (const int front : {2, 3, 4, 5}) CHECK((chestOf(chestFacing(b, front)) == Chest{2, front}));
+    CHECK((chestOf(chestFacing(b, 0)) == Chest{2, 2} && chestOf(chestFacing(b, 6)) == Chest{2, 2}));
+  }
 }
 
 /** 4×1×3 的结构：a 在 (1,0,1)、b 在 (2,0,1)，都朝北。 */
@@ -179,6 +183,31 @@ void halves() {
   s = pairOfChests();
   s.blockExtras[s.index(1, 0, 1)].pairDx = -2; // 文件外面
   CHECK((!otherHalf(s, p, {1, 0, 1})));
+}
+
+/** 文件没说的箱子，旁边同样的箱子说了：说和它一对就是一对，不然它是单个的。 */
+void unsaid() {
+  auto s = pairOfChests();
+  const auto west = s.index(1, 0, 1), east = s.index(2, 0, 1);
+  CHECK(!unsaidChest(s, west) && !unsaidChest(s, s.index(0, 0, 0))); // 文件说了；不是箱子
+  s.blockExtras.erase(east);
+  CHECK(!unsaidChest(s, east)); // 旁边那个的内容没存
+  auto &beside = s.blockExtras[west];
+  beside.nbt = std::make_shared<const std::string>("x");
+  for (const bool lead : {false, true}) {
+    beside.pairLead = lead;
+    const auto e = unsaidChest(s, east);
+    CHECK(e && e->nbt && e->nbt->empty() && e->pairDx == -1 && e->pairDz == 0 && e->pairLead == !lead);
+  }
+  for (const int with : {0, -1}) { // 旁边那个是单个的，或者和再过去那格是一对
+    beside.pairDx = std::int8_t(with);
+    const auto e = unsaidChest(s, east);
+    CHECK(e && e->nbt && !e->pairDx && !e->pairDz);
+  }
+  beside.pairDx = 0, beside.pairDz = 1; // 一对的朝向和这排不一样
+  CHECK(unsaidChest(s, east) && !unsaidChest(s, east)->pairDx);
+  s.blocks[east] = 2; // 朝向不一样，本来就连不上
+  CHECK(!unsaidChest(s, east));
 }
 
 /** 打开看到的：两半合成 54 格，领头那半的在前；从哪一半看都一样。 */
@@ -279,6 +308,7 @@ int testChests() {
   rows();
   kinds();
   halves();
+  unsaid();
   contents();
   taps();
   return failures;

@@ -1,6 +1,7 @@
 // 大箱子：箱子一放下，游戏就拿旁边还单着的、同种同朝向的箱子和它连成一个大箱子，蹲不蹲都一样（1.26.66 的
 // ChestBlockActor::onPlace，七个版本相同）：朝南北的先看东边再看西边，朝东西的先看北边再看南边。所以一排大箱子从中间
-// 放起会连错：B、C 先放下的话它们俩连成一个，A 和 D 就单着了。这里算要先放哪一格，才和投影里一样。
+// 放起会连错：B、C 先放下的话它们俩连成一个，A 和 D 就单着了。手放的（轻松放置、手放打印机）在这里算要先放哪一格，才和
+// 投影里一样；单人世界里粘贴、撤销和直接放的打印机不看先后，见 ServerBridge.cpp 的 setChest。
 #pragma once
 
 #include <cstdint>
@@ -26,6 +27,8 @@ struct Chest {
 int chestKind(std::string_view name);
 Chest chestOf(std::string_view name, const StateMap &states);
 inline Chest chestOf(const BlockSpec &b) { return chestOf(b.name, b.states); }
+/** 同一种箱子，正面改朝 front。 */
+BlockSpec chestFacing(BlockSpec b, int front);
 
 /** 朝 front 的箱子排成的一排：+1 那边（游戏先看的）是哪个方向。 */
 Vec3i chestRow(int front);
@@ -44,16 +47,16 @@ int chestFirst(const ChestRow &row);
 bool chestWaits(const ChestRow &row);
 inline constexpr int kChestSees = 3;
 
-/** 投影里那一排，存下来的：half[k + kChestSees]、asked 的第 k + kChestSees 位，和 ChestSpot 里的一样。 */
-struct PlannedRow {
-  std::int8_t half[2 * kChestSees + 1]{};
-  std::uint8_t asked = 0; // 投影要，世界里空没空着到时候再看
-};
-
 /** 结构的 cell 这半个大箱子，另一半是结构的哪一格；单个的、文件没写的、另一半不在文件里的：空。 */
 std::optional<std::size_t> otherHalf(const McStructure &st, std::size_t cell);
 /** 一样，说的是投影里的：cell 和回答的都是世界坐标。 */
 std::optional<Vec3i> otherHalf(const McStructure &st, const Placement &p, const Vec3i &cell);
+
+/**
+ * cell 是文件没说的箱子（没有方块实体），而旁边同样的箱子说了：说和它是一对的，就和那边一对；说是单个的、或者和别的
+ * 一对，它就算单个的，不能去和它们连。空：文件说了，或者旁边的也都没说（放下去游戏怎么连就怎么连）。
+ */
+std::optional<BlockExtra> unsaidChest(const McStructure &st, std::size_t cell);
 
 /** 旁边（dx、dz 一格）是哪个方向：2 北 … 5 东；都是 0：0。 */
 int sideOf(int dx, int dz);

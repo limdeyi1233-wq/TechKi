@@ -44,6 +44,7 @@ struct PlaceOp {
 struct BlockData {
   std::shared_ptr<const std::string> nbt; // schematic::BlockExtra::nbt
   bool paired = false;                    // a double chest's half
+  bool lead = false;                      // whose slots come first
   int pairX = 0, pairZ = 0;               // the other half, in the world
   std::int8_t facing = -1;                // a shulker box: the face it opens to (0 down … 5 east), in the world
   std::optional<float> yaw;               // a head: its Rotation, in the world
@@ -72,7 +73,6 @@ struct PrintOp {
   std::uintptr_t from = 0; // the block there now, a part of this one: it may be replaced (`count` more make it whole)
   schematic::easy::Leans leans{}; // what must be beside it, or it drops off again: it waits for that
   bool waits = false;             // that was not there yet when the plan was made (for the status line)
-  std::optional<schematic::PlannedRow> chests{}; // a chest: the row it is in, so that it joins the half it should
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */

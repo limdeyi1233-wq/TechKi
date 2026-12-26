@@ -204,9 +204,14 @@ Clock::time_point gMarkAt{};
 std::vector<std::pair<schematic::Vec3i, Clock::time_point>> gPlaced; // 刚放下的投影格子（最多 64 个）
 
 /** 记下放了方块的格子（拿着 gMutex）。 */
-void notePlacedLocked(const schematic::Vec3i &cell) {
-  if (gPlaced.size() >= 64) gPlaced.erase(gPlaced.begin());
-  gPlaced.emplace_back(cell, Clock::now());
+/** want：放的是投影里的哪一种（门、床放下时另一半也出来了），不知道时 null。 */
+void notePlacedLocked(const schematic::Vec3i &cell, const schematic::BlockSpec *want) {
+  const auto add = [now = Clock::now()](const schematic::Vec3i &c) {
+    if (gPlaced.size() >= 64) gPlaced.erase(gPlaced.begin());
+    gPlaced.emplace_back(c, now);
+  };
+  add(cell);
+  if (const auto other = want ? se::secondHalf(*want, cell) : std::nullopt) add(*other);
 }
 
 /**
@@ -261,7 +266,8 @@ std::int64_t gOnBlockAt = 0; // 上一次点着方块的调用的时间
 constexpr std::int64_t kPressGapNs = 400000000; // 对着空中：隔这么久没有调用就是松开过（按着时游戏每 0.2 秒调一次）
 constexpr std::int64_t kAirHoldNs = 260000000;  // 放置限制看的：对着空中隔得比这短才算一直按着（点得快的分不清）
 constexpr std::int64_t kUsedNs = 1000000000;    // 开了门、准星挪到空中：分不清是没松开还是点得快，只当作没松开这么久
-constexpr auto kJustPlaced = std::chrono::milliseconds(400); // 看到放好了、来不及不点
+// 看着就放的已经放好，手指这时才点到：从准星对过去到点下去一般要半秒左右。这么久以内点到刚放好的，都算是为它点的
+constexpr auto kJustPlaced = std::chrono::milliseconds(700);
 std::atomic<std::uint64_t> gExtraTaps{0};                    // 没放的多点的
 
 /** 玩家按着放置键的每一次调用。点着方块的，游戏分得清按下去那一下（Down）和按着（Held）；对着空中的分不清（Air）。 */
@@ -775,7 +781,8 @@ bool redirect(void *gm, const Ctx &c, const Plan &plan, const se::Decision &d, s
     if (r) {
       gMark = {d.target, true};
       gMarkAt = Clock::now();
-      if (d.click.rest <= 0) notePlacedLocked(d.target); // 还要再加的（双层半砖的第一块）：没放完
+      if (d.click.rest <= 0) // 还要再加的（双层半砖的第一块）：没放完
+        notePlacedLocked(d.target, d.palette >= 0 ? &plan.expected[std::size_t(d.palette)] : nullptr);
     }
     gLast = std::to_string(d.target.x) + "," + std::to_string(d.target.y) + "," + std::to_string(d.target.z) +
             (r ? "" : "（游戏没放）");
@@ -1855,7 +1862,7 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
     gPressPlanned = true;
     sweepUnskip(cell);
     std::lock_guard lock(gMutex);
-    if (rest <= 0) notePlacedLocked(cell);
+    if (rest <= 0) notePlacedLocked(cell, cellIdx >= 0 ? &plan->expected[std::size_t(cellIdx)] : nullptr);
   }
   const bool fixing = cellIdx >= 0 && rest <= 0 && queueFix(*plan, cell, cellIdx);
   if (r && !q.held.empty()) justPut(cell, fixing, q.held);
@@ -2241,6 +2248,18 @@ bool sweepWants(std::int64_t now) {
   const auto ray = render::rayCells({pos[0], pos[1], pos[2]}, {dir[0], dir[1], dir[2]}, lookReach(), 64);
   const auto stance = stanceAt(pos, dir);
   std::optional<schematic::Vec3i> turn; // 换个方向站着才放得对的第一格
+  const auto wanted = [&](int x, int y, int z) { return expectedAt(*plan, x, y, z); };
+  const auto aimAt = [&](const schematic::Vec3i &cell) { // 缺的、现在能试着放的：就按它
+    if (!cells->missing.count(cellKey(cell.x, cell.y, cell.z)) || sweepSkipped(cell.x, cell.y, cell.z, now) ||
+        lacksItem(*plan, cell, now))
+      return false;
+    if (standsWrong(*plan, cell, stance)) {
+      if (!turn) turn = cell;
+      return false;
+    }
+    gSweepAim = cell;
+    return gSweepAimSet = true;
+  };
   for (std::size_t i = 1; i < ray.size(); i++) { // 眼睛那格不算
     const schematic::Vec3i cell{ray[i].x, ray[i].y, ray[i].z};
     const auto key = cellKey(cell.x, cell.y, cell.z);
@@ -2252,15 +2271,13 @@ bool sweepWants(std::int64_t now) {
       continue;
     }
     // 只放了一部分的（一块半砖）又缺又有方块：先看缺不缺
-    if (cells->missing.count(key) && !sweepSkipped(cell.x, cell.y, cell.z, now) && !lacksItem(*plan, cell, now)) {
-      if (!standsWrong(*plan, cell, stance)) {
-        gSweepAim = cell;
-        gSweepAimSet = true;
-        return true;
-      }
-      if (!turn) turn = cell;
+    if (aimAt(cell)) return true;
+    const auto solid = cells->solid.find(key);
+    if (solid == cells->solid.end()) { // 看着门的上半、床头：要放的是那扇门、那张床
+      if (const auto half = se::firstHalf(cell, plan->expected, wanted); half && aimAt(*half)) return true;
+    } else if (se::stopsSight(solid->second, cell, pos, dir)) {
+      break;
     }
-    if (const auto it = cells->solid.find(key); it != cells->solid.end() && se::stopsSight(it->second, cell, pos, dir)) break;
   }
   standNote(*plan, turn, stance, now);
   return false;

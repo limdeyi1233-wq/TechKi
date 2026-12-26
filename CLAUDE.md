@@ -21,7 +21,7 @@
 
 版本号：本体在 `src/LamiumMod.cpp` 的 `kVersion`、`manifest.json`、`lip.toml`（LeviMC 收录用，用户发 Release 时 tag 写 `v<版本>`）；假人在 `bot/BotMod.cpp` 的 kVersion、`bot/manifest.json`；平躺掉落物在 `itemflat/ItemFlatMod.cpp` 的 kVersion、`itemflat/manifest.json`。
 
-1. 升版本号；改 README 的「## 功能（x）」和下载表（一个游戏版本一行；README 保持简短：只放下载、7 页功能表、放文件、编译；每个功能的详细说明写在 `docs/功能详解.md`，代码结构在 `docs/开发.md`）
+1. 升版本号；改 README 的「## 功能（x）」和下载表（一个游戏版本一行；README 保持简短：只放下载、7 页功能表、放文件、编译；怎么用、带图的写在 `docs/使用说明.md`（给玩家看，菜单里的名字、默认开关变了要跟着改；图在 `docs/img/`，是电脑上模拟的画面，也可以换成真机截图），每个功能的详细说明写在 `docs/功能详解.md`，代码结构在 `docs/开发.md`）
 2. 编译，测试；`git rm` `download/` 里换掉的旧文件，`mkdir -p download` 后把 `dist/` 里新的复制进去
 3. 提交、推送；`sha256sum` 后用 Google Drive `create_file` 上传（先建一个文件夹，里面每个游戏版本一个文件夹；base64Content 写 `sha256:<sum>:<绝对路径>`，application/zip，不转换）
 4. 回复下载链接：`https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/<文件名>` 和 Drive 链接

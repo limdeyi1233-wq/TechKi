@@ -3060,6 +3060,48 @@ static void testEasyPlace() {
     bd = decide(bq, palB, expB, world5);
     CHECK((bd.action == Action::Redirect && bd.target == Vec3i{1, 0, 3}));
     CHECK((bedFacing(palB[1]) == 5 && bedFacing(palB[2]) == -1));
+    // 准星穿过的是床头那半，点到投影外面的地上：放的是那张床，不是照原样放到外面去
+    bq.ray = {{2, 2, 3}, {2, 1, 3}, {2, 0, 3}};
+    bq.hitBlock = true, bq.hit = {2, -1, 3}, bq.hitFace = 1;
+    bd = decide(bq, palB, expB, world5);
+    CHECK((bd.action == Action::Redirect && bd.onRay && bd.target == Vec3i{1, 0, 3}));
+    bq.facing = 2; // 朝向不对：说该面朝哪边，一样不往外放
+    bd = decide(bq, palB, expB, world5);
+    CHECK((bd.action == Action::Block && bd.why == Why::FaceBed && bd.target == Vec3i{1, 0, 3}));
+    bq.facing = 5;
+    bq.skip = [](int x, int y, int z) { return x == 1 && y == 0 && z == 3; }; // 那张床刚放不下（扫放先跳过）
+    Vec3i bt;
+    CHECK((findTarget(bq, palB, expB, world5, bt) == -1));
+    bq.skip = nullptr;
+    ExpectedFn headOnly = [&](int x, int y, int z) { return x == 1 ? -1 : expB(x, y, z); }; // 床脚不在投影里（在藏起来的层）
+    CHECK((findTarget(bq, palB, headOnly, world5, bt) == -1));
+    w5[{2, 0, 3}] = "minecraft:stone"; // 床头那格被别的占着
+    CHECK((findTarget(bq, palB, expB, world5, bt) == -1));
+    w5.erase({2, 0, 3});
+  }
+  { // 看着门的上半（人眼睛的高度）：放的是那扇门；向日葵的上半也一样
+    for (const char *name : {"minecraft:oak_door", "minecraft:sunflower"}) {
+      std::vector<BlockSpec> pal = {spec("minecraft:air"), spec(name, {{"upper_block_bit", 0}}), spec(name, {{"upper_block_bit", 1}})};
+      ExpectedFn exp = [](int x, int y, int z) { return x == 5 && z == 0 && (y == 0 || y == 1) ? y + 1 : -1; };
+      WorldFn world = [&](int, int y, int) -> const std::string * { return y < 0 ? &stone : &air; };
+      Query dq;
+      dq.ray = {{3, 1, 0}, {4, 1, 0}, {5, 1, 0}, {6, 1, 0}};
+      dq.hitBlock = false;
+      dq.held = name;
+      const auto dd = decide(dq, pal, exp, world);
+      CHECK((dd.action == Action::Redirect && dd.target == Vec3i{5, 0, 0} && dd.palette == 1 && dd.click.support == Vec3i{5, -1, 0}));
+      CHECK((secondHalf(pal[1], {5, 0, 0}) == Vec3i{5, 1, 0} && !secondHalf(pal[2], {5, 1, 0})));
+      CHECK((firstHalf({5, 1, 0}, pal, exp) == Vec3i{5, 0, 0} && !firstHalf({5, 0, 0}, pal, exp) && !firstHalf({9, 9, 9}, pal, exp)));
+    }
+    for (int dir = 0; dir < 4; dir++) { // 床的四个方向：去了再回来是同一格
+      std::vector<BlockSpec> pal = {spec("minecraft:bed", {{"direction", dir}, {"head_piece_bit", 0}}),
+                                    spec("minecraft:bed", {{"direction", dir}, {"head_piece_bit", 1}})};
+      const auto head = secondHalf(pal[0], {0, 7, 0});
+      CHECK((head && head->y == 7 && std::abs(head->x) + std::abs(head->z) == 1 && !secondHalf(pal[1], {0, 7, 0})));
+      ExpectedFn exp = [&](int x, int y, int z) { return Vec3i{x, y, z} == Vec3i{0, 7, 0} ? 0 : Vec3i{x, y, z} == *head ? 1 : -1; };
+      CHECK((firstHalf(*head, pal, exp) == Vec3i{0, 7, 0}));
+    }
+    CHECK((!secondHalf(spec("minecraft:stone"), {0, 0, 0}) && !secondHalf(spec("minecraft:oak_trapdoor", {{"direction", 1}}), {0, 0, 0})));
   }
   { // 红石类：点亮的灯、反相阳光探测器、铜灯、绊线
     CHECK((schematic::heldItemFor(spec("minecraft:trip_wire")).first == "minecraft:string"));
@@ -3496,6 +3538,13 @@ static void testPanel() {
   CHECK(niceStep(0.9, 20) == 0.05);
   CHECK(wrapText("一二三四五六", 10, 30, 1).front() == "一二…");
   CHECK(wrapText("ab\ncd", 10, 100, 3).size() == 2);
+  using Lines = std::vector<std::string>;
+  CHECK((wrapText("一二三」四", 10, 30, 3) == Lines{"一二", "三」四"})); // no line starts with a closing bracket…
+  CHECK((wrapText("一二「三四", 10, 30, 3) == Lines{"一二", "「三四"})); // …or ends with an opening one
+  CHECK((wrapText("一二三。」四", 10, 40, 3) == Lines{"一二", "三。」四"}));
+  CHECK((wrapText("一二三四", 10, 20, 3) == Lines{"一二", "三四"}));
+  CHECK((wrapText("。。。。。", 10, 20, 9).size() <= 5)); // nothing but these: still goes on
+  CHECK((wrapText("」」」", 10, 10, 9) == Lines{"」", "」", "」"}));
 
   std::vector<Tab> tabs = {{"a", "第一页", ""}, {"b", "第二页", ""}};
   std::vector<Item> items;

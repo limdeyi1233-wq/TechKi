@@ -174,6 +174,27 @@ float textWidth(std::string_view s, float size) {
   return w;
 }
 
+namespace {
+/** Punctuation no line starts with (closing), and brackets none ends with (opening). */
+bool isClosing(std::string_view ch) {
+  static constexpr std::string_view kThese[] = {"」", "』", "）", "】", "》", "，", "。", "、", "；", "：", "？", "！", "…",
+                                                ")",  "]",  ",",  ".",  ";",  ":",  "?",  "!",  "%"};
+  return std::find(std::begin(kThese), std::end(kThese), ch) != std::end(kThese);
+}
+bool isOpening(std::string_view ch) {
+  static constexpr std::string_view kThese[] = {"「", "『", "（", "【", "《", "(", "["};
+  return std::find(std::begin(kThese), std::end(kThese), ch) != std::end(kThese);
+}
+std::string_view firstChar(std::string_view s) {
+  return s.empty() ? s : s.substr(0, charLen(static_cast<unsigned char>(s[0])));
+}
+std::string_view lastChar(std::string_view s) {
+  std::size_t from = s.empty() ? 0 : s.size() - 1;
+  while (from > 0 && (static_cast<unsigned char>(s[from]) & 0xC0) == 0x80) from--;
+  return s.substr(from);
+}
+} // namespace
+
 std::vector<std::string> wrapText(std::string_view s, float size, float width, std::size_t maxLines) {
   std::vector<std::string> lines;
   if (maxLines == 0) return lines;
@@ -192,13 +213,20 @@ std::vector<std::string> wrapText(std::string_view s, float size, float width, s
     } else {
       const float cw = charWidth(ch, size);
       if (w + cw > width && !cur.empty()) {
+        std::string next(ch); // what the new line starts with: ch, and what has to stay with it
+        for (int k = 0; k < 3; k++) {
+          const auto last = lastChar(cur);
+          if (last.size() == cur.size() || !(isClosing(firstChar(next)) || isOpening(last))) break;
+          next.insert(0, last);
+          cur.resize(cur.size() - last.size());
+        }
         lines.push_back(std::move(cur));
-        cur.clear();
-        w = 0;
-        if (ch == " ") continue; // no space at the start of a line
+        cur = next == " " ? std::string() : std::move(next); // no space at the start of a line
+        w = textWidth(cur, size);
+      } else {
+        cur += ch;
+        w += cw;
       }
-      cur += ch;
-      w += cw;
     }
     if (lines.size() > maxLines) {
       cut = true;

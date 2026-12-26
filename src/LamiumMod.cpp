@@ -97,7 +97,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.94.1";
+constexpr const char *kVersion = "0.94.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -961,7 +961,7 @@ private:
   std::unordered_map<std::string, std::string> mIcons;        // item or block -> image id ("" = none)
   std::chrono::steady_clock::time_point mIconMissesAt{};      // when the "" entries were made
   int mIconBudget = 0;                                        // new textures loaded per frame
-  bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
+  bool mAutoDumped = false; // worker thread only
   std::string mLastDump;                                      // guarded by mMutex
   std::string mNotice; // short message shown on screen, guarded by mMutex
   std::chrono::steady_clock::time_point mNoticeUntil{};
@@ -1079,8 +1079,7 @@ private:
         fs::copy_file(old / "config" / "projection.json", settingsFile(), ec);
         break;
       }
-    if (empty && note.empty()) note = "没找到以前的结构文件（重新导入模组时，旧版放在模组文件夹里的文件会被清掉）";
-    mSelf.getLogger().info("Old files: {}", note);
+    mSelf.getLogger().info("Old files: {}", !note.empty() ? note : empty ? "none, and no structure files yet" : "none");
     mMigrateNote = note;
   }
 
@@ -1348,7 +1347,7 @@ private:
         {"place", "结构文件", "hotReload", "热加载", ConfigType::Toggle, b(s.hotReload), "", "",
          "打开：放进新的结构文件会自动出现在列表里，正在用的文件被改过或换掉会自动重新读取（每 2 秒查一次）"},
         {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "",
-         "每个世界记着自己的投影：到别的世界换文件、挪位置，这个世界里的不变，回来还在原处"},
+         "你站的那一格是投影的西北角，建筑从这里往东、往南铺开。每个世界记着自己的投影：到别的世界换文件、挪位置，这个世界里的不变，回来还在原处"},
         {"place", "位置", "moveSaved", "移到存的时候的位置", ConfigType::Button, "", "", "",
          "回到这个结构文件存下来时在世界里的地方（不转、不镜像）；TechKi 存的 .sgpk、TechKi 或结构方块存的 .mcstructure "
          "记着位置。分块存的几个 .mcstructure 各自按一下，就拼在原处"},
@@ -1456,7 +1455,7 @@ private:
         {"easy", "瞄准", "easyAuto", "看着就放（不用点）", ConfigType::Toggle, b(s.easyAuto), "", "",
          "准星（屏幕中间）对着投影里缺的格子，就自动把那一格放好，不用点屏幕：边走边看着要铺的地方就一路放下去"
          "（像 Java 版投影按住右键）。只放投影里缺的，方向按投影，手上不是要的自动换；速度看「按住连放速度」。"
-         "关掉就要自己点（屏幕上的「扫放」开关也能临时打开）"},
+         "关掉就要自己点（「投影」页的「扫放」也能临时打开）"},
         {"easy", "瞄准", "easyLook", "看着哪里就放哪里", ConfigType::Toggle, b(s.easyLook), "", "",
          "打开：放进屏幕中间（视线）对着的投影里缺的格子，就是白框框着的那格，手指点在哪里都一样；"
          "关掉：照手指点的位置找"},
@@ -3494,14 +3493,15 @@ private:
     notice("投影已移到 " + std::to_string(f.x) + ", " + std::to_string(f.y + 1) + ", " + std::to_string(f.z));
   }
 
+  /** Where the debug files go. The mod folder always works; Download is easier to find but may be refused by Android. */
+  std::array<std::filesystem::path, 2> dumpDirs() const { return {mHome / "debug", "/storage/emulated/0/Download/TechKi"}; }
+
   void dump() {
     auto stamp = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string name = "camera-" + std::to_string(stamp) + ".txt";
-    // The mod folder always works; Download is easier to find but may be refused by Android.
-    const std::filesystem::path places[] = {mHome / "debug" / name,
-                                            std::filesystem::path("/storage/emulated/0/Download/TechKi") / name};
     std::string written, lastError;
-    for (const auto &file : places) {
+    for (const auto &dir : dumpDirs()) {
+      const auto file = dir / name;
       std::string error;
       if (game::dumpCameraProbe(file, error)) {
         mSelf.getLogger().info("Wrote {}", file.string());
@@ -3554,17 +3554,34 @@ private:
     return "已导出：" + to.string() + "（" + std::to_string((lib->size + (1u << 19)) >> 20) + " MB）";
   }
 
-  /** Writes the debug file by itself, once when the camera is not found and once when it is. */
+  /** Writes the debug file by itself when the camera is not found (once). */
   void autoDump() {
+    if (mAutoDumped) return;
     const auto info = game::cameraProbeInfo();
-    if (!info.inWorld) return;
-    if (!info.cameraFound && info.scans >= 3 && !mAutoDumpedMissing) {
-      mAutoDumpedMissing = true;
-      dump();
-    } else if (info.cameraFound && !mAutoDumpedFound) {
-      mAutoDumpedFound = true;
-      dump();
-    }
+    if (!info.inWorld || info.cameraFound || info.scans < 3) return;
+    mAutoDumped = true;
+    dump();
+  }
+
+  /** The debug files (200 KB each; until 0.94.1 every start of the game wrote one): the newest few stay. Worker thread. */
+  static void pruneDumps(const std::filesystem::path &dir) {
+    namespace fs = std::filesystem;
+    constexpr std::size_t kKeep = 3;
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+      if (isDumpName(it->path().filename().string())) files.push_back(it->path());
+    if (files.size() <= kKeep) return;
+    std::sort(files.begin(), files.end()); // the number is the time
+    for (std::size_t i = 0; i + kKeep < files.size(); i++) fs::remove(files[i], ec);
+  }
+
+  /** "camera-1798267187.txt", as dump() names them. */
+  static bool isDumpName(std::string_view name) {
+    constexpr std::string_view front = "camera-", back = ".txt";
+    if (name.size() != front.size() + 10 + back.size() || !name.starts_with(front) || !name.ends_with(back)) return false;
+    name.remove_prefix(front.size()), name.remove_suffix(back.size());
+    return name.find_first_not_of("0123456789") == std::string_view::npos;
   }
 
   void workerLoop() {
@@ -3585,7 +3602,12 @@ private:
     int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
     std::uint64_t glWatchFrom = 0;
     std::string wrong; // this package is for another game version: says so on the screen, and hooks nothing of the game
+    bool pruned = false;
     const auto round = [&] {
+      if (!pruned) {
+        pruned = true;
+        for (const auto &dir : dumpDirs()) pruneDumps(dir);
+      }
       if (wrong.empty()) wrong = game::wrongPackage();
       if (wrong.empty() && !hooked && steady_clock::now() >= nextInstall) { // the other hooks wait for this one
         std::string status;
@@ -4160,25 +4182,34 @@ private:
         }
       }
     }
-    y += 30;
     const auto &o = s.placement.origin;
     const auto cam = game::latestCamera();
     const double away = lf.structure && cam.valid && !mElsewhere ? schematic::distanceTo(s.placement, lf.structure->size, cam.position[0],
                                                                           cam.position[1], cam.position[2])
                                                   : 0;
-    text(out, x, y,
-         "位置 " + std::to_string(o.x) + ", " + std::to_string(o.y) + ", " + std::to_string(o.z) + "  旋转 " +
-             std::to_string(s.placement.transform.rot * 90) + "°" + (s.locked ? "  【已锁定】" : "") +
-             (away >= 100 ? "  离你 " + std::to_string(std::llround(away)) + " 格" : ""),
-         kGrey, 22);
-    if (away > kSeenWithin && projectionShown()) {
+    if (!lf.name.empty()) { // without a structure file there is nothing to place
+      y += 30;
+      text(out, x, y,
+           "位置 " + std::to_string(o.x) + ", " + std::to_string(o.y) + ", " + std::to_string(o.z) + "  旋转 " +
+               std::to_string(s.placement.transform.rot * 90) + "°" + (s.locked ? "  【已锁定】" : "") +
+               (away >= 100 ? "  离你 " + std::to_string(std::llround(away)) + " 格" : ""),
+           kGrey, 22);
+    }
+    // Where it is before the player puts it anywhere. (Who did put it there and stands at it needs no telling.)
+    const bool unplaced = o.x == 0 && o.y == 0 && o.z == 0 && away > 32;
+    if (lf.structure && projectionShown() && (unplaced || away > kSeenWithin)) {
       y += 26;
-      text(out, x, y, "投影离你太远，看不到：走过去，或者按「投影」页的「把投影移到我脚下」", kYellow, 20);
+      text(out, x, y,
+           unplaced ? "还没摆位置：站到要搭的地方，按菜单「投影」页的「把投影移到我脚下」"
+                    : "投影离你太远，看不到：走过去，或者按「投影」页的「把投影移到我脚下」",
+           kYellow, 20);
     }
     std::string hiddenWhy;
     if (lf.structure && !projectionShown()) {
       y += 26;
-      hiddenWhy = projectionsOn() ? mElsewhereWhy + kBringHere : "投影已隐藏：点屏幕上的「投影」开关显示";
+      if (projectionsOn()) hiddenWhy = mElsewhereWhy + kBringHere;
+      else if (mUi != Ui::Own || s.screenButtons) hiddenWhy = "投影已隐藏：点屏幕上的「投影」开关显示";
+      else hiddenWhy = "投影已隐藏：打开菜单「投影」页的「显示投影」";
       text(out, x, y, hiddenWhy, kYellow, 20);
     }
     if (!mExtraViews.empty()) {

@@ -156,7 +156,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.lineWidth = std::clamp(get(j, "lineWidth", s.lineWidth), 1.0f, 8.0f);
   s.fovHorizontal = get(j, "fovHorizontal", s.fovHorizontal);
   s.flipForward = get(j, "flipForward", s.flipForward);
-  s.alignTest = get(j, "alignTest", s.alignTest);
+  s.alignTest = get(j, "footBox", s.alignTest); // (was "alignTest", on by default: now off for everyone)
   s.debugText = get(j, "debugInfo", s.debugText); // (was "debugText", on by default: now off for everyone)
   s.showPanel = get(j, "showPanel", s.showPanel);
   s.materials = get(j, "materials", s.materials);
@@ -317,7 +317,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"lineWidth", s.lineWidth},
       {"fovHorizontal", s.fovHorizontal},
       {"flipForward", s.flipForward},
-      {"alignTest", s.alignTest},
+      {"footBox", s.alignTest},
       {"debugInfo", s.debugText},
       {"showPanel", s.showPanel},
       {"materials", s.materials},

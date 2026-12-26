@@ -299,8 +299,14 @@ using ExpectedFn = std::function<int(int, int, int)>;
 /** 世界里这格的方块。 */
 using WorldFn = std::function<WorldBlock(int, int, int)>;
 
+/** 门、两格高的花、床：want 放在 at 时跟着出来的另一半（上半、床头）在哪格；别的空。 */
+std::optional<Vec3i> secondHalf(const BlockSpec &want, const Vec3i &at);
+/** 反过来：投影里 c 这格是上半、床头时，放哪一格它就出来（投影里得有那一格）；别的空。 */
+std::optional<Vec3i> firstHalf(const Vec3i &c, const std::vector<BlockSpec> &palette, const ExpectedFn &expected);
+
 /**
  * 射线先穿过的、投影要放方块而世界里还空着（或只放了一部分，needAt）的格子：返回调色板序号并写进 out，没有返回 -1。
+ * 穿过的是还没有的上半、床头时，是它的另一半（firstHalf）：放那一格，整扇门、整张床就出来了。
  * 射线停在世界里的真方块上（不满一格的从旁边过去不停，见 stopsSight；没给 from、dir 时都停）；投影里已经有的水
  * （和别的能直接放进去的东西）看得穿。用 q 的 ray、from、dir、hit、skip、held、creative。
  */

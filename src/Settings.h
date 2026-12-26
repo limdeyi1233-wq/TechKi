@@ -56,7 +56,7 @@ struct Settings {
   // Alignment while the camera reading is being worked out.
   bool fovHorizontal = false;
   bool flipForward = false;
-  bool alignTest = true; // box around the block under the player's feet
+  bool alignTest = false; // box around the block under the player's feet
   bool debugText = false; // the panel's diagnostic lines (camera offsets, hooks, reads…)
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
@@ -156,7 +156,7 @@ struct Settings {
   bool ownUi = true;
   bool moduleOn = true;                                 // 总开关
   bool showSwitch = true, showSweep = true, showMat = true; // the on-screen 投影 / 扫放 / 材料 switches
-  bool switchOn = false, sweepOn = false, matOn = false;    // ... lit
+  bool switchOn = true, sweepOn = false, matOn = false;     // ... lit
   bool screenButtons = false;            // the 投影 / 扫放 / 材料 buttons on the screen too (else only in the menu)
   float panelScale = 1, ballScale = 1;   // the menu's and the floating ball's size (1: as picked for the screen)
   bool menuAll = false;   // the menu lists the rarely used settings too

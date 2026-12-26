@@ -299,12 +299,15 @@ bool sneakClickable(std::string_view name) {
   return true;
 }
 
-int bedFacing(const BlockSpec &want) {
-  if (shortOf(want.name) != "bed" || numState(want, "head_piece_bit").value_or(0)) return -1;
-  const auto dir = numState(want, "direction"); // 0 南、1 西、2 北、3 东：床头在床脚的这一边
+/** 床头在床脚的哪一边（面号 2..5；两半的状态里写的一样），不是床 -1。 */
+static int headSide(const BlockSpec &bed) {
+  if (shortOf(bed.name) != "bed") return -1;
+  const auto dir = numState(bed, "direction"); // 0 南、1 西、2 北、3 东
   constexpr int kFace[4] = {3, 4, 2, 5};
   return dir && *dir >= 0 && *dir <= 3 ? kFace[*dir] : -1;
 }
+
+int bedFacing(const BlockSpec &want) { return numState(want, "head_piece_bit").value_or(0) ? -1 : headSide(want); }
 
 namespace {
 
@@ -796,16 +799,45 @@ int neededAt(const Query &q, const std::vector<BlockSpec> &palette, const Expect
 
 } // namespace
 
+std::optional<Vec3i> secondHalf(const BlockSpec &want, const Vec3i &at) {
+  if (const int head = bedFacing(want); head >= 0) return Vec3i{at.x + kFaceDir[head][0], at.y, at.z + kFaceDir[head][2]};
+  return numState(want, "upper_block_bit") == 0 ? std::optional(Vec3i{at.x, at.y + 1, at.z}) : std::nullopt;
+}
+
+std::optional<Vec3i> firstHalf(const Vec3i &c, const std::vector<BlockSpec> &palette, const ExpectedFn &expected) {
+  const auto at = [&](const Vec3i &p) -> const BlockSpec * {
+    const int i = expected(p.x, p.y, p.z);
+    return i >= 0 && std::size_t(i) < palette.size() ? &palette[std::size_t(i)] : nullptr;
+  };
+  const auto *b = at(c);
+  if (!b) return std::nullopt;
+  Vec3i first = c;
+  if (numState(*b, "upper_block_bit").value_or(0)) {
+    first.y--;
+  } else if (const int head = headSide(*b); head >= 0 && numState(*b, "head_piece_bit").value_or(0)) {
+    first.x -= kFaceDir[head][0], first.z -= kFaceDir[head][2];
+  } else {
+    return std::nullopt;
+  }
+  const auto *f = at(first);
+  return f && f->name == b->name && secondHalf(*f, first) == c ? std::optional(first) : std::nullopt;
+}
+
 int findTarget(const Query &q, const std::vector<BlockSpec> &palette, const ExpectedFn &expected, const WorldFn &world,
                Vec3i &out) {
+  const auto found = [&](const Vec3i &c, const WorldBlock &there) {
+    if (q.skip && q.skip(c.x, c.y, c.z)) return -1;
+    const int i = neededAt(q, palette, expected, c, there);
+    if (i >= 0) out = c;
+    return i;
+  };
   for (const auto &c : q.ray) {
     const auto there = world(c.x, c.y, c.z);
     if (!there) break; // 没读到
-    if (!q.skip || !q.skip(c.x, c.y, c.z))
-      if (const int i = neededAt(q, palette, expected, c, there); i >= 0) {
-        out = c;
-        return i;
-      }
+    if (const int i = found(c, there); i >= 0) return i;
+    if (isReplaceable(*there, there.states)) // 看着门的上半、床头：就是要放那扇门、那张床
+      if (const auto half = firstHalf(c, palette, expected))
+        if (const int i = found(*half, world(half->x, half->y, half->z)); i >= 0) return i;
     if (stopsRay(q, c, there, world)) break; // 射线停在真方块上
   }
   return -1;

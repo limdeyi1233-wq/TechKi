@@ -160,6 +160,10 @@ int testBadJson() {
         "replaced blocks as they were kept before");
   s = lamium::loadSettings(file);
   check(s.placement.dimension == -1 && s.extras.at(0).dimension == 2, "a dimension that says nothing, one out of range");
+  put(file, R"({"alignTest":true,"debugText":true,"switchOn":false})"); // before 0.94.2
+  s = lamium::loadSettings(file);
+  check(!s.alignTest && !s.debugText && !s.switchOn, "what was on by default is off now, a hidden projection stays hidden");
+  check(def.switchOn && !def.alignTest, "a new player sees the projection, and no box under the feet");
   put(file, "{\"radius\": 9,, }");
   check(lamium::loadSettings(file).radius == def.radius, "a broken file: the defaults");
   check(got(dir / "settings.json.bad") == "{\"radius\": 9,, }", "a broken file is kept beside it");

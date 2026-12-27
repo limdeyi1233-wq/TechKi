@@ -3867,7 +3867,10 @@ private:
           s = mSettings;
           here = worldHere();
           inWorld = !nowhere();
-          if (auto why = whyElsewhere(); why != mElsewhereWhy) {
+          auto why = whyElsewhere();
+          // A server's loading screen on the way through a portal: as before it, until the dimension is known again.
+          if (why.empty() && !inWorld && mSettings.placement.dimension >= 0) why = mElsewhereWhy;
+          if (why != mElsewhereWhy) {
             mElsewhereWhy = std::move(why);
             mMenuDirty = true; // the button that brings it here
           }

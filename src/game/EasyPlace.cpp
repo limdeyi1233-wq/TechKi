@@ -1839,6 +1839,8 @@ bool build(void *gm, const BlockPos *pos, std::uint8_t face, std::uint8_t hand, 
     }
   }
   if (hold && gPressUsed && inPlan) return false; // 开了门还没松开
+  // 冲着投影里的格子按的：看着就放的刚放好它、游戏不再放，也一样。不然按着的下一下点到刚放好的那块，放到投影外面去
+  if (inPlan && !hold) gPressPlanned = true;
   // 要放到投影外面：拿到物品自动放的、看着就放的刚放好，这一下才点到（来不及不点）；或者按着放投影里的、放完了
   // 还没松开，开了门还没松开。都不是想在外面多放一块
   if (!inPlan && gProtect.load(std::memory_order_relaxed) && !q.held.empty() && buildingItem(*plan, q.held) &&

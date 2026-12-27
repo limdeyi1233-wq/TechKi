@@ -26,6 +26,7 @@
 #include "game/CameraProbe.h"
 #include "game/ComparatorCode.h"
 #include "game/EasyPlace.h"
+#include "game/EntityBoxes.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/InputAssist.h"
@@ -337,6 +338,30 @@ int main(int argc, char **argv) {
     const auto &o = data.observer;
     check(done && observers::ready() && changed == " " + std::to_string(o.moved) + " " + std::to_string(o.changed),
           status + "，" + std::to_string(before.size()) + " 格里换了第" + (changed.empty() ? " 0" : changed) + " 格");
+  }
+  {
+    // 实体碰撞箱：不用地址，按组件的类型名找；代码里要有这几个名字的哈希（movz + movk），改了名就读不到
+    std::string found;
+    bool all = true;
+    for (const auto &c : entities::components()) {
+      std::size_t uses = 0;
+      for (const auto &s : mod->segments()) {
+        if (!s.exec) continue;
+        const auto *w = reinterpret_cast<const std::uint32_t *>(s.start);
+        for (std::size_t i = 1, n = s.size / 4; i < n; i++) {
+          if ((w[i] & 0xFFFFFFE0u) != (0x72A00000u | c.hash >> 16 << 5)) continue;
+          const std::uint32_t low = 0x52800000u | (c.hash & 0xFFFF) << 5 | (w[i] & 31);
+          for (std::size_t k = 1; k <= 12 && k <= i; k++)
+            if (w[i - k] == low) {
+              uses++;
+              break;
+            }
+        }
+      }
+      all &= uses > 0;
+      found += (found.empty() ? "" : "、") + std::string(c.name) + " " + std::to_string(uses) + " 处";
+    }
+    check(all, "实体碰撞箱：" + found);
   }
   install("camera", "世界相机", 1, [](std::string &s) { return installCameraProbe(s); });
   install("shulker", "潜影盒内容", 1, [](std::string &s) { return shulkertip::install(s); });

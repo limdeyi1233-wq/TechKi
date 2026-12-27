@@ -107,6 +107,14 @@ Shape chestHalf(const schematic::BlockSpec &b, int dx, int dz);
 /** The block's shape in its own (structure) frame. */
 Shape blockShape(const schematic::BlockSpec &b, const ConnectFn &connects = {});
 
+/**
+ * A block of the world with all its states right: the game keeps a door's hinge in its upper half only, the rest of it in
+ * the lower one. other: the states of its other half (null: not known).
+ */
+schematic::BlockSpec asSeen(const std::string &name, const schematic::StateMap &states, const schematic::StateMap *other);
+/** Whether a door, trapdoor or fence gate as seen is open where the other is shut, or turned otherwise (false: other blocks). */
+bool standsOtherwise(const schematic::BlockSpec &seen, const schematic::BlockSpec &want);
+
 /** Whether q, on its cell's side, is pressed against a face of the neighbour there that covers all of it. */
 bool hiddenBy(const Quad &q, const Shape &neighbour);
 

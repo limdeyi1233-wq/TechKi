@@ -59,6 +59,7 @@
 #include "render/GhostSections.h"
 #include "render/Mips.h"
 #include "game/GameData.h"
+#include "game/EntityBoxes.h"
 #include "game/GhostGL.h"
 #include "game/Overlay.h"
 #include "game/GameScreen.h"
@@ -97,7 +98,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.94.2";
+constexpr const char *kVersion = "0.95.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -832,7 +833,30 @@ private:
     schematic::easy::Sight sight{}; // how much of the cell the world's block takes, for someone looking past it
     // Missing, but some of it is there (one slab of a double slab): the world's block
     const game::BlockInfo *part = nullptr;
+    // There, but standing otherwise than in the projection (turned, a door opened): the world's block, and a door's other half
+    const game::BlockInfo *real = nullptr, *realHalf = nullptr;
   };
+  /** Sets c.real for a block that is there. have: the world's; other: its other half, for doors. */
+  static void noteReal(Check &c, const schematic::BlockSpec &want, const game::BlockInfo &have, const game::BlockInfo *other) {
+    c.real = c.realHalf = nullptr;
+    if (c.status != schematic::CellStatus::WrongState &&
+        (c.status != schematic::CellStatus::Correct || !(want.name.ends_with("door") || want.name.ends_with("fence_gate")) ||
+         !render::standsOtherwise(render::asSeen(have.name, have.states, other ? &other->states : nullptr), want)))
+      return;
+    c.real = &have, c.realHalf = other;
+  }
+  static render::Shape realShape(const Check &c) {
+    return render::blockShape(render::asSeen(c.real->name, c.real->states, c.realHalf ? &c.realHalf->states : nullptr));
+  }
+  /** How a block that is there looks, for the pieces of the mesh: the same number as long as it stands the same. */
+  static std::uint64_t realLook(const Check &c) {
+    return (reinterpret_cast<std::uintptr_t>(c.real) * 31 ^ reinterpret_cast<std::uintptr_t>(c.realHalf)) | 1ull << 62;
+  }
+  /** Whether such a block hides what is behind it though it is no whole cube: not flowers, torches or water. */
+  static bool hidesInPart(const schematic::BlockSpec &b) {
+    return render::fillOf(b) == render::Fill::Part && schematic::liquidFamily(b.name).empty() && b.name != "minecraft:barrier" &&
+           b.name != "minecraft:bubble_column"; // these two are not seen
+  }
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
   // The structure's palette with the blocks replaced (Settings::replaced), not turned; for mPaletteFor
@@ -1547,6 +1571,13 @@ private:
          "100", ""},
         {"assist", "区块", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
+        {"assist", "实体", "entityBoxes", "实体碰撞箱", ConfigType::Toggle, b(s.entityBoxes), "", "",
+         "给看得见的玩家（青）、怪物（红）、其他生物（绿）、掉落物（黄）和别的实体（白：矿车、船、箭、经验球……）画出碰撞箱，"
+         "蓝线是玩家和生物看向哪边。最多画最近的 120 个；第一人称时不画自己。联机也能用"},
+        {"assist", "实体", "entityBoxRange", "范围（格）", ConfigType::SliderInt, std::to_string(s.entityBoxRange), "8",
+         "64", ""},
+        {"assist", "实体", "entityBoxThrough", "隔着方块也显示", ConfigType::Toggle, b(s.entityBoxThrough), "", "",
+         "关着时被方块整个挡住的不画。打开后都画，方便看刷怪塔、水道里面；只在单人或本机开的世界有用"},
         {"assist", "村庄", "villages", "显示村庄", ConfigType::Toggle, b(s.villages), "", "",
          "画出附近村庄的范围（绿框）和中心，右边列出村民、床、铁傀儡、猫的数量。读的是游戏自己的村庄数据，"
          "只在单人或本机开的世界，每秒更新一次。数据对不上时只提示、不显示"},
@@ -1784,7 +1815,8 @@ private:
         {"hudLight", "infoHud", Op::Truthy, ""},          {"hudFps", "infoHud", Op::Truthy, ""},
         {"hudTps", "infoHud", Op::Truthy, ""},            {"hudClock", "infoHud", Op::Truthy, ""},
         {"nightStrength", "nightVision", Op::Truthy, ""}, {"redstoneHideZero", "redstonePower", Op::Truthy, ""},
-        {"redstoneRadius", "redstonePower", Op::Truthy, ""}, {"edgeMargin", "edgeGuard", Op::Truthy, ""},
+        {"redstoneRadius", "redstonePower", Op::Truthy, ""}, {"entityBoxRange", "entityBoxes", Op::Truthy, ""},
+        {"entityBoxThrough", "entityBoxes", Op::Truthy, ""}, {"edgeMargin", "edgeGuard", Op::Truthy, ""},
         {"attackTicks", "autoAttack", Op::Truthy, ""},    {"useTicks", "autoUse", Op::Truthy, ""},
         {"shulkerGrid", "shulkerTip", Op::Truthy, ""},
         {"toolGuardLeft", "toolGuard", Op::Truthy, ""},   {"autoElytraDurability", "autoElytra", Op::Truthy, ""},
@@ -2221,6 +2253,12 @@ private:
       mSettings.hudTps = parseBool(value);
     } else if (key == "hudClock") {
       mSettings.hudClock = parseBool(value);
+    } else if (key == "entityBoxes") {
+      mSettings.entityBoxes = parseBool(value);
+    } else if (key == "entityBoxRange") {
+      if (auto v = parseInt(value)) mSettings.entityBoxRange = std::clamp(*v, 8, 64);
+    } else if (key == "entityBoxThrough") {
+      mSettings.entityBoxThrough = parseBool(value);
     } else if (key == "villages") {
       mSettings.villages = parseBool(value);
     } else if (key == "villageLinks") {
@@ -2625,7 +2663,7 @@ private:
         "selX2", "selY2", "selZ2", "hopperReset", "easyLook", "easyNear", "easyAir", "easyAttachLast", "easyFix",
         "noInteractEasy", "easyRate", "printerSpeed", "reach", "pasteAir", "alignTest", "fovSource", "fov",
         "fovHorizontal", "flipForward", "dump", "dumpToggle", "exportGameLib", "hudSize", "hudScaled", "hudChunk", "hudLight",
-        "hudClock", "nightStrength", "redstoneHideZero", "redstoneRadius", "edgeMargin", "attackTicks", "useTicks",
+        "hudClock", "nightStrength", "redstoneHideZero", "redstoneRadius", "entityBoxRange", "edgeMargin", "attackTicks", "useTicks",
         "toolGuardLeft", "autoElytraDurability", "soulMaxDistance", "soulRestoreLook", "soulSeeBody", "soulHideHand",
         "deathTemporary", "shSpacing", "placeRestrict", "ui:panelScale", "ui:ballScale", "ui:hideInMenus",
         "ui:own", "mod:switch", "mod:ball", "mod:sweep", "mod:mat"};
@@ -3986,6 +4024,7 @@ private:
         mReplaceAsk = 0;
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
+        game::entities::want(0, false);
         if (mHelpers) {
           game::ghostgl::setHelpers(nullptr, {});
           mHelpers.reset();
@@ -4402,6 +4441,10 @@ private:
       y += 22;
       text(out, x, y, "上次开着「3D 绘制材质方块」时游戏崩溃了，已自动关掉（想再试可以在菜单里打开）", kYellow, 18);
     }
+    if (const auto why = game::entities::problem(cam.valid); !why.empty()) {
+      y += 22;
+      text(out, x, y, why, kYellow, 18);
+    }
     if (s.nightVision && s.debugText) {
       y += 22;
       text(out, x, y, game::nightvision::status(), kGrey, 18);
@@ -4520,6 +4563,9 @@ private:
     if (cam.valid && lf.structure && projectionShown() && s.signText) drawSigns(out, s, lf, cam, W, H);
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
     game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
+    game::entities::want(s.entityBoxes && mModuleOn ? float(s.entityBoxRange) : 0.0f,
+                         s.entityBoxThrough && game::server::inLocalWorld());
+    game::ghostgl::setBoxes(boxesByGl(s) ? s.lineWidth : 0.0f, glView(s, 1.0f, W, H));
     updateHelperScene(s, cam, W, H);
     updateFigureScene(s, cam, W, H);
     if (s.redstonePower || s.chunkBorders || mFiguresWanted) drawHelperNotes(out, s, W, H);
@@ -4800,6 +4846,8 @@ private:
     return y + h;
   }
 
+  /** 实体碰撞箱是不是显卡那边画。 */
+  static bool boxesByGl(const Settings &s) { return s.gl3d && game::ghostgl::swapHooked(); }
   /** The view the GL renderer uses, lined up like the overlay's. */
   static game::ghostgl::View glView(const Settings &s, float alpha, float W, float H) {
     game::ghostgl::View view;
@@ -5307,6 +5355,7 @@ private:
       }
 
     if (s.villages) drawVillagesWorld(out, s, cam, proj, lw, W, H);
+    if (s.entityBoxes && !boxesByGl(s)) drawEntityBoxes(out, cam, proj, lw);
 
     const auto &p = s.placement;
     if (!lf.structure || !projectionShown()) {
@@ -5573,6 +5622,8 @@ private:
     std::unordered_map<std::uint64_t, std::uint8_t> compared; // (palette, block read) -> status
     std::vector<MeshCell> missing;                           // drawn
     std::vector<schematic::Vec3i> built;                     // whole cubes already there (they hide the ghosts behind)
+    std::vector<MeshCell> partly;                            // doors, stairs…: other blocks that do
+    std::unordered_map<std::uint64_t, const Check *> real;   // those standing otherwise than here (into cells)
     std::uint64_t missingKey = 0;
     std::shared_ptr<const game::ghostgl::Mesh> mesh;
     std::uint64_t meshKey = 0;
@@ -5724,6 +5775,7 @@ private:
         const auto *info = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y, c.z));
         if (!info) {
           c.status = CellStatus::Unknown;
+          c.real = c.realHalf = nullptr;
         } else {
           const std::uint64_t k = (std::uint64_t(std::uint32_t(c.palette)) << 44) ^ reinterpret_cast<std::uintptr_t>(info);
           auto it = v.compared.find(k);
@@ -5735,17 +5787,26 @@ private:
                      .first;
           }
           c.status = CellStatus(it->second);
+          const game::BlockInfo *other = nullptr;
+          if (const int half = schematic::easy::otherHalf(info->name, &info->states))
+            other = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y + half, c.z));
+          noteReal(c, v.expected[std::size_t(c.palette)], *info, other && other->name == info->name ? other : nullptr);
         }
         if (c.status != CellStatus::Missing && c.status != CellStatus::Unknown) there.insert(game::packPos(c.x, c.y, c.z));
       }
       v.missing.clear();
       v.built.clear();
+      v.partly.clear(), v.real.clear();
       std::uint64_t key = 0xcbf29ce484222325ull;
       for (const auto &c : v.cells) {
         if (c.status == CellStatus::Correct || c.status == CellStatus::WrongState) {
           if (const auto &shape = extraShape(v, c.palette); shape.full && !shape.clear) {
             v.built.push_back({c.x, c.y, c.z});
             key = (key ^ (game::packPos(c.x, c.y, c.z) * 37 + 5)) * 0x100000001B3ull;
+          } else if (c.exposed && hidesInPart(v.expected[std::size_t(c.palette)])) {
+            v.partly.push_back({c.x, c.y, c.z, c.palette});
+            if (c.real) v.real[game::packPos(c.x, c.y, c.z)] = &c;
+            key = (key ^ (game::packPos(c.x, c.y, c.z) * 41 + (c.real ? realLook(c) : std::uint64_t(c.palette)))) * 0x100000001B3ull;
           }
           continue;
         }
@@ -5777,6 +5838,13 @@ private:
           v.meshKey = v.missingKey;
           MeshWorld world;
           world.built = v.built;
+          world.shapes = v.partly;
+          std::unordered_map<std::uint64_t, int> shapes;
+          for (const auto &c : v.partly) shapes[game::packPos(c.x, c.y, c.z)] = c.palette;
+          world.shapeAt = [&](int x, int y, int z) {
+            const auto it = shapes.find(game::packPos(x, y, z));
+            return it == shapes.end() ? -1 : it->second;
+          };
           std::vector<signed char> solidPalette(st.palette.size(), -1);
           world.fullAt = [&](int x, int y, int z) {
             const int i = expectedAtP(v.placement, st, x, y, z);
@@ -5788,6 +5856,10 @@ private:
           v.mesh = render::ghostMesh(
               v.placement.origin, v.missing, v.atlas, shapeOf,
               [&](const MeshCell &c, render::Shape &out) {
+                if (const auto it = v.real.find(game::packPos(c.x, c.y, c.z)); it != v.real.end()) {
+                  out = realShape(*it->second);
+                  return true;
+                }
                 return joinedShapeFor(v.placement, st, v.palette, c.x, c.y, c.z, c.palette, out);
               },
               &world);
@@ -6021,6 +6093,12 @@ private:
         known = std::size_t(i) < mExpected.size() && placedShape(s, st, i).full && !placedShape(s, st, i).clear;
       return known == 1;
     };
+    std::vector<signed char> partPalette(st.palette.size(), -1); // doors, stairs, slabs…: hide what is behind them as well
+    auto hides = [&](int i) {
+      auto &known = partPalette[std::size_t(i)];
+      if (known < 0) known = std::size_t(i) < mExpected.size() && !solid(i) && hidesInPart(mExpected[std::size_t(i)]);
+      return known == 1;
+    };
     for (const auto &c : mChecks) {
       if (c.palette < 0 || std::size_t(c.palette) >= st.palette.size()) continue;
       const auto &want = mExpected[std::size_t(c.palette)];
@@ -6030,6 +6108,8 @@ private:
         // Past the cells near the camera only outer blocks are known: walking must not make these others.
         if (solid(c.palette))
           blocks.push_back({cell, c.exposed || mReadAll || unfinishedBeside(c) ? GhostSections::kBuilt : GhostSections::kBuiltInside});
+        else if (hides(c.palette) && (c.exposed || unfinishedBeside(c)))
+          blocks.push_back({cell, c.real ? realLook(c) : ghost(c.palette), true});
         continue;
       }
       if (!open(c)) continue;
@@ -6045,6 +6125,7 @@ private:
       if (mFarStates[i] == Far::Other || checkAt(c.x, c.y, c.z)) continue;
       if (mFarStates[i] == Far::Missing) blocks.push_back({c, ghost(c.palette)});
       else if (solid(c.palette)) blocks.push_back({c, GhostSections::kBuilt});
+      else if (hides(c.palette)) blocks.push_back({c, ghost(c.palette), true});
     }
     if (mAtlasKey != mExpectedKey + "#" + std::to_string(mTextureGen) || !mAtlas) {
       mAtlasKey = mExpectedKey + "#" + std::to_string(mTextureGen);
@@ -6056,7 +6137,10 @@ private:
     const auto &scene = mGhosts.update(
         about, p.origin, blocks, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
         [&](const MeshCell &c, render::Shape &out) {
-          if (const auto *check = checkAt(c.x, c.y, c.z); check && check->part) {
+          if (const auto *check = checkAt(c.x, c.y, c.z); check && check->real) {
+            out = realShape(*check);
+            return true;
+          } else if (check && check->part) {
             const auto &have = *check->part;
             if (const auto rest = schematic::restOf(mExpected[std::size_t(c.palette)], have.name, have.states)) {
               out = render::blockShape(*rest); // its states are as placed already
@@ -6899,6 +6983,14 @@ private:
     return drawLinesBox(out, lines, W - 12, top, 19, true, W);
   }
 
+  /** 实体碰撞箱：3D 绘制用不了时画在界面上（平时每帧用显卡画，跟得上视角：ghostgl::setBoxes）。 */
+  void drawEntityBoxes(std::vector<DrawCommand> &out, const game::CameraState &cam, const render::Projector &proj, float lw) {
+    for (const auto &l : game::entities::lines(game::entities::now(), {cam.position[0], cam.position[1], cam.position[2]})) {
+      if (out.size() + 400 > kMaxCommands) break; // 近的先画；给面板留地方
+      if (const auto on = proj.segment({l.a[0], l.a[1], l.a[2]}, {l.b[0], l.b[1], l.b[2]})) line(out, *on, l.color, lw);
+    }
+  }
+
   /** 村庄：世界里的范围、中心、铁傀儡生成区、村民到 POI 的连线。 */
   void drawVillagesWorld(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam,
                          const render::Projector &proj, float lw, float W, float H) {
@@ -7271,10 +7363,13 @@ private:
         c.status = settled(c, seen, *have);
         c.worldSolid = seen.solid;
         c.sight = seen.sight;
-        if (const int half = schematic::easy::otherHalf(have->name, &have->states)) // a door: where it is takes both halves
-          if (const auto *other = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y + half, c.z));
-              other && other->name == have->name)
-            c.sight = schematic::easy::sightOf(have->name, &have->states, &other->states);
+        const game::BlockInfo *other = nullptr;
+        if (const int half = schematic::easy::otherHalf(have->name, &have->states)) { // a door: where it is takes both halves
+          other = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y + half, c.z));
+          if (other && other->name != have->name) other = nullptr;
+          if (other) c.sight = schematic::easy::sightOf(have->name, &have->states, &other->states);
+        }
+        noteReal(c, want, *have, other);
         if (seen.part && c.status == schematic::CellStatus::Missing) c.part = have;
         if (alertPass && passHave) {
           const auto passStatus = passHave == have ? c.status : settled(c, compare(c.palette, *passHave), *passHave);

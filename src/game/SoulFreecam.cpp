@@ -44,6 +44,8 @@
 #include <pl/memory/Patch.hpp>
 
 #include "game/SoulFreecam.h"
+#include "game/Components.h"
+#include "game/EntityBoxes.h"
 #include "game/GameData.h"
 #include "game/GameModule.h"
 #include "game/Hooks.h"
@@ -53,6 +55,8 @@
 namespace lamium::game::soulcam {
 
 namespace {
+
+using namespace ecs;
 
 // GameMode / SurvivalMode 里「玩家操作」的槽（见下面「出窍时禁止交互」）
 constexpr std::size_t kGuardSlots[kGuardSlotCount] = {2, 3, 4, 6, 7, 8, 12, 13, 14, 15, 16};
@@ -165,9 +169,6 @@ std::uintptr_t clientUpdateDetour(void *self, void *a, void *b, void *c) {
     gClient.store(self, std::memory_order_relaxed);
     return original(gOrigClientUpdate)(self, a, b, c);
 }
-
-const char *findStorage(const char *reg, std::uint32_t hash);
-char *componentOf(const char *storage, std::uint32_t entity, std::size_t size);
 
 // 本地玩家的 MoveInputComponent：有 getMoveInput 就调它，内联了的版本照它的做法查
 void *moveInputOf(void *client) {
@@ -284,51 +285,6 @@ constexpr std::uint32_t kHashCameraComponent = 0x4F6047C7u;  // 0x11e6ea08（Cam
 constexpr std::uint32_t kHashDirectLook = 0xCEB578F1u;       // 0x11e6ea14、0x8a42f94
 constexpr std::size_t kCameraComponentSize = 0x118;
 constexpr std::size_t kDirectLookSize = 0x14;
-
-template <class T>
-T rdp(const void *base, std::size_t off) {
-    return *reinterpret_cast<const T *>(static_cast<const char *>(base) + off);
-}
-
-const char *findStorage(const char *reg, std::uint32_t hash) {
-    const auto begin = rdp<std::uintptr_t>(reg, 0x38);
-    const auto end = rdp<std::uintptr_t>(reg, 0x40);
-    const std::uint32_t n = static_cast<std::uint32_t>(end - begin) >> 3;
-    if (!begin || n == 0 || n > (1u << 20)) return nullptr;
-    const auto nodes = rdp<std::uintptr_t>(reg, 0x50);
-    const auto nodesEnd = rdp<std::uintptr_t>(reg, 0x58);
-    auto idx = *reinterpret_cast<const std::uint64_t *>(begin + ((n - 1) & hash) * 8);
-    for (int guard = 0; guard < 256 && idx != ~0ull; ++guard) {
-        const std::uintptr_t node = nodes + idx * 0x20;
-        if (node >= nodesEnd) return nullptr;
-        if (rdp<std::uint32_t>(reinterpret_cast<const void *>(node), 8) == hash) {
-            return rdp<const char *>(reinterpret_cast<const void *>(node), 0x10);
-        }
-        idx = rdp<std::uint64_t>(reinterpret_cast<const void *>(node), 0);
-    }
-    return nullptr;
-}
-
-// 紧凑下标 → 组件地址
-char *componentAt(const char *storage, std::uint32_t pos, std::size_t size) {
-    const auto pages = rdp<char **>(storage, 0x50);
-    if (!pages) return nullptr;
-    char *page = pages[pos >> 7];
-    return page ? page + (pos & 0x7f) * size : nullptr;
-}
-
-// 实体 → 组件地址（同 getMoveInput 的稀疏查找，含版本检查）
-char *componentOf(const char *storage, std::uint32_t entity, std::size_t size) {
-    const auto sb = rdp<std::uintptr_t>(storage, 0x08);
-    const auto se = rdp<std::uintptr_t>(storage, 0x10);
-    const std::uint32_t pageIdx = (entity >> 11) & 0x7f;
-    if (pageIdx >= (se - sb) / 8) return nullptr;
-    const auto *sparse = *reinterpret_cast<const std::uint32_t *const *>(sb + pageIdx * 8);
-    if (!sparse) return nullptr;
-    const std::uint32_t v = sparse[entity & 0x7ff];
-    if ((v ^ (entity & 0xfffc0000u)) > 0x3fffeu) return nullptr;
-    return componentAt(storage, v & 0x3ffff, size);
-}
 
 // 当前相机（CameraComponent*）所在实体的 DirectLook 组件；找不到返回 nullptr
 float *findDirectLook(const void *camera, const void *player) {
@@ -515,15 +471,7 @@ std::uintptr_t gVisibilityTarget = 0;
 std::atomic<int> gBodyTagged{0};  // HUD：本 tick 有几个渲染相机带着标记
 
 // 实体在不在这个 storage 里（同 0x11e5b418..0x11e5b454 的判断）
-bool storageContains(const char *storage, std::uint32_t entity) {
-    const auto sb = rdp<std::uintptr_t>(storage, 0x08);
-    const auto se = rdp<std::uintptr_t>(storage, 0x10);
-    const std::uint32_t pageIdx = (entity >> 11) & 0x7f;
-    if (pageIdx >= (se - sb) / 8) return false;
-    const auto *sparse = *reinterpret_cast<const std::uint32_t *const *>(sb + pageIdx * 8);
-    if (!sparse) return false;
-    return (sparse[entity & 0x7ff] ^ (entity & 0xfffc0000u)) < 0x3ffffu;
-}
+bool storageContains(const char *storage, std::uint32_t entity) { return placeOf(storage, entity) >= 0; }
 
 void tagBodyVisible() {
     void *player = gLocalPlayer.load(std::memory_order_relaxed);
@@ -687,6 +635,7 @@ bool soulFrame(void *camera, void *player) {
     if (!camera) return true;
 
     auto *pos = reinterpret_cast<soul::Vec3 *>(static_cast<char *>(camera) + kCameraPos);
+    entities::frame(player, {pos->x, pos->y, pos->z});
     const auto *rot = reinterpret_cast<const soul::Quat *>(static_cast<char *>(camera) + kCameraRot);
     const bool want = gWant.load(std::memory_order_relaxed);
 

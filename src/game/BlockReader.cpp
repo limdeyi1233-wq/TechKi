@@ -1,3 +1,4 @@
+#include "game/EntityBoxes.h"
 #include "game/BlockReader.h"
 
 #include <algorithm>
@@ -963,6 +964,10 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   surfaceFrame(map, cameraPos);
   hudFrame(map, camera, moduleLo, moduleHi);
   edgeFrame(map, cameraPos);
+  if (entities::wantsSight())
+    entities::sight({cameraPos[0], cameraPos[1], cameraPos[2]}, [&](int x, int y, int z) {
+      return blockKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))) == std::uint8_t(render::Fill::Full);
+    });
 
   watchNewChunks();
   const std::size_t failed = gPass.read(map, std::size_t(kPerFrame * frames)) + gFar.read(map, std::size_t(kFarPerFrame * frames));

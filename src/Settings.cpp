@@ -229,6 +229,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.hudClock = get(j, "hudClock", s.hudClock);
   s.redstonePower = get(j, "redstonePower", s.redstonePower);
   s.chunkBorders = get(j, "chunkBorders", s.chunkBorders);
+  s.entityBoxes = get(j, "entityBoxes", s.entityBoxes);
+  s.entityBoxRange = std::clamp(get(j, "entityBoxRange", s.entityBoxRange), 8, 64);
+  s.entityBoxThrough = get(j, "entityBoxThrough", s.entityBoxThrough);
   s.villages = get(j, "villages", s.villages);
   s.villageLinks = get(j, "villageLinks", s.villageLinks);
   s.villageGolem = get(j, "villageGolem", s.villageGolem);
@@ -390,6 +393,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"hudClock", s.hudClock},
       {"redstonePower", s.redstonePower},
       {"chunkBorders", s.chunkBorders},
+      {"entityBoxes", s.entityBoxes},
+      {"entityBoxRange", s.entityBoxRange},
+      {"entityBoxThrough", s.entityBoxThrough},
       {"villages", s.villages},
       {"villageLinks", s.villageLinks},
       {"villageGolem", s.villageGolem},

@@ -2325,6 +2325,56 @@ static void testGhostMesh() {
     (n[0] * mid[0] + n[1] * mid[1] + n[2] * mid[2] > 0 ? outward : inward)++;
   }
   CHECK(inward == 0 && outward == int(m->indices.size() / 3));
+  // Blocks already there that are no whole cubes hide too: after the cubes, without shading; not those one sees through.
+  {
+    render::MeshWorld part;
+    const std::vector<schematic::BlockSpec> kinds = {{"minecraft:stone", {}}, {"minecraft:glass", {}},
+        {"minecraft:oak_stairs", {{"weirdo_direction", 0}, {"upside_down_bit", 0}}}, {"minecraft:red_stained_glass", {}}};
+    std::vector<render::Shape> kindShapes;
+    for (const auto &k : kinds) kindShapes.push_back(render::blockShape(k));
+    auto pictures = std::make_shared<gl::Atlas>();
+    pictures->tile = 16, pictures->width = 64, pictures->height = 16;
+    pictures->rgba.assign(64 * 16 * 4, 255);
+    for (int y = 0; y < 16; y++)
+      for (int x = 0; x < 16; x++) {
+        if (x > 1 && x < 14) pictures->rgba[std::size_t(y * 64 + 16 + x) * 4 + 3] = 0;
+        pictures->rgba[std::size_t(y * 64 + 48 + x) * 4 + 3] = 102;
+      }
+    for (int i = 0; i < int(kinds.size()) * render::kTexFaces; i++) pictures->tileOf.push_back(i / render::kTexFaces);
+    const auto kindOf = [&](int i) -> const render::Shape & { return kindShapes[std::size_t(i)]; };
+    const auto noArms = [](const render::MeshCell &, render::Shape &) { return false; };
+    const auto stairs = kindShapes[2].quads.size() * 6;
+    part.shapes = {{1, 0, 0, 2}};
+    m = render::ghostMesh({0, 0, 0}, cells, pictures, kindOf, noArms, &part);
+    CHECK(m->occluderIndexCount == 0 && m->cutoutIndexCount == stairs && m->hiding() == stairs && m->indices.size() == stairs + 36);
+    part.built = {{2, 0, 0}}; // a cube against one of its sides
+    m = render::ghostMesh({0, 0, 0}, cells, pictures, kindOf, noArms, &part);
+    CHECK(m->occluderIndexCount == 36 && m->cutoutIndexCount < stairs && m->cutoutIndexCount >= stairs - 12);
+    part.built.clear();
+    part.shapes = {{1, 0, 0, 1}, {2, 0, 0, 1}, {0, 5, 0, 3}}; // two glass blocks side by side; stained glass hides nothing
+    part.shapeAt = [](int x, int y, int z) { return y == 0 && z == 0 && (x == 1 || x == 2) ? 1 : -1; };
+    m = render::ghostMesh({0, 0, 0}, cells, pictures, kindOf, noArms, &part);
+    CHECK(m->cutoutIndexCount == 60 && m->clearIndexCount == 0 && m->indices.size() == 96);
+    m = render::ghostMesh({0, 0, 0}, {}, pictures, kindOf, noArms, &part);
+    CHECK(m->cutoutIndexCount == 60 && m->hiding() == m->indices.size());
+  }
+  // How a block of the world stands: a door's halves each know a part of it.
+  {
+    const schematic::StateMap lower = {{"minecraft:cardinal_direction", std::string("east")}, {"open_bit", 1}, {"door_hinge_bit", 0}, {"upper_block_bit", 0}};
+    const schematic::StateMap upper = {{"minecraft:cardinal_direction", std::string("south")}, {"open_bit", 0}, {"door_hinge_bit", 1}, {"upper_block_bit", 1}};
+    for (const bool top : {false, true}) {
+      const auto seen = render::asSeen("minecraft:wooden_door", top ? upper : lower, top ? &lower : &upper);
+      CHECK(seen.states.at("open_bit") == schematic::StateValue(1) && seen.states.at("door_hinge_bit") == schematic::StateValue(1));
+      CHECK(seen.states.at("minecraft:cardinal_direction") == schematic::StateValue(std::string("east")));
+      CHECK(seen.states.at("upper_block_bit") == schematic::StateValue(int(top)));
+      auto want = seen;
+      CHECK(!render::standsOtherwise(seen, want));
+      want.states["open_bit"] = 0;
+      CHECK(render::standsOtherwise(seen, want));
+    }
+    CHECK(render::asSeen("minecraft:wooden_door", upper, nullptr).states == upper);
+    CHECK(!render::standsOtherwise({"minecraft:barrel", {{"open_bit", 1}}}, {"minecraft:barrel", {{"open_bit", 0}}}));
+  }
   // A texture with clear parts (glass): each face once more at the end, to fill.
   {
     auto glass = std::make_shared<gl::Atlas>(*atlas);
@@ -4008,6 +4058,7 @@ int testKinds();  // tests/KindsTest.cpp: failures
 int testPlaceRules(); // tests/PlaceRulesTest.cpp: failures
 int testChests(); // tests/ChestsTest.cpp: failures
 int testSections(); // tests/SectionsTest.cpp: failures
+int testEntityBoxes(); // tests/EntityBoxesTest.cpp: failures
 int testDataDiff(); // tests/DataDiffTest.cpp: failures
 int testBlockData(); // tests/BlockDataTest.cpp: failures
 int testOldJava();   // tests/OldJavaTest.cpp: failures
@@ -4091,6 +4142,7 @@ static std::vector<std::pair<const char *, std::function<void()>>> allTests(cons
   TEST(gFailures += testPlaceRules());
   TEST(gFailures += testChests());
   TEST(gFailures += testSections());
+  TEST(gFailures += testEntityBoxes());
   TEST(gFailures += testDataDiff());
   TEST(gFailures += testBlockData());
   TEST(gFailures += testOldJava());

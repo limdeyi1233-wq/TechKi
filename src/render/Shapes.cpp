@@ -2449,6 +2449,25 @@ Shape chestHalf(const BlockSpec &b, int dx, int dz) {
   return s;
 }
 
+BlockSpec asSeen(const std::string &name, const schematic::StateMap &states, const schematic::StateMap *other) {
+  BlockSpec b{name, states};
+  if (!other || !name.ends_with("_door")) return b;
+  const bool upper = intState(b, "upper_block_bit");
+  for (const auto key : {"direction", "minecraft:cardinal_direction", "open_bit", "door_hinge_bit"})
+    if ((std::string_view(key) == "door_hinge_bit") != upper) // the other half's
+      if (const auto it = other->find(key); it != other->end()) b.states[key] = it->second;
+  return b;
+}
+
+bool standsOtherwise(const BlockSpec &seen, const BlockSpec &want) {
+  if (!want.name.ends_with("door") && !want.name.ends_with("fence_gate")) return false; // trapdoors too
+  for (const auto key : {"open_bit", "direction", "minecraft:cardinal_direction", "upside_down_bit", "door_hinge_bit"}) {
+    const auto a = seen.states.find(key), b = want.states.find(key);
+    if (a != seen.states.end() && b != want.states.end() && a->second != b->second) return true;
+  }
+  return false;
+}
+
 bool hiddenBy(const Quad &q, const Shape &neighbour) {
   if (!q.onSide) return false;
   const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));

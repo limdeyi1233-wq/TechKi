@@ -20,6 +20,7 @@ public:
   struct Block {
     MeshCell cell;
     std::uint64_t look; // of a ghost: any number from kGhost on that tells its looks from others'; or one of these:
+    bool there = false; // with a look like a ghost's: a block already there that is no whole cube (MeshWorld::shapes)
   };
   static constexpr std::uint64_t kBuilt = 0;       // a whole cube already there
   static constexpr std::uint64_t kBuiltInside = 1; // the same with nothing unfinished beside it: it may come and go unnoticed

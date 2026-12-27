@@ -34,8 +34,8 @@ GhostSections::update(std::uint64_t about, const schematic::Vec3i &origin, const
                       const std::shared_ptr<const game::ghostgl::Atlas> &atlas, const std::function<const Shape &(int)> &shapeOf,
                       const std::function<bool(const MeshCell &, Shape &)> &joined,
                       const std::function<bool(int, int, int)> &fullAt) {
-  if (std::none_of(blocks.begin(), blocks.end(), [](const Block &b) { return b.look >= kGhost; })) {
-    clear(); // the cubes already built hide nothing
+  if (std::none_of(blocks.begin(), blocks.end(), [](const Block &b) { return b.look >= kGhost && !b.there; })) {
+    clear(); // the blocks already built hide nothing
     return mScene;
   }
   if (about != mAbout) clear(), mAbout = about;
@@ -74,6 +74,7 @@ GhostSections::update(std::uint64_t about, const schematic::Vec3i &origin, const
     std::uint64_t key = 0, blocks = 0;
     std::vector<MeshCell> ghosts;
     std::vector<schematic::Vec3i> built;
+    std::vector<MeshCell> shapes;
     bool again = false;
   };
   std::vector<Now> now;
@@ -88,9 +89,9 @@ GhostSections::update(std::uint64_t about, const schematic::Vec3i &origin, const
   // What each section is made of: the blocks in it, and those of others against its sides.
   const int inside = (1 << mShift) - 1;
   for (std::size_t i = 0; i < blocks.size(); i++) {
-    const auto &[c, look] = blocks[i];
+    const auto &[c, look, there] = blocks[i];
     if (look == kBuiltInside) continue;
-    const auto what = scrambled(scrambled(game::packPos(c.x, c.y, c.z) + 1) + look);
+    const auto what = scrambled(scrambled(game::packPos(c.x, c.y, c.z) + (there ? 2 : 1)) + look);
     now[sectionOfCube[cubeOf[i]]].blocks += what;
     const auto beside = [&](int x, int y, int z) {
       if (const auto it = places.find(sectionOf(x, y, z, mShift)); it != places.end())
@@ -117,7 +118,7 @@ GhostSections::update(std::uint64_t about, const schematic::Vec3i &origin, const
     const auto &c = blocks[i].cell;
     cells.push_back({c.x, c.y, c.z});
     if (auto &n = now[sectionOfCube[cubeOf[i]]]; n.again) {
-      if (blocks[i].look >= kGhost) n.ghosts.push_back(c);
+      if (blocks[i].look >= kGhost) (blocks[i].there ? n.shapes : n.ghosts).push_back(c);
       else n.built.push_back(cells.back());
     }
   }
@@ -126,7 +127,11 @@ GhostSections::update(std::uint64_t about, const schematic::Vec3i &origin, const
   world.fullAt = fullAt;
   world.ghostAt = [&](int x, int y, int z) {
     const auto i = all.find(game::packPos(x, y, z));
-    return i < blocks.size() && blocks[i].look >= kGhost ? blocks[i].cell.palette : -1;
+    return i < blocks.size() && blocks[i].look >= kGhost && !blocks[i].there ? blocks[i].cell.palette : -1;
+  };
+  world.shapeAt = [&](int x, int y, int z) {
+    const auto i = all.find(game::packPos(x, y, z));
+    return i < blocks.size() && blocks[i].there ? blocks[i].cell.palette : -1;
   };
   world.builtAt = [&](int x, int y, int z) {
     const auto i = all.find(game::packPos(x, y, z));
@@ -138,6 +143,7 @@ GhostSections::update(std::uint64_t about, const schematic::Vec3i &origin, const
     auto &s = sections[n.key];
     if (n.again) {
       world.built = std::move(n.built);
+      world.shapes = std::move(n.shapes);
       s = {n.blocks, ghostMesh(origin, n.ghosts, atlas, shapeOf, joined, &world)};
     } else {
       s = std::move(mSections[n.key]);

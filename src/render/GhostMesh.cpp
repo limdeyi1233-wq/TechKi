@@ -93,7 +93,6 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
         }
     mesh->occluderIndexCount = std::uint32_t(mesh->indices.size());
   }
-  const bool shadows = world && world->fullAt;
   const auto &atlas = *atlasPtr;
   // Tiles with clear pixels (glass, leaves, doors' windows): their faces again at the end, to fill.
   std::vector<signed char> clearTile;
@@ -112,15 +111,45 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
     }
     return known == 1;
   };
+  // Tiles the game blends over what is behind them (stained glass, ice, slime): these hide nothing.
+  std::vector<signed char> thinTile;
+  auto isThin = [&](int tile) {
+    if (thinTile.empty()) thinTile.assign(std::size_t(std::max(1, (atlas.width / atlas.tile) * (atlas.height / atlas.tile))), -1);
+    if (tile < 0 || std::size_t(tile) >= thinTile.size()) return false;
+    auto &known = thinTile[std::size_t(tile)];
+    if (known < 0) {
+      const int cols = atlas.width / atlas.tile, ox = (tile % cols) * atlas.tile, oy = (tile / cols) * atlas.tile;
+      int between = 0;
+      for (int y = 0; y < atlas.tile; y++)
+        for (int x = 0; x < atlas.tile; x++) {
+          const std::size_t i = (std::size_t(oy + y) * std::size_t(atlas.width) + std::size_t(ox + x)) * 4 + 3;
+          if (i < atlas.rgba.size()) between += atlas.rgba[i] > 25 && atlas.rgba[i] < 250;
+        }
+      known = between * 4 > atlas.tile * atlas.tile;
+    }
+    return known == 1;
+  };
   std::vector<std::uint32_t> clear;
   const int cols = atlas.width / atlas.tile;
   Shape joinedOut, joinedNext;
-  for (const auto &cell : cells) {
-    const auto *c = &cell;
+  const std::size_t there = world ? world->shapes.size() : 0; // the blocks already there first
+  for (std::size_t i = 0; i < there + cells.size(); i++) {
+    const bool hides = i < there;
+    if (i == there) mesh->cutoutIndexCount = std::uint32_t(mesh->indices.size()) - mesh->occluderIndexCount;
+    const auto *c = hides ? &world->shapes[i] : &cells[i - there];
+    const bool shadows = !hides && world && world->fullAt;
     const Shape *shape = &shapeOf(c->palette);
-    if (joined(cell, joinedOut)) shape = &joinedOut;
+    if (joined(*c, joinedOut)) shape = &joinedOut;
     for (const auto &q : shape->quads) {
-      if (q.onSide) {
+      if (hides && q.onSide) {
+        const int nx = c->x + int(std::lround(q.n.x)), ny = c->y + int(std::lround(q.n.y)), nz = c->z + int(std::lround(q.n.z));
+        if (const int other = world->shapeAt ? world->shapeAt(nx, ny, nz) : -1; other >= 0)
+          if (hiddenBy(q, shapeOf(other))) { // that one may stand otherwise than it should
+            const Shape &next = joined({nx, ny, nz, other}, joinedNext) ? joinedNext : shapeOf(other);
+            if (hiddenBy(q, next) && (!next.clear || shape->clear)) continue;
+          }
+        if (builtAt(nx, ny, nz)) continue;
+      } else if (q.onSide) {
         const int nx = int(std::lround(q.n.x)), ny = int(std::lround(q.n.y)), nz = int(std::lround(q.n.z));
         if (const int other = ghostAt(c->x + nx, c->y + ny, c->z + nz); other >= 0) {
           if (const auto &next = shapeOf(other); hiddenBy(q, next) && (!next.clear || shape->clear)) continue;
@@ -161,6 +190,7 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
       int tile = at + std::size_t(q.tex) < atlas.tileOf.size() ? atlas.tileOf[at + std::size_t(q.tex)] : -1;
       if (tile < 0 && at + 2 < atlas.tileOf.size()) tile = atlas.tileOf[at + 2]; // the side
       tile = std::max(tile, 0);
+      if (hides && isThin(tile)) continue;
       const float tu = float((tile % cols) * atlas.tile) / float(atlas.width);
       const float tv = float((tile / cols) * atlas.tile) / float(atlas.height);
       const float bx = float(c->x - o.x + q.o.x), by = float(c->y - o.y + q.o.y),
@@ -197,10 +227,11 @@ ghostMesh(const schematic::Vec3i &o, const std::vector<MeshCell> &cells,
         if (q.alike) vert(0, 0, ao[0], true), vert(1, 0, ao[1], true), vert(1, 1, ao[2], true), vert(0, 1, ao[3], true);
         for (std::uint32_t k : kSplit[1 - front][other]) mesh->indices.push_back(base + k + (q.alike ? 4 : 0));
       }
-      if (!q.twoSided && hasClear(tile)) // plants and rails: their clear parts are not the block's
+      if (!hides && !q.twoSided && hasClear(tile)) // plants and rails: their clear parts are not the block's
         for (std::uint32_t k : kSplit[front][other]) clear.push_back(base + k);
     }
   }
+  if (cells.empty()) mesh->cutoutIndexCount = std::uint32_t(mesh->indices.size()) - mesh->occluderIndexCount;
   mesh->clearIndexCount = std::uint32_t(clear.size());
   mesh->indices.insert(mesh->indices.end(), clear.begin(), clear.end());
   for (const auto &v : mesh->vertices)

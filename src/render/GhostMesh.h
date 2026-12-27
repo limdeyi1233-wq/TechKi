@@ -29,10 +29,14 @@ struct MeshWorld {
   // Whole cubes of the structure already built: the ghost faces against them are left out, and they hide the
   // ghosts behind them (drawn into the depth only).
   std::vector<schematic::Vec3i> built;
+  // Blocks already there that are no whole cubes: they hide the ghosts behind them too, where their texture is not clear.
+  // Their shape as for ghosts, from joined() or shapeOf() for the palette index.
+  std::vector<MeshCell> shapes;
   // For a piece of a projection, what is there in the other pieces too: the palette index of the ghost at a cell (-1: none
   // there), and whether one of the cubes already built is. Without them: only what is in the lists given.
   std::function<int(int, int, int)> ghostAt;
   std::function<bool(int, int, int)> builtAt;
+  std::function<int(int, int, int)> shapeAt; // the palette index of such a block (-1: none): faces between two are left out
 };
 
 /**

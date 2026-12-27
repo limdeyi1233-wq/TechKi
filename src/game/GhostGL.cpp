@@ -23,6 +23,7 @@
 #include <utility>
 
 #include "game/CameraProbe.h"
+#include "game/EntityBoxes.h"
 #include "game/GameScreen.h"
 #include "game/GlState.h"
 #include "game/Hooks.h"
@@ -48,6 +49,8 @@ std::shared_ptr<const HelperMesh> gHelpers;
 View gHelperView;
 std::shared_ptr<const ShapeMesh> gShapes;
 View gShapeView;
+float gBoxWidth = 0;
+View gBoxView;
 std::shared_ptr<const Mesh> gEntities;
 View gEntityView;
 std::vector<std::shared_ptr<const Mesh>> gExtras;
@@ -223,6 +226,33 @@ void main() {
 }
 )";
 
+constexpr const char *kLineVs = R"(#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec4 aColor;
+layout(location = 2) in vec2 aSide;
+out vec4 vColor;
+out vec2 vSide;
+void main() {
+  gl_Position = vec4(aPos, 0.0, 1.0);
+  vColor = aColor;
+  vSide = aSide;
+}
+)";
+
+constexpr const char *kLineFs = R"(#version 300 es
+precision highp float;
+in vec4 vColor;
+in vec2 vSide;
+out vec4 oColor;
+void main() { oColor = vec4(vColor.rgb, vColor.a * clamp(vSide.y + 0.5 - abs(vSide.x), 0.0, 1.0)); }
+)";
+
+struct LineVertex {
+  float pos[2]; // on the screen, -1..1
+  std::uint8_t color[4];
+  float side[2]; // pixels from the middle of the line, and half its width: smooth edges
+};
+
 /** Vertices and indices on the GPU. No room for them there: empty (drawing from them is not allowed), tried again later. */
 struct Buffers {
   GLuint vao = 0, vbo = 0, ibo = 0;
@@ -285,6 +315,8 @@ struct GL {
   GLint uShapeMvp = -1;
   const ShapeMesh *shapes = nullptr;
   std::shared_ptr<const ShapeMesh> shapesKeep;
+  // The entities' boxes.
+  GLuint line = 0, lineVao = 0, lineVbo = 0;
 };
 GL gGL;
 
@@ -809,15 +841,15 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
       glBindVertexArray(d.slot->buf.vao);
       glDrawElements(GL_TRIANGLES, GLsizei(occ), GL_UNSIGNED_INT, nullptr);
     }
-  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glUniform1f(gGL.uSolid, 0);
   glUniform1f(gGL.uFill, 0);
-  auto faces = [&](const MeshDraw &d, bool fill) {
+  enum class Part { Cutouts, Faces, Fill };
+  auto faces = [&](const MeshDraw &d, Part part) {
     const auto &mesh = *d.mesh;
-    const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
-    const auto clear = std::min<std::size_t>(mesh.clearIndexCount, mesh.indices.size() - occ);
-    const auto from = fill ? mesh.indices.size() - clear : occ;
-    const auto count = fill ? clear : mesh.indices.size() - occ - clear;
+    const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size()), hiding = mesh.hiding();
+    const auto clear = std::min<std::size_t>(mesh.clearIndexCount, mesh.indices.size() - hiding);
+    const auto from = part == Part::Cutouts ? occ : part == Part::Faces ? hiding : mesh.indices.size() - clear;
+    const auto count = part == Part::Cutouts ? hiding - occ : part == Part::Faces ? mesh.indices.size() - hiding - clear : clear;
     if (!count) return;
     cull(d);
     glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, d.mvp);
@@ -831,7 +863,9 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     glBindVertexArray(d.slot->buf.vao);
     glDrawElements(GL_TRIANGLES, GLsizei(count), GL_UNSIGNED_INT, reinterpret_cast<const void *>(from * sizeof(std::uint32_t)));
   };
-  for (const auto &d : draws) faces(d, false);
+  for (const auto &d : draws) faces(d, Part::Cutouts); // doors, stairs, panes: with their holes
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  for (const auto &d : draws) faces(d, Part::Faces);
   // Tinted views: the clear parts of glass and the like, a see-through light blue over what is behind (the buffer
   // holds colours times opacity from here on; opaque pixels are the same either way).
   if (std::any_of(draws.begin(), draws.end(), [](const MeshDraw &d) { return d.view->tint > 0 && d.mesh->clearIndexCount; })) {
@@ -841,7 +875,7 @@ bool renderMeshes(std::vector<MeshDraw> &draws, float alpha, bool smooth, int w,
     glDepthMask(GL_FALSE);
     glUniform1f(gGL.uFill, 1);
     for (const auto &d : draws)
-      if (d.view->tint > 0) faces(d, true);
+      if (d.view->tint > 0) faces(d, Part::Fill);
     glUniform1f(gGL.uFill, 0);
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
@@ -947,6 +981,88 @@ bool renderShapes(const ShapeMesh &mesh, const std::shared_ptr<const ShapeMesh> 
   return true;
 }
 
+/** Lines in the world over the finished frame, `width` pixels wide. */
+bool renderLines(const std::vector<entities::Line> &lines, float width, const View &view, const CameraState &cam, int w, int h) {
+  if (!initComp()) return false;
+  if (!gGL.line) {
+    std::string err;
+    gGL.line = link(kLineVs, kLineFs, err);
+    if (!gGL.line) {
+      setStatus("3D：线条着色器出错 " + err.substr(0, 120));
+      return false;
+    }
+    glGenVertexArrays(1, &gGL.lineVao);
+    glGenBuffers(1, &gGL.lineVbo);
+    glBindVertexArray(gGL.lineVao);
+    glBindBuffer(GL_ARRAY_BUFFER, gGL.lineVbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, GLsizei(sizeof(LineVertex)), reinterpret_cast<const void *>(offsetof(LineVertex, pos)));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, GLsizei(sizeof(LineVertex)),
+                          reinterpret_cast<const void *>(offsetof(LineVertex, color)));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, GLsizei(sizeof(LineVertex)), reinterpret_cast<const void *>(offsetof(LineVertex, side)));
+  }
+  const double eye[3] = {cam.position[0], cam.position[1], cam.position[2]};
+  float m[16];
+  if (!cameraMatrix(cam, view, eye, w, h, m)) return false;
+  std::vector<LineVertex> v;
+  v.reserve(lines.size() * 6);
+  for (const auto &l : lines) {
+    const auto clip = [&](const entities::Point &p) {
+      const float d[3] = {float(p[0] - eye[0]), float(p[1] - eye[1]), float(p[2] - eye[2])};
+      std::array<float, 3> out; // x, y, w
+      for (std::size_t i = 0; i < 3; i++) {
+        const std::size_t row = i == 2 ? 3 : i;
+        out[i] = m[row] * d[0] + m[4 + row] * d[1] + m[8 + row] * d[2] + m[12 + row];
+      }
+      return out;
+    };
+    auto a = clip(l.a), b = clip(l.b);
+    constexpr float kNear = 0.05f;
+    if (a[2] < kNear && b[2] < kNear) continue;
+    if (a[2] < kNear || b[2] < kNear) { // only the part in front of the camera
+      auto &behind = a[2] < kNear ? a : b;
+      const auto &front = a[2] < kNear ? b : a;
+      const float t = (kNear - front[2]) / (behind[2] - front[2]);
+      for (std::size_t i = 0; i < 3; i++) behind[i] = front[i] + (behind[i] - front[i]) * t;
+    }
+    // In pixels from the middle of the screen: half the width to each side, and as much past the ends (closed corners).
+    const float ax = a[0] / a[2] * float(w) / 2, ay = a[1] / a[2] * float(h) / 2, bx = b[0] / b[2] * float(w) / 2,
+                by = b[1] / b[2] * float(h) / 2;
+    float dx = bx - ax, dy = by - ay;
+    const float length = std::sqrt(dx * dx + dy * dy), half = width / 2, out = half + 0.5f;
+    if (!std::isfinite(length)) continue;
+    if (length > 1e-3f) dx *= out / length, dy *= out / length;
+    else dx = out, dy = 0;
+    const auto corner = [&](float x, float y, float side) {
+      const std::uint32_t c = l.color; // ARGB
+      v.push_back({{x / (float(w) / 2), y / (float(h) / 2)},
+                   {std::uint8_t(c >> 16), std::uint8_t(c >> 8), std::uint8_t(c), std::uint8_t(c >> 24)}, {side, half}});
+    };
+    const float at[4][2] = {{ax - dx - dy, ay - dy + dx}, {ax - dx + dy, ay - dy - dx}, {bx + dx - dy, by + dy + dx}, {bx + dx + dy, by + dy - dx}};
+    for (const int i : {0, 1, 2, 2, 1, 3}) corner(at[i][0], at[i][1], i % 2 ? -out : out);
+  }
+  if (v.empty()) return true;
+  compositeBegin(w, h);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_POLYGON_OFFSET_FILL);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  glDisable(GL_RASTERIZER_DISCARD);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+  glUseProgram(gGL.line);
+  glBindVertexArray(gGL.lineVao);
+  glBindBuffer(GL_ARRAY_BUFFER, gGL.lineVbo);
+  clearErrors();
+  glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(v.size() * sizeof(LineVertex)), v.data(), GL_STREAM_DRAW);
+  if (glGetError() != GL_NO_ERROR) return true; // no room: not this frame
+  glDrawArrays(GL_TRIANGLES, 0, GLsizei(v.size()));
+  return true;
+}
+
 thread_local bool tInSwap = false;
 
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
@@ -957,7 +1073,8 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   std::shared_ptr<const ShapeMesh> shapes;
   std::shared_ptr<const Mesh> entities;
   std::vector<std::shared_ptr<const Mesh>> extras;
-  View view, helperView, shapeView, entityView, extraView;
+  View view, helperView, shapeView, entityView, extraView, boxView;
+  float boxWidth = 0;
   {
     std::lock_guard lock(gMutex);
     extras = gExtras;
@@ -970,9 +1087,12 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     helperView = gHelperView;
     shapes = gShapes;
     shapeView = gShapeView;
+    boxWidth = gBoxWidth;
+    boxView = gBoxView;
   }
+  const auto bodies = boxWidth > 0 ? entities::now() : std::vector<entities::Body>{};
   const auto drawable = [](const std::shared_ptr<const Mesh> &m) { return m && m->atlas && !m->atlas->rgba.empty(); };
-  const auto hasFaces = [](const std::shared_ptr<const Mesh> &m) { return m->indices.size() > m->occluderIndexCount; };
+  const auto hasFaces = [](const std::shared_ptr<const Mesh> &m) { return m->indices.size() > m->hiding(); };
   // Pieces with nothing but blocks already built hide what is behind them in the others: only a scene of these is nothing.
   if (scene && (!std::all_of(scene->begin(), scene->end(), drawable) || std::none_of(scene->begin(), scene->end(), hasFaces)))
     scene.reset();
@@ -997,8 +1117,8 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
         saved.restore();
       }
     }
-  if (!scene && !helpers && !shapes && !entities && extras.empty()) return idle();
-  if (!scene) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entityView;
+  if (!scene && !helpers && !shapes && !entities && extras.empty() && bodies.empty()) return idle();
+  if (!scene) view = !extras.empty() ? extraView : helpers ? helperView : shapes ? shapeView : entities ? entityView : boxView;
   const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return idle();
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
@@ -1059,6 +1179,14 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     const bool sok = scam.valid && renderShapes(*shapes, shapes, shapeView, scam, w, h);
     if (!sok && !gGL.shape) gGL.failed = true;
     ok = anyMesh || helpers ? ok : sok;
+  }
+  if (!bodies.empty() && !gGL.failed) {
+    const auto bcam = boxView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(boxView.lagFrames);
+    const float width = boxView.overlayH > 0 ? boxWidth * float(h) / boxView.overlayH : boxWidth;
+    const bool bok = bcam.valid && renderLines(entities::lines(bodies, {bcam.position[0], bcam.position[1], bcam.position[2]}),
+                                               std::max(1.0f, width), boxView, bcam, w, h);
+    if (!bok && !gGL.line) gGL.failed = true;
+    ok = anyMesh || helpers || shapes ? ok : bok;
   }
   saved.restore();
   if (gGL.failed) gGL.fails++, gGL.retryAt = now + std::chrono::seconds(1);
@@ -1200,6 +1328,12 @@ void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view) {
   std::lock_guard lock(gMutex);
   gHelpers = std::move(mesh);
   gHelperView = view;
+}
+
+void setBoxes(float width, const View &view) {
+  std::lock_guard lock(gMutex);
+  gBoxWidth = width;
+  gBoxView = view;
 }
 
 void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view) {

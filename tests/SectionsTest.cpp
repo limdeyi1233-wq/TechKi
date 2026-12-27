@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <random>
 #include <vector>
@@ -28,8 +29,8 @@ int failures = 0;
     }                                                                                                                  \
   } while (0)
 
-/** 每种三角形（挡后面的、面、透明的那部分）有几个，和它们全部数据的和：什么顺序都一样，差一个就不同。 */
-using Faces = std::array<std::pair<std::uint64_t, std::uint64_t>, 3>;
+/** 每种三角形（整格挡后面的、不满一格挡后面的、面、透明的那部分）有几个，和它们全部数据的和：什么顺序都一样，差一个就不同。 */
+using Faces = std::array<std::pair<std::uint64_t, std::uint64_t>, 4>;
 
 void add(Faces &all, const gl::Mesh &m) {
   std::array<std::uint64_t, 3> corner{};
@@ -41,7 +42,7 @@ void add(Faces &all, const gl::Mesh &m) {
       for (const auto part : v) corner[k] = (corner[k] ^ part) * 0x9E3779B97F4A7C15ull, corner[k] ^= corner[k] >> 29;
     }
     std::rotate(corner.begin(), std::min_element(corner.begin(), corner.end()), corner.end()); // 从哪个角数起都一样，转向不变
-    auto &[count, sum] = all[i < m.occluderIndexCount ? 0 : i < m.indices.size() - m.clearIndexCount ? 1 : 2];
+    auto &[count, sum] = all[i < m.occluderIndexCount ? 0 : i < m.hiding() ? 1 : i < m.indices.size() - m.clearIndexCount ? 2 : 3];
     count++;
     sum += ((corner[0] * 31 ^ corner[1]) * 0x94D049BB133111EBull ^ corner[2]) * 0xBF58476D1CE4E5B9ull;
   }
@@ -106,6 +107,8 @@ void steps() {
       std::vector<MeshCell> ghosts;
       render::MeshWorld world;
       world.fullAt = fullAt;
+      std::map<std::array<int, 3>, int> there; // 放好了、又不是整格的
+      world.shapeAt = [&](int x, int y, int z) { const auto it = there.find({x, y, z}); return it == there.end() ? -1 : it->second; };
       for (int x = 0; x < w; x++)
         for (int y = 0; y < h; y++)
           for (int z = 0; z < d; z++) {
@@ -114,6 +117,7 @@ void steps() {
             if (want[i] < 0 || !now[i]) continue;
             if (now[i] == 3) {
               if (want[i] == 0) blocks.push_back({c, GhostSections::kBuilt}), world.built.push_back({c.x, c.y, c.z});
+              else blocks.push_back({c, GhostSections::kGhost + std::uint64_t(want[i]) * 2, true}), world.shapes.push_back(c), there[{c.x, c.y, c.z}] = c.palette;
               continue;
             }
             blocks.push_back({c, GhostSections::kGhost + std::uint64_t(want[i]) * 2 + (now[i] == 2)});

@@ -3,6 +3,7 @@
 // the number of blocks and full texture detail, unlike the overlay's draw commands.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -34,11 +35,15 @@ struct Mesh {
   std::vector<Vertex> vertices;
   std::vector<std::uint32_t> indices;  // two triangles per quad
   std::uint32_t occluderIndexCount = 0; // the first indices: blocks already in the world, drawn into the depth only
+  // The next ones: such blocks that are no whole cubes (doors, stairs, panes), into the depth where their texture is not clear
+  std::uint32_t cutoutIndexCount = 0;
   bool frontFaces = false; // triangles wound counter-clockwise seen from their front: their backs need not be drawn
   // The last indices: the faces whose texture has clear parts once more, those parts filled with a see-through light
   // blue when the view is tinted (glass shows as a light blue cube, as in Java's projection mods).
   std::uint32_t clearIndexCount = 0;
   std::shared_ptr<const Atlas> atlas;
+  /** How many of the first indices only hide what is behind them. */
+  [[nodiscard]] std::size_t hiding() const { return std::min(std::size_t(occluderIndexCount) + cutoutIndexCount, indices.size()); }
   bool bounded = false; // low and high are set: the box, relative to origin, all vertices are in. Not drawn while out of view
   float low[3]{}, high[3]{};
 };
@@ -106,6 +111,9 @@ void setScene(std::shared_ptr<const Scene> scene, const View &view);
 
 /** The helpers to draw from the next frame on; null draws none. */
 void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view);
+
+/** The entities' boxes (game/EntityBoxes.h), read anew each frame. width: of the lines, in the overlay's units; 0 draws none. */
+void setBoxes(float width, const View &view);
 
 /** The shapes to draw from the next frame on; null draws none. */
 void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view);

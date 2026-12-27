@@ -2374,6 +2374,25 @@ static void testGhostMesh() {
     }
     CHECK(render::asSeen("minecraft:wooden_door", upper, nullptr).states == upper);
     CHECK(!render::standsOtherwise({"minecraft:barrel", {{"open_bit", 1}}}, {"minecraft:barrel", {{"open_bit", 0}}}));
+    // The right block, its neighbours not there yet: as the world has it.
+    const schematic::BlockSpec turn = {"minecraft:oak_stairs", {{"minecraft:corner", std::string("outer_left")}, {"weirdo_direction", 0}}},
+                               straight = {"minecraft:oak_stairs", {{"minecraft:corner", std::string("none")}, {"weirdo_direction", 0}}},
+                               before = {"minecraft:oak_stairs", {{"weirdo_direction", 0}}}; // an older game does not say
+    CHECK(render::standsOtherwise(straight, turn) && !render::standsOtherwise(turn, turn) && !render::standsOtherwise(straight, before));
+    CHECK(render::standsOtherwise(turn, before) && !render::standsOtherwise(before, turn));
+    schematic::BlockSpec wall = {"minecraft:cobblestone_wall", {{"wall_post_bit", 1}, {"wall_connection_type_east", std::string("short")}}}, post = wall;
+    post.states["wall_connection_type_east"] = std::string("none");
+    CHECK(render::standsOtherwise(post, wall) && !render::standsOtherwise(wall, wall));
+    const schematic::BlockSpec old = {"minecraft:oak_fence", {}};
+    schematic::BlockSpec fence = old;
+    for (const auto side : {"north", "east", "south", "west"}) fence.states["minecraft:connection_" + std::string(side)] = std::string(side) == "east";
+    CHECK(!render::standsOtherwise(old, old) && render::standsOtherwise(fence, old));
+    CHECK(render::seenShape(old).quads.size() == render::blockShape(old).quads.size());
+    const auto arm = render::seenShape(fence);
+    CHECK(arm.quads.size() == render::blockShape(old, [](int dx, int) { return dx > 0; }).quads.size() && arm.quads.size() > render::blockShape(old).quads.size());
+    double east = 0, west = 1;
+    for (const auto &q : arm.quads) east = std::max({east, q.o.x, q.o.x + q.u.x, q.o.x + q.v.x}), west = std::min({west, q.o.x, q.o.x + q.u.x, q.o.x + q.v.x});
+    CHECK(east == 1 && west > 0.3);
   }
   // A texture with clear parts (glass): each face once more at the end, to fill.
   {

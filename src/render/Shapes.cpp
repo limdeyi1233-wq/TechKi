@@ -2459,13 +2459,36 @@ BlockSpec asSeen(const std::string &name, const schematic::StateMap &states, con
   return b;
 }
 
+bool hasStances(std::string_view name) {
+  return name.ends_with("door") || name.ends_with("fence_gate") || name.ends_with("stairs") || name.ends_with("_wall") ||
+         schematic::joinsSides(name);
+}
+
 bool standsOtherwise(const BlockSpec &seen, const BlockSpec &want) {
-  if (!want.name.ends_with("door") && !want.name.ends_with("fence_gate")) return false; // trapdoors too
-  for (const auto key : {"open_bit", "direction", "minecraft:cardinal_direction", "upside_down_bit", "door_hinge_bit"}) {
+  const auto differs = [&](std::string_view key) {
     const auto a = seen.states.find(key), b = want.states.find(key);
-    if (a != seen.states.end() && b != want.states.end() && a->second != b->second) return true;
+    return a != seen.states.end() && b != want.states.end() && a->second != b->second;
+  };
+  const std::string_view n = want.name;
+  if (n.ends_with("door") || n.ends_with("fence_gate")) // trapdoors too
+    return differs("open_bit") || differs("direction") || differs("minecraft:cardinal_direction") || differs("upside_down_bit") ||
+           differs("door_hinge_bit");
+  if (n.ends_with("stairs")) { // before 1.26.51 the game does not tell its corners
+    if (!seen.states.count("minecraft:corner")) return false;
+    const auto corner = [](const BlockSpec &b) { const auto c = strState(b, "minecraft:corner"); return c.empty() ? "none" : c; };
+    return corner(seen) != corner(want);
   }
-  return false;
+  if (n.ends_with("_wall"))
+    return differs("wall_post_bit") || armsIn(seen, "wall_connection_type_") != armsIn(want, "wall_connection_type_") ||
+           differs("wall_connection_type_north") || differs("wall_connection_type_east") || differs("wall_connection_type_south") ||
+           differs("wall_connection_type_west");
+  return schematic::joinsSides(seen.name) && !armsFromNeighbours(seen); // its arms are known: not what the file has around it
+}
+
+Shape seenShape(const BlockSpec &b) {
+  if (!schematic::joinsSides(b.name) || armsFromNeighbours(b)) return blockShape(b);
+  const unsigned arms = armsIn(b, "minecraft:connection_");
+  return blockShape(b, [arms](int dx, int dz) { return (arms & (dz < 0 ? 1u : dx > 0 ? 2u : dz > 0 ? 4u : 8u)) != 0; });
 }
 
 bool hiddenBy(const Quad &q, const Shape &neighbour) {

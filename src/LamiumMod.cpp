@@ -346,12 +346,14 @@ public:
     const std::string worldId = open ? open->id : mWorldId; // could not look this time: as before
     const auto info = game::server::playerInfo();
     const auto cam = game::latestCamera();
+    const int seenDimension = mSeenDimension = game::entities::dimension();
     Settings s;
     std::vector<std::string> notes;
     bool menu = false;
     {
       std::lock_guard lock(mMutex);
       s = mSettings;
+      const auto was = worldHere();
       if (!mWorldKnown || worldId != mWorldId) {
         mWorldId = worldId;
         mWorldKnown = true;
@@ -366,12 +368,19 @@ public:
         menu = true;
       }
       if (open && !worldId.empty()) mWorldFilesSeen = true;
-      if (worldId.empty() && (!info.valid || mWorldFilesSeen)) mDimension = -1; // the last tick was in the one just left
-      else if (info.valid) mDimension = info.dimension;
       // No local world is open, yet one is drawn: a server. Not at once: the last world's files close a little before.
       const bool server = open && worldId.empty() && cam.valid && !info.valid && !game::server::inLocalWorld() &&
                           !game::screen::outOfWorld();
-      mServerSeen = server ? std::min(mServerSeen + 1, 3) : 0;
+      if (server) { // only the client knows the dimension there
+        if (seenDimension >= 0) mDimension = seenDimension;
+        if (mServerSeen < 3 && (!mServerSeen || asked - mServerCounted > std::chrono::milliseconds(900)))
+          mServerSeen++, mServerCounted = asked;
+      } else {
+        if (worldId.empty() && (!info.valid || mWorldFilesSeen)) mDimension = -1; // the last tick was in the one just left
+        else if (info.valid) mDimension = info.dimension;
+        mServerSeen = 0;
+      }
+      if (worldHere() != was) menu = true; // the button that brings the projection here
       if (mSettings.comeInto(worldHere())) { // what was shown here last time, for what was put down elsewhere since
         const auto &p = mSettings.placement;
         saveSettings(settingsFile(), mSettings);
@@ -840,13 +849,13 @@ private:
   static void noteReal(Check &c, const schematic::BlockSpec &want, const game::BlockInfo &have, const game::BlockInfo *other) {
     c.real = c.realHalf = nullptr;
     if (c.status != schematic::CellStatus::WrongState &&
-        (c.status != schematic::CellStatus::Correct || !(want.name.ends_with("door") || want.name.ends_with("fence_gate")) ||
+        (c.status != schematic::CellStatus::Correct || !render::hasStances(want.name) ||
          !render::standsOtherwise(render::asSeen(have.name, have.states, other ? &other->states : nullptr), want)))
       return;
     c.real = &have, c.realHalf = other;
   }
   static render::Shape realShape(const Check &c) {
-    return render::blockShape(render::asSeen(c.real->name, c.real->states, c.realHalf ? &c.realHalf->states : nullptr));
+    return render::seenShape(render::asSeen(c.real->name, c.real->states, c.realHalf ? &c.realHalf->states : nullptr));
   }
   /** How a block that is there looks, for the pieces of the mesh: the same number as long as it stands the same. */
   static std::uint64_t realLook(const Check &c) {
@@ -944,6 +953,8 @@ private:
   int mExtraSel = 0; // 多个投影: the one picked in the menu (under mMutex)
   int mDimension = -1;
   int mServerSeen = 0;        // seconds a world was drawn while none of this device's was open, at most 3
+  std::chrono::steady_clock::time_point mServerCounted; // when it last went up
+  int mSeenDimension = -1;    // entities::dimension() when the open world was last looked at (worker thread)
   std::string mElsewhereWhy;  // whyElsewhere() in this round (worker thread)
   bool mSelectionHere = true; // selectionHere() in this round (worker thread)
   std::string mElsewhereTold; // the last projection that was said to be elsewhere, and where that was said
@@ -1314,7 +1325,7 @@ private:
       extras = extrasListed();
       extraSel = mExtraSel;
       dimension = mDimension;
-      elsewhere = !whyElsewhere().empty() && (!worldHere().empty() || mDimension >= 0);
+      elsewhere = !whyElsewhere().empty() && !nowhere();
     }
     const auto &p = s.placement;
     int fileIndex = 0;
@@ -3434,6 +3445,9 @@ private:
     return !mWorldId.empty() ? mWorldId : mServerSeen >= 3 ? std::string(schematic::Placement::kServer) : std::string();
   }
 
+  /** The title screen, or a world that is not known yet to be a server: nothing is put down there. mMutex held. */
+  bool nowhere() const { return worldHere().empty() && (mDimension < 0 || mServerSeen > 0); }
+
   /** Whether what was put down in this world (Placement::world) is where the player is. mMutex held. */
   bool inThisWorld(const std::string &world) const {
     if (world.empty() || !mWorldKnown) return true; // not known
@@ -3447,7 +3461,7 @@ private:
 
   /** The selection is of this world and dimension from now on. mMutex held. */
   void takeSelection() {
-    if (worldHere().empty() && mDimension < 0) return; // the title screen
+    if (nowhere()) return;
     mSettings.selWorld = worldHere();
     mSettings.selDimension = mDimension;
   }
@@ -3472,8 +3486,10 @@ private:
       return "投影在世界「" + (it != mSettings.worlds.end() && !it->second.name.empty() ? it->second.name : p.world) + "」里，" +
              (mWorldId.empty() ? "不在这里" : "不在这个世界");
     }
-    if (!sameDimension(p.dimension, mDimension))
-      return std::string("投影在") + dimensionName(p.dimension) + "，你在别的维度";
+    if (!sameDimension(p.dimension, mDimension)) {
+      const std::string name = dimensionName(p.dimension); // none: one that a server made
+      return "投影在" + (name.empty() ? "另一个维度" : name + "，你在别的维度");
+    }
     return {};
   }
 
@@ -3493,7 +3509,7 @@ private:
    */
   void changeHere(bool place, bool otherFile = false) {
     const auto here = worldHere();
-    if (here.empty() && mDimension < 0 && !otherFile) return; // from the title screen: it stays where it is
+    if (nowhere() && !otherFile) return; // it stays where it is
     if (place || (!here.empty() && !inThisWorld(mSettings.placement.world))) mSettings.putDown(here, mWorldName, mDimension);
   }
 
@@ -3797,7 +3813,8 @@ private:
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
       if (hooked) autoDump();
-      if (steady_clock::now() >= nextWaypoints || mAddWaypoint || mWpMoveHere || mAddFigure || mFigMoveHere) {
+      if (steady_clock::now() >= nextWaypoints || mAddWaypoint || mWpMoveHere || mAddFigure || mFigMoveHere ||
+          game::entities::dimension() != mSeenDimension) { // through a portal: not another second in the old one
         nextWaypoints = steady_clock::now() + seconds(1);
         updateWaypoints();
       }
@@ -3842,7 +3859,7 @@ private:
           takeWorldHeight();
           s = mSettings;
           here = worldHere();
-          inWorld = !here.empty() || mDimension >= 0;
+          inWorld = !nowhere();
           if (auto why = whyElsewhere(); why != mElsewhereWhy) {
             mElsewhereWhy = std::move(why);
             mMenuDirty = true; // the button that brings it here
@@ -5498,14 +5515,17 @@ private:
 
   /** Fences, panes, redstone dust: the shape with arms toward the structure's blocks around (x, y, z). False for others. */
   bool joinedShape(const Settings &s, const schematic::McStructure &st, int x, int y, int z, int palette,
-                   render::Shape &out) {
-    return joinedShapeFor(s.placement, st, paletteOf(st), x, y, z, palette, out);
+                   render::Shape &out, const std::function<bool(int, int, int)> &gone = {}) {
+    return joinedShapeFor(s.placement, st, paletteOf(st), x, y, z, palette, out, gone);
   }
 
-  /** joinedShape for any placement, with its palette (names as in the structure, not turned). */
+  /**
+   * joinedShape for any placement, with its palette (names as in the structure, not turned). gone: cells of the world whose
+   * block is not there yet, for a block that is: it has no arm that way so far.
+   */
   static bool joinedShapeFor(const schematic::Placement &p, const schematic::McStructure &st,
                              const std::vector<schematic::BlockSpec> &palette, int x, int y, int z, int index,
-                             render::Shape &out) {
+                             render::Shape &out, const std::function<bool(int, int, int)> &gone = {}) {
     const auto &spec = palette[std::size_t(index)];
     const auto fam = render::connectFamily(spec.name);
     const bool dust = render::reachesFromNeighbours(spec);
@@ -5517,7 +5537,8 @@ private:
       int wx = t.mirrorX ? -dx : dx, wz = t.mirrorZ ? -dz : dz;
       for (int i = 0; i < (t.rot & 3); i++) wx = -std::exchange(wz, wx);
       const int j = expectedAtP(p, st, x + wx, y + dy, z + wz);
-      return j >= 0 && std::size_t(j) < palette.size() ? &palette[std::size_t(j)] : nullptr;
+      if (j < 0 || std::size_t(j) >= palette.size() || (gone && gone(x + wx, y + dy, z + wz))) return nullptr;
+      return &palette[std::size_t(j)];
     };
     if (chest) { // a double one's half
       const auto at = schematic::toLocal(x - p.origin.x, y - p.origin.y, z - p.origin.z, st.size, t);
@@ -5623,6 +5644,7 @@ private:
     std::vector<MeshCell> missing;                           // drawn
     std::vector<schematic::Vec3i> built;                     // whole cubes already there (they hide the ghosts behind)
     std::vector<MeshCell> partly;                            // doors, stairs…: other blocks that do
+    std::unordered_set<std::uint64_t> gone;                  // cells without their block, or with another one
     std::unordered_map<std::uint64_t, const Check *> real;   // those standing otherwise than here (into cells)
     std::uint64_t missingKey = 0;
     std::shared_ptr<const game::ghostgl::Mesh> mesh;
@@ -5771,6 +5793,7 @@ private:
       v.classified = true;
       v.usedSnap = snap, v.usedNear = nearSnap;
       std::unordered_set<std::uint64_t> there;
+      v.gone.clear();
       for (auto &c : v.cells) {
         const auto *info = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y, c.z));
         if (!info) {
@@ -5793,6 +5816,7 @@ private:
           noteReal(c, v.expected[std::size_t(c.palette)], *info, other && other->name == info->name ? other : nullptr);
         }
         if (c.status != CellStatus::Missing && c.status != CellStatus::Unknown) there.insert(game::packPos(c.x, c.y, c.z));
+        if (c.status == CellStatus::Missing || c.status == CellStatus::WrongBlock) v.gone.insert(game::packPos(c.x, c.y, c.z));
       }
       v.missing.clear();
       v.built.clear();
@@ -5860,7 +5884,10 @@ private:
                   out = realShape(*it->second);
                   return true;
                 }
-                return joinedShapeFor(v.placement, st, v.palette, c.x, c.y, c.z, c.palette, out);
+                if (!shapes.count(game::packPos(c.x, c.y, c.z)))
+                  return joinedShapeFor(v.placement, st, v.palette, c.x, c.y, c.z, c.palette, out);
+                return joinedShapeFor(v.placement, st, v.palette, c.x, c.y, c.z, c.palette, out,
+                                      [&](int x, int y, int z) { return v.gone.count(game::packPos(x, y, z)) > 0; });
               },
               &world);
         }
@@ -6137,9 +6164,15 @@ private:
     const auto &scene = mGhosts.update(
         about, p.origin, blocks, mAtlas, [&](int i) -> const render::Shape & { return placedShape(s, st, i); },
         [&](const MeshCell &c, render::Shape &out) {
-          if (const auto *check = checkAt(c.x, c.y, c.z); check && check->real) {
+          const auto *check = checkAt(c.x, c.y, c.z);
+          if (check && check->real) {
             out = realShape(*check);
             return true;
+          } else if (check && (check->status == CellStatus::Correct || check->status == CellStatus::WrongState)) {
+            return joinedShape(s, st, c.x, c.y, c.z, c.palette, out, [&](int x, int y, int z) {
+              const auto *n = checkAt(x, y, z);
+              return n && (n->status == CellStatus::Missing || n->status == CellStatus::WrongBlock);
+            });
           } else if (check && check->part) {
             const auto &have = *check->part;
             if (const auto rest = schematic::restOf(mExpected[std::size_t(c.palette)], have.name, have.states)) {

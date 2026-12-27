@@ -100,7 +100,7 @@ void reading() {
   Registry r;
   auto &boxes = r.of("AABBShapeComponent", 0x20), &places = r.of("StateVectorComponent", 0x24), &types = r.of("ActorTypeComponent", 4),
        &turns = r.of("ActorRotationComponent", 0x10), &heads = r.of("ActorHeadRotationComponent", 8), &gone = r.of("ActorRemovedFlagComponent", 0);
-  r.of("DimensionTypeComponent", 4);
+  auto &dimensions = r.of("DimensionTypeComponent", 4);
   const auto add = [&](std::uint32_t entity, std::uint32_t type, float x, float y, float z, float w, float h, float dx, float up = 0) {
     const float box[8] = {x - w / 2, y, z - w / 2, x + w / 2, y + h, z + w / 2, w, h};
     const float place[9] = {x, y + up, z, x - dx, y + up, z, dx, 0, 0};
@@ -119,6 +119,8 @@ void reading() {
   const float turnMe[4] = {0, 90, 0, 90}, turnZombie[4] = {30, 0, 30, 0}, headZombie[2] = {-170, 170}, turnItem[4] = {0, 0, 0, 0};
   turns.put(me, turnMe), turns.put(zombie, turnZombie), turns.put(item, turnItem), heads.put(zombie, headZombie);
   boxes.drop(dead);
+  const std::int32_t nether = 1;
+  dimensions.put(me, &nether);
   const float bad = NAN;
   const std::uint32_t broken = 16;
   add(broken, 0x130B, 1, 64, -1, 0.9f, 1.4f, 0);
@@ -151,6 +153,20 @@ void reading() {
   CHECK(!entities::ticked(before, after) && !entities::ticked(after, before));
   after[1].before[0] += 0.1f;
   CHECK(entities::ticked(before, after));
+  after = before;
+  after[1].at[0] += 0.1f; // 站着的刚开始走：上一刻的位置还没变
+  CHECK(entities::ticked(before, after));
+
+  // 玩家自己在哪个维度：不开碰撞箱也读
+  alignas(8) char player[0x20]{};
+  std::memcpy(player + ecs::kActorRegistry, &reg, 8), std::memcpy(player + ecs::kActorEntity, &me, 4);
+  CHECK(entities::dimension() == -1);
+  entities::frame(player, here);
+  CHECK(entities::dimension() == 1 && entities::now().empty());
+  std::memcpy(player + ecs::kActorEntity, &cow, 4); // 没有这个组件：不知道
+  entities::frame(player, here);
+  CHECK(entities::dimension() == -1);
+  entities::frame(nullptr, here);
 
   // 没有这几种组件（还没进世界、哪天改了名）：什么都没有
   Registry empty;

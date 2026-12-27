@@ -21,7 +21,7 @@ struct Body {
   bool seen = true;   // 没有被方块整个挡住
   Point lo{}, hi{};   // 碰撞箱，画这一帧时的
   Point eye{}, look{}; // 眼睛（生物按身高估）；看向哪边（长度 1）
-  Point before{};      // 上一刻的位置（没算到两刻之间的）
+  Point before{}, at{}; // 上一刻、这一刻的位置（没算到两刻之间的）
 };
 
 /**
@@ -29,7 +29,7 @@ struct Body {
  * （0：上一刻的位置，1：这一刻的），游戏也是这样画的。
  */
 std::vector<Body> read(const char *registry, std::uint32_t self, const Point &around, float radius, float part, std::size_t most);
-/** 从 before 到 after 过了一刻没有：两次都在的里面有谁的 before 变了。 */
+/** 从 before 到 after 过了一刻没有：两次都在的里面有谁的 before 或 at 变了（刚开始走的，这一刻只有 at 变）。 */
 bool ticked(const std::vector<Body> &before, const std::vector<Body> &after);
 
 /** 从 from 看 box 看得到吗：角和中间至少有一处没被 blocks(x, y, z)（挡住视线的整格方块）挡住。asked：问了几格。 */
@@ -39,6 +39,8 @@ constexpr std::size_t kMost = 120; // 一次最多画这么多个
 
 /** 要多远以内的（0：不要）；through：被方块挡住的也算看得到。 */
 void want(float radius, bool through);
+/** 玩家自己在哪个维度，客户端看到的（联机时也知道）：0 主世界、1 下界、2 末地；不在世界里、不知道时 -1。 */
+int dimension();
 /** 客户端线程，每帧一次，相机更新时：player 是玩家自己（Actor）。 */
 void frame(const void *player, const Point &camera);
 /** 读方块的那个线程，每帧一次：看看哪些被挡住了。 */

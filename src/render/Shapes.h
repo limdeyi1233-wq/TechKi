@@ -112,8 +112,15 @@ Shape blockShape(const schematic::BlockSpec &b, const ConnectFn &connects = {});
  * the lower one. other: the states of its other half (null: not known).
  */
 schematic::BlockSpec asSeen(const std::string &name, const schematic::StateMap &states, const schematic::StateMap *other);
-/** Whether a door, trapdoor or fence gate as seen is open where the other is shut, or turned otherwise (false: other blocks). */
+/** Whether a block of this name can look otherwise than the projection's and still be right: see standsOtherwise. */
+bool hasStances(std::string_view name);
+/**
+ * Whether a block as seen, the right one there, looks otherwise than the projection's: a door, trapdoor or fence gate opened or
+ * turned, stairs and walls whose neighbours are not there yet, fences and panes whose states tell their arms (always).
+ */
 bool standsOtherwise(const schematic::BlockSpec &seen, const schematic::BlockSpec &want);
+/** Its shape: the arms of fences and panes as its states tell. */
+Shape seenShape(const schematic::BlockSpec &seen);
 
 /** Whether q, on its cell's side, is pressed against a face of the neighbour there that covers all of it. */
 bool hiddenBy(const Quad &q, const Shape &neighbour);

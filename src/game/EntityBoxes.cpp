@@ -21,9 +21,10 @@ constexpr Component kComponents[] = {
     made("ActorRotationComponent", 0x10),    // 俯仰、水平，再是上一刻的
     made("ActorHeadRotationComponent", 8),   // 头的水平朝向，再是上一刻的
     made("ActorRemovedFlagComponent", 0),    // 已经没了的
+    made("DimensionTypeComponent", 4),       // 在哪个维度
 };
 constexpr const auto &kBox = kComponents[0], &kPlace = kComponents[1], &kType = kComponents[2], &kTurn = kComponents[3],
-                     &kHead = kComponents[4], &kRemoved = kComponents[5];
+                     &kHead = kComponents[4], &kRemoved = kComponents[5], &kDimension = kComponents[6];
 
 constexpr std::uint32_t kPlayer = 0x13F, kMobBit = 0x100;
 
@@ -50,6 +51,8 @@ std::int64_t milliseconds() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 std::atomic<bool> gThrough{false};
+std::atomic<int> gDimension{-1};
+std::atomic<std::int64_t> gDimensionAt{0}; // 什么时候读的
 
 } // namespace
 
@@ -87,7 +90,7 @@ std::vector<Body> read(const char *registry, std::uint32_t self, const Point &ar
     for (std::size_t k = 0; k < 3; k++) {
       shift[k] = (place[3 + k] - place[k]) * (1 - part);
       far = std::max(far, std::fabs(place[3 + k] - place[k]));
-      b.before[k] = place[3 + k];
+      b.before[k] = place[3 + k], b.at[k] = place[k];
     }
     if (far > 16) shift[0] = shift[1] = shift[2] = 0; // 传送：不从那边滑过来
     for (std::size_t k = 0; k < 3; k++) b.lo[k] = box[k] + shift[k], b.hi[k] = box[k + 3] + shift[k];
@@ -112,11 +115,11 @@ std::vector<Body> read(const char *registry, std::uint32_t self, const Point &ar
 }
 
 bool ticked(const std::vector<Body> &before, const std::vector<Body> &after) {
-  std::unordered_map<std::uint32_t, const Point *> last;
-  for (const auto &b : before) last[b.entity] = &b.before;
+  std::unordered_map<std::uint32_t, const Body *> last;
+  for (const auto &b : before) last[b.entity] = &b;
   return std::any_of(after.begin(), after.end(), [&](const Body &b) {
     const auto it = last.find(b.entity);
-    return it != last.end() && *it->second != b.before;
+    return it != last.end() && (it->second->before != b.before || it->second->at != b.at);
   });
 }
 
@@ -166,16 +169,24 @@ void want(float radius, bool through) {
   }
 }
 
+int dimension() {
+  return milliseconds() - gDimensionAt.load(std::memory_order_relaxed) < 1000 ? gDimension.load(std::memory_order_relaxed) : -1;
+}
+
 void frame(const void *player, const Point &camera) {
   const float radius = gRadius.load(std::memory_order_relaxed);
-  if (radius <= 0 || !player) return;
-  const auto *registry = ecs::rdp<const char *>(player, ecs::kActorRegistry);
+  const auto *registry = player ? ecs::rdp<const char *>(player, ecs::kActorRegistry) : nullptr;
   if (!registry) return;
+  const auto self = ecs::rdp<std::uint32_t>(player, ecs::kActorEntity);
+  const auto *dimensions = ecs::findStorage(registry, kDimension.hash);
+  const auto *in = dimensions ? ecs::componentOf(dimensions, self, kDimension.size) : nullptr;
+  gDimension.store(in ? ecs::rdp<std::int32_t>(in, 0) : -1, std::memory_order_relaxed);
+  gDimensionAt.store(milliseconds(), std::memory_order_relaxed);
+  if (radius <= 0) return;
   // 这一刻是什么时候开始的：有实体上一刻的位置变了
   static std::vector<Body> last;
   static std::chrono::steady_clock::time_point since;
   const auto time = std::chrono::steady_clock::now();
-  const auto self = ecs::rdp<std::uint32_t>(player, ecs::kActorEntity);
   auto bodies = read(registry, self, camera, radius, std::chrono::duration<float>(time - since).count() * 20, kMost);
   if (ticked(last, bodies)) {
     since = time;

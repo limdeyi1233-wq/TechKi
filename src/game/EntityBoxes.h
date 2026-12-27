@@ -13,14 +13,9 @@ namespace lamium::game::entities {
 
 using Point = std::array<float, 3>;
 
-enum class Kind : std::uint8_t { Player, Monster, Mob, Item, Other };
-/** 是哪一类，按游戏里实体种类的编号（ActorType：低 8 位是哪种，上面每一位是一类）。 */
-Kind kindOf(std::uint32_t type);
-
 struct Body {
   std::uint32_t entity = 0; // 在组件表里的编号
-  std::uint32_t type = 0;
-  Kind kind = Kind::Other;
+  std::uint32_t type = 0; // 实体种类的编号（ActorType）：低 8 位是哪种，上面每一位是一类
   bool own = false;   // 玩家自己
   bool looks = false; // 有 eye、look：玩家和生物
   bool seen = true;   // 没有被方块整个挡住
@@ -55,9 +50,8 @@ std::vector<Body> now();
 
 struct Line {
   Point a{}, b{};
-  std::uint32_t color = 0; // ARGB
 };
-/** 要画的线：看得见的每个实体 12 条棱，玩家和生物再一条看向哪边的；相机在自己里面（第一人称）时不画自己。近的在前。 */
+/** 要画的线，都是白的：看得见的每个实体 12 条棱，玩家和生物再一条看向哪边的；相机在自己里面（第一人称）时不画自己。近的在前。 */
 std::vector<Line> lines(const std::vector<Body> &bodies, const Point &camera);
 
 /** 开着、在世界里却一直读不到游戏的组件表：给玩家看的话；正常时是空的。inWorld：现在在世界里。 */

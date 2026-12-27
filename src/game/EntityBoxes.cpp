@@ -25,7 +25,7 @@ constexpr Component kComponents[] = {
 constexpr const auto &kBox = kComponents[0], &kPlace = kComponents[1], &kType = kComponents[2], &kTurn = kComponents[3],
                      &kHead = kComponents[4], &kRemoved = kComponents[5];
 
-constexpr std::uint32_t kPlayer = 0x13F, kItem = 0x40, kMobBit = 0x100, kMonsterBit = 0x800;
+constexpr std::uint32_t kPlayer = 0x13F, kMobBit = 0x100;
 
 bool fine(const float *v, int n, float most) {
   for (int i = 0; i < n; i++)
@@ -55,13 +55,6 @@ std::atomic<bool> gThrough{false};
 
 std::span<const Component> components() { return kComponents; }
 
-Kind kindOf(std::uint32_t type) {
-  if (type == kPlayer) return Kind::Player;
-  if (type == kItem) return Kind::Item;
-  if (type & kMobBit) return (type & kMonsterBit) ? Kind::Monster : Kind::Mob;
-  return Kind::Other;
-}
-
 std::vector<Body> read(const char *registry, std::uint32_t self, const Point &around, float radius, float part, std::size_t most) {
   std::vector<Body> out;
   const char *boxes = ecs::findStorage(registry, kBox.hash), *places = ecs::findStorage(registry, kPlace.hash);
@@ -90,7 +83,6 @@ std::vector<Body> read(const char *registry, std::uint32_t self, const Point &ar
     b.own = entity == self;
     if (types)
       if (const auto *type = ecs::componentOf(types, entity, kType.size)) b.type = ecs::rdp<std::uint32_t>(type, 0);
-    b.kind = kindOf(b.type);
     float shift[3], far = 0;
     for (std::size_t k = 0; k < 3; k++) {
       shift[k] = (place[3 + k] - place[k]) * (1 - part);
@@ -108,7 +100,7 @@ std::vector<Body> read(const char *registry, std::uint32_t self, const Point &ar
       b.looks = true;
       b.look = {-std::sin(yaw) * std::cos(pitch), -std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
       b.eye = {(b.lo[0] + b.hi[0]) / 2, b.lo[1] + (b.hi[1] - b.lo[1]) * 0.85f, (b.lo[2] + b.hi[2]) / 2};
-      if (b.kind == Kind::Player && place[1] > box[1] && place[1] <= box[4] + 0.1f) b.eye[1] = place[1] + shift[1]; // 玩家的位置就是眼睛
+      if (b.type == kPlayer && place[1] > box[1] && place[1] <= box[4] + 0.1f) b.eye[1] = place[1] + shift[1]; // 玩家的位置就是眼睛
     }
     near.emplace_back(d2, b);
   }
@@ -237,8 +229,6 @@ std::vector<Body> now() {
 }
 
 std::vector<Line> lines(const std::vector<Body> &bodies, const Point &camera) {
-  constexpr std::uint32_t kLook = 0xFF4060FFu;
-  constexpr std::uint32_t kColors[] = {0xFF4CE0FFu, 0xFFFF5050u, 0xFF60FF60u, 0xFFFFE040u, 0xFFFFFFFFu}; // 按 Kind 的顺序
   std::vector<Line> out;
   out.reserve(bodies.size() * 13);
   for (const auto &b : bodies) {
@@ -251,13 +241,13 @@ std::vector<Line> lines(const std::vector<Body> &bodies, const Point &camera) {
     for (unsigned c = 0; c < 8; c++) // 每个角沿三个方向各一条，只从小的那头画
       for (unsigned k = 0; k < 3; k++) {
         if (c >> k & 1) continue;
-        Line l{{}, {}, kColors[std::size_t(b.kind)]};
+        Line l;
         for (unsigned i = 0; i < 3; i++) l.a[i] = l.b[i] = c >> i & 1 ? b.hi[i] : b.lo[i];
         l.b[k] = b.hi[k];
         out.push_back(l);
       }
     if (!b.looks) continue;
-    Line l{b.eye, b.eye, kLook};
+    Line l{b.eye, b.eye};
     for (std::size_t k = 0; k < 3; k++) l.b[k] += 2 * b.look[k];
     out.push_back(l);
   }

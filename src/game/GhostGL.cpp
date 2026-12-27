@@ -228,28 +228,23 @@ void main() {
 
 constexpr const char *kLineVs = R"(#version 300 es
 layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec4 aColor;
-layout(location = 2) in vec2 aSide;
-out vec4 vColor;
+layout(location = 1) in vec2 aSide;
 out vec2 vSide;
 void main() {
   gl_Position = vec4(aPos, 0.0, 1.0);
-  vColor = aColor;
   vSide = aSide;
 }
 )";
 
 constexpr const char *kLineFs = R"(#version 300 es
 precision highp float;
-in vec4 vColor;
 in vec2 vSide;
 out vec4 oColor;
-void main() { oColor = vec4(vColor.rgb, vColor.a * clamp(vSide.y + 0.5 - abs(vSide.x), 0.0, 1.0)); }
+void main() { oColor = vec4(1.0, 1.0, 1.0, clamp(vSide.y + 0.5 - abs(vSide.x), 0.0, 1.0)); }
 )";
 
 struct LineVertex {
   float pos[2]; // on the screen, -1..1
-  std::uint8_t color[4];
   float side[2]; // pixels from the middle of the line, and half its width: smooth edges
 };
 
@@ -998,10 +993,7 @@ bool renderLines(const std::vector<entities::Line> &lines, float width, const Vi
     glEnableVertexAttribArray(0);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, GLsizei(sizeof(LineVertex)), reinterpret_cast<const void *>(offsetof(LineVertex, pos)));
     glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, GLsizei(sizeof(LineVertex)),
-                          reinterpret_cast<const void *>(offsetof(LineVertex, color)));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, GLsizei(sizeof(LineVertex)), reinterpret_cast<const void *>(offsetof(LineVertex, side)));
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, GLsizei(sizeof(LineVertex)), reinterpret_cast<const void *>(offsetof(LineVertex, side)));
   }
   const double eye[3] = {cam.position[0], cam.position[1], cam.position[2]};
   float m[16];
@@ -1036,9 +1028,7 @@ bool renderLines(const std::vector<entities::Line> &lines, float width, const Vi
     if (length > 1e-3f) dx *= out / length, dy *= out / length;
     else dx = out, dy = 0;
     const auto corner = [&](float x, float y, float side) {
-      const std::uint32_t c = l.color; // ARGB
-      v.push_back({{x / (float(w) / 2), y / (float(h) / 2)},
-                   {std::uint8_t(c >> 16), std::uint8_t(c >> 8), std::uint8_t(c), std::uint8_t(c >> 24)}, {side, half}});
+      v.push_back({{x / (float(w) / 2), y / (float(h) / 2)}, {side, half}});
     };
     const float at[4][2] = {{ax - dx - dy, ay - dy + dx}, {ax - dx + dy, ay - dy - dx}, {bx + dx - dy, by + dy + dx}, {bx + dx + dy, by + dy - dx}};
     for (const int i : {0, 1, 2, 2, 1, 3}) corner(at[i][0], at[i][1], i % 2 ? -out : out);

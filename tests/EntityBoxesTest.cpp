@@ -132,8 +132,6 @@ void reading() {
   CHECK(all.size() == 5 && by.count(me) && by.count(zombie) && by.count(cow) && by.count(item) && by.count(cart));
   if (all.size() != 5) return;
   CHECK(all[0].entity == me && all[0].own && !by[cow].own); // 近的在前
-  using entities::Kind;
-  CHECK(by[me].kind == Kind::Player && by[zombie].kind == Kind::Monster && by[cow].kind == Kind::Mob && by[item].kind == Kind::Item && by[cart].kind == Kind::Other);
   CHECK(by[me].looks && close(by[me].eye[1], 65.62f) && close(by[me].look[0], -1) && close(by[me].look[2], 0)); // 90 度：西
   CHECK(!by[item].looks && !by[cart].looks && !by[cow].looks); // 掉落物没有看向哪边；牛这里没给朝向
   CHECK(close(by[zombie].lo[0], 3.7f) && close(by[zombie].hi[1], 65.9f));
@@ -205,7 +203,6 @@ void sight() {
 
 void drawing() {
   entities::Body b;
-  b.kind = entities::Kind::Monster;
   b.lo = {1, 2, 3}, b.hi = {2, 4, 6};
   const entities::Point far{20, 20, 20};
   auto l = entities::lines({b}, far);
@@ -215,7 +212,7 @@ void drawing() {
   for (const auto &e : l) {
     int along = 0;
     for (std::size_t k = 0; k < 3; k++) along += e.a[k] != e.b[k], total += std::fabs(e.b[k] - e.a[k]);
-    CHECK(along == 1 && e.color == 0xFFFF5050u);
+    CHECK(along == 1);
     once.insert({e.a, e.b});
   }
   CHECK(once.size() == 12 && total == 4 * (1 + 2 + 3)); // 每条棱一次

@@ -98,7 +98,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.95.0";
+constexpr const char *kVersion = "0.95.1";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1572,8 +1572,8 @@ private:
         {"assist", "区块", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
          "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "实体", "entityBoxes", "实体碰撞箱", ConfigType::Toggle, b(s.entityBoxes), "", "",
-         "给看得见的玩家（青）、怪物（红）、其他生物（绿）、掉落物（黄）和别的实体（白：矿车、船、箭、经验球……）画出碰撞箱，"
-         "蓝线是玩家和生物看向哪边。最多画最近的 120 个；第一人称时不画自己。联机也能用"},
+         "给看得见的玩家、生物、掉落物和别的实体（矿车、船、箭、经验球……）画出碰撞箱，都是白线，"
+         "玩家和生物多一条，是看向哪边。最多画最近的 120 个；第一人称时不画自己。联机也能用"},
         {"assist", "实体", "entityBoxRange", "范围（格）", ConfigType::SliderInt, std::to_string(s.entityBoxRange), "8",
          "64", ""},
         {"assist", "实体", "entityBoxThrough", "隔着方块也显示", ConfigType::Toggle, b(s.entityBoxThrough), "", "",
@@ -6987,7 +6987,7 @@ private:
   void drawEntityBoxes(std::vector<DrawCommand> &out, const game::CameraState &cam, const render::Projector &proj, float lw) {
     for (const auto &l : game::entities::lines(game::entities::now(), {cam.position[0], cam.position[1], cam.position[2]})) {
       if (out.size() + 400 > kMaxCommands) break; // 近的先画；给面板留地方
-      if (const auto on = proj.segment({l.a[0], l.a[1], l.a[2]}, {l.b[0], l.b[1], l.b[2]})) line(out, *on, l.color, lw);
+      if (const auto on = proj.segment({l.a[0], l.a[1], l.a[2]}, {l.b[0], l.b[1], l.b[2]})) line(out, *on, kWhite, lw);
     }
   }
 

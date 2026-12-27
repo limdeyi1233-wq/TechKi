@@ -98,7 +98,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.95.1";
+constexpr const char *kVersion = "0.95.2";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -368,12 +368,13 @@ public:
         menu = true;
       }
       if (open && !worldId.empty()) mWorldFilesSeen = true;
-      // No local world is open, yet one is drawn: a server. Not at once: the last world's files close a little before.
+      // No local world is open, yet one is drawn: a server. Not at once if only the picture says so: the last world's files
+      // close a little before that ends.
       const bool server = open && worldId.empty() && cam.valid && !info.valid && !game::server::inLocalWorld() &&
-                          !game::screen::outOfWorld();
+                          (seenDimension >= 0 || !game::screen::outOfWorld());
       if (server) { // only the client knows the dimension there
-        if (seenDimension >= 0) mDimension = seenDimension;
-        if (mServerSeen < 3 && (!mServerSeen || asked - mServerCounted > std::chrono::milliseconds(900)))
+        if (seenDimension >= 0) mDimension = seenDimension, mServerSeen = 3; // the player is in it
+        else if (mServerSeen < 3 && (!mServerSeen || asked - mServerCounted > std::chrono::milliseconds(900)))
           mServerSeen++, mServerCounted = asked;
       } else {
         if (worldId.empty() && (!info.valid || mWorldFilesSeen)) mDimension = -1; // the last tick was in the one just left
@@ -845,12 +846,17 @@ private:
     // There, but standing otherwise than in the projection (turned, a door opened): the world's block, and a door's other half
     const game::BlockInfo *real = nullptr, *realHalf = nullptr;
   };
-  /** Sets c.real for a block that is there. have: the world's; other: its other half, for doors. */
-  static void noteReal(Check &c, const schematic::BlockSpec &want, const game::BlockInfo &have, const game::BlockInfo *other) {
+  /** render::standsOtherwise with the world's block. other: its other half, for doors. */
+  static bool standsOtherwise(const schematic::BlockSpec &want, const game::BlockInfo &have, const game::BlockInfo *other = nullptr) {
+    return render::hasStances(want.name) &&
+           render::standsOtherwise(render::asSeen(have.name, have.states, other ? &other->states : nullptr), want);
+  }
+  /** Sets c.real for a block that is there. have: the world's; other: its other half, for doors; stands: without one, whether it standsOtherwise. */
+  static void noteReal(Check &c, const schematic::BlockSpec &want, const game::BlockInfo &have, const game::BlockInfo *other,
+                       bool stands) {
     c.real = c.realHalf = nullptr;
     if (c.status != schematic::CellStatus::WrongState &&
-        (c.status != schematic::CellStatus::Correct || !render::hasStances(want.name) ||
-         !render::standsOtherwise(render::asSeen(have.name, have.states, other ? &other->states : nullptr), want)))
+        (c.status != schematic::CellStatus::Correct || !(other ? standsOtherwise(want, have, other) : stands)))
       return;
     c.real = &have, c.realHalf = other;
   }
@@ -923,6 +929,7 @@ private:
     schematic::easy::Sight sight; // Check::sight
     bool part;   // Check::part
     bool grows;  // not wrong if a plant of the projection grew there: grewIn()
+    bool stands; // standsOtherwise()
   };
   std::unordered_map<std::uint64_t, Compared> mCompared;
   std::unordered_map<const game::BlockInfo *, bool> mCovers; // covers(), kept as long
@@ -5640,7 +5647,7 @@ private:
     std::vector<Check> cells; // within the radius
     bool classified = false;
     std::shared_ptr<const game::BlockSnapshot> usedSnap, usedNear;
-    std::unordered_map<std::uint64_t, std::uint8_t> compared; // (palette, block read) -> status
+    std::unordered_map<std::uint64_t, std::pair<schematic::CellStatus, bool>> compared; // (palette, block read) -> status, standsOtherwise()
     std::vector<MeshCell> missing;                           // drawn
     std::vector<schematic::Vec3i> built;                     // whole cubes already there (they hide the ghosts behind)
     std::vector<MeshCell> partly;                            // doors, stairs…: other blocks that do
@@ -5804,16 +5811,17 @@ private:
           auto it = v.compared.find(k);
           if (it == v.compared.end()) {
             if (v.compared.size() > 50000) v.compared.clear();
+            const auto &want = v.expected[std::size_t(c.palette)];
             it = v.compared
-                     .emplace(k, std::uint8_t(schematic::compareBlock(v.expected[std::size_t(c.palette)], info->name,
-                                                                      info->states)))
+                     .emplace(k, std::pair(schematic::compareBlock(want, info->name, info->states), standsOtherwise(want, *info)))
                      .first;
           }
-          c.status = CellStatus(it->second);
+          c.status = it->second.first;
           const game::BlockInfo *other = nullptr;
           if (const int half = schematic::easy::otherHalf(info->name, &info->states))
             other = game::seenIn({nearSnap.get(), snap.get()}, game::packPos(c.x, c.y + half, c.z));
-          noteReal(c, v.expected[std::size_t(c.palette)], *info, other && other->name == info->name ? other : nullptr);
+          noteReal(c, v.expected[std::size_t(c.palette)], *info, other && other->name == info->name ? other : nullptr,
+                   it->second.second);
         }
         if (c.status != CellStatus::Missing && c.status != CellStatus::Unknown) there.insert(game::packPos(c.x, c.y, c.z));
         if (c.status == CellStatus::Missing || c.status == CellStatus::WrongBlock) v.gone.insert(game::packPos(c.x, c.y, c.z));
@@ -5963,7 +5971,7 @@ private:
     const Compared r{schematic::compareBlock(want, have.name, have.states),
                      !schematic::isReplaceable(have.name, &have.states),
                      schematic::easy::sightOf(have.name, &have.states),
-                     schematic::piecesLeft(want, have.name, have.states) > 0, mayHaveGrown(want, have)};
+                     schematic::piecesLeft(want, have.name, have.states) > 0, mayHaveGrown(want, have), standsOtherwise(want, have)};
     if (palette < 0xFFFF && mCompared.size() < 200000) mCompared.emplace(k, r);
     return r;
   }
@@ -7402,7 +7410,7 @@ private:
           if (other && other->name != have->name) other = nullptr;
           if (other) c.sight = schematic::easy::sightOf(have->name, &have->states, &other->states);
         }
-        noteReal(c, want, *have, other);
+        noteReal(c, want, *have, other, seen.stands);
         if (seen.part && c.status == schematic::CellStatus::Missing) c.part = have;
         if (alertPass && passHave) {
           const auto passStatus = passHave == have ? c.status : settled(c, compare(c.palette, *passHave), *passHave);

@@ -2472,7 +2472,7 @@ bool standsOtherwise(const BlockSpec &seen, const BlockSpec &want) {
   const std::string_view n = want.name;
   if (n.ends_with("door") || n.ends_with("fence_gate")) // trapdoors too
     return differs("open_bit") || differs("direction") || differs("minecraft:cardinal_direction") || differs("upside_down_bit") ||
-           differs("door_hinge_bit");
+           differs("door_hinge_bit") || differs("in_wall_bit");
   if (n.ends_with("stairs")) { // before 1.26.51 the game does not tell its corners
     if (!seen.states.count("minecraft:corner")) return false;
     const auto corner = [](const BlockSpec &b) { const auto c = strState(b, "minecraft:corner"); return c.empty() ? "none" : c; };

@@ -2375,6 +2375,7 @@ static void testGhostMesh() {
     CHECK(render::asSeen("minecraft:wooden_door", upper, nullptr).states == upper);
     CHECK(!render::standsOtherwise({"minecraft:barrel", {{"open_bit", 1}}}, {"minecraft:barrel", {{"open_bit", 0}}}));
     // The right block, its neighbours not there yet: as the world has it.
+    CHECK(render::standsOtherwise({"minecraft:fence_gate", {{"in_wall_bit", 0}}}, {"minecraft:fence_gate", {{"in_wall_bit", 1}}}));
     const schematic::BlockSpec turn = {"minecraft:oak_stairs", {{"minecraft:corner", std::string("outer_left")}, {"weirdo_direction", 0}}},
                                straight = {"minecraft:oak_stairs", {{"minecraft:corner", std::string("none")}, {"weirdo_direction", 0}}},
                                before = {"minecraft:oak_stairs", {{"weirdo_direction", 0}}}; // an older game does not say

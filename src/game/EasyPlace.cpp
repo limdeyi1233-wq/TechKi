@@ -2428,7 +2428,7 @@ bool noInteractReady() { return gHooked && gUseItemOnOrig; }
 std::string noInteractStatus() {
   if (!gHooked) return {};
   if (!gUseItemOnOrig) return "站立不互动：没挂上（这个游戏版本的函数对不上）";
-  if (!server::inLocalWorld()) return "站立不互动：只在单人或本机开的世界里有用";
+  if (!server::inLocalWorld()) return {}; // 菜单里写着服务器上用不了
   const auto n = gSneakAs.load();
   return n ? "站立不互动：当作潜行放了 " + std::to_string(n) + " 次" : std::string();
 }

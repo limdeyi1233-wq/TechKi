@@ -98,7 +98,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.95.2";
+constexpr const char *kVersion = "0.95.3";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1316,6 +1316,20 @@ private:
     std::string title, description;
   };
 
+  /** Settings that do nothing on someone else's server: the world itself runs there, out of reach. */
+  static bool onlyInOwnWorld(std::string_view key) {
+    static const std::unordered_set<std::string_view> keys = {
+        "errorList", "errorNext", "errorListExtra", "replaceAimed", "replaceUndo", "replaceClear", "selCorner1", "selCorner2",
+        "saveSel", "hopperCounter", "hopperAim", "hopperReset", "quietObservers", "easyFix", "noInteract", "noInteractEasy",
+        "autoSelect", "paste", "pasteStop", "pasteUndo", "pasteAir", "deathPoints", "entityBoxThrough", "villages",
+        "villageLinks", "villageGolem", "toolSwitch", "toolGuard", "toolGuardLeft", "restock", "autoElytra",
+        "autoElytraDurability", "containerPreview", "hudTps"};
+    return keys.count(key) > 0;
+  }
+
+  /** On someone else's server. mMutex held. */
+  bool onServer() const { return mWorldId.empty() && mServerSeen >= 3; }
+
   /** The menu's entries, page by page, with what they are set to now. */
   std::vector<MenuItem> menuItems(std::string &worldTitle) {
     using Item = MenuItem;
@@ -1323,10 +1337,11 @@ private:
     std::vector<std::string> files;
     std::vector<std::size_t> extras;
     int extraSel = 0, dimension = -1;
-    bool elsewhere = false, selHere = true;
+    bool elsewhere = false, selHere = true, server = false;
     {
       std::lock_guard lock(mMutex);
       s = mSettings;
+      server = onServer();
       selHere = selectionHere();
       files = mFiles;
       extras = extrasListed();
@@ -1765,6 +1780,10 @@ private:
       }
     }
 
+    if (server) // or a switch that is on and does nothing looks broken
+      for (auto &i : items)
+        if (onlyInOwnWorld(i.key)) i.title += "（服务器上用不了）";
+
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
       static constexpr std::string_view kTabs[] = {"place", "view", "easy",   "printer", "build", "tools", "shape",
                                                    "wp",    "hud",  "assist", "player",  "soul",  "align"};
@@ -2014,6 +2033,12 @@ private:
           if (it->second[i] == value) choiceIndex = std::to_string(i);
     }
     if (!choiceIndex.empty()) value = choiceIndex;
+    if (value == "true" && onlyInOwnWorld(key)) {
+      std::unique_lock lock(mMutex);
+      const bool server = onServer();
+      lock.unlock();
+      if (server) notice("这个功能在别人的服务器上用不了，回到单人世界或自己开的世界才有用");
+    }
     if (key == "rescan") {
       mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
       return;

@@ -55,6 +55,8 @@ struct Options {
   // 火把、按钮、拉杆、梯子这些贴在方块上的后放：它要贴着的方块（投影里的）还没放时先不放它
   bool attachLast = true;
 };
+/** Client thread: the game's Block at p, as that player (the client's own) has it; null: not known here. */
+const void *clientBlock(void *player, const schematic::Vec3i &p);
 void set(const Options &o);
 void setPlan(std::shared_ptr<const Plan> plan);
 

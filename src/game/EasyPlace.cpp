@@ -1346,7 +1346,8 @@ bool switchHotbar(const Ctx &c, int slot, const std::string &item) {
   const bool local = server::inLocalWorld();
   if (local && !server::hotbarSlotAgrees(slot, item)) return false;
   if (local && !server::setServerSelected(slot)) return false;
-  *selected = slot;
+  // 联机：按那一格的键，游戏自己切、自己告诉服务器；按不了（或没切成）再直接改选着的格子
+  if (local || !input::pressSlot(slot) || *selected != slot) *selected = slot;
   if (heldName(c.player, 0) == item) {
     gSwitches++;
     return true;
@@ -2599,6 +2600,13 @@ bool install(std::string &status) {
                  (gContinueOrig ? "" : "（按住连放的那条没挂上）");
   status = gInstallNote;
   return true;
+}
+
+const void *clientBlock(void *player, const schematic::Vec3i &p) {
+  if (!gHooked || !player) return nullptr;
+  Ctx c;
+  c.region = reinterpret_cast<PtrFn>(at(gB->region))(player);
+  return c.region ? worldBlock(c, p.x, p.y, p.z) : nullptr;
 }
 
 void set(const Options &o) {

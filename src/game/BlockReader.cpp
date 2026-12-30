@@ -72,6 +72,7 @@ std::string gReport;
 
 // Render thread only.
 std::uintptr_t gSource = 0;        // the IConstBlockSource
+std::uint64_t gSourceGeneration = 1; // another one, or another world, since
 // Where it was found: a field of the renderer, or (inner != npos) a field of the object that field points to.
 struct SourcePath {
   std::size_t off = 0, inner = std::string::npos;
@@ -341,6 +342,7 @@ struct PowerState {
     std::uint8_t fill;         // render::Fill
     render::Standing standing; // for the edge guard
     bool arms = false;         // a fence or pane whose arms only the blocks around tell
+    bool hides = false;        // one cannot see an entity through it (hidesEntities)
   };
   std::unordered_map<const BlockInfo *, Kind> kinds;
   std::map<std::tuple<const BlockInfo *, const BlockInfo *, int>, bool> joined; // fence, neighbour, side
@@ -404,7 +406,9 @@ PowerState::Kind kindOf(const BlockInfo *b) {
   }
   if (const auto it = gPower.kinds.find(b); it != gPower.kinds.end()) return it->second;
   const schematic::BlockSpec spec{b->name, b->states};
-  const PowerState::Kind k{std::uint8_t(render::fillOf(spec)), render::standingOn(spec), render::armsFromNeighbours(spec)};
+  const auto fill = render::fillOf(spec);
+  const PowerState::Kind k{std::uint8_t(fill), render::standingOn(spec), render::armsFromNeighbours(spec),
+                           fill == render::Fill::Full && render::hidesEntities(b->name)};
   gPower.kinds.emplace(b, k);
   return k;
 }
@@ -875,6 +879,7 @@ static void readNear(const ReadableMap &map, const float *cameraPos) {
 
 /** Another world or dimension: what was read is of the last one. */
 static void forgetReads() {
+  gSourceGeneration++;
   for (auto *p : {&gPass, &gFar}) p->restart(), p->away = 0;
   gNewChunks.clear();
   gPower = PowerState{};
@@ -966,8 +971,11 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   edgeFrame(map, cameraPos);
   if (entities::wantsSight())
     entities::sight({cameraPos[0], cameraPos[1], cameraPos[2]}, [&](int x, int y, int z) {
-      return blockKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))) == std::uint8_t(render::Fill::Full);
+      return kindOf(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))).hides;
     });
+
+  static const std::function<bool(int, int)> loaded = blocksThere;
+  server::seenFrame({camera, gSource, gSourceGeneration, gBlocks.tagOffset(), [&](std::uintptr_t b) { return infoFor(map, b); }, loaded});
 
   watchNewChunks();
   const std::size_t failed = gPass.read(map, std::size_t(kPerFrame * frames)) + gFar.read(map, std::size_t(kFarPerFrame * frames));

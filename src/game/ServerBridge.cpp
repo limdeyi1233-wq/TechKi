@@ -24,10 +24,12 @@
 #include "game/BlockTag.h"
 #include "game/CameraProbe.h"
 #include "game/ComparatorCode.h"
+#include "game/EasyPlace.h"
 #include "game/GameData.h"
 #include "game/GameNames.h"
 #include "game/GameModule.h"
 #include "game/Hooks.h"
+#include "game/InputAssist.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "game/OwnPlayer.h"
@@ -329,7 +331,7 @@ std::optional<Restocked> gRestocked;
 bool gToolSwitch = false, gToolGuard = false;
 int gToolGuardLeft = 3;
 std::string gToolNote;            // the last switch, for the overlay
-std::uint64_t gToolNoteAt = 0;    // tick of it
+std::uint64_t gToolNoteAt = 0;    // counts them
 std::atomic<std::uint64_t> gDestroyCalls{0}, gBlocksDug{0};
 void *gStartDestroyOriginal = nullptr;
 std::atomic<std::thread::id> gServerThread{};
@@ -347,6 +349,7 @@ void tellDigging(const void *pos) {
   std::lock_guard lock(gMutex);
   if (gToolSwitch) gDigging = Digging{*static_cast<const BlockPos *>(pos), Clock::now()};
 }
+void readyHand(void *gameMode, const void *pos);
 // Break cooldown: GameMode::mNoDestroyUntil (steady clock, ns) is set to now + the delay (ms) after each block.
 constexpr std::size_t kNoDestroyUntilOff = 0x90, kDestroyDelayOff = 0xa0;
 std::atomic_bool gNoCooldown{false};
@@ -390,6 +393,7 @@ bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, c
   (server ? gContinueServer : gContinueClient).fetch_add(1, std::memory_order_relaxed);
   applyCooldown(gameMode);
   tellDigging(pos);
+  readyHand(gameMode, pos);
   return reinterpret_cast<ContinueDestroyFn>(original(gContinueOriginal))(gameMode, pos, face, playerPos, destroyed);
 }
 // Auto elytra
@@ -429,6 +433,7 @@ std::optional<LookRequest> gLookRequest;
 std::optional<LookResult> gLookResult;
 // saving a box (gMutex): the job, how it goes, what it made
 std::uint64_t gSaveGen = 0;
+bool gSaveClient = false; // that job is for the client's side (seenFrame)
 SaveBox gSaveBox;
 bool gSaveCancel = false; // the job gSaveGen is: stop the one before
 SaveStatus gSaveStatus;
@@ -513,7 +518,57 @@ struct InvSlot {
   bool plain = true;  // no data of its own: not filled (a box), renamed or patterned
 };
 
-struct Server {
+/**
+ * What one thread keeps of the world it reads: the world's own (S), and on someone else's server, where there is none here,
+ * those that see what the client has of it (gSeen, gHands).
+ */
+struct Reads {
+  explicit Reads(bool theirs = false) : client(theirs) {}
+  const bool client; // someone else's server: the client's side of it
+  std::uint64_t ticks = 0;
+  ReadableMap map;
+  std::uint64_t mapNext = 0; // tick from which a newer map may be asked for (mapIfMissed)
+  ItemNames itemNames;
+  // error list: the scan going on, where it is (columns x-z of the placed footprint, then y), what it found
+  std::shared_ptr<const ErrorScan> errorScan;
+  std::size_t errorCursor = 0;
+  bool errorColumnLoaded = false;
+  std::shared_ptr<ErrorReport> errorPass;
+  bool errorFirstDone = false;
+  std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
+  std::unordered_map<std::uintptr_t, bool> errorCovers;          // Block -> a full one: nothing grows under it
+  std::unordered_map<std::uintptr_t, bool> errorGrows;           // Block -> schematic::canHaveGrown
+  std::uint64_t errorPasses = 0;                                 // done with this scan
+  std::vector<bool> errorHasData;                                // by palette entry: schematic::mayHaveData
+  std::unordered_map<std::uint64_t, std::shared_ptr<const schematic::DataDiff>> errorData; // cell -> wrong when last read
+  // saving a box: the job (gSaveGen), its dimension and lowest corner, the structure being made; chunk column by
+  // column, each once it is loaded (the player can fly around while it saves)
+  std::uint64_t saveGen = 0;
+  void *saveSource = nullptr;
+  int saveX = 0, saveY = 0, saveZ = 0;
+  std::shared_ptr<schematic::StructureOut> saving;
+  std::unordered_map<std::uintptr_t, std::int32_t> saveIndex; // Block -> palette entry
+  std::vector<bool> saveAir;                                  // per entry: air
+  std::vector<std::array<int, 2>> savePending;                // chunk columns not saved yet
+  std::vector<std::array<int, 2>> saveReady;                  // of them, loaded when looked: saved from the back
+  std::size_t saveColumnAt = 0;                               // the next cell of saveReady.back()
+  std::size_t saveCells = 0;                                  // cells of the columns done
+  std::vector<SaveBox> savePieces;                            // a box past one file's size: a file per piece
+  std::vector<bool> saveData;                                 // per entry: its block entity is saved too
+  bool saveColumnEmpty = true;                                // nothing but air in the column so far
+  std::size_t savePiece = 0, saveCellsBefore = 0;             // the piece being saved, cells of the ones before
+  std::uint64_t saveNextLook = 0;                             // when to look for loaded columns again
+  SaveStatus save;
+  // Only where `client`: which opening of a world this is of and since when; the blocks told of (gSeenNames); chunk columns
+  // that were not loaded when looked at while saving: when they came (epoch: not yet); those seen with nothing in them.
+  std::uint64_t generation = 0;
+  Clock::time_point generationAt{};
+  std::unordered_set<std::uintptr_t> errorNames;
+  std::unordered_map<std::uint64_t, Clock::time_point> saveCame;
+  std::unordered_set<std::uint64_t> saveEmpty;
+};
+
+struct Server : Reads {
   void *player = nullptr;
   OwnPlayer own; // finds it among all who tick
   // The printer's entities: put down for gEntityKey, tries per entity, next tick one may go.
@@ -525,9 +580,7 @@ struct Server {
   Clock::time_point lastTick{};
   std::uint64_t worldGen = 0;     // the opening of a world (gWorldGen) S's pastes, undo list, hoppers… belong to
   Clock::time_point worldAsked{}; // perhaps another world since then: wait for gWorldGen to be read again
-  std::uint64_t ticks = 0, nextDiscover = 0;
-  ReadableMap map;
-  std::uint64_t mapNext = 0; // tick from which a newer map may be asked for (mapIfMissed)
+  std::uint64_t nextDiscover = 0;
   bool found = false;
   // paths from the player
   std::vector<std::size_t> sourcePath; // fields followed to the BlockSource
@@ -540,7 +593,6 @@ struct Server {
     const void *block = nullptr;
     std::uint64_t tick = 0;
   } digging; // chooseTool's last block
-  ItemNames itemNames;
   std::unordered_set<std::string> noSuchItem; // asked for in creative: this game has none
   // paste
   std::uint64_t pasteGen = 0;
@@ -664,38 +716,10 @@ struct Server {
     bool turn = true; // false: only the contents
   };
   std::vector<Fix> fixes;
-  // error list: the scan going on, where it is (columns x-z of the placed footprint, then y), what it found
-  std::shared_ptr<const ErrorScan> errorScan;
-  std::size_t errorCursor = 0;
-  bool errorColumnLoaded = false;
-  std::shared_ptr<ErrorReport> errorPass;
-  bool errorFirstDone = false;
-  std::unordered_map<std::uint64_t, std::uint8_t> errorVerdicts; // (palette, Block) -> CellStatus
-  std::unordered_map<std::uintptr_t, bool> errorCovers;          // Block -> a full one: nothing grows under it
-  std::unordered_map<std::uintptr_t, bool> errorGrows;           // Block -> schematic::canHaveGrown
   const DataAsk *dataAsk = nullptr; // read last (compared only)
-  std::uint64_t errorPasses = 0;                                 // done with this scan
-  std::vector<bool> errorHasData;                                // by palette entry: schematic::mayHaveData
-  std::unordered_map<std::uint64_t, std::shared_ptr<const schematic::DataDiff>> errorData; // cell -> wrong when last read
   // comparators read last (signal -1: not one), and whether gComparators has them
   std::vector<ComparatorReading> comparators;
   bool comparatorsShown = false;
-  // saving a box: the job (gSaveGen), its dimension and lowest corner, the structure being made; chunk column by
-  // column, each once it is loaded (the player can fly around while it saves)
-  std::uint64_t saveGen = 0;
-  void *saveSource = nullptr;
-  int saveX = 0, saveY = 0, saveZ = 0;
-  std::shared_ptr<schematic::StructureOut> saving;
-  std::unordered_map<std::uintptr_t, std::int32_t> saveIndex; // Block -> palette entry
-  std::vector<bool> saveAir;                                  // per entry: air
-  std::vector<std::array<int, 2>> savePending;                // chunk columns not saved yet
-  std::vector<std::array<int, 2>> saveReady;                  // of them, loaded when looked: saved from the back
-  std::size_t saveColumnAt = 0;                               // the next cell of saveReady.back()
-  std::size_t saveCells = 0;                                  // cells of the columns done
-  std::vector<SaveBox> savePieces;                            // a box past one file's size: a file per piece
-  std::size_t savePiece = 0, saveCellsBefore = 0;             // the piece being saved, cells of the ones before
-  std::uint64_t saveNextLook = 0;                             // when to look for loaded columns again
-  SaveStatus save;
   // hopper counters
   struct Hopper {
     HopperCount count;
@@ -705,7 +729,28 @@ struct Server {
   std::vector<Hopper> hoppers;
   std::uint64_t hopperReset = 0;
 } S;
+Reads gSeen(true);  // the thread that reads the client's blocks (seenFrame)
+Clock::time_point gSeenAt{};  // the last seenFrame of someone else's server
+std::unordered_map<std::uintptr_t, std::string> gSeenNames; // blockName of the blocks in its error reports
 PlayerInfo gPlayerInfo; // under gMutex
+
+/** Under gMutex: the error list's readings are of now. */
+bool scanning() { return Clock::now() - std::max(gLastTick, gSeenAt) < std::chrono::seconds(2); }
+
+std::uint64_t chunkKey(int x, int z) { return std::uint64_t(std::uint32_t(x)) << 32 | std::uint32_t(z); }
+
+/** The client's blocks, asked as a PaletteIndex is. */
+struct SeenBlocks {
+  const SeenWorld &world;
+  [[nodiscard]] std::string nameOf(std::uintptr_t block) const {
+    const auto *b = world.info(block);
+    return b ? b->name : std::string();
+  }
+  [[nodiscard]] std::optional<schematic::BlockSpec> specOf(std::uintptr_t block) const {
+    const auto *b = world.info(block);
+    return b ? std::optional(schematic::BlockSpec{b->name, b->states}) : std::nullopt;
+  }
+};
 
 std::uintptr_t follow(std::uintptr_t base, const std::vector<std::size_t> &path) {
   std::uintptr_t p = base;
@@ -987,7 +1032,7 @@ bool setBlock(void *src, const PlaceOp &op, int flags) {
                                                    nullptr, context);
 }
 
-bool readStack(std::uintptr_t stack, InvSlot &slot);
+bool readStack(std::uintptr_t stack, InvSlot &slot, Reads &t = S);
 
 /** The 36 player slots (hotbar first), or empty when the layout does not check out. */
 std::vector<InvSlot> readInventory() {
@@ -1009,7 +1054,7 @@ std::vector<InvSlot> readInventory() {
 }
 
 /** The item name and count of an ItemStack (empty name: nothing in it); of a bed, a potion… with its number (ItemKinds.h). */
-bool readStack(std::uintptr_t stack, InvSlot &slot) {
+bool readStack(std::uintptr_t stack, InvSlot &slot, Reads &t) {
   slot.stack = stack;
   {
     const auto *bytes = reinterpret_cast<const std::uint8_t *>(slot.stack);
@@ -1019,7 +1064,7 @@ bool readStack(std::uintptr_t stack, InvSlot &slot) {
     const auto item = rd(counter);
     if (!heapPtr(item)) return false;
     slot.taken = true;
-    slot.item = S.itemNames.get(S.map, item);
+    slot.item = t.itemNames.get(t.map, item);
     if (slot.item.empty()) requestMap(); // allocated after the map was read
     if (gCode.stackData && schematic::hasKinds(slot.item)) {
       std::int16_t number = 0;
@@ -2422,11 +2467,11 @@ const void *itemOf(std::uintptr_t stack) {
 }
 
 /** Whether what was just read of a stack's data was not all in the map: memory the game took after it was read. Then a newer one is asked for. */
-bool mapIfMissed() {
-  if (!S.map.missed()) return false;
-  if (S.ticks >= S.mapNext) {
+bool mapIfMissed(Reads &t = S) {
+  if (!t.map.missed()) return false;
+  if (t.ticks >= t.mapNext) {
     requestMap();
-    S.mapNext = S.ticks + 40;
+    t.mapNext = t.ticks + 40;
   }
   return true;
 }
@@ -2434,7 +2479,7 @@ bool mapIfMissed() {
 constexpr int kNoDurability = -1;      // not a tool
 constexpr int kDurabilityUnknown = -2; // not to be read yet (mapIfMissed): known soon
 /** Durability left of the stack's item, max damage minus its Damage, or one of the two above. */
-int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
+int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr, Reads &t = S) {
   const auto *item = itemOf(stack);
   if (!item || !gCode.items) return kNoDurability;
   const int max = virtualFn<MaxDamageFn>(item, gSlots.maxDamage)(item);
@@ -2442,9 +2487,9 @@ int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
   if (max <= 0) return kNoDurability;
   int damage = 0;
   if (const auto user = userDataOf(stack)) {
-    (void)S.map.missed();
-    damage = intTag(S.map, user, "Damage").value_or(0); // none: not used yet
-    if (mapIfMissed()) return kDurabilityUnknown;
+    (void)t.map.missed();
+    damage = intTag(t.map, user, "Damage").value_or(0); // none: not used yet
+    if (mapIfMissed(t)) return kDurabilityUnknown;
   }
   return std::max(0, max - damage);
 }
@@ -2455,14 +2500,14 @@ struct ToolEval {
   int left = kNoDurability; // durabilityLeft
 };
 
-ToolEval evalTool(const InvSlot &slot, const void *block) {
+ToolEval evalTool(const InvSlot &slot, const void *block, Reads &t = S) {
   ToolEval e;
   if (slot.item.empty()) return e;
   const auto *item = itemOf(slot.stack);
   if (!item) return e;
   e.speed = virtualFn<DestroySpeedFn>(item, gSlots.destroySpeed)(item, reinterpret_cast<const void *>(slot.stack), block);
   e.special = virtualFn<CanDestroySpecialFn>(item, gSlots.canDestroySpecial)(item, block);
-  e.left = durabilityLeft(slot.stack);
+  e.left = durabilityLeft(slot.stack, nullptr, t);
   return e;
 }
 
@@ -2473,6 +2518,50 @@ void selectHotbar(int slot) {
 }
 
 bool protectedTool(int left, bool guard, int guardLeft) { return guard && left >= 0 && left <= guardLeft; }
+
+/** The hotbar slot whose tool is to break the block instead of the one in slot sel; -1: that one stays. */
+int bestTool(const std::vector<InvSlot> &inv, int sel, const void *block, bool guard, int guardLeft, Reads &t) {
+  ToolEval evals[kHotbarSlots];
+  bool anySpecial = false;
+  for (int i = 0; i < kHotbarSlots; i++) {
+    evals[i] = evalTool(inv[std::size_t(i)], block, t);
+    if (!protectedTool(evals[i].left, guard, guardLeft)) anySpecial = anySpecial || evals[i].special;
+  }
+  int best = -1;
+  for (int i = 0; i < kHotbarSlots; i++) {
+    const auto &e = evals[i];
+    if (protectedTool(e.left, guard, guardLeft) || (anySpecial && !e.special)) continue;
+    if (best < 0 || e.speed > evals[best].speed + 1e-3f || (i == sel && e.speed >= evals[best].speed - 1e-3f)) best = i;
+  }
+  if (best < 0 || best == sel) return -1;
+  const auto &h = evals[sel], &b = evals[best];
+  // Only for a real tool: plants and the like (a sword is a little faster on them) keep what is in the hand.
+  if (b.speed < 2.0f) return -1;
+  if (!(b.speed > h.speed * 1.01f || (b.special && !h.special)) && !protectedTool(h.left, guard, guardLeft)) return -1;
+  return best;
+}
+
+/**
+ * The hotbar slot to take instead of sel, whose tool is nearly worn out: the same tool with more left, an empty slot,
+ * something that does not wear; -1: none.
+ */
+int insteadOfWorn(const std::vector<InvSlot> &inv, int sel, int guardLeft, Reads &t) {
+  for (int i = 0; i < kHotbarSlots; i++)
+    if (i != sel && inv[std::size_t(i)].item == inv[std::size_t(sel)].item && durabilityLeft(inv[std::size_t(i)].stack, nullptr, t) > guardLeft)
+      return i;
+  for (int i = 0; i < kHotbarSlots; i++)
+    if (!inv[std::size_t(i)].taken) return i;
+  for (int i = 0; i < kHotbarSlots; i++)
+    if (i != sel && durabilityLeft(inv[std::size_t(i)].stack, nullptr, t) == kNoDurability) return i;
+  return -1;
+}
+
+/** What was done about the tools, for the overlay and as a notice (takeToolNote). */
+void tellTool(std::string note) {
+  std::lock_guard lock(gMutex);
+  gToolNote = std::move(note);
+  gToolNoteAt++;
+}
 
 /**
  * Server thread, while the player breaks the block at pos: at the start of each block, the hotbar's fastest right tool into the
@@ -2498,33 +2587,17 @@ void chooseTool(const BlockPos &pos) {
   const int sel = selectedSlot();
   auto inv = readInventory();
   if (!block || sel < 0 || inv.empty()) return;
-  ToolEval evals[kHotbarSlots];
-  bool anySpecial = false;
-  for (int i = 0; i < kHotbarSlots; i++) {
-    evals[i] = evalTool(inv[std::size_t(i)], block);
-    if (!protectedTool(evals[i].left, guard, guardLeft)) anySpecial = anySpecial || evals[i].special;
-  }
-  int best = -1;
-  for (int i = 0; i < kHotbarSlots; i++) {
-    const auto &e = evals[i];
-    if (protectedTool(e.left, guard, guardLeft) || (anySpecial && !e.special)) continue;
-    if (best < 0 || e.speed > evals[best].speed + 1e-3f || (i == sel && e.speed >= evals[best].speed - 1e-3f)) best = i;
-  }
-  if (best < 0 || best == sel) return;
-  const auto &h = evals[sel], &b = evals[best];
-  // Only for a real tool: plants and the like (a sword is a little faster on them) keep what is in the hand.
-  if (b.speed < 2.0f) return;
-  if (!(b.speed > h.speed * 1.01f || (b.special && !h.special)) && !protectedTool(h.left, guard, guardLeft)) return;
+  const int best = bestTool(inv, sel, block, guard, guardLeft, S);
+  if (best < 0) return;
   selectHotbar(best);
-  std::lock_guard lock(gMutex);
-  gToolNote = "换成第 " + std::to_string(best + 1) + " 格：" + schematic::displayName(inv[std::size_t(best)].item, true);
-  gToolNoteAt = S.ticks;
+  tellTool("换成第 " + std::to_string(best + 1) + " 格：" + schematic::displayName(inv[std::size_t(best)].item, true));
 }
 
 bool startDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed) {
   gDestroyCalls.fetch_add(1, std::memory_order_relaxed);
   applyCooldown(gameMode); // every GameMode (this client's too)
   tellDigging(pos);
+  readyHand(gameMode, pos);
   return reinterpret_cast<StartDestroyFn>(original(gStartDestroyOriginal))(gameMode, pos, face, destroyed);
 }
 
@@ -2539,13 +2612,7 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
   hand = {true, h.item, left, max};
   if (left < 0 || left > guardLeft || S.ticks < S.nextGuard) return;
   S.nextGuard = S.ticks + 10;
-  int to = -1;
-  for (int i = 0; i < kHotbarSlots && to < 0; i++) // the same tool with durability left
-    if (i != sel && inv[std::size_t(i)].item == h.item && durabilityLeft(inv[std::size_t(i)].stack) > guardLeft) to = i;
-  for (int i = 0; i < kHotbarSlots && to < 0; i++) // an empty slot
-    if (!inv[std::size_t(i)].taken) to = i;
-  for (int i = 0; i < kHotbarSlots && to < 0; i++) // something that does not wear
-    if (i != sel && durabilityLeft(inv[std::size_t(i)].stack) == kNoDurability) to = i;
+  const int to = insteadOfWorn(inv, sel, guardLeft, S);
   std::string note;
   if (to >= 0) {
     selectHotbar(to);
@@ -2561,10 +2628,164 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
       }
   }
   if (note.empty()) note = "工具快坏了（剩 " + std::to_string(left) + "），但快捷栏和背包都满了";
-  std::lock_guard lock(gMutex);
-  gToolNote = note;
-  gToolNoteAt = S.ticks;
+  tellTool(std::move(note));
 }
+
+// ---- the hand on someone else's server ------------------------------------------------------------------------
+// What the client has of the player's inventory is only shown there, moving things in it is for the server. But the player
+// may take another slot of the hotbar at any time, and pressing that slot's key does (input::pressSlot).
+
+struct Hands : Reads { // the client's thread
+  Hands() : Reads(true) {}
+  Digging dug{};                      // readyHand's last block
+  const void *dugBlock = nullptr;
+  Clock::time_point last{}, nextGuard{};
+  int slot = -1, count = 0;           // the hand as last seen; -1: not seen
+  std::string item;
+} gHands;
+Clock::time_point gHandsAt{}; // handsTick last saw someone else's server (gMutex)
+
+/** Whether the world is someone else's, and what is switched on. */
+struct HandWants {
+  bool theirs = false, tools = false, guard = false, restock = false;
+  int guardLeft = 0;
+};
+HandWants handWants() {
+  std::lock_guard lock(gMutex);
+  HandWants w{gInstallDone && gCode.stacks && Clock::now() - gLastTick >= std::chrono::seconds(2), gToolSwitch, gToolGuard, gRestock,
+              gToolGuardLeft};
+  if (w.theirs) gHandsAt = Clock::now();
+  return w;
+}
+
+/** The 36 slots the client's player has (hotbar first) and which of them is in the hand; empty: not to be read. */
+std::vector<InvSlot> clientSlots(void *player, int &selected) {
+  std::vector<InvSlot> out;
+  if (!learnHotbarLayout(player)) return out;
+  const auto l = hotbarLayout();
+  const auto inv = l ? rd(reinterpret_cast<std::uintptr_t>(player) + l->supplies) : 0;
+  if (!heapPtr(inv) || rd(inv) != l->invVt) return out;
+  selected = *reinterpret_cast<const std::int32_t *>(inv + l->selected);
+  if (*reinterpret_cast<const std::uint8_t *>(inv + l->container) != 0 || selected < 0 || selected >= kHotbarSlots) return out;
+  const auto q = rd(inv + l->invField);
+  if (!heapPtr(q)) return out;
+  const auto b = rd(q + l->vec), e = rd(q + l->vec + 8);
+  if (!heapPtr(b) || e < b + kInventorySlots * l->stride) return out;
+  for (std::size_t i = 0; i < kInventorySlots; i++)
+    if (rd(b + i * l->stride) != l->stackVt) return out;
+  out.resize(kInventorySlots);
+  for (std::size_t i = 0; i < kInventorySlots; i++) readStack(b + i * l->stride, out[i], gHands);
+  return out;
+}
+
+/** The map gHands reads names and wear with; false: none yet. */
+bool handsMap() {
+  gHands.map.takeNewer();
+  if (!gHands.map.empty()) return true;
+  requestMap();
+  return false;
+}
+
+/**
+ * The client is about to break (or goes on breaking) the block at pos, a BlockPos: on someone else's server the hotbar's best
+ * tool for it goes into the hand first, as chooseTool does in the player's own world. Once a block.
+ */
+void readyHand(void *gameMode, const void *pos) {
+  auto *player = input::player(); // null on any other thread
+  if (!player || !gameMode || !pos || rd(reinterpret_cast<std::uintptr_t>(gameMode) + 8) != reinterpret_cast<std::uintptr_t>(player)) return;
+  const auto w = handWants();
+  if (!w.theirs || !w.tools || !gCode.items) return;
+  if (gCode.survivalVt && rd(reinterpret_cast<std::uintptr_t>(gameMode)) != gCode.survivalVt) return; // creative
+  auto &h = gHands;
+  const auto &p = *static_cast<const BlockPos *>(pos);
+  const auto *block = easy::clientBlock(player, {p.x, p.y, p.z});
+  const auto now = Clock::now();
+  const bool same = h.dugBlock == block && now - h.dug.at < std::chrono::milliseconds(500) && h.dug.pos.x == p.x &&
+                    h.dug.pos.y == p.y && h.dug.pos.z == p.z;
+  h.dug = {p, now};
+  h.dugBlock = block;
+  if (same || !block || !handsMap()) return;
+  gBlocksDug.fetch_add(1, std::memory_order_relaxed);
+  int sel = -1;
+  const auto inv = clientSlots(player, sel);
+  if (inv.empty()) return;
+  const int best = bestTool(inv, sel, block, w.guard, w.guardLeft, h);
+  if (best < 0) return;
+  tellTool(input::pressSlot(best) ? "换成第 " + std::to_string(best + 1) + " 格：" + schematic::displayName(inv[std::size_t(best)].item, true)
+                                  : std::string("自动切换工具：这里按不了快捷栏的键"));
+}
+
+/** Out of what was in the hand: another slot of the hotbar with it. */
+void restockHand(const std::vector<InvSlot> &inv, int sel) {
+  auto &h = gHands;
+  Restocked r;
+  r.item = h.item;
+  for (int i = 0; i < kHotbarSlots && r.from < 0; i++)
+    if (inv[std::size_t(i)].item == h.item) r.from = i, r.count = inv[std::size_t(i)].count;
+  r.how = Restocked::How::Switched;
+  if (r.from >= 0) {
+    if (r.from == sel || !input::pressSlot(r.from)) return;
+  } else { // only the server can bring what is in the backpack
+    for (int i = kHotbarSlots; i < kInventorySlots; i++)
+      if (inv[std::size_t(i)].item == h.item) r.count += inv[std::size_t(i)].count;
+    if (!r.count) return;
+    r.how = Restocked::How::InBackpack;
+  }
+  std::lock_guard lock(gMutex);
+  gRestocked = std::move(r);
+}
+
+} // namespace
+
+void handsTick(void *player) {
+  auto &h = gHands;
+  const auto w = player ? handWants() : HandWants{};
+  if (!w.theirs || !(w.guard || w.restock)) {
+    h.slot = -1; // begun again: what is in the hand may have been changed on a screen
+    return;
+  }
+  const auto now = Clock::now();
+  if (now - h.last < std::chrono::milliseconds(45)) return; // once a tick is enough, this comes every frame
+  h.last = now;
+  h.ticks++;
+  int sel = -1;
+  std::vector<InvSlot> inv;
+  if (handsMap()) inv = clientSlots(player, sel);
+  if (inv.empty()) {
+    h.slot = -1;
+    return;
+  }
+  const auto &hand = inv[std::size_t(sel)];
+  if (w.guard && gCode.items) {
+    int max = 0;
+    const int left = hand.item.empty() ? kNoDurability : durabilityLeft(hand.stack, &max, h);
+    {
+      std::lock_guard lock(gMutex);
+      gHand = {true, hand.item, left, max};
+    }
+    if (left >= 0 && left <= w.guardLeft && now >= h.nextGuard) {
+      const int to = insteadOfWorn(inv, sel, w.guardLeft, h);
+      const bool went = to >= 0 && input::pressSlot(to);
+      h.nextGuard = now + (went ? std::chrono::milliseconds(500) : std::chrono::milliseconds(5000));
+      tellTool("工具快坏了（剩 " + std::to_string(left) + "）" +
+               (went     ? "，换到第 " + std::to_string(to + 1) + " 格"
+                : to < 0 ? "，快捷栏里没有别的可换：自己换一下"
+                         : "，这里按不了快捷栏的键：自己换一下"));
+      h.slot = -1;
+      return;
+    }
+  }
+  if (w.restock && sel == h.slot && !hand.taken && !h.item.empty() && h.count <= 2) {
+    restockHand(inv, sel);
+    h.slot = -1;
+    return;
+  }
+  h.slot = sel;
+  h.item = hand.item;
+  h.count = hand.count;
+}
+
+namespace {
 
 // ---- auto elytra ----------------------------------------------------------------------------------------------
 
@@ -2695,11 +2916,8 @@ void runAutoElytra(int threshold) {
   }
   if (!need || wait || best < 0) return;
   wearOnChest(chest, inv[std::size_t(best)]);
-  const std::string note = wearing ? "鞘翅快坏了（剩 " + std::to_string(left) + "），换上新的（剩 " + std::to_string(bestLeft) + "）"
-                 : "穿上鞘翅（剩 " + std::to_string(bestLeft) + "）";
-  std::lock_guard lock(gMutex);
-  gToolNote = note;
-  gToolNoteAt = S.ticks;
+  tellTool(wearing ? "鞘翅快坏了（剩 " + std::to_string(left) + "），换上新的（剩 " + std::to_string(bestLeft) + "）"
+                   : "穿上鞘翅（剩 " + std::to_string(bestLeft) + "）");
 }
 
 // ---- container preview ----------------------------------------------------------------------------------------
@@ -2728,10 +2946,9 @@ std::uintptr_t containerOf(std::uintptr_t actor) {
   return at ? actor + at : 0;
 }
 
-/** The first block along the crosshair within reach that is not in see (air, grass, water…): not through walls. */
-std::optional<std::pair<BlockPos, const void *>> lookedAt(void *src, const std::unordered_set<std::uintptr_t> *see,
-                                                          double reach) {
-  const auto cam = latestCamera();
+/** The first block along the crosshair within reach that is not one to seeThrough (air, grass, water…): not through walls. */
+template <class See>
+std::optional<std::pair<BlockPos, const void *>> lookedAt(void *src, const CameraState &cam, const See &seeThrough, double reach) {
   if (!cam.valid) return std::nullopt;
   double p[3] = {cam.position[0], cam.position[1], cam.position[2]};
   double d[3] = {cam.forward[0], cam.forward[1], cam.forward[2]};
@@ -2744,7 +2961,7 @@ std::optional<std::pair<BlockPos, const void *>> lookedAt(void *src, const std::
     if (c.x == last.x && c.y == last.y && c.z == last.z) continue;
     last = c;
     const void *b = virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &c);
-    if (!b || (see && see->count(reinterpret_cast<std::uintptr_t>(b)))) continue;
+    if (!b || seeThrough(reinterpret_cast<std::uintptr_t>(b))) continue;
     return std::pair{c, b};
   }
   return std::nullopt;
@@ -2753,7 +2970,7 @@ std::optional<std::pair<BlockPos, const void *>> lookedAt(void *src, const std::
 /** Server thread: what the crosshair points at, if it is a block with a container (within reach, not through walls). */
 void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const schematic::PaletteIndex *pal,
                 ContainerView &view) {
-  const auto looked = lookedAt(src, see, 6.0);
+  const auto looked = lookedAt(src, latestCamera(), [&](std::uintptr_t b) { return see && see->contains(b); }, 6.0);
   if (!looked) return;
   const auto [hit, hitBlock] = *looked;
   const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &hit));
@@ -2779,50 +2996,79 @@ void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const 
     if (const auto e = blockEntityAt(src, hit)) view.loot = !e->loot.empty();
 }
 
-void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const schematic::PaletteIndex *pal) {
-  if (scan != S.errorScan) {
-    S.errorScan = scan;
-    S.errorCursor = 0;
-    S.errorPass.reset();
-    S.errorFirstDone = false;
-    S.errorVerdicts.clear();
-    S.errorCovers.clear();
-    S.errorGrows.clear();
-    S.errorPasses = 0;
-    S.errorData.clear();
-    S.errorHasData.clear();
+int floorDiv16(int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); }
+
+bool dataDiffAt(void *src, const schematic::PaletteIndex &pal, const schematic::McStructure &st, const schematic::Placement &p,
+                const schematic::BlockSpec &want, const BlockPos &pos, std::uintptr_t have, schematic::DataDiff &out) {
+  return readDataDiff(src, pal, st, p, want, pos, have, out);
+}
+/** On someone else's server: not compared. */
+bool dataDiffAt(void *, const SeenBlocks &, const schematic::McStructure &, const schematic::Placement &, const schematic::BlockSpec &,
+                const BlockPos &, std::uintptr_t, schematic::DataDiff &) {
+  return false;
+}
+
+/** pal: the game's blocks by their addresses (a PaletteIndex; on someone else's server SeenBlocks). loaded(x, z): of a chunk. */
+template <class Pal, class Loaded>
+void runErrorScan(Reads &t, void *src, const std::shared_ptr<const ErrorScan> &scan, const Pal *pal, const Loaded &loaded) {
+  if (scan != t.errorScan) {
+    t.errorScan = scan;
+    t.errorCursor = 0;
+    t.errorPass.reset();
+    t.errorFirstDone = false;
+    t.errorVerdicts.clear();
+    t.errorCovers.clear();
+    t.errorGrows.clear();
+    t.errorPasses = 0;
+    t.errorData.clear();
+    t.errorHasData.clear();
     if (scan && scan->expected)
-      for (const auto &b : *scan->expected) S.errorHasData.push_back(schematic::mayHaveData(b));
+      for (const auto &b : *scan->expected) t.errorHasData.push_back(schematic::mayHaveData(b));
+    t.errorNames.clear();
     std::lock_guard lock(gMutex);
     gErrorReport.reset();
     gErrorLive.reset();
+    gSeenNames.clear();
   }
-  if (!scan || !scan->structure || !scan->expected || !scan->handles || !pal || !gCode.chunks) return;
+  if (!scan || !scan->structure || !scan->expected || !scan->handles || !pal) return;
   const auto &st = *scan->structure;
   const auto &p = scan->placement;
   const auto &expected = *scan->expected;
   const auto &handles = *scan->handles;
+  if (t.client && t.errorFirstDone && t.ticks % 3) return; // a frame is shorter than a tick
   const auto fp = schematic::footprint(st.size, p.transform.rot);
   const std::size_t total = std::size_t(std::max(fp.x, 0)) * std::size_t(std::max(fp.y, 0)) * std::size_t(std::max(fp.z, 0));
-  if (!total || expected.size() != st.palette.size() || handles.size() != expected.size()) return;
+  // On someone else's server the game's blocks for the palette are not known: all are compared by what they say.
+  if (!total || expected.size() != st.palette.size() || (handles.size() != expected.size() && !(t.client && handles.empty()))) return;
+  const auto told = [&](std::uintptr_t have) { // for blockName: there is no palette to ask on someone else's server
+    if (!t.client || !have || t.errorNames.contains(have)) return;
+    auto name = pal->nameOf(have);
+    if (name.empty()) return; // not read yet
+    t.errorNames.insert(have);
+    std::lock_guard lock(gMutex);
+    gSeenNames[have] = std::move(name);
+  };
   // What the structure wants at palette idx against the game's Block have there (cached by the pair).
   const auto verdict = [&](std::int32_t idx, std::uintptr_t have) {
-    if (have && have == handles[std::size_t(idx)]) return schematic::CellStatus::Correct;
+    if (have && !handles.empty() && have == handles[std::size_t(idx)]) return schematic::CellStatus::Correct;
     const std::uint64_t key = (std::uint64_t(std::uint32_t(idx)) << 44) ^ std::uint64_t(have);
-    auto it = S.errorVerdicts.find(key);
-    if (it == S.errorVerdicts.end()) {
+    auto it = t.errorVerdicts.find(key);
+    if (it == t.errorVerdicts.end()) {
       auto status = schematic::CellStatus::Unknown;
       if (const auto spec = pal->specOf(have))
         status = schematic::compareBlock(expected[std::size_t(idx)], spec->name, spec->states);
-      it = S.errorVerdicts.emplace(key, std::uint8_t(status)).first;
+      else if (t.client) // made after the memory map was read: told a little later
+        return status;
+      it = t.errorVerdicts.emplace(key, std::uint8_t(status)).first;
     }
     return schematic::CellStatus(it->second);
   };
   // Whether a plant the projection has near there grew into this place, empty or under water in the projection.
   const auto grewIn = [&](std::uintptr_t have, const BlockPos &pos) {
-    const auto [it, fresh] = S.errorGrows.try_emplace(have, false);
+    const auto [it, fresh] = t.errorGrows.try_emplace(have, false);
     if (!fresh && !it->second) return false;
     const auto spec = pal->specOf(have);
+    if (!spec && t.client) t.errorGrows.erase(it);
     if (!spec || !(it->second = schematic::canHaveGrown(spec->name, expected))) return false;
     return schematic::grewThere(spec->name, [&](int dx, int dy, int dz) -> const schematic::BlockSpec * {
       const int i = schematic::paletteAt(p, st, pos.x + dx, pos.y + dy, pos.z + dz, true);
@@ -2841,7 +3087,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     if (!spec || schematic::stepLeft(expected[std::size_t(idx)].name, spec->name) == schematic::Step::None) return status;
     const BlockPos up{pos.x, pos.y + 1, pos.z};
     const auto above = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &up));
-    const auto [it, fresh] = S.errorCovers.try_emplace(above, false);
+    const auto [it, fresh] = t.errorCovers.try_emplace(above, false);
     if (fresh)
       if (const auto over = pal->specOf(above)) it->second = render::fillOf(*over) == render::Fill::Full;
     return it->second ? schematic::CellStatus::Correct : status;
@@ -2865,13 +3111,13 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
   };
   const auto readData = [&](std::int32_t idx, std::uintptr_t have, const BlockPos &pos) -> Diff {
     schematic::DataDiff d;
-    if (!readDataDiff(src, *pal, st, p, expected[std::size_t(idx)], pos, have, d) || !d) {
-      if (!S.errorData.empty()) S.errorData.erase(cellOf(pos));
+    if (!dataDiffAt(src, *pal, st, p, expected[std::size_t(idx)], pos, have, d) || !d) {
+      if (!t.errorData.empty()) t.errorData.erase(cellOf(pos));
       return nullptr;
     }
-    return S.errorData[cellOf(pos)] = std::make_shared<const schematic::DataDiff>(std::move(d));
+    return t.errorData[cellOf(pos)] = std::make_shared<const schematic::DataDiff>(std::move(d));
   };
-  const auto hasData = [&](std::int32_t idx) { return gCode.save && S.errorHasData[std::size_t(idx)]; };
+  const auto hasData = [&](std::int32_t idx) { return !t.client && gCode.save && t.errorHasData[std::size_t(idx)]; };
   { // the cells on the list, every tick
     std::vector<ErrorCell> watch;
     {
@@ -2881,13 +3127,14 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     if (!watch.empty()) {
       const auto until = Clock::now() + std::chrono::microseconds(500); // for block entities: the rest next time
       for (std::size_t n = 0; n < watch.size(); n++) {
-        auto &c = watch[(n + S.ticks) % watch.size()];
+        auto &c = watch[(n + t.ticks) % watch.size()];
         if (c.palette < 0 || std::size_t(c.palette) >= expected.size()) {
           c.status = schematic::CellStatus::Unknown;
           continue;
         }
         const BlockPos pos{c.x, c.y, c.z};
         c.have = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
+        told(c.have);
         c.status = judge(c.palette, c.have, pos);
         c.dry = c.status == schematic::CellStatus::Correct && dryAt(c.water, c.have, pos);
         c.data = nullptr;
@@ -2900,38 +3147,36 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
       }
       auto live = std::make_shared<ErrorLive>();
       live->scan = scan.get();
-      live->tick = S.ticks;
+      live->tick = t.ticks;
       live->cells = std::move(watch);
       std::lock_guard lock(gMutex);
       gErrorLive = std::move(live);
     }
   }
-  if (!S.errorPass) {
-    S.errorPass = std::make_shared<ErrorReport>();
-    S.errorPass->scan = scan.get();
-    S.errorPass->startTick = S.ticks;
+  if (!t.errorPass) {
+    t.errorPass = std::make_shared<ErrorReport>();
+    t.errorPass->scan = scan.get();
+    t.errorPass->startTick = t.ticks;
   }
-  auto &r = *S.errorPass;
-  const auto getChunk = virtualFn<GetChunkFn>(src, gSlots.getChunkXZ);
+  auto &r = *t.errorPass;
   // The first pass fast; later ones (the list's own cells are read every tick) lighter on the game's tick.
-  const auto deadline = Clock::now() + std::chrono::microseconds(S.errorFirstDone ? 1000 : 2500);
-  const auto floorDiv = [](int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); };
+  const auto deadline = Clock::now() + std::chrono::microseconds(t.errorFirstDone ? 1000 : t.client ? 800 : 2500);
   bool slow = false; // the last cell's block entity was read
-  for (int n = 0; S.errorCursor < total; n++) {
+  for (int n = 0; t.errorCursor < total; n++) {
     if ((slow || (n & 255) == 255) && Clock::now() > deadline) break;
     slow = false;
-    const std::size_t i = S.errorCursor++;
+    const std::size_t i = t.errorCursor++;
     const int y = int(i % std::size_t(fp.y));
     const std::size_t column = i / std::size_t(fp.y);
     const int x = int(column % std::size_t(fp.x)), z = int(column / std::size_t(fp.x));
     const int wx = p.origin.x + x, wy = p.origin.y + y, wz = p.origin.z + z;
-    if (y == 0) S.errorColumnLoaded = getChunk(src, floorDiv(wx), floorDiv(wz)) != nullptr;
+    if (y == 0) t.errorColumnLoaded = loaded(floorDiv16(wx), floorDiv16(wz));
     if (!schematic::layerShown(p, y)) continue;
     const auto local = schematic::toLocal(x, y, z, st.size, p.transform);
     if (!local) continue;
     const auto idx = st.at(local->x, local->y, local->z);
     if (idx < 0 || std::size_t(idx) >= expected.size() || expected[std::size_t(idx)].isVoid()) continue;
-    if (!S.errorColumnLoaded) {
+    if (!t.errorColumnLoaded) {
       r.unloaded++;
       continue;
     }
@@ -2945,7 +3190,7 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     Diff data;
     if (status == schematic::CellStatus::Correct && hasData(idx)) {
       // All of them in the first pass; then an eighth in each, and every time those that were wrong.
-      if (!S.errorPasses || (i + S.errorPasses) % 8 == 0 || S.errorData.count(cellOf(pos))) {
+      if (!t.errorPasses || (i + t.errorPasses) % 8 == 0 || t.errorData.count(cellOf(pos))) {
         data = readData(idx, have, pos);
         slow = true;
       }
@@ -2959,20 +3204,20 @@ void runErrorScan(void *src, const std::shared_ptr<const ErrorScan> &scan, const
     default: continue;
     }
     if ((status != schematic::CellStatus::Extra || scan->listExtra) && r.cells.size() < 100000)
-      r.cells.push_back({wx, wy, wz, status, idx, have, water, dry, std::move(data)});
+      told(have), r.cells.push_back({wx, wy, wz, status, idx, have, water, dry, std::move(data)});
   }
   r.total = total;
-  r.scanned = S.errorCursor;
-  if (S.errorCursor >= total) { // the pass is done: shown, and the next one starts
+  r.scanned = t.errorCursor;
+  if (t.errorCursor >= total) { // the pass is done: shown, and the next one starts
     r.done = true;
-    S.errorFirstDone = true;
-    S.errorPasses++;
-    std::shared_ptr<const ErrorReport> done = std::move(S.errorPass);
-    S.errorCursor = 0;
-    if (S.errorVerdicts.size() > 100000) S.errorVerdicts.clear();
+    t.errorFirstDone = true;
+    t.errorPasses++;
+    std::shared_ptr<const ErrorReport> done = std::move(t.errorPass);
+    t.errorCursor = 0;
+    if (t.errorVerdicts.size() > 100000) t.errorVerdicts.clear();
     std::lock_guard lock(gMutex);
     gErrorReport = std::move(done);
-  } else if (!S.errorFirstDone && S.ticks % 10 == 0) { // the first pass: shown as it goes
+  } else if (!t.errorFirstDone && t.ticks % 10 == 0) { // the first pass: shown as it goes
     auto copy = std::make_shared<ErrorReport>(r);
     std::lock_guard lock(gMutex);
     gErrorReport = std::move(copy);
@@ -3060,7 +3305,9 @@ void runComparators(void *src) {
 
 // ---- look, save a box, hopper counters ---------------------------------------------------------------------
 
-void runLook(void *src, const std::unordered_set<std::uintptr_t> *see, const schematic::PaletteIndex *pal) {
+/** pal as in runErrorScan; seeThrough: blocks the look goes on behind. */
+template <class Pal, class See>
+void runLook(void *src, const CameraState &cam, const Pal *pal, const See &seeThrough) {
   std::optional<LookRequest> req;
   {
     std::lock_guard lock(gMutex);
@@ -3069,97 +3316,103 @@ void runLook(void *src, const std::unordered_set<std::uintptr_t> *see, const sch
   if (!req) return;
   LookResult r;
   r.id = req->id;
-  if (see)
-    if (const auto hit = lookedAt(src, see, req->reach)) {
+  if (pal)
+    if (const auto hit = lookedAt(src, cam, seeThrough, req->reach)) {
       r.hit = true;
       r.x = hit->first.x, r.y = hit->first.y, r.z = hit->first.z;
-      if (pal) r.block = pal->nameOf(reinterpret_cast<std::uintptr_t>(hit->second));
+      r.block = pal->nameOf(reinterpret_cast<std::uintptr_t>(hit->second));
     }
   std::lock_guard lock(gMutex);
   gLookResult = std::move(r);
 }
 
-int floorDiv16(int v) { return v >= 0 ? v / 16 : -((15 - v) / 16); }
-
-void endSave(std::string error) {
-  S.save.active = false;
-  S.save.error = std::move(error);
-  S.save.done = S.save.error.empty();
-  S.saving.reset();
-  S.saveIndex.clear();
-  S.saveAir.clear();
-  S.savePending.clear();
-  S.savePending.shrink_to_fit();
-  S.saveReady.clear();
-  S.savePieces.clear();
+void endSave(Reads &t, std::string error) {
+  t.save.active = false;
+  t.save.error = std::move(error);
+  t.save.done = t.save.error.empty();
+  t.saving.reset();
+  t.saveIndex.clear();
+  t.saveAir.clear();
+  t.saveData.clear();
+  t.savePending.clear();
+  t.savePending.shrink_to_fit();
+  t.saveReady.clear();
+  t.savePieces.clear();
   std::lock_guard lock(gMutex);
-  gSaveStatus = S.save;
+  gSaveStatus = t.save;
 }
 
 /** Starts piece k of the job: its box, an empty structure, its chunk columns. */
-void beginPiece(std::size_t k) {
-  const auto &b = S.savePieces[k];
-  S.savePiece = k;
-  S.saveX = b.x1, S.saveY = b.y1, S.saveZ = b.z1;
+void beginPiece(Reads &t, std::size_t k) {
+  const auto &b = t.savePieces[k];
+  t.savePiece = k;
+  t.saveX = b.x1, t.saveY = b.y1, t.saveZ = b.z1;
   const schematic::Size size{b.x2 - b.x1 + 1, b.y2 - b.y1 + 1, b.z2 - b.z1 + 1};
-  S.saveIndex.clear(); // a palette per file
-  S.saveAir.clear();
-  S.saving = std::make_shared<schematic::StructureOut>();
-  S.saving->size = size;
-  S.saving->origin[0] = S.saveX, S.saving->origin[1] = S.saveY, S.saving->origin[2] = S.saveZ;
-  S.saving->blocks.assign(std::size_t(size.volume()), schematic::StructureOut::kNone);
-  S.savePending.clear();
-  for (int cx = floorDiv16(S.saveX); cx <= floorDiv16(S.saveX + size.x - 1); cx++)
-    for (int cz = floorDiv16(S.saveZ); cz <= floorDiv16(S.saveZ + size.z - 1); cz++) S.savePending.push_back({cx, cz});
-  S.saveReady.clear();
-  S.saveColumnAt = 0;
-  S.saveCells = 0;
-  S.saveNextLook = 0;
-  S.save.piece = int(k);
-  S.save.pieceBox = b;
-  S.save.waitingChunks = 0;
+  t.saveIndex.clear(); // a palette per file
+  t.saveAir.clear();
+  t.saveData.clear();
+  t.saving = std::make_shared<schematic::StructureOut>();
+  t.saving->size = size;
+  t.saving->origin[0] = t.saveX, t.saving->origin[1] = t.saveY, t.saving->origin[2] = t.saveZ;
+  t.saving->blocks.assign(std::size_t(size.volume()), schematic::StructureOut::kNone);
+  t.savePending.clear();
+  for (int cx = floorDiv16(t.saveX); cx <= floorDiv16(t.saveX + size.x - 1); cx++)
+    for (int cz = floorDiv16(t.saveZ); cz <= floorDiv16(t.saveZ + size.z - 1); cz++) t.savePending.push_back({cx, cz});
+  t.saveReady.clear();
+  t.saveColumnAt = 0;
+  t.saveColumnEmpty = true;
+  t.saveCells = 0;
+  t.saveNextLook = 0;
+  t.save.piece = int(k);
+  t.save.pieceBox = b;
+  t.save.waitingChunks = 0;
   std::lock_guard lock(gMutex);
-  gSaveStatus = S.save;
+  gSaveStatus = t.save;
 }
 
 /** The piece is saved: to the worker, and the next one begins (or the job ends). */
-void finishPiece() {
+void finishPiece(Reads &t) {
   // A column begun again after its chunk went away read some block entities twice: the last one counts.
-  auto &be = S.saving->blockEntities;
+  auto &be = t.saving->blockEntities;
   std::stable_sort(be.begin(), be.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
   const auto last = std::unique(be.rbegin(), be.rend(), [](const auto &a, const auto &b) { return a.first == b.first; });
   be.erase(be.begin(), last.base());
-  S.saveCellsBefore += std::size_t(S.saving->size.volume());
+  t.saveCellsBefore += std::size_t(t.saving->size.volume());
   {
     std::lock_guard lock(gMutex);
-    if (gSaveGen == S.saveGen) // not stopped or begun again meanwhile
-      gSaved.push_back({int(S.savePiece), int(S.savePieces.size()), std::move(S.saving)});
+    if (gSaveGen == t.saveGen) // not stopped or begun again meanwhile
+      gSaved.push_back({int(t.savePiece), int(t.savePieces.size()), std::move(t.saving)});
   }
-  S.saving.reset();
-  if (S.savePiece + 1 < S.savePieces.size()) return beginPiece(S.savePiece + 1);
-  S.save.cells = S.save.total;
-  endSave("");
+  t.saving.reset();
+  if (t.savePiece + 1 < t.savePieces.size()) return beginPiece(t, t.savePiece + 1);
+  t.save.cells = t.save.total;
+  endSave(t, "");
 }
 
-/** The palette entry for a Block (its own tag, as the game writes it); -1 when it does not read. */
-std::int32_t saveEntry(std::uintptr_t block, const schematic::PaletteIndex &pal) {
-  if (auto it = S.saveIndex.find(block); it != S.saveIndex.end()) return it->second;
-  const std::size_t off = gBlockTagOff.load(std::memory_order_relaxed);
+/** The palette entry for a Block (its own tag, `off` in it, as the game writes it); -1 when it does not read. */
+template <class Pal>
+std::int32_t saveEntry(Reads &t, std::uintptr_t block, const Pal &pal, std::size_t off) {
+  if (auto it = t.saveIndex.find(block); it != t.saveIndex.end()) return it->second;
   if (!block || !heapPtr(block) || off == SIZE_MAX || rd(block + off) != gCode.tagVt) return -1;
   std::string entries;
   if (!tagEntries(reinterpret_cast<const void *>(block + off), entries)) return -1;
-  const auto idx = std::int32_t(S.saving->palette.size());
+  const auto idx = std::int32_t(t.saving->palette.size());
   if (idx >= schematic::StructureOut::kNone) return -2; // more kinds than a cell's two bytes hold
-  S.saving->palette.push_back(std::move(entries));
-  S.saveAir.push_back(pal.nameOf(block) == "minecraft:air");
-  S.saveIndex.emplace(block, idx);
+  t.saving->palette.push_back(std::move(entries));
+  t.saveAir.push_back(pal.nameOf(block) == "minecraft:air");
+  // The client is only told what it needs to show the block (its colour, its text…), and only of such is it asked for.
+  const auto spec = t.client ? pal.specOf(block) : std::nullopt;
+  t.saveData.push_back(!t.client || (spec && schematic::mayHaveData(*spec)));
+  t.saveIndex.emplace(block, idx);
   return idx;
 }
 
 constexpr std::int64_t kSavePieceCells = 256 * 256 * 256; // a file at most: two bytes a cell here, 8 in the file
 constexpr std::size_t kSaveMaxPieces = 64;
 
-void runSave(void *src, const schematic::PaletteIndex *pal) {
+/** As runErrorScan; tagOff: where a Block has its tag (SIZE_MAX: not known yet). */
+template <class Pal, class Loaded>
+void runSave(Reads &t, void *src, const Pal *pal, std::size_t tagOff, const Loaded &loaded) {
   std::uint64_t gen;
   SaveBox box;
   bool cancel;
@@ -3169,31 +3422,32 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     box = gSaveBox;
     cancel = gSaveCancel;
   }
-  if (gen != S.saveGen) { // a new job
-    S.saveGen = gen;
-    S.save = {};
-    S.save.gen = gen;
-    S.save.active = true;
-    S.saveIndex.clear();
-    S.saveAir.clear();
-    S.saving.reset();
-    if (cancel) return endSave("取消了");
-    S.saveSource = src;
+  if (gen != t.saveGen) { // a new job
+    t.saveGen = gen;
+    t.save = {};
+    t.save.gen = gen;
+    t.save.active = true;
+    t.saveIndex.clear();
+    t.saveAir.clear();
+    t.saveData.clear();
+    t.saving.reset();
+    if (cancel) return endSave(t, "取消了");
+    t.saveSource = src;
     const SaveBox all{std::min(box.x1, box.x2), std::min(box.y1, box.y2), std::min(box.z1, box.z2),
                       std::max(box.x1, box.x2), std::max(box.y1, box.y2), std::max(box.z1, box.z2)};
     const schematic::Size size{all.x2 - all.x1 + 1, all.y2 - all.y1 + 1, all.z2 - all.z1 + 1};
-    S.save.total = std::size_t(size.volume());
-    if (!gCode.save || !gCode.chunks) return endSave("这个游戏版本的存档函数没对上，保存不了");
-    if (!pal || gBlockTagOff.load() == SIZE_MAX) return endSave("方块表还没读好，稍等再试");
+    t.save.total = std::size_t(size.volume());
+    if (!gCode.save || !gCode.chunks) return endSave(t, "这个游戏版本的存档函数没对上，保存不了");
+    if (!pal || tagOff == SIZE_MAX) return endSave(t, "方块表还没读好，稍等再试");
     if (gCode.minHeightOff && gCode.maxHeightOff) {
       const int minY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.minHeightOff);
       const int maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
       if (all.y1 < minY || all.y2 >= maxY)
-        return endSave("超出世界高度（这个维度 " + std::to_string(minY) + " 到 " + std::to_string(maxY - 1) + "）");
+        return endSave(t, "超出世界高度（这个维度 " + std::to_string(minY) + " 到 " + std::to_string(maxY - 1) + "）");
     }
     // Past what one piece may hold in memory: pieces of the whole height, square-ish, split on the world's chunk
     // lines (each 16x16 column of the box in one piece, as a .sgpk wants), walked in rows.
-    S.savePieces.clear();
+    t.savePieces.clear();
     std::int64_t px = size.x, pz = size.z;
     if (size.volume() > kSavePieceCells) {
       const std::int64_t area = kSavePieceCells / size.y; // columns a piece may have
@@ -3216,23 +3470,22 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     };
     const auto xs = split(all.x1, all.x2, px), zs = split(all.z1, all.z2, pz);
     if (xs.size() * zs.size() > kSaveMaxPieces)
-      return endSave("选区太大：" + std::to_string(size.volume()) + " 格（最多大约 10 亿格；把选区分开存）");
+      return endSave(t, "选区太大：" + std::to_string(size.volume()) + " 格（最多大约 10 亿格；把选区分开存）");
     for (std::size_t ix = 0; ix < xs.size(); ix++)
       for (std::size_t j = 0; j < zs.size(); j++) {
         const std::size_t iz = ix % 2 ? zs.size() - 1 - j : j; // back and forth: the next piece is beside this one
-        S.savePieces.push_back({xs[ix][0], all.y1, zs[iz][0], xs[ix][1], all.y2, zs[iz][1]});
+        t.savePieces.push_back({xs[ix][0], all.y1, zs[iz][0], xs[ix][1], all.y2, zs[iz][1]});
       }
-    S.save.pieces = int(S.savePieces.size());
-    S.saveCellsBefore = 0;
-    beginPiece(0);
+    t.save.pieces = int(t.savePieces.size());
+    t.saveCellsBefore = 0;
+    beginPiece(t, 0);
   }
-  if (!S.save.active || !S.saving) return;
-  if (src != S.saveSource) return endSave("换了维度，没保存");
-  if (!pal) return endSave("方块表没了，没保存");
-  auto &out = *S.saving;
+  if (!t.save.active || !t.saving) return;
+  if (src != t.saveSource) return endSave(t, "换了维度，没保存");
+  if (!pal) return endSave(t, "方块表没了，没保存");
+  auto &out = *t.saving;
   const int sx = out.size.x, sy = out.size.y, sz = out.size.z;
-  const auto getChunk = virtualFn<GetChunkFn>(src, gSlots.getChunkXZ);
-  const auto deadline = Clock::now() + std::chrono::milliseconds(4);
+  const auto deadline = Clock::now() + std::chrono::microseconds(t.client ? 1500 : 4000);
   std::string entries;
   // The cells of a chunk column inside the box: x0..x1, z0..z1 (box coordinates), every y.
   struct Span {
@@ -3240,80 +3493,91 @@ void runSave(void *src, const schematic::PaletteIndex *pal) {
     std::size_t cells;
   };
   const auto spanOf = [&](const std::array<int, 2> &c) {
-    Span sp{std::max(0, c[0] * 16 - S.saveX), std::min(sx - 1, c[0] * 16 + 15 - S.saveX),
-            std::max(0, c[1] * 16 - S.saveZ), std::min(sz - 1, c[1] * 16 + 15 - S.saveZ), 0};
+    Span sp{std::max(0, c[0] * 16 - t.saveX), std::min(sx - 1, c[0] * 16 + 15 - t.saveX),
+            std::max(0, c[1] * 16 - t.saveZ), std::min(sz - 1, c[1] * 16 + 15 - t.saveZ), 0};
     sp.cells = std::size_t(sp.x1 - sp.x0 + 1) * std::size_t(sy) * std::size_t(sp.z1 - sp.z0 + 1);
     return sp;
   };
   bool looked = false, columnChecked = false;
-  for (int n = 0; !S.savePending.empty(); n++) {
+  for (int n = 0; !t.savePending.empty(); n++) {
     if ((n & 255) == 255 && Clock::now() > deadline) break;
-    if (!S.saveReady.empty() && !columnChecked) { // still loaded? (else begun again once it is)
-      if (!getChunk(src, S.saveReady.back()[0], S.saveReady.back()[1])) {
-        S.saveReady.pop_back();
-        S.saveColumnAt = 0;
+    if (!t.saveReady.empty() && !columnChecked) { // still loaded? (else begun again once it is)
+      if (!loaded(t.saveReady.back()[0], t.saveReady.back()[1])) {
+        t.saveReady.pop_back();
+        t.saveColumnAt = 0;
+        t.saveColumnEmpty = true;
         continue;
       }
       columnChecked = true;
     }
-    if (S.saveReady.empty()) { // which columns are loaded now: at most once a tick, every second while none
-      if (looked || S.ticks < S.saveNextLook) break;
+    if (t.saveReady.empty()) { // which columns are loaded now: at most once a tick, every second while none
+      if (looked || t.ticks < t.saveNextLook) break;
       looked = true;
       std::size_t waiting = 0;
-      for (const auto &c : S.savePending) {
-        if (getChunk(src, c[0], c[1]))
-          S.saveReady.push_back(c);
+      for (const auto &c : t.savePending) {
+        if (loaded(c[0], c[1]))
+          t.saveReady.push_back(c);
         else
           waiting++;
       }
-      S.save.waitingChunks = waiting;
-      if (S.saveReady.empty()) S.saveNextLook = S.ticks + 20;
+      t.save.waitingChunks = waiting;
+      if (t.saveReady.empty()) t.saveNextLook = t.ticks + 20;
       continue;
     }
-    const auto sp = spanOf(S.saveReady.back());
+    const auto sp = spanOf(t.saveReady.back());
     const int w = sp.z1 - sp.z0 + 1;
-    const std::size_t k = S.saveColumnAt;
+    const std::size_t k = t.saveColumnAt;
     const int bx = sp.x0 + int(k / (std::size_t(sy) * std::size_t(w))), by = int(k / std::size_t(w) % std::size_t(sy)),
               bz = sp.z0 + int(k % std::size_t(w));
     const std::size_t i = (std::size_t(bx) * std::size_t(sy) + std::size_t(by)) * std::size_t(sz) + std::size_t(bz);
-    const BlockPos pos{S.saveX + bx, S.saveY + by, S.saveZ + bz};
+    const BlockPos pos{t.saveX + bx, t.saveY + by, t.saveZ + bz};
     const auto block = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos));
-    const auto idx = saveEntry(block, *pal);
-    if (idx == -2) return endSave("方块种类太多（超过 65535 种），没保存；把选区分成几块");
-    if (idx < 0) return endSave("有方块读不出存档数据（" + pal->nameOf(block) + "），没保存");
+    const auto idx = saveEntry(t, block, *pal, tagOff);
+    if (idx == -2) return endSave(t, "方块种类太多（超过 65535 种），没保存；把选区分成几块");
+    if (idx < 0) return endSave(t, "有方块读不出存档数据（" + pal->nameOf(block) + "），没保存");
     out.blocks[i] = std::uint16_t(idx);
-    if (!S.saveAir[std::size_t(idx)]) {
-      if (blockEntityEntries(src, pos, entries)) out.blockEntities.emplace_back(std::int64_t(i), std::move(entries));
+    if (!t.saveAir[std::size_t(idx)]) {
+      t.saveColumnEmpty = false;
+      if (t.saveData[std::size_t(idx)] && blockEntityEntries(src, pos, entries)) out.blockEntities.emplace_back(std::int64_t(i), std::move(entries));
       if (gCode.extra) {
         const auto extra = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockFn>(src, kSlotGetExtraBlock)(src, &pos));
         if (extra && extra != block) {
-          const auto wi = saveEntry(extra, *pal);
-          if (wi >= 0 && !S.saveAir[std::size_t(wi)]) {
+          const auto wi = saveEntry(t, extra, *pal, tagOff);
+          if (wi >= 0 && !t.saveAir[std::size_t(wi)]) {
             if (out.water.empty()) out.water.assign(out.blocks.size(), schematic::StructureOut::kNone);
             out.water[i] = std::uint16_t(wi);
           }
         }
       }
     }
-    if (++S.saveColumnAt >= sp.cells) { // the column is done
-      S.saveCells += sp.cells;
-      const auto done = S.saveReady.back();
-      S.saveReady.pop_back();
-      if (const auto it = std::find(S.savePending.begin(), S.savePending.end(), done); it != S.savePending.end()) {
-        *it = S.savePending.back();
-        S.savePending.pop_back();
+    if (++t.saveColumnAt >= sp.cells) { // the column is done
+      // The client gets a chunk before what is in it: one with nothing at all is looked at again a little later.
+      if (std::exchange(t.saveColumnEmpty, true) && t.client)
+        if (const auto &c = t.saveReady.back(); t.saveEmpty.insert(chunkKey(c[0], c[1])).second) {
+          t.saveCame[chunkKey(c[0], c[1])] = Clock::now();
+          t.saveReady.pop_back();
+          t.saveColumnAt = 0;
+          columnChecked = false;
+          continue;
+        }
+      t.saveCells += sp.cells;
+      const auto done = t.saveReady.back();
+      t.saveReady.pop_back();
+      if (const auto it = std::find(t.savePending.begin(), t.savePending.end(), done); it != t.savePending.end()) {
+        *it = t.savePending.back();
+        t.savePending.pop_back();
       }
-      S.saveColumnAt = 0;
+      t.saveColumnAt = 0;
       columnChecked = false;
     }
   }
-  S.save.cells = S.saveCellsBefore + S.saveCells + S.saveColumnAt;
-  S.save.blockEntities = out.blockEntities.size();
-  S.save.palette = out.palette.size();
-  if (S.savePending.empty()) return finishPiece();
-  if (S.ticks % 10 == 0) {
+  t.save.cells = t.saveCellsBefore + t.saveCells + t.saveColumnAt;
+  t.save.blockEntities = out.blockEntities.size();
+  t.save.palette = out.palette.size();
+  if (t.savePending.empty()) return finishPiece(t);
+  if (t.ticks % 10 == 0) {
     std::lock_guard lock(gMutex);
-    gSaveStatus = S.save;
+    gSaveStatus = t.save;
   }
 }
 
@@ -3414,7 +3678,7 @@ void forgetWorld() {
   S.viewBlock = 0;
   S.digging = {};
   S.errorScan = nullptr; // begun again
-  if (S.save.active) endSave("换了世界，没保存");
+  if (S.save.active) endSave(S, "换了世界，没保存");
   std::lock_guard lock(gMutex);
   S.pasteGen = gPasteGen; // nor does one asked for in the old world begin in this one
   S.palette = nullptr;
@@ -3425,6 +3689,7 @@ void forgetWorld() {
   gPrintPlan = nullptr;
   gErrorScan = nullptr;
   gErrorReport.reset();
+  gSeenNames.clear();
   gDataAsk = nullptr;
   gDataSeen = nullptr;
   gDataSeenFor = nullptr;
@@ -3700,6 +3965,7 @@ void serverTick(void *self) {
   std::uint64_t pasteGen;
   bool pasteUndo;
   bool stop, printerOn, autoSelect, reselect, restock, toolGuard, preview, autoElytra;
+  bool saveClient;
   int rate, guardLeft, elytraLeft;
   std::shared_ptr<const schematic::PaletteIndex> pal;
   std::string wanted;
@@ -3734,6 +4000,7 @@ void serverTick(void *self) {
     if (gDigging && gToolSwitch && now - gDigging->at < std::chrono::milliseconds(300)) digging = gDigging->pos;
     gDigging.reset();
     preview = gPreview;
+    saveClient = gSaveClient;
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
     pal = S.palette = gPalette;
@@ -3781,19 +4048,20 @@ void serverTick(void *self) {
   }
   if (S.ticks % 4 == 2) runComparators(src);
   runDataLook(src, pal.get());
-  runLook(src, replaceable.get(), pal.get());
-  runSave(src, pal.get());
+  runLook(src, latestCamera(), replaceable ? pal.get() : nullptr, [&](std::uintptr_t b) { return replaceable->contains(b); });
+  const auto chunkThere = [&](int x, int z) { return virtualFn<GetChunkFn>(src, gSlots.getChunkXZ)(src, x, z) != nullptr; };
+  if (gCode.chunks && !saveClient) runSave(S, src, pal.get(), gBlockTagOff.load(std::memory_order_relaxed), chunkThere);
   if (gCode.removeItem && gCode.stacks) runHoppers(src, pal.get());
   {
     std::shared_ptr<const ErrorScan> scan;
     {
       std::lock_guard lock(gMutex);
-      scan = gErrorScan;
+      scan = gErrorScan && !gErrorScan->client ? gErrorScan : nullptr;
       if (scan && scan->placement.dimension >= 0 && gPlayerInfo.dimension >= 0 &&
           scan->placement.dimension != gPlayerInfo.dimension)
         scan = nullptr; // through a portal just now: the worker does not know yet
     }
-    runErrorScan(src, scan, pal.get());
+    runErrorScan(S, src, gCode.chunks ? scan : nullptr, pal.get(), chunkThere);
   }
   std::optional<std::string> held;
   if (S.ticks % 10 == 3 && S.inventory)
@@ -4691,7 +4959,7 @@ void setErrorScan(std::shared_ptr<const ErrorScan> scan) {
 
 std::shared_ptr<const ErrorReport> errorReport() {
   std::lock_guard lock(gMutex);
-  return Clock::now() - gLastTick < std::chrono::seconds(2) ? gErrorReport : nullptr;
+  return scanning() ? gErrorReport : nullptr;
 }
 
 void watchErrors(const ErrorScan *scan, std::vector<ErrorCell> cells) {
@@ -4703,7 +4971,7 @@ void watchErrors(const ErrorScan *scan, std::vector<ErrorCell> cells) {
 
 std::shared_ptr<const ErrorLive> errorLive() {
   std::lock_guard lock(gMutex);
-  return Clock::now() - gLastTick < std::chrono::seconds(2) ? gErrorLive : nullptr;
+  return scanning() ? gErrorLive : nullptr;
 }
 
 void askData(std::shared_ptr<const DataAsk> ask) {
@@ -4723,6 +4991,7 @@ std::string blockName(std::uintptr_t block) {
   std::shared_ptr<const schematic::PaletteIndex> pal;
   {
     std::lock_guard lock(gMutex);
+    if (const auto it = gSeenNames.find(block); it != gSeenNames.end()) return it->second;
     pal = gPalette;
   }
   return pal ? pal->nameOf(block) : std::string();
@@ -4746,8 +5015,9 @@ void stopSave() {
   gSaved.clear();
 }
 
-std::uint64_t startSave(const SaveBox &box) {
+std::uint64_t startSave(const SaveBox &box, bool client) {
   std::lock_guard lock(gMutex);
+  gSaveClient = client;
   gSaveBox = box;
   gSaveCancel = false;
   gSaveGen++;
@@ -4774,6 +5044,51 @@ std::optional<SavedPiece> takeSaved() {
 bool canSave() {
   std::lock_guard lock(gMutex);
   return gInstallDone && gCode.save && gCode.chunks;
+}
+
+void seenFrame(const SeenWorld &w) {
+  auto &t = gSeen;
+  const auto now = Clock::now();
+  if (!w.source) return;
+  std::shared_ptr<const ErrorScan> scan;
+  bool save, look;
+  {
+    std::lock_guard lock(gMutex);
+    if (!gInstallDone || !gCode.chunks || rd(w.source) != gCode.sourceVt) return;
+    if (now - gLastTick < std::chrono::seconds(2)) return; // a world of our own: its thread does it
+    gSeenAt = now;
+    if (gErrorScan && gErrorScan->client) scan = gErrorScan;
+    save = gSaveClient && gSaveGen != 0;
+    look = gLookRequest.has_value();
+  }
+  if (t.generation != w.generation) { // another world or dimension: its blocks are others
+    t.generation = w.generation;
+    t.generationAt = now;
+    t.errorScan = nullptr;
+    if (t.save.active) endSave(t, "换了世界或维度，没保存完");
+  }
+  t.ticks++;
+  auto *src = reinterpret_cast<void *>(w.source);
+  const SeenBlocks blocks{w};
+  if (look)
+    runLook(src, w.camera, &blocks, [&](std::uintptr_t b) {
+      const auto *info = w.info(b);
+      return !info || schematic::isReplaceable(info->name, &info->states);
+    });
+  if (save) {
+    if (!t.save.active) t.saveCame.clear(), t.saveEmpty.clear();
+    // A chunk comes before the blocks in it: one that was not there when looked at is given some time.
+    runSave(t, src, &blocks, w.tagOffset, [&](int x, int z) {
+      const auto it = t.saveCame.find(chunkKey(x, z));
+      if (!chunkLoaded(w.source, x, z)) {
+        t.saveCame[chunkKey(x, z)] = {};
+        return false;
+      }
+      if (it != t.saveCame.end() && it->second == Clock::time_point{}) it->second = now;
+      return now - (it != t.saveCame.end() ? it->second : t.generationAt) >= std::chrono::seconds(3);
+    });
+  }
+  runErrorScan(t, src, scan, &blocks, w.loaded);
 }
 
 bool toggleHopper(int x, int y, int z, bool &nowOn) {
@@ -4847,9 +5162,9 @@ ContainerView containerView() {
 std::string toolStatus() {
   std::lock_guard lock(gMutex);
   if (!gInstallDone || !gCode.playerVt) return "工具：" + gInstallStatus;
-  if (gLastTick == Clock::time_point{} || Clock::now() - gLastTick > std::chrono::seconds(2))
-    return "工具：只能在单人世界或本机开的世界里用";
-  std::string out = "工具：";
+  const bool own = gLastTick != Clock::time_point{} && Clock::now() - gLastTick <= std::chrono::seconds(2);
+  if (!own && Clock::now() - gHandsAt > std::chrono::seconds(2)) return "工具：等世界加载好";
+  std::string out = own ? "工具：" : "工具（服务器上按快捷栏的键）：";
   out += gCode.items ? "" : "物品函数不一致，不可用 ";
   out += gToolSwitch ? (gCode.continueDestroy ? "自动换工具（挖了 " + std::to_string(gBlocksDug.load()) + " 个方块）"
                                               : "自动换工具：没找到挖方块的函数（" + gHookNote + "）")

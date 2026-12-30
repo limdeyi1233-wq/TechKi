@@ -46,6 +46,7 @@ struct Shared {
 Shared gShared;
 std::atomic<float> gRadius{0};
 std::atomic<std::int64_t> gGood{0}; // 上一次读到了是什么时候（或刚打开、刚进世界）
+std::atomic<std::int64_t> gSighted{0}; // 上一次看过谁被挡住是什么时候（或不用看的时候）
 
 std::int64_t milliseconds() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -205,6 +206,7 @@ bool wantsSight() { return gRadius.load(std::memory_order_relaxed) > 0 && !gThro
 void sight(const Point &camera, const std::function<bool(int, int, int)> &blocks) {
   constexpr std::size_t kPerFrame = 3000; // 一帧最多问这么多格：剩下的下一帧接着看
   static std::size_t turn = 0;
+  gSighted.store(milliseconds(), std::memory_order_relaxed);
   std::vector<Body> bodies;
   std::unordered_map<std::uint32_t, bool> before;
   {
@@ -266,12 +268,23 @@ std::vector<Line> lines(const std::vector<Body> &bodies, const Point &camera) {
 }
 
 std::string problem(bool inWorld) {
+  const auto time = milliseconds();
   if (gRadius.load(std::memory_order_relaxed) <= 0 || !inWorld) {
-    gGood.store(milliseconds(), std::memory_order_relaxed);
+    gGood.store(time, std::memory_order_relaxed), gSighted.store(time, std::memory_order_relaxed);
     return {};
   }
-  if (milliseconds() - gGood.load(std::memory_order_relaxed) < 5000) return {};
-  return "实体碰撞箱：读不到（这个游戏版本还没适配，或者另外装着灵魂出窍模组）";
+  if (!wantsSight()) gSighted.store(time, std::memory_order_relaxed);
+  if (time - gGood.load(std::memory_order_relaxed) >= 5000)
+    return "实体碰撞箱：读不到（这个游戏版本还没适配，或者另外装着灵魂出窍模组）";
+  if (time - gSighted.load(std::memory_order_relaxed) >= 5000) return "实体碰撞箱：这里的方块读不到，分不清谁被挡住，先不画";
+  return {};
+}
+
+Tally tally() {
+  Tally t;
+  for (const auto &b : now())
+    if (!b.own) (b.seen ? t.seen : t.hidden)++;
+  return t;
 }
 
 } // namespace lamium::game::entities

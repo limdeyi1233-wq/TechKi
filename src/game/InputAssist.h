@@ -52,6 +52,14 @@ enum class World {
 };
 World world();
 
+/** Client thread, while the keys go to the world: the player they move. Null at other times and on other threads. */
+void *player();
+/**
+ * There: presses the key of a hotbar slot (0-8), as a keyboard does; the game takes the slot and tells the server. False: it
+ * cannot be pressed.
+ */
+bool pressSlot(int slot);
+
 /** One line for the overlay. */
 std::string status();
 /** Why keys cannot be pressed for the player in this game; empty when they can, or when it is not known yet. */

@@ -109,6 +109,12 @@ constexpr std::uint32_t fnv1a(const char *s) {
 constexpr std::uint32_t kSprint = fnv1a("button.sprint"), kSneak = fnv1a("button.sneak"),
                         kAttack = fnv1a("button.destroy_or_attack"), kUse = fnv1a("button.build_or_interact");
 
+constexpr std::uint32_t slotKey(int slot) { // "button.slot1" … "button.slot9"
+  char name[] = "button.slot1";
+  name[sizeof(name) - 2] = char('1' + slot);
+  return fnv1a(name);
+}
+
 std::mutex gMutex; // gStatus, gInstallDone
 bool gInstallDone = false;
 int gInstallTries = 0;
@@ -140,6 +146,9 @@ struct State {
   int counts[4]{};               // handlers found: sprint, sneak, attack, use
   bool sprintDown = false, sneakDown = false, attackDown = false, holdAttackDown = false, useDown = false;
   bool tapDown = false; // a use tap asked for by setTapPoll's function
+  bool slots = false;         // the hotbar's nine keys are there
+  std::uint32_t slotsDown = 0; // of those the ones pressed since the last tick
+  void *player = nullptr;     // whom the keys move now (input::player)
   Clock::time_point nextUse{};
   Clock::time_point sprintAt{}, nextAttack{};
   std::uint64_t lastCamFrame = 0;
@@ -223,6 +232,12 @@ void check(void *self) {
     }
   }
   gState.usable = gState.counts[0] + gState.counts[1] + gState.counts[2] > 0;
+  gState.slots = true;
+  for (int i = 0; i < 9; i++) {
+    const auto all = handlers(self, kDownMap, slotKey(i));
+    gState.slots = gState.slots && !all.empty() &&
+                   std::all_of(all.begin(), all.end(), [&](auto node) { return map.readable(untag(node), kNodeFunc + 8); });
+  }
 }
 
 /** The client's functions above: once per vtable, checked by their code. */
@@ -291,8 +306,19 @@ void afterTick(void *self, void *client) {
            : reinterpret_cast<bool (*)(void *)>(st.worldInput)(client) ? World::Playing
                                                                        : World::Screen;
 
+  // As the handlers of the slots' keys ask for it, in every version.
+  const auto *data = gameData();
+  st.player = gWorld.load() == World::Playing && data && data->soul.clientEntitySlot
+                  ? (*reinterpret_cast<void *(*const *const *)(void *)>(client))[data->soul.clientEntitySlot](client)
+                  : nullptr;
+
   gTapsUsable = st.usable && st.counts[3] > 0;
   if (!st.usable) return;
+
+  for (int i = 0; i < 9; i++)
+    if (st.slotsDown >> i & 1) press(self, client, slotKey(i), false, 0);
+  st.slotsDown = 0;
+  server::handsTick(st.player);
 
   const bool sprint = live && gWantSprint.load();
   if (sprint && (!st.sprintDown || now - st.sprintAt > std::chrono::seconds(1))) {
@@ -523,6 +549,18 @@ std::string problem() {
 }
 
 World world() { return gWorld.load(std::memory_order_relaxed); }
+
+void *player() {
+  return std::this_thread::get_id() == gClientThread.load(std::memory_order_relaxed) ? gState.player : nullptr;
+}
+
+bool pressSlot(int slot) {
+  auto &st = gState;
+  if (!player() || !st.usable || !st.slots || slot < 0 || slot > 8) return false;
+  press(st.self, st.client, slotKey(slot), true, 0);
+  st.slotsDown |= 1u << slot;
+  return true;
+}
 
 void letUseThrough() {
   if (std::this_thread::get_id() == gClientThread.load(std::memory_order_relaxed)) clearUseDelay();

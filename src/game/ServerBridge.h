@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,6 +14,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "game/BlockTag.h"
+#include "game/CameraProbe.h"
 #include "game/VillageLogic.h"
 #include "schematic/Chests.h"
 #include "schematic/EasyPlace.h"
@@ -202,13 +205,18 @@ bool learnHotbarLayout(void *clientPlayer);
  */
 bool setServerSelected(int slot);
 
-/** Refills the hand from the inventory when its stack runs out (survival; single player / hosted worlds). */
+/** Refills the hand when its stack runs out (survival): from the inventory; on someone else's server by going to another hotbar slot. */
 void setRestock(bool on);
 
 struct Restocked {
   std::string item; // "minecraft:stone"
   int count = 0;
   int from = -1;    // slot it came from: 0-8 the hotbar, 9-35 the backpack
+  enum class How : std::uint8_t {
+    Moved,      // into the hand
+    Switched,   // someone else's server: the hand went to that slot
+    InBackpack, // there, but only `count` in the backpack are left: the player has to fetch them
+  } how = How::Moved;
 };
 /** The last refill, once; nullopt if none since the last call. */
 std::optional<Restocked> takeRestocked();
@@ -319,6 +327,7 @@ struct ErrorScan {
   std::shared_ptr<const std::vector<schematic::BlockSpec>> expected; // the palette as placed (turned, replaced)
   std::shared_ptr<const std::vector<std::uintptr_t>> handles;        // the game's Block for each (0: not known)
   bool listExtra = false; // list blocks where the structure has air (always counted)
+  bool client = false;    // someone else's server: goes through what the client sees (seenFrame); handles may be empty
 };
 void setErrorScan(std::shared_ptr<const ErrorScan> scan); // null: off
 
@@ -395,7 +404,7 @@ struct SaveBox {
   int x1 = 0, y1 = 0, z1 = 0, x2 = 0, y2 = 0, z2 = 0; // corners, both inside
 };
 /** Returns the job's SaveStatus::gen. */
-std::uint64_t startSave(const SaveBox &box);
+std::uint64_t startSave(const SaveBox &box, bool client = false);
 struct SaveStatus {
   std::uint64_t gen = 0; // one per startSave
   bool active = false, done = false;
@@ -451,5 +460,21 @@ std::shared_ptr<const VillageScan> villageScan();
 
 /** Text for the debug dump. */
 std::string report();
+
+/**
+ * On someone else's server there is no world here but what the client has of it. The error list, saving a box and requestLook
+ * read that then, each frame on the thread that reads the client's blocks (BlockReader); nothing happens in a world of our own.
+ */
+struct SeenWorld {
+  const CameraState &camera;       // of this frame
+  std::uintptr_t source = 0;       // its BlockSource
+  std::uint64_t generation = 0;    // another number: another world or dimension
+  std::size_t tagOffset = SIZE_MAX; // where a Block has its tag
+  std::function<const BlockInfo *(std::uintptr_t block)> info; // null: not to be read
+  std::function<bool(int x, int z)> loaded;                    // the chunk is there, and its blocks
+};
+void seenFrame(const SeenWorld &world);
+/** The same for the hand: each input tick on the client's thread; player: input::player(). */
+void handsTick(void *player);
 
 } // namespace lamium::game::server

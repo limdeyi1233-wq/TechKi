@@ -550,6 +550,16 @@ void testJoins() {
     CHECK(!joins(Family::Fence, block(n, {}), 1, 0) && !joins(Family::Pane, block(n, {}), 1, 0));
 }
 
+/** 挡不挡得住后面的实体：附加包、服务器自己加的方块样子不知道，看不见的基岩看得穿。 */
+void testHides() {
+  using render::Fill;
+  for (const char *n : {"stone", "bedrock", "oak_planks", "obsidian"})
+    CHECK(render::fillOf(block(n, {})) == Fill::Full && render::hidesEntities("minecraft:" + std::string(n)));
+  for (const char *n : {"invisible_bedrock", "barrier", "glass"}) CHECK(render::fillOf(block(n, {})) == Fill::Part);
+  CHECK(render::hidesEntities("stone") && !render::hidesEntities("minecraft:moving_block"));
+  CHECK(!render::hidesEntities("server:chair") && !render::hidesEntities("addon:stone"));
+}
+
 /** 红石线伸向哪几边：和游戏自己的规则逐条对过（22295 种状态、一万五千种周围环境）。 */
 void testDust() {
   using render::Reach;
@@ -934,6 +944,7 @@ int testBlockStates() {
   testEdgeGuard();
   testCornerShapes();
   testJoins();
+  testHides();
   testDust();
   testPictures();
   testChests();

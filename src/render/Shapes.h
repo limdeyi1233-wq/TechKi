@@ -63,6 +63,11 @@ enum class Fill : std::uint8_t {
   Part = 2, // the rest: slabs, fences, glass, leaves, water…
 };
 Fill fillOf(const schematic::BlockSpec &b);
+/**
+ * Whether a block that fillOf calls full really hides what is behind it: not one an add-on or a server made up (it may look
+ * like anything: a chair, a sign, nothing at all), nor one on its way with a piston.
+ */
+bool hidesEntities(std::string_view fullName);
 
 /** Where one stands on a block, in sixteenths: how high above its cell's floor, and on which parts of the cell. */
 struct Standing {

@@ -56,8 +56,14 @@ struct Line {
 /** 要画的线，都是白的：看得见的每个实体 12 条棱，玩家和生物再一条看向哪边的；相机在自己里面（第一人称）时不画自己。近的在前。 */
 std::vector<Line> lines(const std::vector<Body> &bodies, const Point &camera);
 
-/** 开着、在世界里却一直读不到游戏的组件表：给玩家看的话；正常时是空的。inWorld：现在在世界里。 */
+/** 开着、在世界里却一直读不到游戏的组件表，或者读不到方块：给玩家看的话；正常时是空的。inWorld：现在在世界里。 */
 std::string problem(bool inWorld);
+
+/** 范围里别的实体（不算自己）：看得见的、被方块整个挡住的各几个。 */
+struct Tally {
+  std::size_t seen = 0, hidden = 0;
+};
+Tally tally();
 
 /** 一种组件：类型名的哈希（游戏代码里的常量）、每个几字节。大小 0：只要有没有。 */
 struct Component {

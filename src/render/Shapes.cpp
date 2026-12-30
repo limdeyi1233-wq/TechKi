@@ -2069,8 +2069,8 @@ static std::optional<Fill> fillByName(std::string_view n) {
   };
   // Whole cubes one sees through (before the plants: azalea leaves have flowers).
   if (has(n, "leaves") || has(n, "glass") || has(n, "spawner") || has(n, "copper_grate") || n.ends_with("water") ||
-      n.ends_with("lava") || is({"ice", "frosted_ice", "brittle_ice", "slime", "honey_block", "barrier", "beacon", "vault", "bubble_column",
-                                 "chorus_flower", "chorus_plant", "pointed_dripstone", "sulfur_spike", "icicle",
+      n.ends_with("lava") || is({"ice", "frosted_ice", "brittle_ice", "slime", "honey_block", "barrier", "invisible_bedrock", "beacon", "vault",
+                                 "bubble_column", "chorus_flower", "chorus_plant", "pointed_dripstone", "sulfur_spike", "icicle",
                                  "amethyst_cluster", "ice_crystal", "powder_snow", "mangrove_roots"}) ||
       n.ends_with("amethyst_bud"))
     return Fill::Part;
@@ -2089,6 +2089,10 @@ Fill fillOf(const BlockSpec &b) {
   if (const auto known = fillByName(n)) return *known;
   if (n == "snow_layer") return intState(b, "height") > 0 ? Fill::Part : Fill::None; // one layer has nothing to stand on
   return isFullCube(b) ? Fill::Full : Fill::Part;
+}
+
+bool hidesEntities(std::string_view fullName) {
+  return (fullName.starts_with("minecraft:") || fullName.find(':') == std::string_view::npos) && shortName(fullName) != "moving_block";
 }
 
 namespace {

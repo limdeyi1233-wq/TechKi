@@ -98,7 +98,7 @@ using pl::modmenu::ConfigType;
 using DrawCommand = render::Cmd;
 using DrawCommandType = render::CmdType;
 
-constexpr const char *kVersion = "0.95.3";
+constexpr const char *kVersion = "0.96.0";
 constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -759,6 +759,7 @@ private:
   std::atomic_int mSelHere{0};               // corner 1 or 2 to where the player is
   std::set<std::string> mRoundFailures; // worker: what roundFailed said already
   bool mSaving = false; // worker
+  bool mSaveTheirs = false; // of someone else's server: by what the client sees
   std::string mSaveWorld;                             // the world it is of
   std::chrono::steady_clock::time_point mSaveSeen{};  // when the game last ran
   std::uint64_t mSaveGen = 0;
@@ -961,6 +962,12 @@ private:
   int mDimension = -1;
   int mServerSeen = 0;        // seconds a world was drawn while none of this device's was open, at most 3
   std::chrono::steady_clock::time_point mServerCounted; // when it last went up
+  static constexpr std::int64_t kBoxTallyMs = 12000;
+  std::atomic<std::int64_t> mBoxTallyUntil{0}; // steadyMs() until which the counts of the entity boxes are told; 0: not
+  std::int64_t mBoxTallyNext = 0;              // the worker's
+  static std::int64_t steadyMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   int mSeenDimension = -1;    // entities::dimension() when the open world was last looked at (worker thread)
   std::string mElsewhereWhy;  // whyElsewhere() in this round (worker thread)
   bool mSelectionHere = true; // selectionHere() in this round (worker thread)
@@ -1319,16 +1326,20 @@ private:
   /** Settings that do nothing on someone else's server: the world itself runs there, out of reach. */
   static bool onlyInOwnWorld(std::string_view key) {
     static const std::unordered_set<std::string_view> keys = {
-        "errorList", "errorNext", "errorListExtra", "replaceAimed", "replaceUndo", "replaceClear", "selCorner1", "selCorner2",
-        "saveSel", "hopperCounter", "hopperAim", "hopperReset", "quietObservers", "easyFix", "noInteract", "noInteractEasy",
-        "autoSelect", "paste", "pasteStop", "pasteUndo", "pasteAir", "deathPoints", "entityBoxThrough", "villages",
-        "villageLinks", "villageGolem", "toolSwitch", "toolGuard", "toolGuardLeft", "restock", "autoElytra",
-        "autoElytraDurability", "containerPreview", "hudTps"};
+        "replaceAimed", "replaceUndo", "replaceClear", "hopperCounter", "hopperAim", "hopperReset", "quietObservers", "easyFix",
+        "noInteract", "noInteractEasy", "autoSelect", "paste", "pasteStop", "pasteUndo", "pasteAir", "deathPoints",
+        "entityBoxThrough", "villages", "villageLinks", "villageGolem", "autoElytra", "autoElytraDurability", "containerPreview",
+        "hudTps"};
     return keys.count(key) > 0;
   }
 
   /** On someone else's server. mMutex held. */
   bool onServer() const { return mWorldId.empty() && mServerSeen >= 3; }
+  /** The same with mMutex free: what the client sees there stands in for the world (ServerBridge's seenFrame). */
+  bool seesServer() {
+    std::lock_guard lock(mMutex);
+    return onServer();
+  }
 
   /** The menu's entries, page by page, with what they are set to now. */
   std::vector<MenuItem> menuItems(std::string &worldTitle) {
@@ -1458,7 +1469,7 @@ private:
          "打开：放错的方块标红框、方向/状态不对的标橙框、多余的标紫框，你刚放错时在屏幕中间提醒并闪烁框出，轻松放置拦下时也提示；关闭：都不显示"},
         {"build", "错误列表", "errorList", "错误列表", ConfigType::Toggle, b(s.errorList), "", "",
          "把整个投影（不只是身边的）和世界一格一格对一遍，一直重复：屏幕右边列出缺的、放错的、状态不对的总数和离你最近的几个"
-         "（名字、坐标、多远、在哪个方向），第一个用标记指出来（像路标，转身也有箭头）。只查已加载的区块，单人或本机开的世界"},
+         "（名字、坐标、多远、在哪个方向），第一个用标记指出来（像路标，转身也有箭头）。只查已加载的区块。别人的服务器上也能用，只是箱子里的东西、旗帜颜色这类附加数据不核对"},
         {"build", "错误列表", "errorNext", "指向下一个", ConfigType::Button, "", "", "", "标记换到列表里的下一个（按距离排）"},
         {"build", "错误列表", "errorListExtra", "也列出多余的方块", ConfigType::Toggle, b(s.errorListExtra), "", "",
          "结构里是空气、世界里有方块的格子也列出来（总数总会算）"},
@@ -1468,7 +1479,7 @@ private:
         {"build", "替换方块", "replaceUndo", "撤销上一次替换", ConfigType::Button, "", "", "", ""},
         {"build", "替换方块", "replaceClear", "撤销所有替换", ConfigType::Button, "", "", "", replaceSummary(s)},
         // Saving a box of the world.
-        {"tools", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内；单人或本机开的世界"},
+        {"tools", "选区", "selCorner1", "角 1 设为准星对着的方块", ConfigType::Button, "", "", "", "64 格以内"},
         {"tools", "选区", "selCorner2", "角 2 设为准星对着的方块", ConfigType::Button, "", "", "", ""},
         {"tools", "选区", "selHere1", "角 1 设为我站的位置", ConfigType::Button, "", "", "",
          "你脚所在的那一格，多远都行：飞到选区的一个角按一下，再飞到对角按「角 2」"},
@@ -1492,7 +1503,7 @@ private:
          "放进同名文件夹"},
         {"tools", "保存", "saveSel", "保存选区为结构文件", ConfigType::Button, "", "", "",
          "存进结构文件夹，可以直接选来投影、粘贴。存方块、方块里的水、箱子里的东西和告示牌的字（游戏自己的存档数据），"
-         "不存生物等实体。单人或本机开的世界。没加载的区块先跳过，飞过去加载了就接着存；存的时候再按一次就停止。"
+         "不存生物等实体。别人的服务器上也能存，但箱子里的东西它不告诉你，存不了。没加载的区块先跳过，飞过去加载了就接着存；存的时候再按一次就停止。"
          "大选区一块一块存（青色框是正在存的那块，飞过去），最多大约 10 亿格。现在：" + selSize},
         // Hopper counters.
         {"tools", "漏斗计数器", "hopperCounter", "显示计数器", ConfigType::Toggle, b(s.hopperCounter), "", "",
@@ -1645,15 +1656,15 @@ private:
         {"player", "自动点击", "useTicks", "使用间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt, std::to_string(s.useTicks),
          "1", "40", ""},
         {"player", "挖掘", "toolSwitch", "自动切换工具", ConfigType::Toggle, b(s.toolSwitch), "", "",
-         "开始挖方块时，从快捷栏里挑挖得最快、而且能掉落东西的工具拿到手上（比如挖钻石矿不会挑金镐）。单人或本机开的世界、生存模式"},
+         "开始挖方块时，从快捷栏里挑挖得最快、而且能掉落东西的工具拿到手上（比如挖钻石矿不会挑金镐）。生存模式，别人的服务器上也能用"},
         {"player", "挖掘", "noBreakCooldown", "去掉挖掘冷却", ConfigType::Toggle, b(s.noBreakCooldown), "", "",
          "挖掉一个方块后不用再等一下才能挖下一个，按住一路挖过去更快（配合「持续攻击」）。单人或本机开的世界完全有效；别人的服务器上可能仍然会等"},
         {"player", "挖掘", "toolGuard", "濒损工具自动切换", ConfigType::Toggle, b(s.toolGuard), "", "",
-         "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包。单人或本机开的世界"},
+         "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包（在别人的服务器上不能动背包，只在快捷栏里换）"},
         {"player", "挖掘", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
          "50", ""},
         {"player", "物品", "restock", "自动补货", ConfigType::Toggle, b(s.restock), "", "",
-         "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
+         "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上。在别人的服务器上只能换到快捷栏里另一格同样的：多放几组在快捷栏里。生存模式"},
         {"player", "物品", "autoElytra", "鞘翅自动切换", ConfigType::Toggle, b(s.autoElytra), "", "",
          "穿着的鞘翅耐久快用完时，自动换上背包里耐久最多的另一件鞘翅（旧的放回原来新鞘翅的格子）。单人或本机开的世界、生存模式。开关会记住，进入世界时就是上次的状态"},
         {"player", "物品", "autoElytraDurability", "剩多少耐久时换新", ConfigType::SliderInt,
@@ -1811,7 +1822,7 @@ private:
         {"easy", "轻松放置", "点投影里缺的格子就放进对的方块：拦下放错的、改方向、点歪了也能放、自动换物品"},
         {"printer", "打印机与粘贴", "自动放好身边缺的方块（联机用「像手放一样」）、一键粘贴整个投影（单人或本机开的世界）"},
         {"build", "报错与替换", "放错了提醒、列出所有错的地方；把投影里的一种方块换成另一种"},
-        {"tools", "技术工具", "把世界里框出的一块存成结构文件、漏斗计数器（单人或本机开的世界）"},
+        {"tools", "技术工具", "把世界里框出的一块存成结构文件；漏斗计数器（单人或本机开的世界）"},
         {"shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle + "，按世界分开保存"},
         {"wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存"},
         {"hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用"},
@@ -2131,8 +2142,8 @@ private:
       return;
     }
     if (key == "selCorner1" || key == "selCorner2" || key == "hopperAim") {
-      if (!game::server::inLocalWorld()) {
-        notice("只在单人或本机开的世界能用");
+      if (!game::server::inLocalWorld() && (key == "hopperAim" || !seesServer())) {
+        notice(key == "hopperAim" ? "只在单人或本机开的世界能用" : "进了世界才能用");
         return;
       }
       const int id = key == "selCorner1" ? kLookCorner1 : key == "selCorner2" ? kLookCorner2 : kLookHopper;
@@ -2298,6 +2309,7 @@ private:
       mSettings.hudClock = parseBool(value);
     } else if (key == "entityBoxes") {
       mSettings.entityBoxes = parseBool(value);
+      mBoxTallyUntil = mSettings.entityBoxes ? steadyMs() + kBoxTallyMs : 0;
     } else if (key == "entityBoxRange") {
       if (auto v = parseInt(value)) mSettings.entityBoxRange = std::clamp(*v, 8, 64);
     } else if (key == "entityBoxThrough") {
@@ -2354,7 +2366,7 @@ private:
       if (auto v = parseInt(value)) mSettings.redstoneRadius = std::clamp(*v, 4, 24);
     } else if (key == "restock") {
       mSettings.restock = parseBool(value);
-      mNotice = mSettings.restock ? "自动补货已开启（单人或本机世界，生存模式）" : "自动补货已关闭";
+      mNotice = mSettings.restock ? "自动补货已开启（生存模式；别人的服务器上只换快捷栏里的）" : "自动补货已关闭";
       mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "hotReload") {
       mSettings.hotReload = parseBool(value);
@@ -3551,10 +3563,10 @@ private:
     return kVersion + (game.empty() ? std::string() : " · " + std::string(game));
   }
 
-  void notice(std::string text) {
+  void notice(std::string text, int seconds = 20) {
     std::lock_guard lock(mMutex);
     mNotice = std::move(text);
-    mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
   }
 
   /** Block the player stands on: one below the feet. */
@@ -4032,8 +4044,13 @@ private:
         updateBoxTip(s);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
-          notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
-                 (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
+          notice(r->how == game::server::Restocked::How::InBackpack
+                     ? "快捷栏里的" + schematic::displayName(r->item, s.chineseNames) + "用完了，背包里还有 " + std::to_string(r->count) +
+                           " 个（在服务器上要自己拿出来）"
+                     : "自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
+                           (r->how == game::server::Restocked::How::Switched ? "（换到第 " + std::to_string(r->from + 1) + " 格）"
+                            : r->from >= 9                                   ? "（从背包）"
+                                                                             : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
         game::server::setActive(s.printer || s.autoSelect || (s.easyPlace && (s.easyFix || s.easyPick)) || mObserversQuiet ||
                                 s.materials || s.restock ||
@@ -4617,6 +4634,7 @@ private:
     game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
     game::entities::want(s.entityBoxes && mModuleOn ? float(s.entityBoxRange) : 0.0f,
                          s.entityBoxThrough && game::server::inLocalWorld());
+    if (cam.valid && s.entityBoxes) tellBoxes(s);
     game::ghostgl::setBoxes(boxesByGl(s) ? s.lineWidth : 0.0f, glView(s, 1.0f, W, H));
     updateHelperScene(s, cam, W, H);
     updateFigureScene(s, cam, W, H);
@@ -6374,7 +6392,8 @@ private:
 
   /** The error list's scan for the server: the structure as placed, made again when any of it changes. */
   void updateErrorScan(const Settings &s, const LoadedFile &lf) {
-    if (!s.errorList || !lf.structure || mElsewhere || !game::server::inLocalWorld()) {
+    const bool own = game::server::inLocalWorld();
+    if (!s.errorList || !lf.structure || mElsewhere || (!own && !seesServer())) {
       if (mErrorScan) {
         mErrorScan.reset();
         mErrorScanKey.clear();
@@ -6384,12 +6403,14 @@ private:
       return;
     }
     ensureExpected(s, lf);
-    ensureHandles();
-    if (mHandles.size() != mExpected.size()) return; // the game's block list is not read yet
+    if (own) {
+      ensureHandles();
+      if (mHandles.size() != mExpected.size()) return; // the game's block list is not read yet
+    }
     const auto &p = s.placement;
     char buf[200];
     std::snprintf(buf, sizeof(buf), "|%d,%d,%d|%s|%d|%llu", p.origin.x, p.origin.y, p.origin.z, layerKey(p).c_str(),
-                  int(s.errorListExtra), static_cast<unsigned long long>(mHandlesFrom ? mHandlesFrom->serial() : 0));
+                  int(s.errorListExtra), static_cast<unsigned long long>(!own ? ~0ull : mHandlesFrom ? mHandlesFrom->serial() : 0));
     int dim;
     {
       std::lock_guard lock(mMutex);
@@ -6402,7 +6423,8 @@ private:
     scan->structure = lf.structure;
     scan->placement = p;
     scan->expected = std::make_shared<const std::vector<schematic::BlockSpec>>(mExpected);
-    scan->handles = std::make_shared<const std::vector<std::uintptr_t>>(mHandles);
+    scan->handles = std::make_shared<const std::vector<std::uintptr_t>>(own ? mHandles : std::vector<std::uintptr_t>());
+    scan->client = !own;
     scan->listExtra = s.errorListExtra;
     mErrorScan = scan;
     mErrorSel = 0;
@@ -6450,8 +6472,8 @@ private:
     const float size = 19;
     std::vector<HudLine> lines;
     const auto report = game::server::errorReport();
-    if (!game::server::inLocalWorld()) {
-      lines.emplace_back("错误列表：只在单人或本机开的世界", kGrey);
+    if (!game::server::inLocalWorld() && !seesServer()) {
+      lines.emplace_back("错误列表：等世界加载好…", kGrey);
     } else if (mElsewhere) {
       lines.emplace_back("错误列表：" + mElsewhereWhy, kGrey);
     } else if (!mErrorScan || !report || report->scan != mErrorScan.get()) {
@@ -6771,8 +6793,9 @@ private:
       notice("保存选区：停了，没保存");
       return;
     }
-    if (!game::server::inLocalWorld()) {
-      notice("保存选区：只在单人或本机开的世界能用");
+    mSaveTheirs = !game::server::inLocalWorld();
+    if (mSaveTheirs && !seesServer()) {
+      notice("保存选区：进了世界才能用");
       return;
     }
     if (!game::server::canSave()) {
@@ -6809,7 +6832,7 @@ private:
       }
       mSaveLastSize = std::to_string(size.x) + "×" + std::to_string(size.y) + "×" + std::to_string(size.z);
     }
-    mSaveGen = game::server::startSave({s.selX1, s.selY1, s.selZ1, s.selX2, s.selY2, s.selZ2});
+    mSaveGen = game::server::startSave({s.selX1, s.selY1, s.selZ1, s.selX2, s.selY2, s.selZ2}, mSaveTheirs);
     mSaving = true;
     mSaveWorld = mWorldId;
     mSaveSeen = std::chrono::steady_clock::now();
@@ -6836,7 +6859,7 @@ private:
       }
     if (st.gen == mSaveGen && st.active) {
       // The game paused or in the background is no reason to stop: the world is still open.
-      if (game::server::inLocalWorld()) mSaveSeen = now;
+      if (mSaveTheirs ? seesServer() : game::server::inLocalWorld()) mSaveSeen = now;
       if (mWorldId != mSaveWorld || (mSaveWorld.empty() && now - mSaveSeen > std::chrono::seconds(30))) {
         game::server::stopSave();
         endSaving();
@@ -6866,10 +6889,11 @@ private:
     }
     scanFiles();
     mMenuDirty = true;
+    const std::string without = mSaveTheirs ? "。服务器不告诉箱子里有什么，里面的东西没存" : "";
     if (mSaveWritten > 1)
       notice("已保存到文件夹「" + mSaveFolder.filename().string() + "」：" + std::to_string(mSaveWritten) +
              " 个文件，共 " + std::to_string(st.total) + " 格、" + std::to_string(mSaveBlockEntities) +
-             " 个方块实体。每个文件记着自己的位置：选它，按「投影」页的「移到存的时候的位置」，几块就拼在原处");
+             " 个方块实体。每个文件记着自己的位置：选它，按「投影」页的「移到存的时候的位置」，几块就拼在原处" + without);
     else if (mSaveWritten == 1 && mSaveBytes) { // .sgpk
       char mb[32];
       std::snprintf(mb, sizeof mb, "%.1f MB", double(mSaveBytes) / 1048576.0);
@@ -6877,10 +6901,10 @@ private:
              " 种方块，" + std::to_string(mSaveBlockEntities) + " 个方块实体。" +
              (st.total > std::size_t(schematic::McStructure::kMaxVolume)
                   ? "超过 6400 万格，投影读不了这么大（StructGenPack 的工具能用）"
-                  : "在菜单「投影」页里选它，「移到存的时候的位置」放回原处"));
+                  : "在菜单「投影」页里选它，「移到存的时候的位置」放回原处") + without);
     } else if (mSaveWritten == 1)
       notice("已保存 " + mSaveLastName + "：" + mSaveLastSize + "，" + std::to_string(mSavePalette) + " 种方块，" +
-             std::to_string(mSaveBlockEntities) + " 个方块实体。在菜单「投影」页里选它");
+             std::to_string(mSaveBlockEntities) + " 个方块实体。在菜单「投影」页里选它" + without);
   }
 
   /** Writes a saved piece: alone into the structure folder, or one of several into a folder of the save's name. */
@@ -7050,6 +7074,27 @@ private:
       }
     }
     return drawLinesBox(out, lines, W - 12, top, 19, true, W);
+  }
+
+  /** For a while after the boxes are switched on: how many there are to see, or why none is drawn. */
+  void tellBoxes(const Settings &s) {
+    const auto now = steadyMs(), until = mBoxTallyUntil.load();
+    if (!until) return;
+    if (now > until) {
+      mBoxTallyUntil = 0;
+      return;
+    }
+    if (until - now > kBoxTallyMs - 1500 || now < mBoxTallyNext) return; // nothing is read yet
+    mBoxTallyNext = now + 1000;
+    auto why = game::entities::problem(true);
+    if (why.empty()) {
+      const auto t = game::entities::tally();
+      why = "实体碰撞箱：" + std::to_string(s.entityBoxRange) + " 格以内" +
+            (!t.seen && !t.hidden ? "没有别的玩家、生物、掉落物"
+                                  : "画了 " + std::to_string(t.seen) + " 个" +
+                                        (t.hidden ? "，还有 " + std::to_string(t.hidden) + " 个被方块整个挡住、没画" : ""));
+    }
+    notice(why, 4);
   }
 
   /** 实体碰撞箱：3D 绘制用不了时画在界面上（平时每帧用显卡画，跟得上视角：ghostgl::setBoxes）。 */
